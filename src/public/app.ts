@@ -543,9 +543,23 @@ function renderQuotas(data: Dashboard): void {
   grid.innerHTML = providerOrder.filter((id) => data.providers[id]?.enabled).map((id) => quotaCard(id, data.providers[id], data.quotas[id])).join("") || `<div class="quota-card"><div class="quota-empty">No providers enabled. Open Settings to begin.</div></div>`;
   if (focusedId) grid.querySelectorAll<HTMLElement>(`[data-refresh-provider="${focusedId}"]`)[Math.max(0, focusedIndex)]?.focus({ preventScroll: true });
   bindQuotaTooltips();
+  scheduleCooldownRender(data);
 }
 
 const refreshedQuotaTimers = new Map<string, number>();
+let quotaGridLoads = 0;
+let cooldownRenderTimer: number | null = null;
+
+// Re-enable paused badges when the earliest cooldown ends instead of waiting for the 60s re-render.
+function scheduleCooldownRender(data: Dashboard): void {
+  if (cooldownRenderTimer !== null) window.clearTimeout(cooldownRenderTimer);
+  cooldownRenderTimer = null;
+  const now = estimatedServerNow();
+  const ends = Object.values(data.quotas).map((quota) => quota?.cooldownUntil).filter((until): until is number => until !== undefined && until > now);
+  if (!ends.length) return;
+  const delay = Math.min(Math.min(...ends) - now + 250, 2_147_483_647);
+  cooldownRenderTimer = window.setTimeout(() => { cooldownRenderTimer = null; rerenderQuotas(); }, delay);
+}
 
 function rerenderQuotas(): void {
   if (state.dashboard) renderQuotas(state.dashboard);
@@ -572,8 +586,10 @@ async function refreshProviderQuota(id: string): Promise<void> {
     if (!state.dashboard?.providers[id]?.enabled) return;
     state.dashboard = { ...state.dashboard, providers: { ...state.dashboard.providers, [id]: data.provider }, quotas: { ...state.dashboard.quotas, [id]: data.quota } };
     renderStatus(state.dashboard);
-    // HTTP 200 also carries upstream failures, stale measurements and cooldown copies; only a fresh result earns the ✓.
-    updated = data.quota?.status !== "error" && !data.quota?.cached && !data.quota?.stale;
+    // HTTP 200 also carries upstream failures, stale measurements, cooldown copies and replayed results during a
+    // cooldown; only a fresh result earns the ✓.
+    const cooldownUntil = data.quota?.cooldownUntil;
+    updated = data.quota?.status !== "error" && !data.quota?.cached && !data.quota?.stale && !(cooldownUntil !== undefined && cooldownUntil > estimatedServerNow());
   } catch (error) {
     showToast(error instanceof Error ? error.message : `${name} quota refresh failed`);
   } finally {
@@ -1318,18 +1334,21 @@ async function loadDashboard(refresh = false): Promise<void> {
   $("#today-metric").hidden = state.range === "today";
   $("#usage-chart").innerHTML = `<div class="chart-empty">Loading usage data…</div>`;
   $("#models-list").innerHTML = `<div class="chart-empty">Loading model data…</div>`;
-  if (refresh) { state.quotaGridRefreshing = true; rerenderQuotas(); }
+  // Forced reloads can overlap (Refresh all, Settings); badges stay disabled until the last one ends.
+  let gridLoadPending = refresh;
+  const endGridLoad = () => { if (!gridLoadPending) return; gridLoadPending = false; quotaGridLoads = Math.max(0, quotaGridLoads - 1); state.quotaGridRefreshing = quotaGridLoads > 0; };
+  if (refresh) { quotaGridLoads += 1; state.quotaGridRefreshing = true; rerenderQuotas(); }
   try {
     const [response] = await Promise.all([fetch(`/api/v1/dashboard?${usageQuery()}${refresh ? "&refresh=1" : ""}`), fetchToolColors(), fetchLabelIcons()]);
     if (!response.ok) throw new Error("Dashboard request failed");
     state.dashboard = await response.json();
     sampleServerClock(state.dashboard?.serverNow);
-    if (refresh) state.quotaGridRefreshing = false;
+    endGridLoad();
     const dashboard = state.dashboard;
     if (dashboard) { providerOrder = dashboard.providerOrder; renderQuotas(dashboard); renderUsage(dashboard.usage, refresh ? "preserve" : "newest"); renderStatus(dashboard); }
   } finally {
     setUsageLoading(false);
-    if (refresh && state.quotaGridRefreshing) { state.quotaGridRefreshing = false; rerenderQuotas(); }
+    if (gridLoadPending) { endGridLoad(); rerenderQuotas(); }
   }
 }
 

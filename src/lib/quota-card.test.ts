@@ -366,6 +366,7 @@ function setupRefresh(result: Record<string, unknown>, options: { disableDuringF
   const renders: Array<{ refreshing: boolean; refreshed: boolean }> = [];
   const toasts: string[] = [];
   const timers: Array<() => void> = [];
+  const delays: number[] = [];
   const state = {
     quotaRefreshing: new Set<string>(), quotaRefreshed: new Set<string>(), quotaGridRefreshing: false,
     dashboard: { providers: { claude: { id: "claude", shortName: "Claude", enabled: true, status: "ok" } }, quotas: { claude: { windows: [], fetchedAt: "old" } } } as any,
@@ -374,14 +375,14 @@ function setupRefresh(result: Record<string, unknown>, options: { disableDuringF
     state, Error, Promise,
     renderQuotas: () => renders.push({ refreshing: state.quotaRefreshing.has("claude"), refreshed: state.quotaRefreshed.has("claude") }),
     renderStatus() {}, sampleServerClock() {}, estimatedServerNow: () => Date.now(), showToast: (message: string) => toasts.push(message),
-    window: { setTimeout: (callback: () => void) => timers.push(callback), clearTimeout() {} },
+    window: { setTimeout: (callback: () => void, delay: number) => { delays.push(delay); return timers.push(callback); }, clearTimeout() {} },
     fetch: async () => {
       if (options.disableDuringFetch) state.dashboard = { ...state.dashboard, providers: { claude: { ...state.dashboard.providers.claude, enabled: false } } };
       return { ok: (options.status ?? 200) < 400, json: async () => ({ serverNow: "now", provider: { id: "claude", shortName: "Claude", enabled: true, status: "ok" }, quota: result }) };
     },
   };
-  const refresh = runInNewContext(`${refresher}\nrefreshProviderQuota;`, context) as (id: string) => Promise<void>;
-  return { refresh, state, renders, toasts, timers };
+  const { refresh, scheduleCooldownRender } = runInNewContext(`${refresher}\n({ refresh: refreshProviderQuota, scheduleCooldownRender });`, context) as { refresh: (id: string) => Promise<void>; scheduleCooldownRender: (data: unknown) => void };
+  return { refresh, scheduleCooldownRender, state, renders, toasts, timers, delays };
 }
 
 test("card refresh shows the checkmark only for a fresh successful result", async () => {
@@ -392,7 +393,7 @@ test("card refresh shows the checkmark only for a fresh successful result", asyn
   assert.equal(ok.state.quotaRefreshed.has("claude"), true);
   ok.timers[0]();
   assert.equal(ok.state.quotaRefreshed.has("claude"), false);
-  for (const result of [{ status: "error", error: "HTTP 401", windows: [] }, { status: "ok", cached: true, windows: [] }, { status: "error", stale: true, windows: [] }]) {
+  for (const result of [{ status: "error", error: "HTTP 401", windows: [] }, { status: "ok", cached: true, windows: [] }, { status: "error", stale: true, windows: [] }, { status: "ok", windows: [], cooldownUntil: Date.now() + 60_000 }]) {
     const failed = setupRefresh(result);
     await failed.refresh("claude");
     assert.equal(failed.state.dashboard.quotas.claude, result);
@@ -412,4 +413,15 @@ test("a late card refresh does not bring back a provider disabled meanwhile", as
   assert.equal(late.state.dashboard.quotas.claude.fetchedAt, "old");
   assert.equal(late.state.quotaRefreshed.has("claude"), false);
   assert.equal(late.state.quotaRefreshing.has("claude"), false);
+});
+
+test("paused badges re-render when the earliest cooldown ends", () => {
+  const { scheduleCooldownRender, renders, timers, delays } = setupRefresh({});
+  scheduleCooldownRender({ quotas: { claude: { cooldownUntil: Date.now() + 90_000 }, codex: { cooldownUntil: Date.now() + 30_000 }, grok: { cooldownUntil: Date.now() - 1 }, ollama: {} } });
+  assert.equal(timers.length, 1);
+  assert.ok(delays[0] > 29_000 && delays[0] <= 30_250, String(delays[0]));
+  timers[0]();
+  assert.equal(renders.length, 1);
+  scheduleCooldownRender({ quotas: { claude: { cooldownUntil: Date.now() - 1 } } });
+  assert.equal(timers.length, 1);
 });
