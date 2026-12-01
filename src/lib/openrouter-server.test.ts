@@ -61,7 +61,7 @@ globalThis.fetch = async (url, init) => {
   let output = "";
   child.stdout.on("data", (chunk: Buffer) => { output += chunk.toString(); });
   child.stderr.on("data", (chunk: Buffer) => { output += chunk.toString(); });
-  type ApiResponse = { quotas: Record<string, ProviderResult>; providers: Record<string, ProviderResult>; quota: ProviderResult; verified: boolean };
+  type ApiResponse = { quotas: Record<string, ProviderResult>; providers: Record<string, ProviderResult>; provider: ProviderResult; quota: ProviderResult; verified: boolean };
   const responses: ApiResponse[] = [];
   const request = async (path: string, method = "GET", body?: unknown): Promise<ApiResponse> => {
     const response = await fetch(`http://127.0.0.1:${port}${path}`, { method,
@@ -98,12 +98,22 @@ globalThis.fetch = async (url, init) => {
     }
     await request("/api/v1/dashboard");
     assert.equal((await calls()).length, 3);
+    // A single-provider refresh forces only that provider and the next dashboard load serves its result.
+    const refreshed = await request("/api/v1/quotas/openrouter/refresh", "POST");
+    assert.equal((await calls()).length, 6);
+    assert.equal(refreshed.provider.status, "partial");
+    assert.deepEqual(refreshed.quota.openrouterKeys?.map((entry) => entry.status), ["ok", "ok", "error", "error", "error"]);
+    assert.equal((await request("/api/v1/dashboard")).quotas.openrouter.fetchedAt, refreshed.quota.fetchedAt);
+    assert.equal((await calls()).length, 6);
+    assert.equal((await fetch(`http://127.0.0.1:${port}/api/v1/quotas/nope/refresh`, { method: "POST" })).status, 404);
+    assert.equal((await fetch(`http://127.0.0.1:${port}/api/v1/quotas/claude/refresh`, { method: "POST" })).status, 409);
     await request("/api/v1/providers/openrouter/enabled", "PUT", { enabled: false });
     assert.equal((await request("/api/v1/quotas?refresh=1")).quotas.openrouter, undefined);
-    assert.equal((await calls()).length, 3);
+    assert.equal((await fetch(`http://127.0.0.1:${port}/api/v1/quotas/openrouter/refresh`, { method: "POST" })).status, 409);
+    assert.equal((await calls()).length, 6);
     await request("/api/v1/providers/openrouter/enabled", "PUT", { enabled: true });
     await request("/api/v1/providers/openrouter/test", "POST");
-    assert.equal((await calls()).length, 6);
+    assert.equal((await calls()).length, 9);
     const daily = (await Promise.all((await readdir(logs)).map((name) => readFile(join(logs, name), "utf8")))).join("\n");
     assert.doesNotMatch(JSON.stringify([responses, daily, output]), /SECRET|sk-or-v1|authorization|Bearer/i);
     assert.equal(await readFile(envPath, "utf8"), originalEnv);

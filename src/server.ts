@@ -990,6 +990,15 @@ async function handleApi(request: import("node:http").IncomingMessage, response:
     const entries = await Promise.all(enabled.map(async (id) => [id, await getQuota(id)]));
     return json(response, 200, { version: buildInfo.version, apiVersion: 1, serverNow: new Date().toISOString(), providers: liveQuotaCredits(Object.fromEntries(entries)) });
   }
+  const quotaRefreshMatch = url.pathname.match(/^\/api\/v1\/quotas\/([^/]+)\/refresh$/);
+  if (request.method === "POST" && quotaRefreshMatch) {
+    const id = quotaRefreshMatch[1] as ProviderId;
+    if (!PROVIDER_IDS.includes(id)) return json(response, 404, { error: "Unknown provider" });
+    if (!config.providers[id].enabled) return json(response, 409, { error: "Provider is disabled" });
+    // Force only this provider. Cooldowns still apply, and the quota cache clears the dashboard cache on change.
+    const quota = liveQuotaCredit(await getQuota(id, true));
+    return json(response, 200, { version: buildInfo.version, apiVersion: 1, serverNow: new Date().toISOString(), provider: providerStatus({ id, config: config.providers[id], result: quota }), quota });
+  }
   const providerMatch = url.pathname.match(/^\/api\/v1\/providers\/([^/]+)\/(enabled|test)$/);
   if (providerMatch && PROVIDER_IDS.includes(providerMatch[1] as ProviderId)) {
     const id = providerMatch[1] as ProviderId;

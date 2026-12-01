@@ -414,6 +414,21 @@ h2 { font-size: 22px; line-height: 1.3; letter-spacing: -.025em; font-weight: 50
 .provider-name { font-size: 16px; font-weight: 600; }
 .provider-sub { font-size: 13px; line-height: 1.45; }
 .provider-badge { color: var(--muted); font-size: 12px; text-transform: capitalize; white-space: nowrap; }
+/* Status badge doubles as a per-provider quota refresh: the icon replaces the label on card hover or keyboard focus. */
+.provider-refresh { appearance: none; display: inline-grid; align-items: center; justify-items: end; min-width: 24px; min-height: 24px; margin: -4px -4px 0 0; padding: 4px; border: 0; border-radius: 6px; background: transparent; font: inherit; font-size: 12px; cursor: pointer; }
+.provider-refresh > * { grid-area: 1 / 1; }
+.provider-refresh .refresh-icon { visibility: hidden; }
+.provider-refresh:focus-visible { outline: 2px solid var(--action); outline-offset: 1px; }
+.provider-refresh:focus-visible .provider-badge-label, .provider-refresh.is-refreshing .provider-badge-label, .provider-refresh.is-refreshed .provider-badge-label { visibility: hidden; }
+.provider-refresh:focus-visible .refresh-icon, .provider-refresh.is-refreshing .refresh-icon, .provider-refresh.is-refreshed .refresh-icon { visibility: visible; }
+@media (hover: hover) {
+  .quota-card:hover .provider-refresh .provider-badge-label { visibility: hidden; }
+  .quota-card:hover .provider-refresh .refresh-icon { visibility: visible; }
+  .provider-refresh:hover:not([aria-disabled="true"]) { color: var(--action); background: color-mix(in srgb, var(--action) 12%, transparent); }
+}
+.provider-refresh[aria-disabled="true"] { cursor: not-allowed; }
+.provider-refresh.is-refreshing { cursor: wait; color: var(--action); }
+.provider-refresh[aria-disabled="true"]:not(.is-refreshing) .refresh-icon { opacity: .4; }
 .quota-plan { color: var(--muted); font-size: 13px; letter-spacing: 0; text-transform: none; margin-top: 16px; }
 .quota-renewal { font-size: 12px; }
 .quota-main { margin-top: 20px; }

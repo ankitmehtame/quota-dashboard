@@ -250,7 +250,7 @@ test("Claude cards render available reset grants in the existing usage limit res
     assert.match(html, /quota-reset-expiry">Expires /);
     assert.match(html, /Nov 17, 2026/);
     assert.match(html, /12\.5%/);
-    assert.doesNotMatch(html, /<button|redeem|quota-credit-balance/);
+    assert.doesNotMatch(html, /<button(?! class="provider-badge)|redeem|quota-credit-balance/);
   }
   for (const resetCredits of [undefined, []]) assert.doesNotMatch(renderClaude({ resetCredits }), /Usage limit resets/);
 });
@@ -287,7 +287,7 @@ test("Claude stale quota keeps measurement time and error; auth errors have no q
   assert.match(html, /Weekly/);
   assert.match(html, /HTTP 429/);
   assert.match(html, /Retry after/);
-  assert.match(html, /provider-badge">error/);
+  assert.match(html, /provider-badge-label" aria-hidden="true">error/);
   const auth = renderClaude({ windows: [], error: "Sign in again" }, "error");
   assert.doesNotMatch(auth, /class="bar"|Stale|0%/);
   assert.match(auth, /Sign in again/);
@@ -318,4 +318,44 @@ test("server clock estimate drives markers and countdowns despite wall-clock ske
       assert.equal(run("estimatedServerNow();"), wall);
     }
   }
+});
+
+function renderBadge(refresh: Record<string, unknown>, quota: Record<string, unknown>, status: string, configured = true, id = "claude"): string {
+  return runInNewContext(`${icons}\n${renderer}\nquotaCard(id, provider, quota);`, {
+    id, quota, provider: { id, shortName: "Claude", description: "", accent: "orange", configured, status },
+    state: { hour12: false, ...refresh }, escapeHtml: (value: unknown) => String(value ?? "").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;"),
+  });
+}
+
+test("connected and error badges are per-provider refresh buttons; setup needed stays a label", () => {
+  const connected = renderBadge({}, { windows: [] }, "ok");
+  assert.match(connected, /<button class="provider-badge provider-refresh" type="button" data-refresh-provider="claude" title="Refresh" aria-label="Refresh Claude quota \(connected\)" aria-busy="false" aria-disabled="false">/);
+  assert.match(connected, /<span class="provider-badge-label" aria-hidden="true">connected<\/span><svg class="refresh-icon"/);
+  const failed = renderBadge({}, { windows: [], error: "boom" }, "error");
+  assert.match(failed, /title="Retry" aria-label="Retry Claude quota \(error\)"/);
+  const setup = renderBadge({}, { windows: [] }, "unconfigured", false);
+  assert.match(setup, /<span class="provider-badge">setup needed<\/span>/);
+  assert.doesNotMatch(setup, /data-refresh-provider/);
+});
+
+test("refresh badge shows refreshing, updated, paused and full-refresh states", () => {
+  const refreshing = renderBadge({ quotaRefreshing: new Set(["claude"]) }, { windows: [] }, "ok");
+  assert.match(refreshing, /class="provider-badge provider-refresh is-refreshing"[^>]*title="Refreshing…"[^>]*aria-busy="true" aria-disabled="true"/);
+  const refreshed = renderBadge({ quotaRefreshed: new Set(["claude"]) }, { windows: [] }, "ok");
+  assert.match(refreshed, /class="provider-badge provider-refresh is-refreshed"[^>]*title="Updated"[^>]*aria-disabled="false"/);
+  const paused = renderBadge({}, { windows: [], cooldownUntil: Date.now() + 600_000 }, "ok");
+  assert.match(paused, /class="provider-badge provider-refresh is-paused"[^>]*title="Paused until [^"]+"[^>]*aria-disabled="true"/);
+  assert.doesNotMatch(renderBadge({}, { windows: [], cooldownUntil: Date.now() - 1_000 }, "ok"), /is-paused/);
+  const grid = renderBadge({ quotaGridRefreshing: true }, { windows: [] }, "ok");
+  assert.match(grid, /title="Refreshing all quotas…"[^>]*aria-disabled="true"/);
+});
+
+test("every OpenRouter key card refreshes the whole provider and shares its cooldown", () => {
+  const html = renderBadge({}, { cooldownUntil: Date.now() + 600_000, openrouterKeys: [
+    { id: "key-1", label: "Default", configured: true, status: "ok", windows: [] },
+    { id: "key-2", label: "Second", configured: true, status: "error", windows: [], error: "HTTP 401" },
+  ] }, "partial", true, "openrouter");
+  assert.equal([...html.matchAll(/data-refresh-provider="openrouter"/g)].length, 2);
+  assert.equal([...html.matchAll(/is-paused/g)].length, 2);
+  assert.match(html, /aria-label="Retry OpenRouter · Second quota \(error\)\. Paused until/);
 });

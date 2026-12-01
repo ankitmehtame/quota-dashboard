@@ -15,11 +15,11 @@ type Usage = PricingStatus & { totalCostUsd: number; totalTokens?: number; from?
 type Dashboard = { version: string; providerOrder: string[]; providers: Record<string, Provider>; quotas: Record<string, { windows?: QuotaWindow[]; openrouterKeys?: OpenRouterKeyResult[]; byokWindows?: QuotaWindow[]; effectiveBudget?: OpenRouterKeyResult["effectiveBudget"]; spendingLimit?: OpenRouterKeyResult["spendingLimit"]; creditBalance?: { includedUsd: number; purchasedUsd: number | null }; planType?: string; subscriptionActiveUntil?: string | null; resetCredits?: Array<{ id: string; title: string; description?: string | null; expiresAt?: string | null }>; fetchedAt?: string; error?: string | null; errorKind?: string; cooldownUntil?: number; stale?: boolean; cached?: boolean }>; usage: Usage; serverNow: string; cache?: { fetchedAt?: string } };
 type UsageResponse = { version: string; apiVersion: number; serverNow: string; timezone: string; from: string; to: string; usage: Usage };
 type ProvidersResponse = { providerOrder: string[]; providers: Record<string, Provider>; usageSources: Record<string, UsageSourceConfig>; usageSourceLabels?: Record<string, string> };
-type AppState = { days: number; range: string; modelsRange: "today" | "selected"; representation: ChartRepresentation; dashboard: Dashboard | null; hostSelections: Map<string, boolean>; sourceSelections: Map<string, boolean>; chartScrollLeft: number; serverClock?: { time: number; monotonic: number } };
+type AppState = { days: number; range: string; modelsRange: "today" | "selected"; representation: ChartRepresentation; dashboard: Dashboard | null; hostSelections: Map<string, boolean>; sourceSelections: Map<string, boolean>; chartScrollLeft: number; serverClock?: { time: number; monotonic: number }; quotaRefreshing: Set<string>; quotaRefreshed: Set<string>; quotaGridRefreshing: boolean };
 const timeFormatStorageKey = "quota-dashboard.time-format";
 const storedTimeFormat = localStorage.getItem(timeFormatStorageKey);
 const defaultHour12 = new Intl.DateTimeFormat([], { hour: "numeric" }).resolvedOptions().hour12 ?? true;
-const state: AppState & { hour12: boolean } = { days: 1, range: "today", modelsRange: "today", representation: "auto", dashboard: null, hostSelections: new Map(), sourceSelections: new Map(), chartScrollLeft: 0, hour12: storedTimeFormat === "12" || (storedTimeFormat !== "24" && defaultHour12) };
+const state: AppState & { hour12: boolean } = { days: 1, range: "today", modelsRange: "today", representation: "auto", dashboard: null, hostSelections: new Map(), sourceSelections: new Map(), chartScrollLeft: 0, quotaRefreshing: new Set(), quotaRefreshed: new Set(), quotaGridRefreshing: false, hour12: storedTimeFormat === "12" || (storedTimeFormat !== "24" && defaultHour12) };
 const $ = (selector: string): any => document.querySelector(selector);
 const element = (target: EventTarget | null): HTMLElement => target as HTMLElement;
 const escapeHtml = (value: unknown): string => String(value ?? "").replace(/[&<>"']/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[character] || character);
@@ -451,10 +451,26 @@ function remainingMoney(value: number): string {
   return money(value);
 }
 
-function quotaCard(id: string, provider: Provider, quota: Dashboard["quotas"][string]): string {
+function quotaRefreshBadge(id: string, provider: Provider, status: string, cooldownUntil: number | undefined, now: number): string {
+  const icon = `<svg class="refresh-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 6.1A8 8 0 0 1 20 12M4 12a8 8 0 0 0 13.9 5.9"/></svg>`;
+  if (status !== "connected" && status !== "error") return `<span class="provider-badge">${escapeHtml(status)}</span>`;
+  const refreshing = Boolean(state.quotaRefreshing?.has(id));
+  const refreshed = !refreshing && Boolean(state.quotaRefreshed?.has(id));
+  const gridRefreshing = Boolean(state.quotaGridRefreshing);
+  const coolingDown = !refreshing && cooldownUntil !== undefined && cooldownUntil > now;
+  const action = status === "error" ? "Retry" : "Refresh";
+  const title = refreshing ? "Refreshing…" : refreshed ? "Updated" : coolingDown
+    ? `Paused until ${formatRefreshTime(new Date(cooldownUntil).toISOString())}` : gridRefreshing ? "Refreshing all quotas…" : action;
+  const disabled = refreshing || coolingDown || gridRefreshing;
+  const classes = ["provider-badge", "provider-refresh", refreshing ? "is-refreshing" : "", refreshed ? "is-refreshed" : "", coolingDown ? "is-paused" : ""].filter(Boolean).join(" ");
+  const label = `${action} ${provider.shortName} quota (${status})${refreshing ? ". Refreshing" : refreshed ? ". Updated" : coolingDown ? `. ${title}` : ""}`;
+  return `<button class="${classes}" type="button" data-refresh-provider="${escapeHtml(id)}" title="${escapeHtml(title)}" aria-label="${escapeHtml(label)}" aria-busy="${refreshing}" aria-disabled="${disabled}"><span class="provider-badge-label" aria-hidden="true">${escapeHtml(status)}</span>${icon}</button>`;
+}
+
+function quotaCard(id: string, provider: Provider, quota: Dashboard["quotas"][string], providerQuota: Dashboard["quotas"][string] = quota): string {
   if (id === "openrouter" && quota?.openrouterKeys?.length) {
     return quota.openrouterKeys.map((entry) => quotaCard(id, { ...provider, shortName: `OpenRouter · ${entry.label}`,
-      description: "Key credit usage in USD", configured: entry.configured, status: entry.status }, { ...entry, windows: entry.windows.map((window) => window.name === "total" && entry.accountBalanceUsd !== undefined ? { ...window, balanceLabel: remainingMoney(entry.accountBalanceUsd), spentLabel: `${window.valueLabel} (key, all time)` } : window) })).join("");
+      description: "Key credit usage in USD", configured: entry.configured, status: entry.status }, { ...entry, windows: entry.windows.map((window) => window.name === "total" && entry.accountBalanceUsd !== undefined ? { ...window, balanceLabel: remainingMoney(entry.accountBalanceUsd), spentLabel: `${window.valueLabel} (key, all time)` } : window) }, quota)).join("");
   }
   const now = estimatedServerNow();
   const visibleWindows = id === "openrouter" ? quota?.windows?.filter((window) => window.name === "total") : quota?.windows;
@@ -512,14 +528,65 @@ function quotaCard(id: string, provider: Provider, quota: Dashboard["quotas"][st
   }).join("");
   const stale = quota?.stale ? `<div class="quota-error">Stale · last known quota measured ${escapeHtml(formatRefreshTime(quota.fetchedAt))}</div>` : "";
   const cooldown = quota?.cooldownUntil && quota.cooldownUntil > now ? `<div class="quota-foot">Retry after ${escapeHtml(formatRefreshTime(new Date(quota.cooldownUntil).toISOString()))}</div>` : "";
-  return `<article class="quota-card" data-tool="${escapeHtml(toolId(id))}" style="--tool-color:${toolColorValue(id)}"><div class="provider-head"><div><div class="provider-name">${sourceIcon(id, 20)}${escapeHtml(provider.shortName)}</div><div class="provider-sub">${escapeHtml(subtitle)}</div></div><span class="provider-badge">${escapeHtml(status)}</span></div><div class="quota-meta">${plan}${stale}</div><div class="quota-main">${content}${openrouterDetails}${creditBalance}${resetCredits}${quota?.error ? `<div class="quota-error">${escapeHtml(quota.error)}</div>` : ""}${cooldown}</div></article>`;
+  return `<article class="quota-card" data-tool="${escapeHtml(toolId(id))}" style="--tool-color:${toolColorValue(id)}"><div class="provider-head"><div><div class="provider-name">${sourceIcon(id, 20)}${escapeHtml(provider.shortName)}</div><div class="provider-sub">${escapeHtml(subtitle)}</div></div>${quotaRefreshBadge(id, provider, status, providerQuota?.cooldownUntil, now)}</div><div class="quota-meta">${plan}${stale}</div><div class="quota-main">${content}${openrouterDetails}${creditBalance}${resetCredits}${quota?.error ? `<div class="quota-error">${escapeHtml(quota.error)}</div>` : ""}${cooldown}</div></article>`;
 }
 
 function renderQuotas(data: Dashboard): void {
   if (activeQuotaTooltip?.anchor.closest("#quota-grid")) closeActiveQuotaTooltip();
-  $("#quota-grid").innerHTML = providerOrder.filter((id) => data.providers[id]?.enabled).map((id) => quotaCard(id, data.providers[id], data.quotas[id])).join("") || `<div class="quota-card"><div class="quota-empty">No providers enabled. Open Settings to begin.</div></div>`;
+  const grid = $("#quota-grid") as HTMLElement;
+  // Re-rendering replaces the badge buttons; keep keyboard focus on the same card's button.
+  const focused = document.activeElement instanceof HTMLElement && grid.contains(document.activeElement) ? document.activeElement.closest<HTMLElement>("[data-refresh-provider]") : null;
+  const focusedId = focused?.dataset.refreshProvider;
+  const focusedIndex = focused ? Array.prototype.indexOf.call(grid.querySelectorAll(`[data-refresh-provider="${focusedId}"]`), focused) : -1;
+  grid.innerHTML = providerOrder.filter((id) => data.providers[id]?.enabled).map((id) => quotaCard(id, data.providers[id], data.quotas[id])).join("") || `<div class="quota-card"><div class="quota-empty">No providers enabled. Open Settings to begin.</div></div>`;
+  if (focusedId) grid.querySelectorAll<HTMLElement>(`[data-refresh-provider="${focusedId}"]`)[Math.max(0, focusedIndex)]?.focus();
   bindQuotaTooltips();
 }
+
+const refreshedQuotaTimers = new Map<string, number>();
+
+function rerenderQuotas(): void {
+  if (state.dashboard) renderQuotas(state.dashboard);
+}
+
+async function refreshProviderQuota(id: string): Promise<void> {
+  const current = state.dashboard?.quotas[id];
+  if (state.quotaRefreshing.has(id) || state.quotaGridRefreshing || (current?.cooldownUntil !== undefined && current.cooldownUntil > estimatedServerNow())) return;
+  const timer = refreshedQuotaTimers.get(id);
+  if (timer !== undefined) window.clearTimeout(timer);
+  refreshedQuotaTimers.delete(id);
+  state.quotaRefreshed.delete(id);
+  state.quotaRefreshing.add(id);
+  rerenderQuotas();
+  const name = state.dashboard?.providers[id]?.shortName || id;
+  let updated = false;
+  try {
+    const response = await fetch(`/api/v1/quotas/${encodeURIComponent(id)}/refresh`, { method: "POST" });
+    if (!response.ok) throw new Error(`${name} quota refresh failed`);
+    const data = await response.json() as { serverNow: string; provider: Provider; quota: Dashboard["quotas"][string] };
+    sampleServerClock(data.serverNow);
+    // A full dashboard load may have replaced state meanwhile; this result is still the newest for this provider.
+    if (state.dashboard) {
+      state.dashboard = { ...state.dashboard, providers: { ...state.dashboard.providers, [id]: data.provider }, quotas: { ...state.dashboard.quotas, [id]: data.quota } };
+      renderStatus(state.dashboard);
+    }
+    updated = true;
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : `${name} quota refresh failed`);
+  } finally {
+    state.quotaRefreshing.delete(id);
+    if (updated) {
+      state.quotaRefreshed.add(id);
+      refreshedQuotaTimers.set(id, window.setTimeout(() => { refreshedQuotaTimers.delete(id); state.quotaRefreshed.delete(id); rerenderQuotas(); }, 2_000));
+    }
+    rerenderQuotas();
+  }
+}
+
+$("#quota-grid").addEventListener("click", (event: MouseEvent) => {
+  const button = element(event.target).closest<HTMLButtonElement>("[data-refresh-provider]");
+  if (button?.dataset.refreshProvider) void refreshProviderQuota(button.dataset.refreshProvider);
+});
 
 function recordTokens(record: UsageRecord): number {
   return record.inputTokens + record.cachedInputTokens + record.cacheCreationTokens + record.outputTokens + record.reasoningTokens;
@@ -1248,15 +1315,18 @@ async function loadDashboard(refresh = false): Promise<void> {
   $("#today-metric").hidden = state.range === "today";
   $("#usage-chart").innerHTML = `<div class="chart-empty">Loading usage data…</div>`;
   $("#models-list").innerHTML = `<div class="chart-empty">Loading model data…</div>`;
+  if (refresh) { state.quotaGridRefreshing = true; rerenderQuotas(); }
   try {
     const [response] = await Promise.all([fetch(`/api/v1/dashboard?${usageQuery()}${refresh ? "&refresh=1" : ""}`), fetchToolColors(), fetchLabelIcons()]);
     if (!response.ok) throw new Error("Dashboard request failed");
     state.dashboard = await response.json();
     sampleServerClock(state.dashboard?.serverNow);
+    if (refresh) state.quotaGridRefreshing = false;
     const dashboard = state.dashboard;
     if (dashboard) { providerOrder = dashboard.providerOrder; renderQuotas(dashboard); renderUsage(dashboard.usage, refresh ? "preserve" : "newest"); renderStatus(dashboard); }
   } finally {
     setUsageLoading(false);
+    if (refresh && state.quotaGridRefreshing) { state.quotaGridRefreshing = false; rerenderQuotas(); }
   }
 }
 
