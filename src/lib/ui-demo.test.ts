@@ -35,6 +35,11 @@ test("isolated UI demo serves the application, sample ranges, and in-memory sett
   assert.equal(changed.status, 200);
   const settings = await (await fetch(`${origin}/api/v1/providers`)).json() as { providers: Record<string, { enabled: boolean }> };
   assert.equal(settings.providers.claude.enabled, false);
+  const refreshed = await (await fetch(`${origin}/api/v1/quotas/codex/refresh`, { method: "POST" })).json() as { provider: { id: string }; quota: { fetchedAt: string } };
+  assert.equal(refreshed.provider.id, "codex");
+  assert.ok(Date.parse(refreshed.quota.fetchedAt));
+  assert.equal((await fetch(`${origin}/api/v1/quotas/claude/refresh`, { method: "POST" })).status, 409);
+  assert.equal((await fetch(`${origin}/api/v1/quotas/nope/refresh`, { method: "POST" })).status, 404);
   assert.equal((await fetch(`${origin}/api/v1/usage/cold`, { method: "POST" })).status, 409);
   const imported = await fetch(`${origin}/api/v1/usage/import`, { method: "POST", headers: { "content-type": "text/csv" }, body: "x" });
   assert.equal(imported.status, 409);

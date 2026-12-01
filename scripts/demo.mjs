@@ -110,6 +110,14 @@ const server = createServer(async (request, response) => {
       if (path === '/api/v1/appearance/colors') return json({ colors: toolColors });
       if (path === '/api/v1/providers') return json({ providerOrder, providers, usageSources });
       if (path === '/api/v1/icons/refresh') return json({ icons: {} });
+      const quotaRefresh = path.match(/^\/api\/v1\/quotas\/([^/]+)\/refresh$/);
+      if (quotaRefresh && request.method === 'POST') {
+        const id = decodeURIComponent(quotaRefresh[1]);
+        if (!providers[id]) return json({ error: 'Unknown provider' }, 404);
+        if (!providers[id].enabled || !quotas[id]) return json({ error: 'Provider is disabled' }, 409);
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        return json({ version: 'demo', apiVersion: 1, serverNow: now(), provider: providers[id], quota: { ...quotas[id], fetchedAt: now() } });
+      }
       if (path === '/api/v1/usage/cold') return json({ error: 'Demo only. No historical collection is started.' }, 409);
       if (path === '/api/v1/usage/import') return json({ error: 'Demo only. No usage is imported.' }, 409);
       if (path === '/api/v1/usage/refresh') {

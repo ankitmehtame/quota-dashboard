@@ -12,7 +12,7 @@ type UsageBucket = UsageDay & { from: string; to: string; days: UsageDay[] };
 type UsageRecord = PricingStatus & { hostId?: string; date: string; provider: string; model: string; inputTokens: number; cachedInputTokens: number; cacheCreationTokens: number; outputTokens: number; reasoningTokens: number; costUsd: number };
 type UsageHost = { hostId: string; generatedAt?: string | null; category?: string | null; status: string; severity?: "warning" | "error" | null; error?: string | null; stale?: boolean; local?: boolean; active?: boolean; included?: boolean; complete?: boolean; missingDates?: string[]; usable?: boolean; disabledReason?: string | null };
 type Usage = PricingStatus & { totalCostUsd: number; totalTokens?: number; from?: string; to?: string; providers?: string[]; sourceLabels?: Record<string, string>; analyticsRefreshing?: boolean; daily?: UsageDay[]; byModel?: UsageModel[]; byProvider?: Array<PricingStatus & { provider: string; costUsd: number; totalTokens: number }>; records?: UsageRecord[]; error?: string | null; hosts?: UsageHost[]; mqtt?: { configured: boolean; connection: string } };
-type Dashboard = { version: string; providerOrder: string[]; providers: Record<string, Provider>; quotas: Record<string, { windows?: QuotaWindow[]; openrouterKeys?: OpenRouterKeyResult[]; byokWindows?: QuotaWindow[]; effectiveBudget?: OpenRouterKeyResult["effectiveBudget"]; spendingLimit?: OpenRouterKeyResult["spendingLimit"]; creditBalance?: { includedUsd: number; purchasedUsd: number | null }; planType?: string; subscriptionActiveUntil?: string | null; resetCredits?: Array<{ id: string; title: string; description?: string | null; expiresAt?: string | null }>; fetchedAt?: string; error?: string | null; errorKind?: string; cooldownUntil?: number; stale?: boolean; cached?: boolean }>; usage: Usage; serverNow: string; cache?: { fetchedAt?: string } };
+type Dashboard = { version: string; providerOrder: string[]; providers: Record<string, Provider>; quotas: Record<string, { windows?: QuotaWindow[]; openrouterKeys?: OpenRouterKeyResult[]; byokWindows?: QuotaWindow[]; effectiveBudget?: OpenRouterKeyResult["effectiveBudget"]; spendingLimit?: OpenRouterKeyResult["spendingLimit"]; creditBalance?: { includedUsd: number; purchasedUsd: number | null }; planType?: string; subscriptionActiveUntil?: string | null; resetCredits?: Array<{ id: string; title: string; description?: string | null; expiresAt?: string | null }>; fetchedAt?: string; error?: string | null; status?: string; errorKind?: string; cooldownUntil?: number; stale?: boolean; cached?: boolean }>; usage: Usage; serverNow: string; cache?: { fetchedAt?: string } };
 type UsageResponse = { version: string; apiVersion: number; serverNow: string; timezone: string; from: string; to: string; usage: Usage };
 type ProvidersResponse = { providerOrder: string[]; providers: Record<string, Provider>; usageSources: Record<string, UsageSourceConfig>; usageSourceLabels?: Record<string, string> };
 type AppState = { days: number; range: string; modelsRange: "today" | "selected"; representation: ChartRepresentation; dashboard: Dashboard | null; hostSelections: Map<string, boolean>; sourceSelections: Map<string, boolean>; chartScrollLeft: number; serverClock?: { time: number; monotonic: number }; quotaRefreshing: Set<string>; quotaRefreshed: Set<string>; quotaGridRefreshing: boolean };
@@ -455,16 +455,18 @@ function quotaRefreshBadge(id: string, provider: Provider, status: string, coold
   const icon = `<svg class="refresh-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 6.1A8 8 0 0 1 20 12M4 12a8 8 0 0 0 13.9 5.9"/></svg>`;
   if (status !== "connected" && status !== "error") return `<span class="provider-badge">${escapeHtml(status)}</span>`;
   const refreshing = Boolean(state.quotaRefreshing?.has(id));
-  const refreshed = !refreshing && Boolean(state.quotaRefreshed?.has(id));
+  // A key card that is still in error never shows the ✓, even when the provider refresh succeeded overall.
+  const refreshed = !refreshing && status !== "error" && Boolean(state.quotaRefreshed?.has(id));
   const gridRefreshing = Boolean(state.quotaGridRefreshing);
   const coolingDown = !refreshing && cooldownUntil !== undefined && cooldownUntil > now;
   const action = status === "error" ? "Retry" : "Refresh";
   const title = refreshing ? "Refreshing…" : refreshed ? "Updated" : coolingDown
     ? `Paused until ${formatRefreshTime(new Date(cooldownUntil).toISOString())}` : gridRefreshing ? "Refreshing all quotas…" : action;
   const disabled = refreshing || coolingDown || gridRefreshing;
-  const classes = ["provider-badge", "provider-refresh", refreshing ? "is-refreshing" : "", refreshed ? "is-refreshed" : "", coolingDown ? "is-paused" : ""].filter(Boolean).join(" ");
+  const classes = ["provider-refresh", refreshing ? "is-refreshing" : "", refreshed ? "is-refreshed" : "", coolingDown ? "is-paused" : ""].filter(Boolean).join(" ");
   const label = `${action} ${provider.shortName} quota (${status})${refreshing ? ". Refreshing" : refreshed ? ". Updated" : coolingDown ? `. ${title}` : ""}`;
-  return `<button class="${classes}" type="button" data-refresh-provider="${escapeHtml(id)}" title="${escapeHtml(title)}" aria-label="${escapeHtml(label)}" aria-busy="${refreshing}" aria-disabled="${disabled}"><span class="provider-badge-label" aria-hidden="true">${escapeHtml(status)}</span>${icon}</button>`;
+  // The label sizes the badge; the button covers only the icon on hover devices and the whole badge on touch.
+  return `<span class="provider-badge provider-refresh-wrap"><button class="${classes}" type="button" data-refresh-provider="${escapeHtml(id)}" title="${escapeHtml(title)}" aria-label="${escapeHtml(label)}" aria-busy="${refreshing}" aria-disabled="${disabled}">${icon}</button><span class="provider-badge-label" aria-hidden="true">${escapeHtml(status)}</span></span>`;
 }
 
 function quotaCard(id: string, provider: Provider, quota: Dashboard["quotas"][string], providerQuota: Dashboard["quotas"][string] = quota): string {
@@ -539,7 +541,7 @@ function renderQuotas(data: Dashboard): void {
   const focusedId = focused?.dataset.refreshProvider;
   const focusedIndex = focused ? Array.prototype.indexOf.call(grid.querySelectorAll(`[data-refresh-provider="${focusedId}"]`), focused) : -1;
   grid.innerHTML = providerOrder.filter((id) => data.providers[id]?.enabled).map((id) => quotaCard(id, data.providers[id], data.quotas[id])).join("") || `<div class="quota-card"><div class="quota-empty">No providers enabled. Open Settings to begin.</div></div>`;
-  if (focusedId) grid.querySelectorAll<HTMLElement>(`[data-refresh-provider="${focusedId}"]`)[Math.max(0, focusedIndex)]?.focus();
+  if (focusedId) grid.querySelectorAll<HTMLElement>(`[data-refresh-provider="${focusedId}"]`)[Math.max(0, focusedIndex)]?.focus({ preventScroll: true });
   bindQuotaTooltips();
 }
 
@@ -566,11 +568,12 @@ async function refreshProviderQuota(id: string): Promise<void> {
     const data = await response.json() as { serverNow: string; provider: Provider; quota: Dashboard["quotas"][string] };
     sampleServerClock(data.serverNow);
     // A full dashboard load may have replaced state meanwhile; this result is still the newest for this provider.
-    if (state.dashboard) {
-      state.dashboard = { ...state.dashboard, providers: { ...state.dashboard.providers, [id]: data.provider }, quotas: { ...state.dashboard.quotas, [id]: data.quota } };
-      renderStatus(state.dashboard);
-    }
-    updated = true;
+    // Drop it if the provider was disabled while the request ran, so its card does not come back.
+    if (!state.dashboard?.providers[id]?.enabled) return;
+    state.dashboard = { ...state.dashboard, providers: { ...state.dashboard.providers, [id]: data.provider }, quotas: { ...state.dashboard.quotas, [id]: data.quota } };
+    renderStatus(state.dashboard);
+    // HTTP 200 also carries upstream failures, stale measurements and cooldown copies; only a fresh result earns the ✓.
+    updated = data.quota?.status !== "error" && !data.quota?.cached && !data.quota?.stale;
   } catch (error) {
     showToast(error instanceof Error ? error.message : `${name} quota refresh failed`);
   } finally {
