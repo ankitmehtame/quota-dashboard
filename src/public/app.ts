@@ -578,7 +578,7 @@ async function refreshProviderQuota(id: string): Promise<void> {
   let updated = false;
   try {
     const response = await fetch(`/api/v1/quotas/${encodeURIComponent(id)}/refresh`, { method: "POST" });
-    if (!response.ok) throw new Error(`${name} quota refresh failed`);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const data = await response.json() as { serverNow: string; provider: Provider; quota: Dashboard["quotas"][string] };
     sampleServerClock(data.serverNow);
     // A full dashboard load may have replaced state meanwhile; this result is still the newest for this provider.
@@ -590,8 +590,9 @@ async function refreshProviderQuota(id: string): Promise<void> {
     // cooldown; only a fresh result earns the ✓.
     const cooldownUntil = data.quota?.cooldownUntil;
     updated = data.quota?.status !== "error" && !data.quota?.cached && !data.quota?.stale && !(cooldownUntil !== undefined && cooldownUntil > estimatedServerNow());
-  } catch (error) {
-    showToast(error instanceof Error ? error.message : `${name} quota refresh failed`);
+  } catch {
+    // Network and parse errors carry browser-specific text; name the provider instead.
+    showToast(`${name} quota refresh failed`);
   } finally {
     state.quotaRefreshing.delete(id);
     if (updated) {

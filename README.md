@@ -618,6 +618,7 @@ The normalized, versioned API is designed for native clients and widgets:
 - `POST /api/v1/usage/cold`
 - `GET /api/v1/providers`
 - `GET /api/v1/quotas`
+- `POST /api/v1/quotas/:id/refresh`
 - `GET /api/v1/widget-summary`
 - `PUT /api/v1/providers/:id/enabled`
 
@@ -625,6 +626,11 @@ The normalized, versioned API is designed for native clients and widgets:
 `sources`, `sourceLabels`, `analyticsRefreshing`, and normalized records. Analytics failures can make usage
 partial even when quota cards and usage hosts are healthy; saved data may be stale.
 `GET /api/v1/providers` exposes `usageSourceLabels` for display names. `POST
+/api/v1/quotas/:id/refresh` force-fetches one enabled provider's quota and returns
+`{ provider, quota, serverNow }`; it returns 404 for an unknown provider and 409 for a
+disabled one. Cooldowns still apply: during one, it returns the last result with a future
+`cooldownUntil` instead of calling the provider (usually marked `cached: true`). An
+upstream failure is still HTTP 200 with `quota.status` set to `error`. `POST
 /api/v1/usage/refresh` returns 202 after scheduling hot collection. `POST
 /api/v1/usage/cold` accepts JSON `from` and `to` (inclusive YYYY-MM-DD, at most
 370 days), `mode` (`offline` or `online`), and optional `hostId` and `requestId`.

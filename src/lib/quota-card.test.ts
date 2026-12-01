@@ -378,7 +378,8 @@ function setupRefresh(result: Record<string, unknown>, options: { disableDuringF
     window: { setTimeout: (callback: () => void, delay: number) => { delays.push(delay); return timers.push(callback); }, clearTimeout() {} },
     fetch: async () => {
       if (options.disableDuringFetch) state.dashboard = { ...state.dashboard, providers: { claude: { ...state.dashboard.providers.claude, enabled: false } } };
-      return { ok: (options.status ?? 200) < 400, json: async () => ({ serverNow: "now", provider: { id: "claude", shortName: "Claude", enabled: true, status: "ok" }, quota: result }) };
+      if (options.status === 0) throw new TypeError("Failed to fetch");
+      return { ok: (options.status ?? 200) < 400, status: options.status ?? 200, json: async () => ({ serverNow: "now", provider: { id: "claude", shortName: "Claude", enabled: true, status: "ok" }, quota: result }) };
     },
   };
   const { refresh, scheduleCooldownRender } = runInNewContext(`${refresher}\n({ refresh: refreshProviderQuota, scheduleCooldownRender });`, context) as { refresh: (id: string) => Promise<void>; scheduleCooldownRender: (data: unknown) => void };
@@ -404,6 +405,10 @@ test("card refresh shows the checkmark only for a fresh successful result", asyn
   await http.refresh("claude");
   assert.deepEqual(http.toasts, ["Claude quota refresh failed"]);
   assert.equal(http.state.quotaRefreshed.has("claude"), false);
+  const network = setupRefresh({}, { status: 0 });
+  await network.refresh("claude");
+  assert.deepEqual(network.toasts, ["Claude quota refresh failed"]);
+  assert.equal(network.state.quotaRefreshing.has("claude"), false);
 });
 
 test("a late card refresh does not bring back a provider disabled meanwhile", async () => {
