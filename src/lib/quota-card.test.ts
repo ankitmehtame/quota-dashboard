@@ -250,7 +250,7 @@ test("Claude cards render available reset grants in the existing usage limit res
     assert.match(html, /quota-reset-expiry">Expires /);
     assert.match(html, /Nov 17, 2026/);
     assert.match(html, /12\.5%/);
-    assert.doesNotMatch(html, /<button(?! class="provider-badge)|redeem|quota-credit-balance/);
+    assert.doesNotMatch(html, /<button(?! class="provider-refresh)|redeem|quota-credit-balance/);
   }
   for (const resetCredits of [undefined, []]) assert.doesNotMatch(renderClaude({ resetCredits }), /Usage limit resets/);
 });
@@ -329,8 +329,7 @@ function renderBadge(refresh: Record<string, unknown>, quota: Record<string, unk
 
 test("connected and error badges are per-provider refresh buttons; setup needed stays a label", () => {
   const connected = renderBadge({}, { windows: [] }, "ok");
-  assert.match(connected, /<button class="provider-badge provider-refresh" type="button" data-refresh-provider="claude" title="Refresh" aria-label="Refresh Claude quota \(connected\)" aria-busy="false" aria-disabled="false">/);
-  assert.match(connected, /<span class="provider-badge-label" aria-hidden="true">connected<\/span><svg class="refresh-icon"/);
+  assert.match(connected, /<span class="provider-badge provider-refresh-wrap"><button class="provider-refresh" type="button" data-refresh-provider="claude" title="Refresh" aria-label="Refresh Claude quota \(connected\)" aria-busy="false" aria-disabled="false"><svg class="refresh-icon"[^]*?<\/svg><\/button><span class="provider-badge-label" aria-hidden="true">connected<\/span><\/span>/);
   const failed = renderBadge({}, { windows: [], error: "boom" }, "error");
   assert.match(failed, /title="Retry" aria-label="Retry Claude quota \(error\)"/);
   const setup = renderBadge({}, { windows: [] }, "unconfigured", false);
@@ -340,11 +339,12 @@ test("connected and error badges are per-provider refresh buttons; setup needed 
 
 test("refresh badge shows refreshing, updated, paused and full-refresh states", () => {
   const refreshing = renderBadge({ quotaRefreshing: new Set(["claude"]) }, { windows: [] }, "ok");
-  assert.match(refreshing, /class="provider-badge provider-refresh is-refreshing"[^>]*title="Refreshing…"[^>]*aria-busy="true" aria-disabled="true"/);
+  assert.match(refreshing, /class="provider-refresh is-refreshing"[^>]*title="Refreshing…"[^>]*aria-busy="true" aria-disabled="true"/);
   const refreshed = renderBadge({ quotaRefreshed: new Set(["claude"]) }, { windows: [] }, "ok");
-  assert.match(refreshed, /class="provider-badge provider-refresh is-refreshed"[^>]*title="Updated"[^>]*aria-disabled="false"/);
+  assert.match(refreshed, /class="provider-refresh is-refreshed"[^>]*title="Updated"[^>]*aria-disabled="false"/);
+  assert.doesNotMatch(renderBadge({ quotaRefreshed: new Set(["claude"]) }, { windows: [], error: "HTTP 401" }, "error"), /is-refreshed/);
   const paused = renderBadge({}, { windows: [], cooldownUntil: Date.now() + 600_000 }, "ok");
-  assert.match(paused, /class="provider-badge provider-refresh is-paused"[^>]*title="Paused until [^"]+"[^>]*aria-disabled="true"/);
+  assert.match(paused, /class="provider-refresh is-paused"[^>]*title="Paused until [^"]+"[^>]*aria-disabled="true"/);
   assert.doesNotMatch(renderBadge({}, { windows: [], cooldownUntil: Date.now() - 1_000 }, "ok"), /is-paused/);
   const grid = renderBadge({ quotaGridRefreshing: true }, { windows: [] }, "ok");
   assert.match(grid, /title="Refreshing all quotas…"[^>]*aria-disabled="true"/);
@@ -358,4 +358,58 @@ test("every OpenRouter key card refreshes the whole provider and shares its cool
   assert.equal([...html.matchAll(/data-refresh-provider="openrouter"/g)].length, 2);
   assert.equal([...html.matchAll(/is-paused/g)].length, 2);
   assert.match(html, /aria-label="Retry OpenRouter · Second quota \(error\)\. Paused until/);
+});
+
+const refresher = app.slice(app.indexOf("const refreshedQuotaTimers ="), app.indexOf('$("#quota-grid").addEventListener('));
+
+function setupRefresh(result: Record<string, unknown>, options: { disableDuringFetch?: boolean; status?: number } = {}) {
+  const renders: Array<{ refreshing: boolean; refreshed: boolean }> = [];
+  const toasts: string[] = [];
+  const timers: Array<() => void> = [];
+  const state = {
+    quotaRefreshing: new Set<string>(), quotaRefreshed: new Set<string>(), quotaGridRefreshing: false,
+    dashboard: { providers: { claude: { id: "claude", shortName: "Claude", enabled: true, status: "ok" } }, quotas: { claude: { windows: [], fetchedAt: "old" } } } as any,
+  };
+  const context = {
+    state, Error, Promise,
+    renderQuotas: () => renders.push({ refreshing: state.quotaRefreshing.has("claude"), refreshed: state.quotaRefreshed.has("claude") }),
+    renderStatus() {}, sampleServerClock() {}, estimatedServerNow: () => Date.now(), showToast: (message: string) => toasts.push(message),
+    window: { setTimeout: (callback: () => void) => timers.push(callback), clearTimeout() {} },
+    fetch: async () => {
+      if (options.disableDuringFetch) state.dashboard = { ...state.dashboard, providers: { claude: { ...state.dashboard.providers.claude, enabled: false } } };
+      return { ok: (options.status ?? 200) < 400, json: async () => ({ serverNow: "now", provider: { id: "claude", shortName: "Claude", enabled: true, status: "ok" }, quota: result }) };
+    },
+  };
+  const refresh = runInNewContext(`${refresher}\nrefreshProviderQuota;`, context) as (id: string) => Promise<void>;
+  return { refresh, state, renders, toasts, timers };
+}
+
+test("card refresh shows the checkmark only for a fresh successful result", async () => {
+  const ok = setupRefresh({ status: "ok", windows: [], fetchedAt: "new" });
+  await ok.refresh("claude");
+  assert.deepEqual(ok.renders[0], { refreshing: true, refreshed: false });
+  assert.equal(ok.state.dashboard.quotas.claude.fetchedAt, "new");
+  assert.equal(ok.state.quotaRefreshed.has("claude"), true);
+  ok.timers[0]();
+  assert.equal(ok.state.quotaRefreshed.has("claude"), false);
+  for (const result of [{ status: "error", error: "HTTP 401", windows: [] }, { status: "ok", cached: true, windows: [] }, { status: "error", stale: true, windows: [] }]) {
+    const failed = setupRefresh(result);
+    await failed.refresh("claude");
+    assert.equal(failed.state.dashboard.quotas.claude, result);
+    assert.equal(failed.state.quotaRefreshed.has("claude"), false, JSON.stringify(result));
+    assert.equal(failed.state.quotaRefreshing.has("claude"), false);
+  }
+  const http = setupRefresh({}, { status: 500 });
+  await http.refresh("claude");
+  assert.deepEqual(http.toasts, ["Claude quota refresh failed"]);
+  assert.equal(http.state.quotaRefreshed.has("claude"), false);
+});
+
+test("a late card refresh does not bring back a provider disabled meanwhile", async () => {
+  const late = setupRefresh({ status: "ok", windows: [], fetchedAt: "new" }, { disableDuringFetch: true });
+  await late.refresh("claude");
+  assert.equal(late.state.dashboard.providers.claude.enabled, false);
+  assert.equal(late.state.dashboard.quotas.claude.fetchedAt, "old");
+  assert.equal(late.state.quotaRefreshed.has("claude"), false);
+  assert.equal(late.state.quotaRefreshing.has("claude"), false);
 });
