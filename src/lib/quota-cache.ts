@@ -122,12 +122,17 @@ export function createQuotaCache(options: {
       // expired token before a renewal, or a new account after this request read the old one), so read them again
       // and let that decide. A differing fresh read wins over any observation made meanwhile (which may be older), so
       // settling drops this result; dropping is the safe outcome when reads disagree.
+      // An observed failure is kept only while the fresh read still shows the credentials it was seen with.
       const observed = state.observed;
-      if (observed && !observed.failure && observed.identity !== attempt.identity) {
+      if (observed && observed.identity !== attempt.identity) {
         state.observed = undefined;
         const freshIdentity = options.identify ? await options.identify(id) : (await options.prepare(id)).identity;
         if (state.generation !== generation) return safeError(configured);
-        if (freshIdentity !== attempt.identity) state.observed = { identity: freshIdentity ?? observed.identity, failure: (state.observed as Observation | undefined)?.failure };
+        if (freshIdentity !== attempt.identity) {
+          const meanwhile = state.observed as Observation | undefined;
+          const failure = meanwhile?.failure ?? (freshIdentity === observed.identity ? observed.failure : undefined);
+          state.observed = { identity: freshIdentity ?? observed.identity, failure };
+        }
       }
       return value;
     }).catch(() => safeError(configured)).then((result) => {
