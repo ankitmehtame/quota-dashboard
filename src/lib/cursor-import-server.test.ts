@@ -71,7 +71,7 @@ test("imports Cursor rows from an xAI usage CSV, prices them with ccusage and me
   await chmod(ccusage, 0o755);
   await writeFile(calls, "");
   await writeFile(configPath, JSON.stringify({
-    providers: Object.fromEntries(["claude", "codex", "openrouter", "opencode-go", "ollama", "grok"].map((id) => [id, { enabled: false }])),
+    providers: Object.fromEntries(["claude", "codex", "openrouter", "opencode-go", "ollama", "grok", "antigravity"].map((id) => [id, { enabled: false }])),
     usageSources: Object.fromEntries(["codex", "opencode", "hermes", "antigravity"].map((id) => [id, { enabled: false }])),
   }));
   const children: ChildProcess[] = [];

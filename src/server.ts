@@ -125,7 +125,7 @@ const quotaCache = createQuotaCache({
   },
   // Confirms credentials without renewing the Grok login.
   identify: async (id) => id === "claude" ? (await resolveClaudeCredentials()).identity : id === "grok" ? (await resolveGrokCredentials()).identity : undefined,
-  ttl: (id) => id === "claude" ? 300_000 : Number.isFinite(configuredQuotaTtlMs) ? Math.max(0, configuredQuotaTtlMs) : 120_000,
+  ttl: (id) => id === "claude" || id === "antigravity" ? 300_000 : Number.isFinite(configuredQuotaTtlMs) ? Math.max(0, configuredQuotaTtlMs) : 120_000,
   onChange: () => { quotaRevision++; dashboardCache.clear(); },
 });
 const localHostId = sanitizeHostId(process.env.LOCAL_HOST_ID?.trim() || hostname());

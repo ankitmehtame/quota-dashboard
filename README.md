@@ -151,7 +151,7 @@ No machine-specific absolute paths or identifiers are stored in the application.
 - `OPENCODE_GO_WORKSPACE_ID`
 - `OPENCODE_GO_AUTH_COOKIE`
 - `OPENCODE_AUTH_PATH` (defaults to `~/.local/share/opencode/auth.json`)
-- `QUOTA_CACHE_TTL_SECONDS` (defaults to `120` for existing providers; Claude uses `300`)
+- `QUOTA_CACHE_TTL_SECONDS` (defaults to `120` for existing providers; Claude and Antigravity use `300`)
 - `CODEX_AUTH_PATH` (defaults to `~/.codex/auth.json`)
 - `CLAUDE_OAUTH_TOKEN` (Claude subscription OAuth access token, not an API key)
 - `CLAUDE_AUTH_PATH` (explicit Claude credential file)
@@ -161,6 +161,7 @@ No machine-specific absolute paths or identifiers are stored in the application.
 - `GROK_AUTH_PATH` (Grok CLI login file; defaults to `$GROK_HOME/auth.json`, then `~/.grok/auth.json`)
 - `GROK_HOME` (Grok CLI home directory, used for the login file when `GROK_AUTH_PATH` is unset)
 - `GROK_CLIENT_VERSION` (sent as `x-grok-client-version`; defaults to `1.0.92`)
+- `AGY_PATH` (Antigravity CLI binary; defaults to `agy` on `PATH`)
 - `CONFIG_PATH` (defaults to `~/.config/quota-dashboard/config.json`)
 - `HOST` and `PORT` (server bind address and port)
 
@@ -431,6 +432,24 @@ not been verified with a non-zero balance, so the card does not show it. Logins
 that are not on The X Subscription have no shared pool and show an error instead
 of a zero. Grok uses the default `QUOTA_CACHE_TTL_SECONDS` cache and the same
 `Retry-After`, 429 backoff, and stale-data rules as Claude.
+
+### Antigravity quota
+
+Enable Antigravity in Manage providers. It defaults to disabled. The card shows one
+bar per limit that `agy usage --json` reports, named after agy's model group and
+limit with the trailing "Remaining" dropped (for example
+`Gemini Models · Weekly Limit`). Models in a group share its weekly and 5-hour
+limits. A limit agy has not started yet reports a placeholder reset time, and an
+elapsed window keeps its old one; the card shows those bars without a reset time.
+
+The dashboard only runs the official Antigravity CLI on the host running the
+dashboard: `AGY_PATH` if set, otherwise `agy` on `PATH`. It never reads agy's login
+files or calls a Google or Gemini API itself. Sign in by running `agy` on that host.
+Settings shows Antigravity as detected when the binary is executable, without
+running it. A run that takes longer than 30 seconds is stopped and shown as a
+network error, which keeps the last good reading as stale. Each run takes a few
+seconds, so results are cached for 300 seconds, as for Claude. Error messages from
+agy are shortened and have email addresses removed before they reach the browser.
 
 ### Cursor usage import
 
