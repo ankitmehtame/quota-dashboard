@@ -118,21 +118,19 @@ export function createQuotaCache(options: {
       const value = await attempt.fetch();
       // Invalidation can happen while a request is awaiting the upstream response.
       if (state.generation !== generation) return safeError(configured);
-      // Settings saw other credentials during this request. Either read may be the older one (settings can see an
-      // expired token before a renewal, or a new account after this request read the old one), so read them again
-      // and let that decide. A differing fresh read wins over any observation made meanwhile (which may be older), so
-      // settling drops this result; dropping is the safe outcome when reads disagree.
-      // An observed failure is kept only while the fresh read still shows the credentials it was seen with.
-      const observed = state.observed;
-      if (observed && observed.identity !== attempt.identity) {
+      // Settings observed credentials during this request. Observations can arrive in any order relative to this
+      // request's read (an expired token before a renewal, a new account after this request read the old one, a delayed
+      // read of the old file), so one fresh read decides: a differing identity drops this result, and an observed
+      // failure is kept only when it was seen for the identity the fresh read shows.
+      const first = state.observed;
+      if (first) {
         state.observed = undefined;
         const freshIdentity = options.identify ? await options.identify(id) : (await options.prepare(id)).identity;
         if (state.generation !== generation) return safeError(configured);
-        if (freshIdentity !== attempt.identity) {
-          const meanwhile = state.observed as Observation | undefined;
-          const failure = meanwhile?.failure ?? (freshIdentity === observed.identity ? observed.failure : undefined);
-          state.observed = { identity: freshIdentity ?? observed.identity, failure };
-        }
+        const meanwhile = state.observed as Observation | undefined;
+        state.observed = undefined;
+        const failure = [meanwhile, first].find((observation) => observation?.failure && observation.identity === freshIdentity)?.failure;
+        if (freshIdentity !== attempt.identity || failure) state.observed = { identity: freshIdentity ?? first.identity, failure };
       }
       return value;
     }).catch(() => safeError(configured)).then((result) => {
