@@ -3,7 +3,7 @@ import type { ProviderId, ProviderResult } from "./core.js";
 export type QuotaAttempt = { configured: boolean; identity?: string; fetch: () => Promise<ProviderResult> };
 type Entry = { cachedAt: number; value: ProviderResult };
 type Observation = { identity: string; failure?: ProviderResult };
-type State = { generation: number; identity?: string; cached?: Entry; success?: ProviderResult; cooldownUntil?: number; backoff: number; observed?: Observation };
+type State = { generation: number; identity?: string; cached?: Entry; success?: ProviderResult; cooldownUntil?: number; backoff: number; observed?: Observation; prepared?: boolean };
 
 export function createQuotaCache(options: {
   prepare: (id: ProviderId) => Promise<QuotaAttempt>;
@@ -43,8 +43,15 @@ export function createQuotaCache(options: {
   function invalidate(id: ProviderId) {
     const state = stateFor(id);
     state.generation++;
-    state.success = undefined;
     state.observed = undefined;
+    state.prepared = false;
+    clearSnapshot(state);
+    inFlight.delete(id);
+    options.onChange?.();
+  }
+
+  function clearSnapshot(state: State) {
+    state.success = undefined;
     // Do not erase a server cooldown when toggling a provider or changing accounts.
     if (state.cached && state.cooldownUntil && state.cooldownUntil > now()) {
       state.cached = { cachedAt: now(), value: { ...state.cached.value, windows: [], creditBalance: undefined,
@@ -52,18 +59,21 @@ export function createQuotaCache(options: {
         status: "error", errorKind: state.cached.value.errorKind ?? "response",
         error: state.cached.value.error ?? "Quota measurements cleared; refresh is paused until the current cooldown expires" } };
     } else state.cached = undefined;
-    inFlight.delete(id);
-    options.onChange?.();
   }
 
   // Credential checks in settings must not leave old-account snapshots available.
   // This observes identity without making an upstream request or bypassing cooldowns.
-  // While a request is in flight, the observation waits for it instead: preparing can take a while (a credential
-  // renewal), and invalidating then would fail a request that may already use the observed credentials.
+  // While a request is in flight, preparing can take a while (a credential renewal), so the request is not failed:
+  // a differing observation clears the snapshot now, and the request settles the rest when it finishes. A request that
+  // has not read its credentials yet reads them after this observation, so its own read supersedes it.
   function observe(id: ProviderId, identity: string, failure?: ProviderResult) {
     const state = stateFor(id);
     if (inFlight.has(id)) {
-      state.observed = { identity, failure };
+      if (state.identity !== identity || failure) {
+        clearSnapshot(state);
+        options.onChange?.();
+      }
+      if (state.prepared) state.observed = { identity, failure };
       return;
     }
     applyObservation(id, identity, failure);
@@ -99,6 +109,7 @@ export function createQuotaCache(options: {
       configured = attempt.configured;
       attemptIdentity = attempt.identity;
       if (state.generation !== generation) return safeError(configured);
+      state.prepared = true;
       if (state.identity !== attempt.identity) {
         state.identity = attempt.identity;
         state.cached = undefined;
@@ -139,10 +150,13 @@ export function createQuotaCache(options: {
       }
       return value;
     }).finally(() => {
-      if (inFlight.get(id) === promise) inFlight.delete(id);
+      if (inFlight.get(id) === promise) {
+        inFlight.delete(id);
+        state.prepared = false;
+      }
     });
-    // A settings observation made during this request keeps the result only when it saw the same credentials and no
-    // failure; otherwise it applies now, so an old account's result is never served.
+    // A settings observation made after this request read its credentials keeps the result only when it saw the same
+    // credentials and no failure; otherwise it applies now, so an old account's result is never served.
     function settleObservation(value: ProviderResult): ProviderResult {
       const observed = state.observed;
       state.observed = undefined;
