@@ -294,7 +294,7 @@ test("settings observations during a slow request never fail it and never serve 
     await prepareGate.promise;
     return { configured: true, identity, fetch: async () => { calls++; await fetchGate.promise; return value; } };
   } });
-  // Cold cache: settings reads the expired token before the renewal; the request's later read supersedes it.
+  // Cold cache: settings reads the expired token before the renewal; a fresh read confirms the request's credentials.
   const first = cache.get("grok");
   cache.observe("grok", "source:expired-token");
   prepareGate.release();
@@ -321,6 +321,7 @@ test("settings observations during a slow request never fail it and never serve 
   prepareGate.release();
   await new Promise((resolve) => setImmediate(resolve));
   const before = changes;
+  identity = "source:other-account";
   cache.observe("grok", "source:other-account");
   assert.equal(cache.isCurrent("grok", snapshot), false);
   assert.ok(changes > before);
@@ -328,8 +329,23 @@ test("settings observations during a slow request never fail it and never serve 
   const dropped = await third;
   assert.equal(dropped.status, "error");
   assert.equal(cache.isCurrent("grok", dropped), false);
+  // The request read account A while settings saw B in the meantime: a fresh read shows B, so A's result is dropped.
+  identity = "source:account-a";
+  prepareGate = gate();
+  fetchGate = gate();
+  const fifth = cache.get("grok", true);
+  cache.observe("grok", "source:account-b");
+  prepareGate.release();
+  await new Promise((resolve) => setImmediate(resolve));
+  identity = "source:account-b";
+  fetchGate.release();
+  const replaced = await fifth;
+  assert.equal(replaced.status, "error");
+  assert.equal(cache.isCurrent("grok", replaced), false);
+  const fetched = calls;
+  assert.equal((await cache.get("grok")).status, "ok");
+  assert.equal(calls, fetched + 1);
   // A credential failure seen by settings after the request read its credentials is what callers get.
-  identity = "source:other-account";
   prepareGate = gate();
   fetchGate = gate();
   const fourth = cache.get("grok", true);
