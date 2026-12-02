@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -63,26 +63,36 @@ export async function resolveGrokCredentials(env: NodeJS.ProcessEnv = process.en
 
 export type GrokCommandRunner = (binary: string, args: string[], options: { env: NodeJS.ProcessEnv; timeout: number }) => Promise<void>;
 
-const defaultGrokRunner: GrokCommandRunner = (binary, args, options) => new Promise((resolve, reject) => {
-  const child = execFile(binary, args, { ...options, windowsHide: true, maxBuffer: 1024 * 1024 }, (error) => {
-    // A non-zero exit can still follow a successful token refresh; only a missing binary means "try the next one".
-    if (error && (error as NodeJS.ErrnoException).code === "ENOENT") reject(error);
-    else resolve();
-  });
-  child.stdin?.end();
+// Resolves when the process exits or the timeout fires (it is then killed), and rejects only when it could not start
+// (missing, not executable, wrong format), so the next location is tried. A non-zero exit can still follow a successful
+// token refresh. stdio is ignored, so a grandchild holding a pipe open cannot keep this pending.
+export const runGrokCommand: GrokCommandRunner = (binary, args, options) => new Promise((resolve, reject) => {
+  let child: ReturnType<typeof spawn>;
+  try {
+    child = spawn(binary, args, { env: options.env, stdio: "ignore", windowsHide: true });
+  } catch (error) {
+    reject(error);
+    return;
+  }
+  let started = false;
+  const timer = setTimeout(() => { child.kill("SIGKILL"); resolve(); }, options.timeout);
+  timer.unref?.();
+  child.once("spawn", () => { started = true; });
+  child.once("error", (error) => { clearTimeout(timer); if (started) resolve(); else reject(error); });
+  child.once("exit", () => { clearTimeout(timer); resolve(); });
 });
 
 /**
  * Best effort: run `grok models` so the CLI renews its short-lived access token with the stored refresh token and
  * writes it back to auth.json. The CLI owns the file and its refresh-token rotation; the dashboard only re-reads it.
  * The installer puts grok in $GROK_HOME/bin (default ~/.grok/bin), which is often not on a service's PATH.
- * Returns whether a grok binary ran. Never throws.
+ * Returns whether a grok binary started. Never throws. Waits at most 15s, since callers block on it.
  */
-export async function renewGrokLogin(env: NodeJS.ProcessEnv = process.env, home = homedir(), run: GrokCommandRunner = defaultGrokRunner): Promise<boolean> {
+export async function renewGrokLogin(env: NodeJS.ProcessEnv = process.env, home = homedir(), run: GrokCommandRunner = runGrokCommand): Promise<boolean> {
   const grokHome = env.GROK_HOME?.trim() ? env.GROK_HOME : join(home, ".grok");
   for (const binary of [join(grokHome, "bin", "grok"), "grok"]) {
     try {
-      await run(binary, ["models"], { env, timeout: 30_000 });
+      await run(binary, ["models"], { env, timeout: 15_000 });
       return true;
     } catch {
       // Not installed here; try the next location.
