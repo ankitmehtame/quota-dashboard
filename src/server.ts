@@ -123,6 +123,8 @@ const quotaCache = createQuotaCache({
     }
     return { configured: await isProviderConfigured(id), fetch: PROVIDER_FETCHERS[id] };
   },
+  // Confirms credentials without renewing the Grok login.
+  identify: async (id) => id === "claude" ? (await resolveClaudeCredentials()).identity : id === "grok" ? (await resolveGrokCredentials()).identity : undefined,
   ttl: (id) => id === "claude" ? 300_000 : Number.isFinite(configuredQuotaTtlMs) ? Math.max(0, configuredQuotaTtlMs) : 120_000,
   onChange: () => { quotaRevision++; dashboardCache.clear(); },
 });
