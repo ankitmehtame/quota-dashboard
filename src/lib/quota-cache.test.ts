@@ -450,3 +450,27 @@ test("only a fresh read decides: delayed old-account reads and transient failure
   assert.equal(restored.status, "error");
   assert.equal(cache.isCurrent("grok", restored), false);
 });
+
+test("a delayed read of the old account cannot hide a newer observation from the decision", async () => {
+  let identity = "source:account-a";
+  let releaseFetch!: () => void;
+  const fetchGate = new Promise<void>((resolve) => { releaseFetch = resolve; });
+  let fetches = 0;
+  const cache = createQuotaCache({
+    prepare: async () => ({ configured: true, identity, fetch: async () => { fetches++; await fetchGate; return success(); } }),
+    // The confirming read opened A's file before the swap, like a delayed settings read in another tab.
+    identify: async () => "source:account-a",
+  });
+  const request = cache.get("grok");
+  await new Promise((resolve) => setImmediate(resolve));
+  identity = "source:account-b";
+  cache.observe("grok", "source:account-b");
+  cache.observe("grok", "source:account-a");
+  releaseFetch();
+  const result = await request;
+  assert.equal(result.status, "error");
+  assert.equal(cache.isCurrent("grok", result), false);
+  // Nothing of A's was cached: the next request fetches again instead of serving A.
+  await cache.get("grok");
+  assert.equal(fetches, 2);
+});
