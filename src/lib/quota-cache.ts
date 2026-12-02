@@ -3,7 +3,7 @@ import type { ProviderId, ProviderResult } from "./core.js";
 export type QuotaAttempt = { configured: boolean; identity?: string; fetch: () => Promise<ProviderResult> };
 type Entry = { cachedAt: number; value: ProviderResult };
 type Observation = { identity: string; failure?: ProviderResult };
-type State = { generation: number; identity?: string; cached?: Entry; success?: ProviderResult; cooldownUntil?: number; backoff: number; observed?: Observation; prepared?: boolean };
+type State = { generation: number; identity?: string; cached?: Entry; success?: ProviderResult; cooldownUntil?: number; backoff: number; observed?: Observation };
 
 export function createQuotaCache(options: {
   prepare: (id: ProviderId) => Promise<QuotaAttempt>;
@@ -44,7 +44,6 @@ export function createQuotaCache(options: {
     const state = stateFor(id);
     state.generation++;
     state.observed = undefined;
-    state.prepared = false;
     clearSnapshot(state);
     inFlight.delete(id);
     options.onChange?.();
@@ -64,8 +63,7 @@ export function createQuotaCache(options: {
   // Credential checks in settings must not leave old-account snapshots available.
   // This observes identity without making an upstream request or bypassing cooldowns.
   // While a request is in flight, preparing can take a while (a credential renewal), so the request is not failed:
-  // a differing observation clears the snapshot now, and the request settles the rest when it finishes. A request that
-  // has not read its credentials yet reads them after this observation, so its own read supersedes it.
+  // a differing observation clears the snapshot now, and the request settles the rest when it finishes.
   function observe(id: ProviderId, identity: string, failure?: ProviderResult) {
     const state = stateFor(id);
     if (inFlight.has(id)) {
@@ -73,7 +71,7 @@ export function createQuotaCache(options: {
         clearSnapshot(state);
         options.onChange?.();
       }
-      if (state.prepared) state.observed = { identity, failure };
+      state.observed = { identity, failure };
       return;
     }
     applyObservation(id, identity, failure);
@@ -109,7 +107,6 @@ export function createQuotaCache(options: {
       configured = attempt.configured;
       attemptIdentity = attempt.identity;
       if (state.generation !== generation) return safeError(configured);
-      state.prepared = true;
       if (state.identity !== attempt.identity) {
         state.identity = attempt.identity;
         state.cached = undefined;
@@ -119,6 +116,16 @@ export function createQuotaCache(options: {
       const value = await attempt.fetch();
       // Invalidation can happen while a request is awaiting the upstream response.
       if (state.generation !== generation) return safeError(configured);
+      // Settings saw other credentials during this request. Either read may be the older one (settings can see an
+      // expired token before a renewal, or a new account after this request read the old one), so read them again
+      // and let that decide. A differing fresh read is left as the observation, so settling drops this result.
+      const observed = state.observed;
+      if (observed && !observed.failure && observed.identity !== attempt.identity) {
+        state.observed = undefined;
+        const fresh = await options.prepare(id);
+        if (state.generation !== generation) return safeError(configured);
+        if (fresh.identity !== attempt.identity && !state.observed) state.observed = { identity: fresh.identity ?? observed.identity };
+      }
       return value;
     }).catch(() => safeError(configured)).then((result) => {
       if (state.generation !== generation) return safeError(configured);
@@ -150,13 +157,10 @@ export function createQuotaCache(options: {
       }
       return value;
     }).finally(() => {
-      if (inFlight.get(id) === promise) {
-        inFlight.delete(id);
-        state.prepared = false;
-      }
+      if (inFlight.get(id) === promise) inFlight.delete(id);
     });
-    // A settings observation made after this request read its credentials keeps the result only when it saw the same
-    // credentials and no failure; otherwise it applies now, so an old account's result is never served.
+    // A remaining settings observation keeps the result only when it matches this request's credentials and carries no
+    // failure; otherwise it applies now, so an old account's result is never served or cached.
     function settleObservation(value: ProviderResult): ProviderResult {
       const observed = state.observed;
       state.observed = undefined;
