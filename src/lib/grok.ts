@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -55,9 +56,67 @@ export async function resolveGrokCredentials(env: NodeJS.ProcessEnv = process.en
   if (login.expiresAt !== undefined) {
     const expiry = timestamp(login.expiresAt);
     if (!Number.isFinite(expiry)) return fail("Grok login expiry metadata is invalid", "configuration", true, identity);
-    if (expiry <= now) return fail(`Grok login token has expired. ${loginGuidance}`, "authentication", true, identity);
+    if (expiry <= now) return fail(`Grok login token has expired and the dashboard could not renew it with the Grok CLI. ${loginGuidance}`, "authentication", true, identity);
   }
   return { configured: true, identity, accessToken: login.token };
+}
+
+export type GrokCommandRunner = (binary: string, args: string[], options: { env: NodeJS.ProcessEnv; timeout: number }) => Promise<void>;
+
+const defaultGrokRunner: GrokCommandRunner = (binary, args, options) => new Promise((resolve, reject) => {
+  const child = execFile(binary, args, { ...options, windowsHide: true, maxBuffer: 1024 * 1024 }, (error) => {
+    // A non-zero exit can still follow a successful token refresh; only a missing binary means "try the next one".
+    if (error && (error as NodeJS.ErrnoException).code === "ENOENT") reject(error);
+    else resolve();
+  });
+  child.stdin?.end();
+});
+
+/**
+ * Best effort: run `grok models` so the CLI renews its short-lived access token with the stored refresh token and
+ * writes it back to auth.json. The CLI owns the file and its refresh-token rotation; the dashboard only re-reads it.
+ * The installer puts grok in $GROK_HOME/bin (default ~/.grok/bin), which is often not on a service's PATH.
+ * Returns whether a grok binary ran. Never throws.
+ */
+export async function renewGrokLogin(env: NodeJS.ProcessEnv = process.env, home = homedir(), run: GrokCommandRunner = defaultGrokRunner): Promise<boolean> {
+  const grokHome = env.GROK_HOME?.trim() ? env.GROK_HOME : join(home, ".grok");
+  for (const binary of [join(grokHome, "bin", "grok"), "grok"]) {
+    try {
+      await run(binary, ["models"], { env, timeout: 30_000 });
+      return true;
+    } catch {
+      // Not installed here; try the next location.
+    }
+  }
+  return false;
+}
+
+/**
+ * Wraps the resolver so an expired login triggers one CLI renewal and a re-read. Concurrent callers share a renewal,
+ * and attempts are spaced out so a login that can no longer refresh does not spawn grok on every request.
+ */
+export function createRenewingGrokResolver(options: {
+  resolve: () => Promise<GrokCredentials>;
+  renew: () => Promise<unknown>;
+  now?: () => number;
+  minIntervalMs?: number;
+}): () => Promise<GrokCredentials> {
+  const now = options.now ?? Date.now;
+  const minIntervalMs = options.minIntervalMs ?? 300_000;
+  let pending: Promise<unknown> | undefined;
+  let lastAttempt = -Infinity;
+  return async () => {
+    const credentials = await options.resolve();
+    // The resolver reports only an expired token as an authentication error.
+    if (credentials.errorKind !== "authentication") return credentials;
+    if (!pending) {
+      if (now() - lastAttempt < minIntervalMs) return credentials;
+      lastAttempt = now();
+      pending = options.renew().catch(() => undefined).finally(() => { pending = undefined; });
+    }
+    await pending;
+    return options.resolve();
+  };
 }
 
 const productNames: Record<string, string> = { GrokBuild: "Grok Build", Cursor: "Cursor" };
