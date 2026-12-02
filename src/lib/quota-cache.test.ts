@@ -281,36 +281,63 @@ test("cached and stale results drop reset grants that expired while being served
   assert.deepEqual((await h.cache.get("claude", true)).resetCredits?.map((credit) => credit.id), ["unknown"]);
 });
 
-test("settings observations during a slow prepare wait for the request instead of failing it", async () => {
-  let identity = "source:new-token";
+test("settings observations during a slow request never fail it and never serve another account", async () => {
+  let identity = "source:renewed-token";
   let calls = 0;
-  let releasePrepare!: () => void;
-  let gate = new Promise<void>((resolve) => { releasePrepare = resolve; });
-  // prepare stands in for a credential renewal that takes a while before the request reads its identity.
-  const cache = createQuotaCache({ prepare: async () => { await gate; return { configured: true, identity, fetch: async () => { calls++; return success(); } }; } });
-  // Cold cache, and settings reads the renewed credentials first: the request keeps its result.
+  let changes = 0;
+  let value = success();
+  const gate = () => { let release!: () => void; const promise = new Promise<void>((resolve) => { release = resolve; }); return { promise, release }; };
+  let prepareGate = gate();
+  let fetchGate = gate();
+  // prepare stands in for a credential renewal that takes a while before the request reads its credentials.
+  const cache = createQuotaCache({ onChange: () => changes++, prepare: async () => {
+    await prepareGate.promise;
+    return { configured: true, identity, fetch: async () => { calls++; await fetchGate.promise; return value; } };
+  } });
+  // Cold cache: settings reads the expired token before the renewal; the request's later read supersedes it.
   const first = cache.get("grok");
-  cache.observe("grok", "source:new-token");
-  releasePrepare();
+  cache.observe("grok", "source:expired-token");
+  prepareGate.release();
+  fetchGate.release();
   const kept = await first;
   assert.equal(kept.status, "ok");
   assert.equal(cache.isCurrent("grok", kept), true);
   assert.equal(calls, 1);
-  // Settings saw other credentials than the request used: the result is dropped, never served for that account.
-  gate = new Promise<void>((resolve) => { releasePrepare = resolve; });
-  identity = "source:old-token";
+  // Settings reads the renewed token before the request finishes: same credentials, so the result is kept.
+  prepareGate = gate();
+  fetchGate = gate();
   const second = cache.get("grok", true);
-  cache.observe("grok", "source:other-token");
-  releasePrepare();
-  const dropped = await second;
+  prepareGate.release();
+  await new Promise((resolve) => setImmediate(resolve));
+  cache.observe("grok", "source:renewed-token");
+  fetchGate.release();
+  assert.equal((await second).status, "ok");
+  // Another account is seen after the request read its credentials: the old snapshot is cleared at once, and the
+  // request's result is dropped instead of being served or cached for the new account.
+  prepareGate = gate();
+  fetchGate = gate();
+  const snapshot = await cache.get("grok");
+  const third = cache.get("grok", true);
+  prepareGate.release();
+  await new Promise((resolve) => setImmediate(resolve));
+  const before = changes;
+  cache.observe("grok", "source:other-account");
+  assert.equal(cache.isCurrent("grok", snapshot), false);
+  assert.ok(changes > before);
+  fetchGate.release();
+  const dropped = await third;
   assert.equal(dropped.status, "error");
   assert.equal(cache.isCurrent("grok", dropped), false);
-  // A credential failure seen by settings during the request is what callers get afterwards.
-  gate = new Promise<void>((resolve) => { releasePrepare = resolve; });
-  identity = "source:other-token";
-  const third = cache.get("grok", true);
-  cache.observe("grok", "source:other-token", failure("authentication"));
-  releasePrepare();
-  assert.equal((await third).errorKind, "authentication");
+  // A credential failure seen by settings after the request read its credentials is what callers get.
+  identity = "source:other-account";
+  prepareGate = gate();
+  fetchGate = gate();
+  const fourth = cache.get("grok", true);
+  prepareGate.release();
+  await new Promise((resolve) => setImmediate(resolve));
+  cache.observe("grok", "source:other-account", failure("authentication"));
+  fetchGate.release();
+  assert.equal((await fourth).errorKind, "authentication");
+  value = success();
   assert.equal((await cache.get("grok")).errorKind, "authentication");
 });
