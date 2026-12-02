@@ -1,10 +1,10 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createQuotaCache } from "./quota-cache.js";
-import { createRenewingGrokResolver, type GrokCredentials, renewGrokLogin } from "./grok.js";
+import { createRenewingGrokResolver, type GrokCredentials, renewGrokLogin, runGrokCommand } from "./grok.js";
 import { fetchGrok, isProviderConfigured, parseGrokQuota, resolveGrokCredentials } from "./providers.js";
 
 const now = Date.parse("2026-11-27T12:00:00Z");
@@ -286,4 +286,26 @@ test("Grok re-reads credentials after one shared, spaced-out renewal", async () 
   clock = 10_000;
   await resolver();
   assert.equal(renewals, 3);
+});
+
+test("Grok's CLI runner falls back past a binary that cannot start and kills one that hangs", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "grok-runner-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const grokHome = join(root, "home");
+  const pathDir = join(root, "bin");
+  await mkdir(join(grokHome, "bin"), { recursive: true });
+  await mkdir(pathDir);
+  // Present but not executable: EACCES must not count as a run.
+  await writeFile(join(grokHome, "bin", "grok"), "#!/bin/sh\nexit 0\n");
+  await writeFile(join(pathDir, "grok"), `#!/bin/sh\necho "$@" > "${join(root, "ran")}"\nexit 3\n`);
+  await chmod(join(pathDir, "grok"), 0o755);
+  assert.equal(await renewGrokLogin({ GROK_HOME: grokHome, PATH: pathDir }, root), true);
+  assert.equal((await readFile(join(root, "ran"), "utf8")).trim(), "models");
+  // A CLI that ignores SIGTERM is killed at the timeout instead of leaving the shared renewal pending.
+  const hang = join(root, "hang");
+  await writeFile(hang, "#!/bin/sh\ntrap '' TERM\nwhile :; do sleep 1; done\n");
+  await chmod(hang, 0o755);
+  const started = Date.now();
+  await runGrokCommand(hang, [], { env: {}, timeout: 200 });
+  assert.ok(Date.now() - started < 2_000);
 });
