@@ -345,13 +345,13 @@ test("settings observations during a slow request never fail it and never serve 
   const fetched = calls;
   assert.equal((await cache.get("grok")).status, "ok");
   assert.equal(calls, fetched + 1);
-  // A credential failure seen by settings after the request read its credentials is what callers get.
+  // A credential failure seen by settings for the request's own credentials is what callers get.
   prepareGate = gate();
   fetchGate = gate();
   const fourth = cache.get("grok", true);
   prepareGate.release();
   await new Promise((resolve) => setImmediate(resolve));
-  cache.observe("grok", "source:other-account", failure("authentication"));
+  cache.observe("grok", "source:account-b", failure("authentication"));
   fetchGate.release();
   assert.equal((await fourth).errorKind, "authentication");
   value = success();
@@ -385,4 +385,22 @@ test("a fresh credential read decides conflicts, even over a late settings read,
   assert.equal(result.status, "error");
   assert.equal(cache.isCurrent("grok", result), false);
   assert.equal(prepares, 1);
+});
+
+test("a credential failure observed for other credentials before the request read valid ones is not kept", async () => {
+  let identity = "source:missing";
+  let releasePrepare!: () => void;
+  const prepareGate = new Promise<void>((resolve) => { releasePrepare = resolve; });
+  const cache = createQuotaCache({
+    prepare: async () => { await prepareGate; return { configured: true, identity, fetch: async () => success() }; },
+    identify: async () => identity,
+  });
+  const request = cache.get("grok");
+  cache.observe("grok", "source:missing", failure("configuration"));
+  identity = "source:valid-token";
+  releasePrepare();
+  const result = await request;
+  assert.equal(result.status, "ok");
+  assert.equal(cache.isCurrent("grok", result), true);
+  assert.equal((await cache.get("grok")).status, "ok");
 });
