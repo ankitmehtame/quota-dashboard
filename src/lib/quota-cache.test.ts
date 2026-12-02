@@ -280,3 +280,37 @@ test("cached and stale results drop reset grants that expired while being served
   h.setTime(start + 3_700_000);
   assert.deepEqual((await h.cache.get("claude", true)).resetCredits?.map((credit) => credit.id), ["unknown"]);
 });
+
+test("settings observations during a slow prepare wait for the request instead of failing it", async () => {
+  let identity = "source:new-token";
+  let calls = 0;
+  let releasePrepare!: () => void;
+  let gate = new Promise<void>((resolve) => { releasePrepare = resolve; });
+  // prepare stands in for a credential renewal that takes a while before the request reads its identity.
+  const cache = createQuotaCache({ prepare: async () => { await gate; return { configured: true, identity, fetch: async () => { calls++; return success(); } }; } });
+  // Cold cache, and settings reads the renewed credentials first: the request keeps its result.
+  const first = cache.get("grok");
+  cache.observe("grok", "source:new-token");
+  releasePrepare();
+  const kept = await first;
+  assert.equal(kept.status, "ok");
+  assert.equal(cache.isCurrent("grok", kept), true);
+  assert.equal(calls, 1);
+  // Settings saw other credentials than the request used: the result is dropped, never served for that account.
+  gate = new Promise<void>((resolve) => { releasePrepare = resolve; });
+  identity = "source:old-token";
+  const second = cache.get("grok", true);
+  cache.observe("grok", "source:other-token");
+  releasePrepare();
+  const dropped = await second;
+  assert.equal(dropped.status, "error");
+  assert.equal(cache.isCurrent("grok", dropped), false);
+  // A credential failure seen by settings during the request is what callers get afterwards.
+  gate = new Promise<void>((resolve) => { releasePrepare = resolve; });
+  identity = "source:other-token";
+  const third = cache.get("grok", true);
+  cache.observe("grok", "source:other-token", failure("authentication"));
+  releasePrepare();
+  assert.equal((await third).errorKind, "authentication");
+  assert.equal((await cache.get("grok")).errorKind, "authentication");
+});
