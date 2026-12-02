@@ -492,3 +492,34 @@ test("a repaired login seen after a failure for the same credentials keeps the r
   assert.equal(cache.isCurrent("grok", result), true);
   assert.equal((await cache.get("grok")).status, "ok");
 });
+
+test("healthy fresh credentials outrank a failure observed earlier for the same identity", async () => {
+  let releaseFetch!: () => void;
+  const fetchGate = new Promise<void>((resolve) => { releaseFetch = resolve; });
+  let failed = true;
+  const cache = createQuotaCache({
+    prepare: async () => ({ configured: true, identity: "source:token", fetch: async () => { await fetchGate; return success(); } }),
+    identify: async () => ({ identity: "source:token", failed }),
+  });
+  // Settings saw invalid metadata; the file was repaired before billing finished, without a second settings read.
+  const request = cache.get("grok");
+  await new Promise((resolve) => setImmediate(resolve));
+  cache.observe("grok", "source:token", failure("configuration"));
+  failed = false;
+  releaseFetch();
+  const result = await request;
+  assert.equal(result.status, "ok");
+  assert.equal(cache.isCurrent("grok", result), true);
+  // Still broken at the fresh read: the observed failure applies.
+  let release2!: () => void;
+  const gate2 = new Promise<void>((resolve) => { release2 = resolve; });
+  const cache2 = createQuotaCache({
+    prepare: async () => ({ configured: true, identity: "source:token", fetch: async () => { await gate2; return success(); } }),
+    identify: async () => ({ identity: "source:token", failed: true }),
+  });
+  const broken = cache2.get("grok");
+  await new Promise((resolve) => setImmediate(resolve));
+  cache2.observe("grok", "source:token", failure("configuration"));
+  release2();
+  assert.equal((await broken).errorKind, "configuration");
+});
