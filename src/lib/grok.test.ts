@@ -301,6 +301,12 @@ test("Grok's CLI runner falls back past a binary that cannot start and kills one
   await chmod(join(pathDir, "grok"), 0o755);
   assert.equal(await renewGrokLogin({ GROK_HOME: grokHome, PATH: pathDir }, root), true);
   assert.equal((await readFile(join(root, "ran"), "utf8")).trim(), "models");
+  // A file in the wrong format runs through glibc's /bin/sh fallback and exits 127; it must not count as a run.
+  await writeFile(join(grokHome, "bin", "grok"), "\x7fELF-not-really\n");
+  await chmod(join(grokHome, "bin", "grok"), 0o755);
+  await rm(join(root, "ran"));
+  assert.equal(await renewGrokLogin({ GROK_HOME: grokHome, PATH: pathDir }, root), true);
+  assert.equal((await readFile(join(root, "ran"), "utf8")).trim(), "models");
   // A CLI that ignores SIGTERM is killed at the timeout instead of leaving the shared renewal pending.
   const hang = join(root, "hang");
   await writeFile(hang, "#!/bin/sh\ntrap '' TERM\nwhile :; do sleep 1; done\n");

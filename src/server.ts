@@ -285,8 +285,8 @@ async function getQuota(id: ProviderId, force = false): Promise<ProviderResult> 
 async function configuredStatus(id: ProviderId, enabled: boolean): Promise<boolean> {
   if (id !== "claude" && id !== "grok") return isProviderConfigured(id);
   if (!enabled) return false;
-  // Settings never renews the Grok login: only quota fetches run grok, so a renewal here cannot invalidate a quota
-  // fetch that is waiting on the same renewal, and settings requests never wait for the CLI.
+  // Settings never renews the Grok login: only quota fetches run grok, so settings requests never wait for the CLI.
+  // The quota cache defers this observation while a quota fetch (and its renewal) is in flight.
   const credentials = id === "claude" ? await resolveClaudeCredentials() : await resolveGrokCredentials();
   // A credential error fails locally without contacting the provider. An expired Grok login is not cached as a
   // failure, so the next quota fetch still renews it instead of serving the error until the cache expires.

@@ -63,9 +63,10 @@ export async function resolveGrokCredentials(env: NodeJS.ProcessEnv = process.en
 
 export type GrokCommandRunner = (binary: string, args: string[], options: { env: NodeJS.ProcessEnv; timeout: number }) => Promise<void>;
 
-// Resolves when the process exits or the timeout fires (it is then killed), and rejects only when it could not start
-// (missing, not executable, wrong format), so the next location is tried. A non-zero exit can still follow a successful
-// token refresh. stdio is ignored, so a grandchild holding a pipe open cannot keep this pending.
+// Resolves when the process exits or the timeout fires (it is then killed), and rejects only when it could not start,
+// so the next location is tried: a spawn error (missing, not executable), or exit 126/127, which is how glibc's /bin/sh
+// fallback reports a binary in the wrong format. Other non-zero exits can still follow a successful token refresh.
+// stdio is ignored, so a grandchild holding a pipe open cannot keep this pending.
 export const runGrokCommand: GrokCommandRunner = (binary, args, options) => new Promise((resolve, reject) => {
   let child: ReturnType<typeof spawn>;
   try {
@@ -79,7 +80,11 @@ export const runGrokCommand: GrokCommandRunner = (binary, args, options) => new 
   timer.unref?.();
   child.once("spawn", () => { started = true; });
   child.once("error", (error) => { clearTimeout(timer); if (started) resolve(); else reject(error); });
-  child.once("exit", () => { clearTimeout(timer); resolve(); });
+  child.once("exit", (code) => {
+    clearTimeout(timer);
+    if (code === 126 || code === 127) reject(Object.assign(new Error(`${binary} could not be executed`), { code: "ENOEXEC" }));
+    else resolve();
+  });
 });
 
 /**
