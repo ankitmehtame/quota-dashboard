@@ -357,3 +357,32 @@ test("settings observations during a slow request never fail it and never serve 
   value = success();
   assert.equal((await cache.get("grok")).errorKind, "authentication");
 });
+
+test("a fresh credential read decides conflicts, even over a late settings read, and never renews", async () => {
+  let identity = "source:account-a";
+  let prepares = 0;
+  let releaseFetch!: () => void;
+  const fetchGate = new Promise<void>((resolve) => { releaseFetch = resolve; });
+  let releaseIdentify!: () => void;
+  const identifyGate = new Promise<void>((resolve) => { releaseIdentify = resolve; });
+  let identifying!: () => void;
+  const identifyStarted = new Promise<void>((resolve) => { identifying = resolve; });
+  const cache = createQuotaCache({
+    prepare: async () => { prepares++; return { configured: true, identity, fetch: async () => { await fetchGate; return success(); } }; },
+    // Stands in for a plain credential read: it must be used instead of prepare(), which may renew.
+    identify: async () => { identifying(); await identifyGate; return identity; },
+  });
+  const request = cache.get("grok");
+  await new Promise((resolve) => setImmediate(resolve));
+  // The file switches to B and settings sees it; then a delayed settings read of A lands during the confirmation.
+  identity = "source:account-b";
+  cache.observe("grok", "source:account-b");
+  releaseFetch();
+  await identifyStarted;
+  cache.observe("grok", "source:account-a");
+  releaseIdentify();
+  const result = await request;
+  assert.equal(result.status, "error");
+  assert.equal(cache.isCurrent("grok", result), false);
+  assert.equal(prepares, 1);
+});

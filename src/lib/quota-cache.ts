@@ -7,6 +7,8 @@ type State = { generation: number; identity?: string; cached?: Entry; success?: 
 
 export function createQuotaCache(options: {
   prepare: (id: ProviderId) => Promise<QuotaAttempt>;
+  // Reads the current credential identity without side effects such as a renewal. Defaults to prepare().
+  identify?: (id: ProviderId) => Promise<string | undefined>;
   now?: () => number;
   ttl?: (id: ProviderId) => number;
   onChange?: () => void;
@@ -118,13 +120,14 @@ export function createQuotaCache(options: {
       if (state.generation !== generation) return safeError(configured);
       // Settings saw other credentials during this request. Either read may be the older one (settings can see an
       // expired token before a renewal, or a new account after this request read the old one), so read them again
-      // and let that decide. A differing fresh read is left as the observation, so settling drops this result.
+      // and let that decide. A differing fresh read wins over any observation made meanwhile (which may be older), so
+      // settling drops this result; dropping is the safe outcome when reads disagree.
       const observed = state.observed;
       if (observed && !observed.failure && observed.identity !== attempt.identity) {
         state.observed = undefined;
-        const fresh = await options.prepare(id);
+        const freshIdentity = options.identify ? await options.identify(id) : (await options.prepare(id)).identity;
         if (state.generation !== generation) return safeError(configured);
-        if (fresh.identity !== attempt.identity && !state.observed) state.observed = { identity: fresh.identity ?? observed.identity };
+        if (freshIdentity !== attempt.identity) state.observed = { identity: freshIdentity ?? observed.identity, failure: (state.observed as Observation | undefined)?.failure };
       }
       return value;
     }).catch(() => safeError(configured)).then((result) => {
