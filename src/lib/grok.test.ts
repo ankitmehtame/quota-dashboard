@@ -307,11 +307,20 @@ test("Grok's CLI runner falls back past a binary that cannot start and kills one
   await rm(join(root, "ran"));
   assert.equal(await renewGrokLogin({ GROK_HOME: grokHome, PATH: pathDir }, root), true);
   assert.equal((await readFile(join(root, "ran"), "utf8")).trim(), "models");
-  // A CLI that ignores SIGTERM is killed at the timeout instead of leaving the shared renewal pending.
+  // A CLI that ignores SIGTERM does not keep the shared renewal pending: the caller stops waiting at the timeout, and
+  // the process is killed after the grace period.
   const hang = join(root, "hang");
-  await writeFile(hang, "#!/bin/sh\ntrap '' TERM\nwhile :; do sleep 1; done\n");
+  const pidFile = join(root, "hang.pid");
+  await writeFile(hang, `#!/bin/sh\necho $$ > "${pidFile}"\ntrap '' TERM\nwhile :; do sleep 0.1; done\n`);
   await chmod(hang, 0o755);
   const started = Date.now();
-  await runGrokCommand(hang, [], { env: {}, timeout: 200 });
+  await runGrokCommand(hang, [], { env: { PATH: process.env.PATH }, timeout: 200, killGraceMs: 200 });
   assert.ok(Date.now() - started < 2_000);
+  const pid = Number((await readFile(pidFile, "utf8")).trim());
+  let alive = true;
+  for (let attempt = 0; attempt < 40 && alive; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    try { process.kill(pid, 0); } catch { alive = false; }
+  }
+  assert.equal(alive, false);
 });

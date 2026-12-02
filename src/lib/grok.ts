@@ -61,12 +61,14 @@ export async function resolveGrokCredentials(env: NodeJS.ProcessEnv = process.en
   return { configured: true, identity, accessToken: login.token };
 }
 
-export type GrokCommandRunner = (binary: string, args: string[], options: { env: NodeJS.ProcessEnv; timeout: number }) => Promise<void>;
+export type GrokCommandRunner = (binary: string, args: string[], options: { env: NodeJS.ProcessEnv; timeout: number; killGraceMs?: number }) => Promise<void>;
 
-// Resolves when the process exits or the timeout fires (it is then killed), and rejects only when it could not start,
+// Resolves when the process exits or the timeout fires, and rejects only when it could not start,
 // so the next location is tried: a spawn error (missing, not executable), or exit 126/127, which is how glibc's /bin/sh
 // fallback reports a binary in the wrong format. Other non-zero exits can still follow a successful token refresh.
-// stdio is ignored, so a grandchild holding a pipe open cannot keep this pending.
+// stdio is ignored, so a grandchild holding a pipe open cannot keep this pending. At the timeout grok gets SIGTERM and
+// a grace period before SIGKILL, so it is not killed halfway through writing a rotated refresh token to auth.json; the
+// caller stops waiting at the timeout either way.
 export const runGrokCommand: GrokCommandRunner = (binary, args, options) => new Promise((resolve, reject) => {
   let child: ReturnType<typeof spawn>;
   try {
@@ -76,7 +78,12 @@ export const runGrokCommand: GrokCommandRunner = (binary, args, options) => new 
     return;
   }
   let started = false;
-  const timer = setTimeout(() => { child.kill("SIGKILL"); resolve(); }, options.timeout);
+  const timer = setTimeout(() => {
+    child.kill("SIGTERM");
+    resolve();
+    const kill = setTimeout(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); }, options.killGraceMs ?? 5_000);
+    kill.unref?.();
+  }, options.timeout);
   timer.unref?.();
   child.once("spawn", () => { started = true; });
   child.once("error", (error) => { clearTimeout(timer); if (started) resolve(); else reject(error); });

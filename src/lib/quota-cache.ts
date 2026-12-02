@@ -3,16 +3,15 @@ import type { ProviderId, ProviderResult } from "./core.js";
 export type QuotaAttempt = { configured: boolean; identity?: string; fetch: () => Promise<ProviderResult> };
 type Entry = { cachedAt: number; value: ProviderResult };
 // afterRead: the in-flight request had already read its own credentials when settings made this observation.
-type Observation = { identity: string; failure?: ProviderResult; afterRead: boolean };
-type Verdict = { identity: string; failure?: ProviderResult; conflict?: boolean };
+type Observation = { identity: string; afterRead: boolean };
+// conflict: the identity to adopt when credential reads disagreed during a request, so its result must be dropped.
 type State = { generation: number; identity?: string; cached?: Entry; success?: ProviderResult; cooldownUntil?: number; backoff: number;
-  observations?: Observation[]; verdict?: Verdict; read?: boolean };
+  observations?: Observation[]; conflict?: string; read?: boolean };
 
 export function createQuotaCache(options: {
   prepare: (id: ProviderId) => Promise<QuotaAttempt>;
-  // Reads the current credentials without side effects such as a renewal: their identity, and whether they failed
-  // locally (when known). Defaults to prepare().
-  identify?: (id: ProviderId) => Promise<string | undefined | { identity?: string; failed: boolean }>;
+  // Reads the current credential identity without side effects such as a renewal. Defaults to prepare().
+  identify?: (id: ProviderId) => Promise<string | undefined>;
   now?: () => number;
   ttl?: (id: ProviderId) => number;
   onChange?: () => void;
@@ -50,7 +49,7 @@ export function createQuotaCache(options: {
     const state = stateFor(id);
     state.generation++;
     state.observations = undefined;
-    state.verdict = undefined;
+    state.conflict = undefined;
     state.read = false;
     clearSnapshot(state);
     inFlight.delete(id);
@@ -79,7 +78,8 @@ export function createQuotaCache(options: {
         clearSnapshot(state);
         options.onChange?.();
       }
-      (state.observations ??= []).push({ identity, failure, afterRead: Boolean(state.read) });
+      // Only the identity matters here: a failure for the credentials the request uses is superseded by its own result.
+      (state.observations ??= []).push({ identity, afterRead: Boolean(state.read) });
       return;
     }
     applyObservation(id, identity, failure);
@@ -130,20 +130,15 @@ export function createQuotaCache(options: {
       // reads of the old file from other tabs), so a fresh read decides. The result is dropped when that read differs
       // from this request's credentials, or when anything observed after this request read its credentials differs
       // from it: when reads disagree, neither is trusted. Observations from before this request's read are superseded
-      // by it once the fresh read confirms it. An observed failure is kept only when it is the latest observation of the confirmed identity.
+      // by it once the fresh read confirms it.
       if (state.observations?.length) {
-        const fresh = options.identify ? await options.identify(id) : (await options.prepare(id)).identity;
-        const freshIdentity = typeof fresh === "object" ? fresh.identity : fresh;
-        // Healthy fresh credentials outrank a failure observed earlier for the same identity (a login repaired in place).
-        const freshFailed = typeof fresh === "object" ? fresh.failed : true;
+        const freshIdentity = options.identify ? await options.identify(id) : (await options.prepare(id)).identity;
         if (state.generation !== generation) return safeError(configured);
         const seen = state.observations ?? [];
         state.observations = undefined;
-        const conflict = freshIdentity !== attempt.identity || seen.some((observation) => observation.afterRead && observation.identity !== freshIdentity);
-        // The latest observation for the confirmed identity decides, so a repaired login outranks an earlier failure.
-        const failure = freshFailed ? [...seen].reverse().find((observation) => observation.identity === freshIdentity)?.failure : undefined;
-        if (conflict) state.verdict = { identity: freshIdentity ?? attempt.identity ?? seen[seen.length - 1].identity, conflict: true };
-        else if (failure && freshIdentity !== undefined) state.verdict = { identity: freshIdentity, failure };
+        if (freshIdentity !== attempt.identity || seen.some((observation) => observation.afterRead && observation.identity !== freshIdentity)) {
+          state.conflict = freshIdentity ?? attempt.identity ?? seen[seen.length - 1].identity;
+        }
       }
       return value;
     }).catch(() => safeError(configured)).then((result) => {
@@ -181,23 +176,18 @@ export function createQuotaCache(options: {
         state.read = false;
       }
     });
-    // A remaining settings observation keeps the result only when it matches this request's credentials and carries no
-    // failure; otherwise it applies now, so an old account's result is never served or cached.
+    // Drops this result when credential reads disagreed, including observations that arrived after the decision or on
+    // a path that skipped it, so an old account's result is never served or cached.
     function settleObservation(value: ProviderResult): ProviderResult {
-      let verdict = state.verdict;
-      state.verdict = undefined;
-      // Observations that arrived after the decision (or on a path that skipped it) still cannot keep another identity.
+      let conflict = state.conflict;
+      state.conflict = undefined;
       const late = state.observations ?? [];
       state.observations = undefined;
-      const differing = late.find((observation) => observation.identity !== attemptIdentity);
-      if (differing) verdict = { identity: differing.identity, conflict: true };
-      else if (!verdict && late.length && late[late.length - 1].failure) verdict = late[late.length - 1];
-      if (!verdict) return value;
-      if (verdict.conflict) {
-        // The reads disagree, so neither is trusted: drop this result and let the next request read again.
-        invalidate(id);
-        state.identity = verdict.identity;
-      } else applyObservation(id, verdict.identity, verdict.failure);
+      conflict = late.find((observation) => observation.identity !== attemptIdentity)?.identity ?? conflict;
+      if (conflict === undefined) return value;
+      // The reads disagree, so neither is trusted: drop this result and let the next request read again.
+      invalidate(id);
+      state.identity = conflict;
       return state.cached?.value ?? safeError(configured);
     }
     inFlight.set(id, promise);
