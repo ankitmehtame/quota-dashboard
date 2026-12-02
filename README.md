@@ -414,9 +414,13 @@ looked up the same way as the CLI: `GROK_AUTH_PATH`, then `$GROK_HOME/auth.json`
 then `~/.grok/auth.json`. Sign in there with `grok login`. Only grok.com logins are
 used. A stored xAI API key is never sent, because it has no subscription usage. If
 the file holds more than one login, the one that expires last is used. The
-dashboard reads the file again for each fetch and never changes it or refreshes
-tokens. The CLI renews its short-lived access token while it runs. When the
-token in the file has expired, the card asks you to run `grok` on that host. Tokens,
+dashboard reads the file again for each fetch and never writes it. The access token
+lasts about 6 hours, and the CLI renews it with the stored refresh token when it runs.
+When the token in the file has expired, the dashboard runs `grok models` once
+(`$GROK_HOME/bin/grok`, default `~/.grok/bin/grok`, then `grok` on `PATH`) so the CLI
+renews it, then reads the file again. This only happens on an expired token, at most
+once every 5 minutes, and nothing happens if grok is not installed. If the token is
+still expired, the card asks you to run `grok` on that host. Tokens,
 the login's email address, and private cache fingerprints never go to the browser or logs.
 
 Usage comes from the undocumented

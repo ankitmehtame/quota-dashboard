@@ -11,6 +11,7 @@ import { isUsageSourceId } from "./lib/usage-source-id.js";
 import type { ProviderResult } from "./lib/core.js";
 import { processColdDays } from "./lib/cold-range.js";
 import { fetchClaude, resolveClaudeCredentials, fetchGrok, resolveGrokCredentials, isProviderConfigured, PROVIDER_FETCHERS } from "./lib/providers.js";
+import { createRenewingGrokResolver, renewGrokLogin } from "./lib/grok.js";
 import { createQuotaCache } from "./lib/quota-cache.js";
 import { createIconCache, isIconId, isIconSlug } from "./lib/provider-icons.js";
 import { resolveOpenRouterKeys, resolveOpenRouterUsageSelection } from "./lib/openrouter.js";
@@ -108,6 +109,8 @@ const localColdIntervalMs = positiveNumber(process.env.CCUSAGE_COLD_INTERVAL_MS,
 const dashboardCache = new Map<string, { expiresAt: number; fetchedAt: string; value: DashboardValue }>();
 let quotaRevision = 0;
 const configuredQuotaTtlMs = Number(process.env.QUOTA_CACHE_TTL_SECONDS || 120) * 1000;
+// An expired Grok login gets one best-effort `grok models` run, which renews the token in auth.json, before it is reported.
+const resolveGrokLogin = createRenewingGrokResolver({ resolve: () => resolveGrokCredentials(), renew: () => renewGrokLogin() });
 const quotaCache = createQuotaCache({
   prepare: async (id) => {
     if (id === "claude") {
@@ -115,7 +118,7 @@ const quotaCache = createQuotaCache({
       return { configured: credentials.configured, identity: credentials.identity, fetch: () => fetchClaude(credentials) };
     }
     if (id === "grok") {
-      const credentials = await resolveGrokCredentials();
+      const credentials = await resolveGrokLogin();
       return { configured: credentials.configured, identity: credentials.identity, fetch: () => fetchGrok(credentials) };
     }
     return { configured: await isProviderConfigured(id), fetch: PROVIDER_FETCHERS[id] };
@@ -282,7 +285,7 @@ async function getQuota(id: ProviderId, force = false): Promise<ProviderResult> 
 async function configuredStatus(id: ProviderId, enabled: boolean): Promise<boolean> {
   if (id !== "claude" && id !== "grok") return isProviderConfigured(id);
   if (!enabled) return false;
-  const credentials = id === "claude" ? await resolveClaudeCredentials() : await resolveGrokCredentials();
+  const credentials = id === "claude" ? await resolveClaudeCredentials() : await resolveGrokLogin();
   // A credential error fails locally without contacting the provider.
   const failure = credentials.error ? id === "claude" ? await fetchClaude(credentials) : await fetchGrok(credentials) : undefined;
   quotaCache.observe(id, credentials.identity, failure);

@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createQuotaCache } from "./quota-cache.js";
+import { createRenewingGrokResolver, type GrokCredentials, renewGrokLogin } from "./grok.js";
 import { fetchGrok, isProviderConfigured, parseGrokQuota, resolveGrokCredentials } from "./providers.js";
 
 const now = Date.parse("2026-11-27T12:00:00Z");
@@ -232,4 +233,57 @@ test("Grok never sends a stored API key to the subscription endpoint and follows
   assert.equal((await resolveGrokCredentials({ GROK_HOME: grokHome, GROK_AUTH_PATH: custom }, now, root)).accessToken, "FAKE_CUSTOM_TOKEN");
   await writeFile(path, JSON.stringify({ "https://auth.x.ai::a": login("FAKE_DEFAULT_TOKEN") }));
   assert.equal((await resolveGrokCredentials({ GROK_HOME: " " }, now, root)).accessToken, "FAKE_DEFAULT_TOKEN");
+});
+
+test("Grok renews an expired login with the CLI on a best-effort basis", async () => {
+  const calls: string[] = [];
+  const missing = Object.assign(new Error("spawn ENOENT"), { code: "ENOENT" });
+  // Prefers $GROK_HOME/bin/grok, then falls back to PATH; a missing binary is not an error.
+  assert.equal(await renewGrokLogin({ GROK_HOME: "/opt/grok" }, "/home/u", async (binary, args) => { calls.push(`${binary} ${args.join(" ")}`); throw missing; }), false);
+  assert.deepEqual(calls, ["/opt/grok/bin/grok models", "grok models"]);
+  calls.length = 0;
+  assert.equal(await renewGrokLogin({}, "/home/u", async (binary) => { calls.push(binary); if (binary !== "grok") throw missing; }), true);
+  assert.deepEqual(calls, ["/home/u/.grok/bin/grok", "grok"]);
+  // The real runner tolerates a binary that does not exist.
+  assert.equal(await renewGrokLogin({ GROK_HOME: "/nonexistent-grok-home", PATH: "/nonexistent-bin" }, "/nonexistent"), false);
+});
+
+test("Grok re-reads credentials after one shared, spaced-out renewal", async () => {
+  const expired: GrokCredentials = { configured: true, identity: "a", error: "Grok login token has expired", errorKind: "authentication" };
+  const fresh: GrokCredentials = { configured: true, identity: "b", accessToken: "FAKE_FRESH_TOKEN" };
+  let current = expired;
+  let renewals = 0;
+  let clock = 0;
+  let renewsTo = fresh;
+  const resolver = createRenewingGrokResolver({
+    resolve: async () => current,
+    renew: async () => { renewals++; await new Promise((resolve) => setTimeout(resolve, 5)); current = renewsTo; },
+    now: () => clock,
+    minIntervalMs: 1_000,
+  });
+  // Concurrent callers share one renewal and both get the renewed token.
+  const [first, second] = await Promise.all([resolver(), resolver()]);
+  assert.equal(renewals, 1);
+  assert.equal(first.accessToken, "FAKE_FRESH_TOKEN");
+  assert.equal(second.accessToken, "FAKE_FRESH_TOKEN");
+  // A valid login never renews.
+  await resolver();
+  assert.equal(renewals, 1);
+  // A renewal that cannot help is not retried until the interval passes.
+  current = expired;
+  renewsTo = expired;
+  clock = 2_000;
+  assert.equal((await resolver()).errorKind, "authentication");
+  assert.equal(renewals, 2);
+  clock = 2_500;
+  assert.equal((await resolver()).errorKind, "authentication");
+  assert.equal(renewals, 2);
+  clock = 3_000;
+  await resolver();
+  assert.equal(renewals, 3);
+  // Non-expiry errors, such as a missing file, are returned without renewing.
+  current = { configured: false, identity: "c", error: "missing", errorKind: "configuration" };
+  clock = 10_000;
+  await resolver();
+  assert.equal(renewals, 3);
 });
