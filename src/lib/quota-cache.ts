@@ -2,7 +2,8 @@ import type { ProviderId, ProviderResult } from "./core.js";
 
 export type QuotaAttempt = { configured: boolean; identity?: string; fetch: () => Promise<ProviderResult> };
 type Entry = { cachedAt: number; value: ProviderResult };
-type State = { generation: number; identity?: string; cached?: Entry; success?: ProviderResult; cooldownUntil?: number; backoff: number };
+type Observation = { identity: string; failure?: ProviderResult };
+type State = { generation: number; identity?: string; cached?: Entry; success?: ProviderResult; cooldownUntil?: number; backoff: number; observed?: Observation };
 
 export function createQuotaCache(options: {
   prepare: (id: ProviderId) => Promise<QuotaAttempt>;
@@ -43,6 +44,7 @@ export function createQuotaCache(options: {
     const state = stateFor(id);
     state.generation++;
     state.success = undefined;
+    state.observed = undefined;
     // Do not erase a server cooldown when toggling a provider or changing accounts.
     if (state.cached && state.cooldownUntil && state.cooldownUntil > now()) {
       state.cached = { cachedAt: now(), value: { ...state.cached.value, windows: [], creditBalance: undefined,
@@ -56,7 +58,18 @@ export function createQuotaCache(options: {
 
   // Credential checks in settings must not leave old-account snapshots available.
   // This observes identity without making an upstream request or bypassing cooldowns.
+  // While a request is in flight, the observation waits for it instead: preparing can take a while (a credential
+  // renewal), and invalidating then would fail a request that may already use the observed credentials.
   function observe(id: ProviderId, identity: string, failure?: ProviderResult) {
+    const state = stateFor(id);
+    if (inFlight.has(id)) {
+      state.observed = { identity, failure };
+      return;
+    }
+    applyObservation(id, identity, failure);
+  }
+
+  function applyObservation(id: ProviderId, identity: string, failure?: ProviderResult) {
     const state = stateFor(id);
     if (state.identity !== identity || failure) {
       invalidate(id);
@@ -79,10 +92,12 @@ export function createQuotaCache(options: {
 
     const generation = state.generation;
     let configured = false;
+    let attemptIdentity: string | undefined;
     let promise: Promise<ProviderResult>;
     promise = Promise.resolve().then(async () => {
       const attempt = await options.prepare(id);
       configured = attempt.configured;
+      attemptIdentity = attempt.identity;
       if (state.generation !== generation) return safeError(configured);
       if (state.identity !== attempt.identity) {
         state.identity = attempt.identity;
@@ -114,17 +129,27 @@ export function createQuotaCache(options: {
       } else state.success = undefined;
       state.cached = { cachedAt: now(), value };
       options.onChange?.();
-      return value;
+      return settleObservation(value);
     }).catch(() => {
       const value = safeError(configured);
       if (state.generation === generation) {
         state.success = undefined;
         state.cached = { cachedAt: now(), value };
+        return settleObservation(value);
       }
       return value;
     }).finally(() => {
       if (inFlight.get(id) === promise) inFlight.delete(id);
     });
+    // A settings observation made during this request keeps the result only when it saw the same credentials and no
+    // failure; otherwise it applies now, so an old account's result is never served.
+    function settleObservation(value: ProviderResult): ProviderResult {
+      const observed = state.observed;
+      state.observed = undefined;
+      if (!observed || (!observed.failure && observed.identity === attemptIdentity)) return value;
+      applyObservation(id, observed.identity, observed.failure);
+      return state.cached?.value ?? safeError(configured);
+    }
     inFlight.set(id, promise);
     return promise;
   }
