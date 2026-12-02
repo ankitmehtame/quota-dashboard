@@ -5,11 +5,11 @@ import { normalizeConfig, normalizeProviderOrder } from "./core.js";
 import { isUsageSourceId } from "./usage-source-id.js";
 
 test("normalizes provider order and appends missing providers", () => {
-  assert.deepEqual(normalizeProviderOrder(["ollama", "ollama", "unknown", "codex"]), ["ollama", "codex", "openrouter", "opencode-go", "claude", "grok"]);
+  assert.deepEqual(normalizeProviderOrder(["ollama", "ollama", "unknown", "codex"]), ["ollama", "codex", "openrouter", "opencode-go", "claude", "grok", "antigravity"]);
 });
 
 test("uses the default provider order when no order is stored", () => {
-  assert.deepEqual(normalizeConfig({}).providerOrder, ["codex", "openrouter", "opencode-go", "ollama", "claude", "grok"]);
+  assert.deepEqual(normalizeConfig({}).providerOrder, ["codex", "openrouter", "opencode-go", "ollama", "claude", "grok", "antigravity"]);
 });
 
 test("Claude and Grok quotas are opt-in and migration preserves existing settings and order", () => {
@@ -19,7 +19,7 @@ test("Claude and Grok quotas are opt-in and migration preserves existing setting
   assert.equal(config.providers.grok.enabled, false);
   assert.equal(config.providers.codex.enabled, false);
   assert.equal(config.providers.ollama.enabled, false);
-  assert.deepEqual(config.providerOrder, ["ollama", "opencode-go", "openrouter", "codex", "claude", "grok"]);
+  assert.deepEqual(config.providerOrder, ["ollama", "opencode-go", "openrouter", "codex", "claude", "grok", "antigravity"]);
   assert.equal(config.usageSources.codex.enabled, false);
   assert.equal(normalizeConfig({ providers: { claude: { enabled: true } } }).providers.claude.enabled, true);
   assert.equal(normalizeConfig({ providers: { grok: { enabled: true } } }).providers.grok.enabled, true);

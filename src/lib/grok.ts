@@ -99,10 +99,10 @@ export const runGrokCommand: GrokCommandRunner = (binary, args, options) => new 
  * Best effort: run `grok models` so the CLI renews its short-lived access token with the stored refresh token and
  * writes it back to auth.json. The CLI owns the file and its refresh-token rotation; the dashboard only re-reads it.
  * The installer puts grok in $GROK_HOME/bin (default ~/.grok/bin), which is often not on a service's PATH.
- * Returns whether a grok binary started. Never throws. Waits at most 15s, since callers block on it.
+ * Returns whether a grok binary started. Never throws. Waits at most 30s, since callers block on it.
  */
 export async function renewGrokLogin(env: NodeJS.ProcessEnv = process.env, home = homedir(), run: GrokCommandRunner = runGrokCommand,
-  budgetMs = 15_000, now: () => number = () => performance.now()): Promise<boolean> {
+  budgetMs = 30_000, now: () => number = () => performance.now()): Promise<boolean> {
   const grokHome = env.GROK_HOME?.trim() ? env.GROK_HOME : join(home, ".grok");
   // One deadline for all locations, so a slow failure at the first does not add a second full timeout. The clock is
   // monotonic, so a wall-clock correction cannot stretch it.
@@ -200,7 +200,7 @@ export async function fetchGrok(credentials?: GrokCredentials): Promise<Provider
   try {
     response = await fetch(GROK_BILLING_ENDPOINT, {
       headers: { Authorization: `Bearer ${auth.accessToken}`, Accept: "application/json", "x-grok-client-version": version },
-      redirect: "error", signal: AbortSignal.timeout(15_000),
+      redirect: "error", signal: AbortSignal.timeout(30_000),
     });
   } catch {
     return fail("network", "Grok usage request failed or timed out");

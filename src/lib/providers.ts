@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { fetchClaude, resolveClaudeCredentials } from "./claude.js";
 import { fetchGrok, resolveGrokCredentials } from "./grok.js";
+import { fetchAntigravity, isAgyInstalled } from "./antigravity.js";
 import { fetchOpenRouter, resolveOpenRouterKeys, selectOpenRouterKeys, filterInactiveOpenRouterKeys } from "./openrouter.js";
 export { fetchClaude, resolveClaudeCredentials, parseClaudeQuota, parseClaudeResetCredits, parseRetryAfter } from "./claude.js";
 export { fetchGrok, resolveGrokCredentials, parseGrokQuota } from "./grok.js";
@@ -270,11 +271,12 @@ export function parseCodexQuota(payload: unknown): QuotaWindow[] {
   return windows;
 }
 
-export const PROVIDER_FETCHERS: Record<ProviderId, () => Promise<ProviderResult>> = { claude: fetchClaude, codex: fetchCodex, openrouter: fetchOpenRouter, "opencode-go": fetchOpenCodeGo, ollama: fetchOllama, grok: () => fetchGrok() };
+export const PROVIDER_FETCHERS: Record<ProviderId, () => Promise<ProviderResult>> = { claude: fetchClaude, codex: fetchCodex, openrouter: fetchOpenRouter, "opencode-go": fetchOpenCodeGo, ollama: fetchOllama, grok: () => fetchGrok(), antigravity: () => fetchAntigravity() };
 
 export async function isProviderConfigured(id: ProviderId): Promise<boolean> {
   if (id === "claude") return Boolean((await resolveClaudeCredentials()).accessToken);
   if (id === "grok") return (await resolveGrokCredentials()).configured;
+  if (id === "antigravity") return isAgyInstalled();
   if (id === "openrouter") {
     try {
       const all = await resolveOpenRouterKeys();

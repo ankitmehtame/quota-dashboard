@@ -1,0 +1,171 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { AGY_TIMEOUT_MS, type AgyRun, type AgyRunner, fetchAntigravity, isAgyInstalled, parseAntigravityQuota, runAgy } from "./antigravity.js";
+import { DEFAULT_CONFIG, PROVIDER_IDS } from "./core.js";
+import { isProviderConfigured, PROVIDER_FETCHERS } from "./providers.js";
+
+const now = Date.parse("2026-12-03T07:30:00Z");
+// Shape of a live `agy usage --json` (agy 1.5.22) response.
+const usage = {
+  conversation_id: "", status: "SUCCESS",
+  response: "Gemini Models\tWeekly Limit Remaining\t77%\t2026-12-08T06:07:34Z\n",
+  duration_seconds: 0, num_turns: 0,
+  usage: { input_tokens: 0, output_tokens: 0, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 0 },
+  command: { name: "usage", data: {
+    description: "Within each group, models share a weekly limit and a 5-hour limit.",
+    groups: [
+      { name: "Gemini Models", description: "Models within this group: Gemini 4 Neon", buckets: [
+        { id: "gemini-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0.771258533000946, reset_time: "2026-12-08T06:07:34Z" },
+        { id: "gemini-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: 1, reset_time: "2026-12-03T04:29:53Z" },
+      ] },
+      { name: "Claude and GPT models", description: "Models within this group: Claude Opus 5.5", buckets: [
+        { id: "3p-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" },
+        { id: "3p-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" },
+      ] },
+    ],
+  } },
+};
+const ok = (payload: unknown = usage): AgyRun => ({ exitCode: 0, stdout: JSON.stringify(payload), stderr: "", timedOut: false });
+
+test("Antigravity maps every agy bucket to a used-percent window", () => {
+  const windows = parseAntigravityQuota(usage, now);
+  assert.deepEqual(windows.map((window) => window.name), [
+    "Gemini Models · Weekly Limit", "Gemini Models · Five Hour Limit",
+    "Claude and GPT models · Weekly Limit", "Claude and GPT models · Five Hour Limit",
+  ]);
+  assert.ok(Math.abs(windows[0].usedPercent! - 22.8741466999054) < 1e-9);
+  assert.equal(windows[0].resetAt, "2026-12-08T06:07:34.000Z");
+  assert.equal(windows[0].windowEnd, "2026-12-08T06:07:34.000Z");
+  assert.equal(windows[0].windowStart, "2026-12-01T06:07:34.000Z");
+  assert.equal(windows[0].windowSeconds, 604_800);
+  // An elapsed window and the epoch placeholder of an unused bucket keep their bar but show no reset.
+  for (const window of windows.slice(1)) {
+    assert.equal(window.usedPercent, 0);
+    assert.equal(window.resetAt, null);
+    assert.equal(window.windowStart, null);
+    assert.equal(window.windowEnd, null);
+  }
+  assert.equal(windows[1].windowSeconds, 18_000);
+});
+
+test("Antigravity keeps unknown buckets and skips unusable ones", () => {
+  const windows = parseAntigravityQuota({ command: { data: { groups: [
+    { name: "New Group", buckets: [
+      { id: "monthly", name: "Monthly Allowance", window: "monthly", remaining_fraction: 0.4, reset_time: "2026-12-20T00:00:00Z" },
+      { id: "bad", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: "0.5" },
+      { id: "over", window: "weekly", remaining_fraction: -0.5, reset_time: "not a date" },
+    ] },
+    { buckets: "nope" },
+  ] } } }, now);
+  assert.equal(windows.length, 2);
+  assert.equal(windows[0].name, "New Group · Monthly Allowance");
+  assert.ok(Math.abs(windows[0].usedPercent! - 60) < 1e-9);
+  assert.equal(windows[0].windowSeconds, null);
+  assert.equal(windows[0].windowStart, null);
+  assert.equal(windows[0].resetAt, "2026-12-20T00:00:00.000Z");
+  // The bucket id stands in for a missing name, and the percentage is clamped.
+  assert.equal(windows[1].name, "New Group · over");
+  assert.equal(windows[1].usedPercent, 100);
+  assert.equal(windows[1].resetAt, null);
+  assert.deepEqual(parseAntigravityQuota({}), []);
+  assert.deepEqual(parseAntigravityQuota(null), []);
+});
+
+test("Antigravity runs only agy usage --json, with a 30s timeout", async () => {
+  const calls: { binary: string; args: string[]; timeout: number }[] = [];
+  const runner: AgyRunner = async (binary, args, options) => { calls.push({ binary, args, timeout: options.timeout }); return ok(); };
+  const result = await fetchAntigravity({}, runner, () => now);
+  assert.equal(result.status, "ok");
+  assert.equal(result.configured, true);
+  assert.equal(result.windows.length, 4);
+  assert.equal(AGY_TIMEOUT_MS, 30_000);
+  assert.deepEqual(calls, [{ binary: "agy", args: ["usage", "--json"], timeout: 30_000 }]);
+  await fetchAntigravity({ AGY_PATH: " /opt/agy/bin/agy " }, runner, () => now);
+  await fetchAntigravity({ AGY_PATH: "  " }, runner, () => now);
+  assert.deepEqual(calls.slice(1).map((call) => call.binary), ["/opt/agy/bin/agy", "agy"]);
+});
+
+test("Antigravity reports agy failures by kind", async () => {
+  const fetchWith = (run: AgyRun | Error) => fetchAntigravity({}, async () => { if (run instanceof Error) throw run; return run; }, () => now);
+  const missing = await fetchWith(Object.assign(new Error("spawn agy ENOENT"), { code: "ENOENT" }));
+  assert.equal(missing.errorKind, "configuration");
+  assert.equal(missing.configured, false);
+  assert.match(missing.error!, /AGY_PATH/);
+  const slow = await fetchWith({ exitCode: null, stdout: "", stderr: "", timedOut: true });
+  assert.equal(slow.errorKind, "network");
+  assert.match(slow.error!, /30s/);
+  const signedOut = await fetchWith({ exitCode: 1, stdout: "", stderr: "\x1b[31mError:\x1b[0m not logged in as me@example.com\n", timedOut: false });
+  assert.equal(signedOut.errorKind, "authentication");
+  assert.equal(signedOut.error, "agy is not signed in: Error: not logged in as [account]. Run agy on the dashboard host to sign in.");
+  const rejected = await fetchWith(ok({ status: "ERROR", error: { message: "quota service unavailable" } }));
+  assert.equal(rejected.errorKind, "response");
+  assert.equal(rejected.error, "agy usage reported status ERROR: quota service unavailable");
+  const crashed = await fetchWith({ exitCode: 2, stdout: "", stderr: "x".repeat(500), timedOut: false });
+  assert.equal(crashed.errorKind, "response");
+  assert.ok(crashed.error!.startsWith("agy usage exited with code 2: xxx"));
+  assert.ok(crashed.error!.length < 260);
+  const garbled = await fetchWith({ exitCode: 0, stdout: "Gemini Models\t77%", stderr: "", timedOut: false });
+  assert.equal(garbled.errorKind, "response");
+  assert.equal(garbled.error, "agy usage did not return valid JSON");
+  const empty = await fetchWith(ok({ status: "SUCCESS", command: { data: { groups: [] } } }));
+  assert.equal(empty.errorKind, "response");
+  assert.equal(empty.error, "agy usage did not report any quota buckets");
+});
+
+test("Antigravity is registered, off by default, and detected without running agy", async () => {
+  assert.ok(PROVIDER_IDS.includes("antigravity"));
+  assert.equal(DEFAULT_CONFIG.providers.antigravity.enabled, false);
+  assert.equal(typeof PROVIDER_FETCHERS.antigravity, "function");
+  const root = await mkdtemp(join(tmpdir(), "agy-"));
+  try {
+    const ran = join(root, "ran");
+    const binary = join(root, "agy");
+    await writeFile(binary, `#!/bin/sh\ntouch "${ran}"\n`);
+    assert.equal(await isAgyInstalled({ PATH: root }), false);
+    await chmod(binary, 0o755);
+    assert.equal(await isAgyInstalled({ PATH: `/nonexistent-bin:relative:${root}` }), true);
+    assert.equal(await isAgyInstalled({ PATH: "/nonexistent-bin", AGY_PATH: binary }), true);
+    assert.equal(await isAgyInstalled({ PATH: root, AGY_PATH: join(root, "missing") }), false);
+    const saved = { PATH: process.env.PATH, AGY_PATH: process.env.AGY_PATH };
+    process.env.AGY_PATH = binary;
+    try { assert.equal(await isProviderConfigured("antigravity"), true); } finally {
+      if (saved.AGY_PATH === undefined) delete process.env.AGY_PATH; else process.env.AGY_PATH = saved.AGY_PATH;
+    }
+    await assert.rejects(readFile(ran));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("The agy runner captures output and stops a CLI that hangs", async () => {
+  const root = await mkdtemp(join(tmpdir(), "agy-run-"));
+  try {
+    const script = join(root, "agy");
+    await writeFile(script, `#!/bin/sh\necho "$@"\necho oops >&2\nexit 3\n`);
+    await chmod(script, 0o755);
+    assert.deepEqual(await runAgy(script, ["usage", "--json"], { env: { PATH: process.env.PATH }, timeout: 5_000 }),
+      { exitCode: 3, stdout: "usage --json\n", stderr: "oops\n", timedOut: false });
+    await assert.rejects(runAgy(join(root, "missing"), [], { env: {}, timeout: 5_000 }));
+    // A CLI that ignores SIGTERM: the caller stops waiting at the timeout, and the process is killed after the grace period.
+    const hang = join(root, "hang");
+    const pidFile = join(root, "hang.pid");
+    await writeFile(hang, `#!/bin/sh\necho $$ > "${pidFile}"\ntrap '' TERM\nwhile :; do sleep 0.1; done\n`);
+    await chmod(hang, 0o755);
+    const started = Date.now();
+    const run = await runAgy(hang, [], { env: { PATH: process.env.PATH }, timeout: 200, killGraceMs: 200 });
+    assert.equal(run.timedOut, true);
+    assert.ok(Date.now() - started < 2_000);
+    const pid = Number((await readFile(pidFile, "utf8")).trim());
+    let alive = true;
+    for (let attempt = 0; attempt < 40 && alive; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      try { process.kill(pid, 0); } catch { alive = false; }
+    }
+    assert.equal(alive, false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

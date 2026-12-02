@@ -76,7 +76,7 @@ function sourceIcon(id: string, size = 14, tooltip = false): string {
   if (!icon) return swatch;
   return `<span class="source-icon${size === 20 ? " source-icon-large" : ""}" aria-hidden="true"><span class="icon-fallback">${swatch}</span><img data-icon="${icon}" src="${sourceIconUrl(icon)}" width="${size}" height="${size}" alt="" /></span>`;
 }
-let providerOrder = ["codex", "openrouter", "opencode-go", "ollama", "claude", "grok"];
+let providerOrder = ["codex", "openrouter", "opencode-go", "ollama", "claude", "grok", "antigravity"];
 type UsageSourceConfig = { enabled: boolean };
 const HOT_USAGE_POLL_INTERVAL_MS = 5_000;
 const HOT_USAGE_RETRY_GRACE_PERIOD_MS = 15_000;
@@ -509,7 +509,7 @@ function quotaCard(id: string, provider: Provider, quota: Dashboard["quotas"][st
       ? window?.valueLabel || ""
       : percent == null && window?.valueLabel
         ? ""
-        : window?.valueLabel || (["codex", "claude", "grok"].includes(provider.id) ? "" : provider.configured ? "No balance reported" : "Configure credentials on server");
+        : window?.valueLabel || (["codex", "claude", "grok", "antigravity"].includes(provider.id) ? "" : provider.configured ? "No balance reported" : "Configure credentials on server");
     const formattedLimit = window?.unit === "USD" && window.limitValue != null
       ? money(window.limitValue) : quotaValue(window?.limitValue, window?.unit);
     const limitLabel = formattedLimit === null ? "" : `limit ${formattedLimit}`;
@@ -517,7 +517,7 @@ function quotaCard(id: string, provider: Provider, quota: Dashboard["quotas"][st
     const footLabel = [label, limitLabel, requestLabel].filter(Boolean).join(" · ");
     const resetLabel = window?.resetAt ? timeUntil(window.resetAt, now).split(" · ")[0].replace(/^resets/, "Resets") : provider.id === "ollama" && window?.name === "monthly" ? "Reset not reported" : "";
     const nowDescription = `${nowExpected}% of window elapsed`;
-    const showWindowName = windows.length > 1 || ["codex", "ollama", "claude", "grok"].includes(provider.id);
+    const showWindowName = windows.length > 1 || ["codex", "ollama", "claude", "grok", "antigravity"].includes(provider.id);
     const reset = resetLabel ? `<span class="quota-reset-label" title="${escapeHtml(timeUntil(window?.resetAt, now))}">${escapeHtml(resetLabel)}</span>` : "";
     const marker = nowPosition === null ? "" : `<button class="quota-now-marker" style="left:${nowPosition}%" type="button" aria-label="Current quota window position"><span class="quota-now-tooltip"><strong>Time elapsed</strong><span>${nowDescription}</span><span>Resets: ${escapeHtml(formatRefreshTime(window?.resetAt))}</span><span>Snapshot: ${escapeHtml(formatRefreshTime(refreshedAt))}</span></span></button>`;
     const pacing = nowExpected === null || percent == null ? "" : `<div class="quota-pacing"><span>${formatPercent(percent)}% used</span><span>${formatPercent(nowExpected)}% of window elapsed</span></div>`;
