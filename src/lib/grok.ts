@@ -86,7 +86,8 @@ export const runGrokCommand: GrokCommandRunner = (binary, args, options) => new 
   }, options.timeout);
   timer.unref?.();
   child.once("spawn", () => { started = true; });
-  child.once("error", (error) => { clearTimeout(timer); if (started) resolve(); else reject(error); });
+  // on, not once: a failed SIGTERM and a later failed SIGKILL each emit "error", and an unhandled one would crash.
+  child.on("error", (error) => { clearTimeout(timer); if (started) resolve(); else reject(error); });
   child.once("exit", (code) => {
     clearTimeout(timer);
     if (code === 126 || code === 127) reject(Object.assign(new Error(`${binary} could not be executed`), { code: "ENOEXEC" }));
@@ -129,7 +130,8 @@ export function createRenewingGrokResolver(options: {
   now?: () => number;
   minIntervalMs?: number;
 }): () => Promise<GrokCredentials> {
-  const now = options.now ?? Date.now;
+  // Monotonic, so a wall-clock correction cannot hold off renewals.
+  const now = options.now ?? (() => performance.now());
   const minIntervalMs = options.minIntervalMs ?? 300_000;
   let pending: Promise<unknown> | undefined;
   let lastAttempt = -Infinity;
