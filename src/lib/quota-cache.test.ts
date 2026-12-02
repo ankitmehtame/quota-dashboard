@@ -404,3 +404,35 @@ test("a credential failure observed for other credentials before the request rea
   assert.equal(cache.isCurrent("grok", result), true);
   assert.equal((await cache.get("grok")).status, "ok");
 });
+
+test("only a fresh read decides: delayed old-account reads and transient failures cannot win", async () => {
+  let identity = "source:account-a";
+  let releaseFetch!: () => void;
+  let fetchGate = new Promise<void>((resolve) => { releaseFetch = resolve; });
+  let identifyHook: () => void = () => {};
+  const cache = createQuotaCache({
+    prepare: async () => ({ configured: true, identity, fetch: async () => { await fetchGate; return success(); } }),
+    identify: async () => { identifyHook(); return identity; },
+  });
+  // Settings sees B, then a delayed read of the old file reports A before confirmation starts: the fresh read shows B.
+  const request = cache.get("grok");
+  await new Promise((resolve) => setImmediate(resolve));
+  identity = "source:account-b";
+  cache.observe("grok", "source:account-b");
+  cache.observe("grok", "source:account-a");
+  releaseFetch();
+  const dropped = await request;
+  assert.equal(dropped.status, "error");
+  assert.equal(cache.isCurrent("grok", dropped), false);
+  // A transient missing-file failure observed during confirmation is not cached under B's healthy identity.
+  fetchGate = new Promise<void>((resolve) => { releaseFetch = resolve; });
+  const next = cache.get("grok", true);
+  await new Promise((resolve) => setImmediate(resolve));
+  cache.observe("grok", "source:account-b");
+  identifyHook = () => { identifyHook = () => {}; cache.observe("grok", "source:missing", failure("configuration")); };
+  releaseFetch();
+  const healthy = await next;
+  assert.equal(healthy.status, "ok");
+  assert.equal(cache.isCurrent("grok", healthy), true);
+  assert.equal((await cache.get("grok")).status, "ok");
+});
