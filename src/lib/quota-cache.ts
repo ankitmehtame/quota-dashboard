@@ -10,8 +10,9 @@ type State = { generation: number; identity?: string; cached?: Entry; success?: 
 
 export function createQuotaCache(options: {
   prepare: (id: ProviderId) => Promise<QuotaAttempt>;
-  // Reads the current credential identity without side effects such as a renewal. Defaults to prepare().
-  identify?: (id: ProviderId) => Promise<string | undefined>;
+  // Reads the current credentials without side effects such as a renewal: their identity, and whether they failed
+  // locally (when known). Defaults to prepare().
+  identify?: (id: ProviderId) => Promise<string | undefined | { identity?: string; failed: boolean }>;
   now?: () => number;
   ttl?: (id: ProviderId) => number;
   onChange?: () => void;
@@ -131,13 +132,16 @@ export function createQuotaCache(options: {
       // from it: when reads disagree, neither is trusted. Observations from before this request's read are superseded
       // by it once the fresh read confirms it. An observed failure is kept only when it is the latest observation of the confirmed identity.
       if (state.observations?.length) {
-        const freshIdentity = options.identify ? await options.identify(id) : (await options.prepare(id)).identity;
+        const fresh = options.identify ? await options.identify(id) : (await options.prepare(id)).identity;
+        const freshIdentity = typeof fresh === "object" ? fresh.identity : fresh;
+        // Healthy fresh credentials outrank a failure observed earlier for the same identity (a login repaired in place).
+        const freshFailed = typeof fresh === "object" ? fresh.failed : true;
         if (state.generation !== generation) return safeError(configured);
         const seen = state.observations ?? [];
         state.observations = undefined;
         const conflict = freshIdentity !== attempt.identity || seen.some((observation) => observation.afterRead && observation.identity !== freshIdentity);
         // The latest observation for the confirmed identity decides, so a repaired login outranks an earlier failure.
-        const failure = [...seen].reverse().find((observation) => observation.identity === freshIdentity)?.failure;
+        const failure = freshFailed ? [...seen].reverse().find((observation) => observation.identity === freshIdentity)?.failure : undefined;
         if (conflict) state.verdict = { identity: freshIdentity ?? attempt.identity ?? seen[seen.length - 1].identity, conflict: true };
         else if (failure && freshIdentity !== undefined) state.verdict = { identity: freshIdentity, failure };
       }
