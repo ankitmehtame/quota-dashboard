@@ -474,3 +474,21 @@ test("a delayed read of the old account cannot hide a newer observation from the
   await cache.get("grok");
   assert.equal(fetches, 2);
 });
+
+test("a repaired login seen after a failure for the same credentials keeps the result", async () => {
+  let releaseFetch!: () => void;
+  const fetchGate = new Promise<void>((resolve) => { releaseFetch = resolve; });
+  const cache = createQuotaCache({
+    prepare: async () => ({ configured: true, identity: "source:token", fetch: async () => { await fetchGate; return success(); } }),
+    identify: async () => "source:token",
+  });
+  const request = cache.get("grok");
+  await new Promise((resolve) => setImmediate(resolve));
+  cache.observe("grok", "source:token", failure("configuration"));
+  cache.observe("grok", "source:token");
+  releaseFetch();
+  const result = await request;
+  assert.equal(result.status, "ok");
+  assert.equal(cache.isCurrent("grok", result), true);
+  assert.equal((await cache.get("grok")).status, "ok");
+});

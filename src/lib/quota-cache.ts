@@ -129,14 +129,15 @@ export function createQuotaCache(options: {
       // reads of the old file from other tabs), so a fresh read decides. The result is dropped when that read differs
       // from this request's credentials, or when anything observed after this request read its credentials differs
       // from it: when reads disagree, neither is trusted. Observations from before this request's read are superseded
-      // by it once the fresh read confirms it. An observed failure is kept only when seen for the confirmed identity.
+      // by it once the fresh read confirms it. An observed failure is kept only when it is the latest observation of the confirmed identity.
       if (state.observations?.length) {
         const freshIdentity = options.identify ? await options.identify(id) : (await options.prepare(id)).identity;
         if (state.generation !== generation) return safeError(configured);
         const seen = state.observations ?? [];
         state.observations = undefined;
         const conflict = freshIdentity !== attempt.identity || seen.some((observation) => observation.afterRead && observation.identity !== freshIdentity);
-        const failure = [...seen].reverse().find((observation) => observation.failure && observation.identity === freshIdentity)?.failure;
+        // The latest observation for the confirmed identity decides, so a repaired login outranks an earlier failure.
+        const failure = [...seen].reverse().find((observation) => observation.identity === freshIdentity)?.failure;
         if (conflict) state.verdict = { identity: freshIdentity ?? attempt.identity ?? seen[seen.length - 1].identity, conflict: true };
         else if (failure && freshIdentity !== undefined) state.verdict = { identity: freshIdentity, failure };
       }
@@ -186,7 +187,7 @@ export function createQuotaCache(options: {
       state.observations = undefined;
       const differing = late.find((observation) => observation.identity !== attemptIdentity);
       if (differing) verdict = { identity: differing.identity, conflict: true };
-      else if (!verdict) verdict = [...late].reverse().find((observation) => observation.failure);
+      else if (!verdict && late.length && late[late.length - 1].failure) verdict = late[late.length - 1];
       if (!verdict) return value;
       if (verdict.conflict) {
         // The reads disagree, so neither is trusted: drop this result and let the next request read again.
