@@ -101,9 +101,10 @@ export const runGrokCommand: GrokCommandRunner = (binary, args, options) => new 
  * Returns whether a grok binary started. Never throws. Waits at most 15s, since callers block on it.
  */
 export async function renewGrokLogin(env: NodeJS.ProcessEnv = process.env, home = homedir(), run: GrokCommandRunner = runGrokCommand,
-  budgetMs = 15_000, now: () => number = Date.now): Promise<boolean> {
+  budgetMs = 15_000, now: () => number = () => performance.now()): Promise<boolean> {
   const grokHome = env.GROK_HOME?.trim() ? env.GROK_HOME : join(home, ".grok");
-  // One deadline for all locations, so a slow failure at the first does not add a second full timeout.
+  // One deadline for all locations, so a slow failure at the first does not add a second full timeout. The clock is
+  // monotonic, so a wall-clock correction cannot stretch it.
   const deadline = now() + budgetMs;
   for (const binary of [join(grokHome, "bin", "grok"), "grok"]) {
     const remaining = deadline - now();
