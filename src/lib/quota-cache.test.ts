@@ -424,15 +424,29 @@ test("only a fresh read decides: delayed old-account reads and transient failure
   const dropped = await request;
   assert.equal(dropped.status, "error");
   assert.equal(cache.isCurrent("grok", dropped), false);
-  // A transient missing-file failure observed during confirmation is not cached under B's healthy identity.
+  // A transient missing-file failure observed during confirmation drops the result but is not cached: the next
+  // request reads B again and succeeds.
   fetchGate = new Promise<void>((resolve) => { releaseFetch = resolve; });
   const next = cache.get("grok", true);
   await new Promise((resolve) => setImmediate(resolve));
   cache.observe("grok", "source:account-b");
   identifyHook = () => { identifyHook = () => {}; cache.observe("grok", "source:missing", failure("configuration")); };
   releaseFetch();
-  const healthy = await next;
+  const interrupted = await next;
+  assert.notEqual(interrupted.errorKind, "configuration");
+  assert.equal(cache.isCurrent("grok", interrupted), false);
+  const healthy = await cache.get("grok");
   assert.equal(healthy.status, "ok");
   assert.equal(cache.isCurrent("grok", healthy), true);
-  assert.equal((await cache.get("grok")).status, "ok");
+  // The confirmation read A just before an atomic swap, and settings saw B while it ran: A's result is dropped.
+  identity = "source:account-a";
+  fetchGate = new Promise<void>((resolve) => { releaseFetch = resolve; });
+  const swapped = cache.get("grok", true);
+  await new Promise((resolve) => setImmediate(resolve));
+  cache.observe("grok", "source:account-a-renewed");
+  identifyHook = () => { identifyHook = () => {}; cache.observe("grok", "source:account-b"); };
+  releaseFetch();
+  const restored = await swapped;
+  assert.equal(restored.status, "error");
+  assert.equal(cache.isCurrent("grok", restored), false);
 });
