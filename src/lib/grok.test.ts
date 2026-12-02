@@ -244,6 +244,15 @@ test("Grok renews an expired login with the CLI on a best-effort basis", async (
   calls.length = 0;
   assert.equal(await renewGrokLogin({}, "/home/u", async (binary) => { calls.push(binary); if (binary !== "grok") throw missing; }), true);
   assert.deepEqual(calls, ["/home/u/.grok/bin/grok", "grok"]);
+  // Both locations share one deadline: a slow failure at the first leaves only the rest of the budget for the second.
+  let clock = 0;
+  const timeouts: number[] = [];
+  assert.equal(await renewGrokLogin({}, "/home/u", async (_binary, _args, options) => { timeouts.push(options.timeout); clock += 6_000; throw missing; }, 15_000, () => clock), false);
+  assert.deepEqual(timeouts, [15_000, 9_000]);
+  clock = 0;
+  timeouts.length = 0;
+  assert.equal(await renewGrokLogin({}, "/home/u", async (_binary, _args, options) => { timeouts.push(options.timeout); clock += 15_000; throw missing; }, 15_000, () => clock), false);
+  assert.deepEqual(timeouts, [15_000]);
   // The real runner tolerates a binary that does not exist.
   assert.equal(await renewGrokLogin({ GROK_HOME: "/nonexistent-grok-home", PATH: "/nonexistent-bin" }, "/nonexistent"), false);
 });

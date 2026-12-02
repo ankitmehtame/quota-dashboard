@@ -100,11 +100,16 @@ export const runGrokCommand: GrokCommandRunner = (binary, args, options) => new 
  * The installer puts grok in $GROK_HOME/bin (default ~/.grok/bin), which is often not on a service's PATH.
  * Returns whether a grok binary started. Never throws. Waits at most 15s, since callers block on it.
  */
-export async function renewGrokLogin(env: NodeJS.ProcessEnv = process.env, home = homedir(), run: GrokCommandRunner = runGrokCommand): Promise<boolean> {
+export async function renewGrokLogin(env: NodeJS.ProcessEnv = process.env, home = homedir(), run: GrokCommandRunner = runGrokCommand,
+  budgetMs = 15_000, now: () => number = Date.now): Promise<boolean> {
   const grokHome = env.GROK_HOME?.trim() ? env.GROK_HOME : join(home, ".grok");
+  // One deadline for all locations, so a slow failure at the first does not add a second full timeout.
+  const deadline = now() + budgetMs;
   for (const binary of [join(grokHome, "bin", "grok"), "grok"]) {
+    const remaining = deadline - now();
+    if (remaining <= 0) return false;
     try {
-      await run(binary, ["models"], { env, timeout: 15_000 });
+      await run(binary, ["models"], { env, timeout: remaining });
       return true;
     } catch {
       // Not installed here; try the next location.
