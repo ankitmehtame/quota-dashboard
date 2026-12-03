@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
-import { access, constants } from "node:fs/promises";
+import { access, constants, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { delimiter, isAbsolute, join } from "node:path";
+import { delimiter, resolve } from "node:path";
 import { type ProviderResult, type QuotaWindow, usageWindow } from "./core.js";
 
 // Quota comes only from the official Antigravity CLI (`agy usage --json`). The dashboard never reads agy's login or
@@ -18,23 +18,35 @@ export function agyBinary(env: NodeJS.ProcessEnv = process.env): string {
   return env.AGY_PATH?.trim() || "agy";
 }
 
-/** Whether the agy binary is executable, found the same way spawn finds it. Never runs it. */
-export async function isAgyInstalled(env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
+/**
+ * The absolute path of the executable regular file agy would run as, or null. A relative AGY_PATH or PATH entry is
+ * resolved against the server's working directory, and the fetch spawns this exact path, so detection and the run
+ * cannot disagree even though agy runs from the home directory. Never runs it.
+ */
+export async function resolveAgyBinary(env: NodeJS.ProcessEnv = process.env, cwd = process.cwd()): Promise<string | null> {
   const binary = agyBinary(env);
-  const candidates = binary.includes("/") ? [binary]
-    : (env.PATH ?? "").split(delimiter).filter((directory) => isAbsolute(directory)).map((directory) => join(directory, binary));
+  // An empty PATH entry means the current directory, as in execvp.
+  const candidates = binary.includes("/") ? [resolve(cwd, binary)]
+    : (env.PATH ?? "").split(delimiter).map((directory) => resolve(cwd, directory || ".", binary));
   for (const candidate of candidates) {
     try {
-      await access(candidate, constants.X_OK);
-      return true;
+      // access(X_OK) also passes for a directory, which spawn cannot run.
+      if ((await stat(candidate)).isFile()) {
+        await access(candidate, constants.X_OK);
+        return candidate;
+      }
     } catch {
       // Try the next PATH entry.
     }
   }
-  return false;
+  return null;
 }
 
-export type AgyRun = { exitCode: number | null; stdout: string; stderr: string; timedOut: boolean };
+export async function isAgyInstalled(env: NodeJS.ProcessEnv = process.env, cwd = process.cwd()): Promise<boolean> {
+  return await resolveAgyBinary(env, cwd) !== null;
+}
+
+export type AgyRun = { exitCode: number | null; signal?: NodeJS.Signals | null; stdout: string; stderr: string; timedOut: boolean };
 export type AgyRunner = (binary: string, args: string[], options: { env: NodeJS.ProcessEnv; timeout: number; killGraceMs?: number }) => Promise<AgyRun>;
 
 // Rejects only when the binary could not start. At the timeout agy gets SIGTERM and a grace period before SIGKILL; the
@@ -47,9 +59,14 @@ export const runAgy: AgyRunner = (binary, args, options) => new Promise((resolve
     reject(error);
     return;
   }
-  const output = { stdout: "", stderr: "" };
+  // Chunks are kept as bytes and decoded once, so a multibyte character split across reads stays intact.
+  const output = { stdout: [] as Buffer[], stderr: [] as Buffer[] };
+  const size = { stdout: 0, stderr: 0 };
   const collect = (key: keyof typeof output) => (chunk: Buffer) => {
-    if (output[key].length < maxOutputBytes) output[key] += chunk.toString("utf8").slice(0, maxOutputBytes - output[key].length);
+    if (size[key] >= maxOutputBytes) return;
+    const kept = chunk.subarray(0, maxOutputBytes - size[key]);
+    output[key].push(kept);
+    size[key] += kept.length;
   };
   child.stdout?.on("data", collect("stdout"));
   child.stderr?.on("data", collect("stderr"));
@@ -59,7 +76,7 @@ export const runAgy: AgyRunner = (binary, args, options) => new Promise((resolve
     if (settled) return;
     settled = true;
     clearTimeout(timer);
-    resolve({ ...run, ...output });
+    resolve({ ...run, stdout: Buffer.concat(output.stdout).toString("utf8"), stderr: Buffer.concat(output.stderr).toString("utf8") });
   };
   const timer = setTimeout(() => {
     child.kill("SIGTERM");
@@ -74,7 +91,7 @@ export const runAgy: AgyRunner = (binary, args, options) => new Promise((resolve
     if (started) finish({ exitCode: null, timedOut: false });
     else if (!settled) { settled = true; clearTimeout(timer); reject(error); }
   });
-  child.once("close", (code) => finish({ exitCode: code, timedOut: false }));
+  child.once("close", (code, signal) => finish({ exitCode: code, signal, timedOut: false }));
 });
 
 function timestamp(value: unknown): number {
@@ -119,7 +136,7 @@ export function parseAntigravityQuota(payload: unknown, now = Date.now()): Quota
 function cleanMessage(value: string): string {
   const text = value.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").replace(/[\x00-\x1f\x7f]+/g, " ")
     .replace(/[^\s@]+@[^\s@]+\.[^\s@]+/g, "[account]").replace(/\s+/g, " ").trim();
-  return text.length > 200 ? `${text.slice(0, 199)}…` : text;
+  return (text.length > 200 ? `${text.slice(0, 199)}…` : text).replace(/[.\s]+$/, "");
 }
 
 function payloadMessage(payload: ObjectValue): string {
@@ -132,28 +149,37 @@ function payloadMessage(payload: ObjectValue): string {
   return "";
 }
 
-export async function fetchAntigravity(env: NodeJS.ProcessEnv = process.env, run: AgyRunner = runAgy, now: () => number = Date.now): Promise<ProviderResult> {
+// Checked before the login patterns, so "failed to refresh token: dial tcp …" is an outage, not a signed-out account.
+const networkFailure = /\b(dial tcp|no such host|connection (?:refused|reset)|network (?:is )?unreachable|i\/o timeout|timed? ?out|deadline exceeded|unavailable|temporary failure|ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN)\b/i;
+const loginFailure = /\b(log(?:ged)? ?in|sign(?:ed)? ?in|unauthenticated|unauthori[sz]ed|credentials?|invalid_grant|authenticat\w*|reauth\w*)\b/i;
+
+export async function fetchAntigravity(env: NodeJS.ProcessEnv = process.env, run: AgyRunner = runAgy, now: () => number = Date.now,
+  resolveBinary: (env: NodeJS.ProcessEnv) => Promise<string | null> = resolveAgyBinary): Promise<ProviderResult> {
   const fail = (errorKind: ProviderResult["errorKind"], error: string, configured = true): ProviderResult =>
     ({ configured, status: "error", errorKind, error, fetchedAt: new Date().toISOString(), windows: [] });
-  const binary = agyBinary(env);
+  const missing = () => fail("configuration", "The Antigravity CLI (agy) was not found or could not start. Install it on the dashboard host, or set AGY_PATH.", false);
+  const binary = await resolveBinary(env);
+  if (!binary) return missing();
   let result: AgyRun;
   try {
     result = await run(binary, ["usage", "--json"], { env, timeout: AGY_TIMEOUT_MS });
   } catch {
-    return fail("configuration", `The Antigravity CLI (agy) was not found or could not start. Install it on the dashboard host, or set AGY_PATH.`, false);
+    return missing();
   }
   if (result.timedOut) return fail("network", `agy usage did not finish within ${AGY_TIMEOUT_MS / 1000}s`);
   let payload: ObjectValue | undefined;
   try { payload = object(JSON.parse(result.stdout)); } catch { payload = undefined; }
-  const failed = result.exitCode !== 0 || !payload || payload.status !== "SUCCESS";
-  if (failed) {
+  if (result.exitCode === 0 && !payload) return fail("response", "agy usage did not return valid JSON");
+  if (result.exitCode !== 0 || payload?.status !== "SUCCESS") {
     const detail = cleanMessage((payload ? payloadMessage(payload) : "") || result.stderr || (payload ? "" : result.stdout));
-    if (/\b(log(?:ged)? ?in|sign(?:ed)? ?in|auth\w*|credential\w*|unauthori[sz]ed|token)\b/i.test(detail)) {
-      return fail("authentication", `agy is not signed in: ${detail}. ${loginGuidance}`);
-    }
-    if (!payload && result.exitCode === 0) return fail("response", "agy usage did not return valid JSON");
-    const reason = result.exitCode !== 0 ? `exited with code ${result.exitCode}` : `reported status ${typeof payload?.status === "string" ? cleanMessage(payload.status) : "unknown"}`;
-    return fail("response", `agy usage ${reason}${detail ? `: ${detail}` : ""}`);
+    if (networkFailure.test(detail)) return fail("network", `agy could not reach the Antigravity service: ${detail}`);
+    if (loginFailure.test(detail)) return fail("authentication", `agy is not signed in: ${detail}. ${loginGuidance}`);
+    const reason = result.signal ? `was stopped by ${result.signal}`
+      : result.exitCode === null ? "failed while running"
+      : result.exitCode !== 0 ? `exited with code ${result.exitCode}`
+      : `reported status ${typeof payload?.status === "string" ? cleanMessage(payload.status) || "unknown" : "unknown"}`;
+    // An unexplained failure is treated like a server error, so the last good reading stays on the card as stale.
+    return fail("server", `agy usage ${reason}${detail ? `: ${detail}` : ""}`);
   }
   const windows = parseAntigravityQuota(payload, now());
   if (!windows.length) return fail("response", "agy usage did not report any quota buckets");

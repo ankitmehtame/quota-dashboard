@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { parseClaudeQuota, parseClaudeResetCredits, parseCodexQuota, parseCodexRenewalDate, parseGrokQuota, parseOllamaBalance, parseOllamaCreditBalance } from "./providers.js";
 import { parseOpenRouterUsage } from "./openrouter.js";
+import { parseAntigravityQuota } from "./antigravity.js";
 
 const app = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
 const icons = app.slice(app.indexOf("const usageSourceNames ="), app.indexOf("const HOT_USAGE_POLL_INTERVAL_MS"));
@@ -267,8 +268,37 @@ test("Grok cards name the weekly pool, show the product split, and do not invent
   assert.doesNotMatch(html, /No balance reported|quota-credit-balance|limit /);
 });
 
+test("Antigravity cards name every agy bucket and show no reset that is unknown or has passed", () => {
+  const hour = 3_600_000;
+  const iso = (offset: number) => new Date(Date.now() + offset).toISOString().replace(/\.\d{3}Z$/, "Z");
+  const windows = parseAntigravityQuota({ command: { data: { groups: [
+    { name: "Gemini Models", buckets: [
+      { id: "gemini-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0.77, reset_time: iso(100 * hour) },
+      { id: "gemini-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: 0.5, reset_time: iso(hour / 2) },
+    ] },
+    { name: "Claude and GPT models", buckets: [
+      { id: "3p-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" },
+    ] },
+  ] } } });
+  const render = (quota: unknown) => runInNewContext(`${icons}\n${renderer}\nquotaCard("antigravity", provider, quota);`, {
+    provider: { id: "antigravity", shortName: "Antigravity", description: "Weekly and 5-hour limits per model group", accent: "antigravity", configured: true, status: "ok" },
+    quota, state: { hour12: false }, escapeHtml: String,
+  });
+  const html = render({ windows });
+  for (const text of ["Gemini Models · Weekly Limit", "Gemini Models · Five Hour Limit", "Claude and GPT models · Weekly Limit", "23%", "50%", 'data-icon="antigravity"', "var(--antigravity)"]) {
+    assert.ok(html.includes(text), `Missing ${text}`);
+  }
+  assert.doesNotMatch(html, /Remaining|No balance reported|1970/);
+  assert.equal(html.match(/class="quota-reset-label"/g)?.length, 2);
+  // A cached reading whose 5-hour reset has since passed keeps its bar but not its countdown.
+  const cached = render({ windows: windows.map((window, index) => index === 1 ? { ...window, resetAt: iso(-hour), windowEnd: iso(-hour) } : window) });
+  assert.ok(cached.includes("50%"));
+  assert.equal(cached.match(/class="quota-reset-label"/g)?.length, 1);
+  assert.doesNotMatch(cached, /Resets in 0m/);
+});
+
 test("quota cards use 20px decorative icons for every provider, including Go", () => {
-  for (const [id, icon] of Object.entries({ claude: "claude", codex: "openai", openrouter: "openrouter", ollama: "ollama", "opencode-go": "opencode", grok: "grok" })) {
+  for (const [id, icon] of Object.entries({ claude: "claude", codex: "openai", openrouter: "openrouter", ollama: "ollama", "opencode-go": "opencode", grok: "grok", antigravity: "antigravity" })) {
     const html = runInNewContext(`${icons}\n${renderer}\nquotaCard(id, provider, { windows: [] });`, {
       id, provider: { shortName: id === "opencode-go" ? "Go" : id, accent: "mint", description: "", configured: false, status: "unconfigured" },
       state: { hour12: false }, escapeHtml: String,
