@@ -141,6 +141,8 @@ const HOT_USAGE_RETRY_GRACE_PERIOD_MS = 15_000;
 const HOT_USAGE_POLL_TIMEOUT_MS = 2 * 60 * 1000;
 let activeChartTooltip: { anchor: HTMLElement; tooltip: HTMLElement } | null = null;
 let activeQuotaTooltip: { anchor: HTMLElement; tooltip: HTMLElement } | null = null;
+// Set while a redraw puts focus back, so a tooltip the user had dismissed does not reopen by itself.
+let suppressQuotaTooltipFocus = false;
 let activeHostStatusPopover: { anchor: HTMLButtonElement; popover: HTMLElement } | null = null;
 let activeDetailsTrigger: HTMLButtonElement | null = null;
 let activeModelDetails: { model: string; provider: string } | null = null;
@@ -249,8 +251,9 @@ function bindQuotaTooltipTrigger(anchor: HTMLElement, tooltip: HTMLElement, show
   tooltip.addEventListener("pointerenter", (event) => { if (event.pointerType !== "touch") cancelHide(); });
   tooltip.addEventListener("pointerleave", (event) => { if (event.pointerType !== "touch") hideSoon(); });
   if (showOnClick) anchor.addEventListener("click", show);
-  anchor.addEventListener("focus", show);
-  anchor.addEventListener("blur", hide);
+  anchor.addEventListener("focus", () => { if (!suppressQuotaTooltipFocus) show(); });
+  // Pressing on the tooltip's text moves focus off the chip; keep the tooltip while the pointer is on it.
+  anchor.addEventListener("blur", () => { if (!tooltip.matches?.(":hover")) hide(); });
 }
 
 function bindQuotaTooltipDismissal(): void {
@@ -931,6 +934,8 @@ function quotaColumnsHeader(): string {
 }
 
 function renderQuotas(data: Dashboard): void {
+  // Reopen the focused chip's tooltip after the redraw only if it was open before.
+  const tooltipWasOpen = Boolean(activeQuotaTooltip && activeQuotaTooltip.anchor === document.activeElement);
   if (activeQuotaTooltip?.anchor.closest("#quota-grid")) closeActiveQuotaTooltip();
   const grid = $("#quota-grid") as HTMLElement;
   // Re-rendering replaces the row buttons; keep keyboard focus on the same row's button and the list where it was.
@@ -939,9 +944,12 @@ function renderQuotas(data: Dashboard): void {
   const rows = providerOrder.filter((id) => data.providers[id]?.enabled).map((id) => quotaRows(id, data.providers[id], data.quotas[id])).join("");
   grid.innerHTML = rows ? `${quotaColumnsHeader()}${rows}` : `<div class="quota-empty-row">No providers enabled. Open Settings to begin.</div>`;
   grid.scrollTop = scrollTop;
-  // Bind first so restoring focus to a reset chip reopens its tooltip.
+  // Bind first so restoring focus to a reset chip can reopen its tooltip.
   bindQuotaTooltips();
-  if (focusKey) grid.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(focusKey)}"]`)?.focus({ preventScroll: true });
+  if (focusKey) {
+    suppressQuotaTooltipFocus = !tooltipWasOpen;
+    try { grid.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(focusKey)}"]`)?.focus({ preventScroll: true }); } finally { suppressQuotaTooltipFocus = false; }
+  }
   scheduleCooldownRender(data);
   sizeQuotaPanel();
 }
