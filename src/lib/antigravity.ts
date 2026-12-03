@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { access, constants, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { delimiter, resolve } from "node:path";
+import { delimiter, isAbsolute } from "node:path";
 import { type ProviderResult, type QuotaWindow, usageWindow } from "./core.js";
 
 // Quota comes only from the official Antigravity CLI (`agy usage --json`). The dashboard never reads agy's login or
@@ -18,6 +18,8 @@ export function agyBinary(env: NodeJS.ProcessEnv = process.env): string {
   return env.AGY_PATH?.trim() || "agy";
 }
 
+const defaultPath = "/bin:/usr/bin";
+
 /**
  * The absolute path of the executable regular file agy would run as, or null. A relative AGY_PATH or PATH entry is
  * resolved against the server's working directory, and the fetch spawns this exact path, so detection and the run
@@ -25,9 +27,11 @@ export function agyBinary(env: NodeJS.ProcessEnv = process.env): string {
  */
 export async function resolveAgyBinary(env: NodeJS.ProcessEnv = process.env, cwd = process.cwd()): Promise<string | null> {
   const binary = agyBinary(env);
-  // An empty PATH entry means the current directory, as in execvp.
-  const candidates = binary.includes("/") ? [resolve(cwd, binary)]
-    : (env.PATH ?? "").split(delimiter).map((directory) => resolve(cwd, directory || ".", binary));
+  // Joined as text, not with path.resolve, so ".." is left for the kernel to follow after symlinks, as exec does.
+  const absolute = (path: string) => isAbsolute(path) ? path : `${cwd.replace(/\/+$/, "")}/${path}`;
+  // An empty PATH entry means the current directory, as in execvp; an unset PATH falls back to the libc default path.
+  const candidates = binary.includes("/") ? [absolute(binary)]
+    : (env.PATH ?? defaultPath).split(delimiter).map((directory) => absolute(`${directory || "."}/${binary}`));
   for (const candidate of candidates) {
     try {
       // access(X_OK) also passes for a directory, which spawn cannot run.
@@ -149,9 +153,12 @@ function payloadMessage(payload: ObjectValue): string {
   return "";
 }
 
-// Checked before the login patterns, so "failed to refresh token: dial tcp …" is an outage, not a signed-out account.
-const networkFailure = /\b(dial tcp|no such host|connection (?:refused|reset)|network (?:is )?unreachable|i\/o timeout|timed? ?out|deadline exceeded|unavailable|temporary failure|ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN)\b/i;
-const loginFailure = /\b(log(?:ged)? ?in|sign(?:ed)? ?in|unauthenticated|unauthori[sz]ed|credentials?|invalid_grant|authenticat\w*|reauth\w*)\b/i;
+// Transport-level failures only, checked before the login patterns, so "failed to refresh token: dial tcp …" is an
+// outage, not a signed-out account, while "login timed out" or "model unavailable" are not outages.
+const networkFailure = /\b(dial tcp|no such host|connection (?:refused|reset)|network (?:is )?unreachable|i\/o timeout|context deadline exceeded|code = (?:Unavailable|DeadlineExceeded)|service unavailable|temporary failure in name resolution|ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN)\b/i;
+const loginFailure = /\b(log(?:ged)? ?in|sign(?:ed)? ?in|unauthenticated|unauthori[sz]ed|credentials?|invalid_grant|authenticat\w*|reauth\w*|(?:access |refresh )?token (?:has )?(?:expired|been revoked|revoked|is invalid)|(?:expired|revoked|invalid) (?:access |refresh )?token)\b/i;
+// gRPC-style status codes agy may report in place of SUCCESS.
+const statusKinds: Record<string, ProviderResult["errorKind"]> = { UNAUTHENTICATED: "authentication", UNAVAILABLE: "network", DEADLINE_EXCEEDED: "network" };
 
 export async function fetchAntigravity(env: NodeJS.ProcessEnv = process.env, run: AgyRunner = runAgy, now: () => number = Date.now,
   resolveBinary: (env: NodeJS.ProcessEnv) => Promise<string | null> = resolveAgyBinary): Promise<ProviderResult> {
@@ -167,17 +174,23 @@ export async function fetchAntigravity(env: NodeJS.ProcessEnv = process.env, run
     return missing();
   }
   if (result.timedOut) return fail("network", `agy usage did not finish within ${AGY_TIMEOUT_MS / 1000}s`);
+  // Only a JSON object is a usage document; null, arrays and scalars are unreadable output.
   let payload: ObjectValue | undefined;
-  try { payload = object(JSON.parse(result.stdout)); } catch { payload = undefined; }
+  try {
+    const parsed: unknown = JSON.parse(result.stdout);
+    payload = parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as ObjectValue : undefined;
+  } catch { payload = undefined; }
   if (result.exitCode === 0 && !payload) return fail("response", "agy usage did not return valid JSON");
   if (result.exitCode !== 0 || payload?.status !== "SUCCESS") {
-    const detail = cleanMessage((payload ? payloadMessage(payload) : "") || result.stderr || (payload ? "" : result.stdout));
-    if (networkFailure.test(detail)) return fail("network", `agy could not reach the Antigravity service: ${detail}`);
-    if (loginFailure.test(detail)) return fail("authentication", `agy is not signed in: ${detail}. ${loginGuidance}`);
+    const status = typeof payload?.status === "string" ? cleanMessage(payload.status) : "";
+    const detail = cleanMessage((payload ? payloadMessage(payload) : "") || result.stderr || (payload ? "" : result.stdout)) || status;
+    const statusKind = Object.hasOwn(statusKinds, status.toUpperCase()) ? statusKinds[status.toUpperCase()] : undefined;
+    if (statusKind === "network" || (!statusKind && networkFailure.test(detail))) return fail("network", `agy could not reach the Antigravity service: ${detail}`);
+    if (statusKind === "authentication" || loginFailure.test(detail)) return fail("authentication", `agy is not signed in: ${detail}. ${loginGuidance}`);
     const reason = result.signal ? `was stopped by ${result.signal}`
       : result.exitCode === null ? "failed while running"
       : result.exitCode !== 0 ? `exited with code ${result.exitCode}`
-      : `reported status ${typeof payload?.status === "string" ? cleanMessage(payload.status) || "unknown" : "unknown"}`;
+      : `reported status ${status || "unknown"}`;
     // An unexplained failure is treated like a server error, so the last good reading stays on the card as stale.
     return fail("server", `agy usage ${reason}${detail ? `: ${detail}` : ""}`);
   }
