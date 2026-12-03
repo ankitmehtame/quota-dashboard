@@ -184,16 +184,18 @@ export async function fetchAntigravity(env: NodeJS.ProcessEnv = process.env, run
   if (result.exitCode !== 0 || payload?.status !== "SUCCESS") {
     const status = typeof payload?.status === "string" ? cleanMessage(payload.status) : "";
     const detail = cleanMessage((payload ? payloadMessage(payload) : "") || result.stderr || (payload ? "" : result.stdout));
+    // The status stands in for a missing message, both for classification and in the error text.
+    const text = detail || status;
     const statusKind = Object.hasOwn(statusKinds, status.toUpperCase()) ? statusKinds[status.toUpperCase()] : undefined;
-    // The status stands in for a missing message here; the server message below already names it.
-    if (statusKind === "network" || (!statusKind && networkFailure.test(detail))) return fail("network", `agy could not reach the Antigravity service: ${detail || status}`);
-    if (statusKind === "authentication" || loginFailure.test(detail)) return fail("authentication", `agy is not signed in: ${detail || status}. ${loginGuidance}`);
+    if (statusKind === "network" || (!statusKind && networkFailure.test(text))) return fail("network", `agy could not reach the Antigravity service: ${text}`);
+    if (statusKind === "authentication" || loginFailure.test(text)) return fail("authentication", `agy is not signed in: ${text}. ${loginGuidance}`);
     const reason = result.signal ? `was stopped by ${result.signal}`
       : result.exitCode === null ? "failed while running"
       : result.exitCode !== 0 ? `exited with code ${result.exitCode}`
       : `reported status ${status || "unknown"}`;
     // An unexplained failure is treated like a server error, so the last good reading stays on the card as stale.
-    return fail("server", `agy usage ${reason}${detail ? `: ${detail}` : ""}`);
+    // A reason that already names the status does not repeat it.
+    return fail("server", `agy usage ${reason}${text && !(text === status && reason.includes(status)) ? `: ${text}` : ""}`);
   }
   const windows = parseAntigravityQuota(payload, now());
   if (!windows.length) return fail("response", "agy usage did not report any quota buckets");
