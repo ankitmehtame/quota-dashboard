@@ -515,8 +515,8 @@ function quotaBar(percent: number, window: QuotaWindow, now: number, refreshedAt
   return `<div class="bar"><span style="width:${Math.min(Math.max(percent, 0), 100)}%"></span>${quotaMarker(window, quotaNowPosition(window, now), refreshedAt)}</div>`;
 }
 
-function quotaTextCell(value: string, label = "", tone = ""): string {
-  return `<div class="quota-cell${tone ? ` is-${tone}` : ""}"><div class="quota-cell-reading"><span class="quota-cell-value">${escapeHtml(value)}</span>${label ? `<span class="quota-cell-label">${escapeHtml(label)}</span>` : ""}</div></div>`;
+function quotaTextCell(value: string, label = "", tone = "", title = ""): string {
+  return `<div class="quota-cell${tone ? ` is-${tone}` : ""}"${title ? ` title="${escapeHtml(title)}"` : ""}><div class="quota-cell-reading"><span class="quota-cell-value">${escapeHtml(value)}</span>${label ? `<span class="quota-cell-label">${escapeHtml(label)}</span>` : ""}</div></div>`;
 }
 
 /** A summary cell: used percent, short name and reset countdown over a bar with the elapsed-time tick. A grouped summary
@@ -527,9 +527,12 @@ function quotaWindowCell(window: QuotaWindow, now: number, refreshedAt: string |
   if (percent == null) return window.valueLabel ? quotaTextCell(window.valueLabel, name) : `<div class="quota-cell is-unavailable"><div class="quota-cell-reading"><span class="quota-cell-label">${escapeHtml(name)} · Not available</span></div></div>`;
   const reset = upcomingReset(window, now);
   const left = reset ? compactDuration(Date.parse(reset) - now) : "";
-  // Phones show the countdown under the bar instead of beside the name, and leave out the group name.
+  // Narrow screens show the countdown under the bar instead of beside the name. A grouped summary shows its group there
+  // instead, and its title always names the group, which a narrow label cuts.
   const extra = group ? `<span class="quota-cell-group"> · ${escapeHtml(group)}</span>` : left ? `<span class="quota-cell-inline-reset"> · resets ${escapeHtml(left)}</span>` : "";
-  return `<div class="quota-cell"><div class="quota-cell-reading"><span class="quota-cell-value">${formatPercent(percent)}%</span><span class="quota-cell-label"${reset ? ` title="${escapeHtml(timeUntil(reset, now))}"` : ""}>${escapeHtml(name)}${extra}</span></div>${quotaBar(percent, window, now, refreshedAt)}${left ? `<span class="quota-cell-sub">${escapeHtml(left)}</span>` : ""}</div>`;
+  const title = [group, reset ? timeUntil(reset, now) : ""].filter(Boolean).join(" · ");
+  const sub = group || left;
+  return `<div class="quota-cell"><div class="quota-cell-reading"><span class="quota-cell-value">${formatPercent(percent)}%</span><span class="quota-cell-label"${title ? ` title="${escapeHtml(title)}"` : ""}>${escapeHtml(name)}${extra}</span></div>${quotaBar(percent, window, now, refreshedAt)}${sub ? `<span class="quota-cell-sub">${escapeHtml(sub)}</span>` : ""}</div>`;
 }
 
 /** Puts each cell in its preferred column, or else in Other; a cell with no free column is returned as overflow. */
@@ -597,15 +600,20 @@ function openRouterMonth(quota: Quota, now: number): OpenRouterMonth | null {
   const balance = quota?.accountBalanceUsd;
   const period = utcPeriod("monthly", now);
   if (spent == null || balance === undefined || readingPredates(quota, period.start)) return null;
-  const pooled = Math.max(spent, quota?.sharedMonthlyUsd ?? spent);
+  // Every row sharing the balance uses the same total, so they agree on when it runs out.
+  const pooled = quota?.sharedMonthlyUsd ?? spent;
   // The month's budget is what was spent so far plus what is left, so a fill on the tick runs out at month end.
   const available = pooled + Math.max(0, balance);
   const percent = available > 0 ? (pooled / available) * 100 : 0;
   const window: QuotaWindow = { name: "monthly", usedPercent: percent, windowStart: new Date(period.start).toISOString(), resetAt: new Date(period.end).toISOString() };
-  const elapsed = now - period.start;
-  const position = quotaNowPosition(window, now);
+  // The spend was read at the snapshot, so the rate and the run-out date are measured from then; re-rendering later
+  // without a new reading must not move them.
+  const fetched = Date.parse(quota?.fetchedAt ?? "");
+  const snapshot = Number.isFinite(fetched) ? Math.min(fetched, now) : now;
+  const elapsed = snapshot - period.start;
   const rate = elapsed > 0 ? pooled / elapsed : 0;
-  const runsOut = elapsed >= MONTH_PROJECTION_GRACE_MS && position !== null && percent > position && rate > 0 ? now + Math.max(0, balance) / rate : null;
+  const ahead = percent > (elapsed / (period.end - period.start)) * 100;
+  const runsOut = elapsed >= MONTH_PROJECTION_GRACE_MS && ahead && rate > 0 ? snapshot + Math.max(0, balance) / rate : null;
   return { spent, pooled, balance, shared: (quota?.sharedKeys ?? 1) > 1, percent, window, runsOut };
 }
 
@@ -620,11 +628,13 @@ function openRouterSummaryCells(quota: Quota, now: number, refreshedAt: string |
     const reset = limit.reset === "daily" || limit.reset === "weekly" || limit.reset === "monthly" ? limit.reset : null;
     const period = reset ? utcPeriod(reset, now) : null;
     const column: QuotaColumn = reset === "daily" ? "short" : reset === "weekly" ? "weekly" : "other";
-    if (period && readingPredates(quota, period.start)) return [{ column, html: quotaTextCell("—", `new ${reset === "daily" ? "day" : reset === "weekly" ? "week" : "month"} · refresh to update`) }];
+    if (period && readingPredates(quota, period.start)) return [{ column, html: quotaTextCell("—", "refresh", "", `This reading is from the previous ${reset === "daily" ? "day" : reset === "weekly" ? "week" : "month"} (UTC); refresh to update`) }];
     // Without a reported remaining amount, the spend in the limit's own period is what counts against it, including
     // BYOK spend when the limit covers it. Unknown BYOK spend leaves the use unknown rather than assumed to be zero.
     const credit = openRouterPeriodWindow(quota, limit.reset)?.usedValue;
-    const byok = limit.includesByok ? openRouterPeriodWindow(quota, limit.reset, true)?.usedValue : 0;
+    // When OpenRouter does not say whether the limit covers BYOK, BYOK spend in the period makes the use unknown.
+    const byokSpend = openRouterPeriodWindow(quota, limit.reset, true)?.usedValue;
+    const byok = limit.includesByok ? byokSpend : limit.includesByok === null && byokSpend != null && byokSpend > 0 ? null : 0;
     const periodSpend = credit == null || byok == null ? null : credit + byok;
     const used = limit.remainingUsd !== null ? Math.max(0, limit.limitUsd - limit.remainingUsd) : periodSpend;
     // A $0 limit allows no spend, so it has no share to show.
@@ -645,7 +655,7 @@ function openRouterSummaryCells(quota: Quota, now: number, refreshedAt: string |
   }
   const spent = openRouterPeriodWindow(quota, "monthly")?.usedValue;
   if (spent != null) {
-    if (readingPredates(quota, utcPeriod("monthly", now).start)) return [{ column: "other", html: quotaTextCell("—", "new month · refresh to update") }];
+    if (readingPredates(quota, utcPeriod("monthly", now).start)) return [{ column: "other", html: quotaTextCell("—", "refresh", "", "This reading is from the previous month (UTC); refresh to update") }];
     const month = openRouterMonth(quota, now);
     if (!month) return [{ column: "other", html: quotaTextCell(remainingMoney(spent), "this month") }];
     // The run-out date leads the label so a narrow column cuts the less important part.
@@ -754,7 +764,8 @@ function quotaDetails(id: string, provider: Provider, quota: Quota, windows: Quo
     const budget = quota.effectiveBudget;
     const total = quota.windows.find((window) => window.name === "total");
     const month = openRouterMonth(quota, now);
-    openrouter = `${month ? `<div class="quota-foot"><span>${escapeHtml(openRouterMonthSentence(month))}</span></div>` : ""}${total?.valueLabel ? `<div class="quota-foot"><span>${escapeHtml(`${total.valueLabel} (key, all time)`)}</span></div>` : ""}<div class="quota-resets"><div class="quota-resets-title">Key spending limit</div><div class="quota-foot"><span>${escapeHtml(limit
+    const monthStale = !limit && openRouterPeriodWindow(quota, "monthly")?.usedValue != null && readingPredates(quota, utcPeriod("monthly", now).start);
+    openrouter = `${month ? `<div class="quota-foot"><span>${escapeHtml(openRouterMonthSentence(month))}</span></div>` : ""}${monthStale ? `<div class="quota-foot"><span>This month's spend is not read yet; the last reading is from the previous month · refresh to update</span></div>` : ""}${total?.valueLabel ? `<div class="quota-foot"><span>${escapeHtml(`${total.valueLabel} (key, all time)`)}</span></div>` : ""}<div class="quota-resets"><div class="quota-resets-title">Key spending limit</div><div class="quota-foot"><span>${escapeHtml(limit
       ? `${remainingMoney(limit.limitUsd)} · ${limit.reset === null ? "all time" : limit.reset === "unknown" ? "reset period not reported" : `${limit.reset} (UTC)`} · ${limit.remainingUsd === null ? "remaining not reported" : `${remainingMoney(limit.remainingUsd)} remaining${limitReadingStale ? " in the previous period · refresh to update" : ""}`}${limit.includesByok === null ? "" : limit.includesByok ? " · includes BYOK" : " · excludes BYOK"}`
       : "No key spending limit reported")}</span></div></div>${budget ? `<div class="quota-resets"><div class="quota-resets-title">Effective budget</div><div class="quota-foot"><span>${escapeHtml(`${budget.scope.replaceAll("_", " ")} · ${money(budget.limitUsd)} · ${budget.remainingUsd === null ? "remaining not reported" : `${remainingMoney(budget.remainingUsd)} remaining`}`)}</span></div></div>` : ""}${quota.byokWindows?.some((window) => window.name === "total") ? `<div class="quota-resets"><div class="quota-resets-title">BYOK usage · separate from credits</div>${quota.byokWindows.filter((window) => window.name === "total").map((window) => `<div class="quota-foot"><span>${escapeHtml(window.name)}: ${escapeHtml(window.valueLabel)}</span></div>`).join("")}</div>` : ""}`;
   }
@@ -787,7 +798,9 @@ function quotaRow(key: string, id: string, provider: Provider, quota: Quota, pro
   const actions = `<div class="quota-row-actions">${note ? `<span class="quota-row-status is-${note.tone}">${escapeHtml(note.text)}</span>` : ""}${resetCreditsChip(resetCredits, now)}${quotaRefreshButton(key, id, provider, status, providerQuota?.cooldownUntil, now)}${toggle}</div>`;
   // An OpenRouter key's account balance sits under its name, so the window columns mean the same on every row.
   const balanceNote = id === "openrouter" && quota?.accountBalanceUsd !== undefined ? `${remainingMoney(quota.accountBalanceUsd)} balance` : "";
-  const name = `<div class="quota-row-name"${provider.description ? ` title="${escapeHtml(provider.description)}"` : ""}>${sourceIcon(id, 20)}<span class="quota-row-titles"><span class="quota-row-title">${escapeHtml(provider.shortName)}</span>${balanceNote ? `<span class="quota-row-note">${escapeHtml(balanceNote)}</span>` : ""}</span></div>`;
+  // The title gives the full name, which a narrow column can cut (OpenRouter key labels in particular).
+  const nameTitle = [provider.shortName, provider.description].filter(Boolean).join(" · ");
+  const name = `<div class="quota-row-name" title="${escapeHtml(nameTitle)}">${sourceIcon(id, 20)}<span class="quota-row-titles"><span class="quota-row-title">${escapeHtml(provider.shortName)}</span>${balanceNote ? `<span class="quota-row-note">${escapeHtml(balanceNote)}</span>` : ""}</span></div>`;
   const classes = ["quota-row", expanded ? "is-expanded" : "", expiring ? "has-expiring-reset" : ""].filter(Boolean).join(" ");
   return `<article class="${classes}" data-row-key="${escapeHtml(key)}" data-tool="${escapeHtml(toolId(id))}" style="--tool-color:${toolColorValue(id)}"><div class="quota-row-summary">${name}${summaryCells}${actions}</div><div class="quota-row-details" id="${escapeHtml(detailsId)}"${expanded ? "" : " hidden"}>${quotaDetails(id, provider, quota, windows, grouped, now, refreshedAt)}</div></article>`;
 }
@@ -809,7 +822,7 @@ function quotaRows(id: string, provider: Provider, quota: Quota): string {
     });
     const pooled = sharing.reduce((sum, entry) => sum + (openRouterPeriodWindow(entry, "monthly")?.usedValue ?? 0), 0);
     return quota.openrouterKeys.map((entry) => quotaRow(`openrouter:${entry.id}`, id, { ...provider, shortName: `OpenRouter · ${entry.label}`,
-      description: "Key credit usage in USD", configured: entry.configured, status: entry.status },
+      description: `Key ${entry.label} · credit usage in USD`, configured: entry.configured, status: entry.status },
     entry.accountBalanceUsd === undefined ? entry : { ...entry, sharedMonthlyUsd: pooled, sharedKeys: sharing.length }, quota)).join("");
   }
   return quotaRow(id, id, provider, quota);
