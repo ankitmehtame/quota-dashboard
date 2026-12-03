@@ -598,6 +598,9 @@ test("OpenRouter period readings from before the current period ask for a refres
   assert.doesNotMatch(month, /class="bar"/);
   const day = summaryOf(renderRow("openrouter", key({ usage: 9, usage_daily: 4, limit: 5, limit_remaining: 1, limit_reset: "daily" }, "2026-11-30T23:50:00Z"), {}, now));
   assert.match(day, /new day · refresh to update/);
+  // The expanded limit line says its remaining amount is from the previous period.
+  const dayDetails = renderRow("openrouter", key({ usage: 9, usage_daily: 4, limit: 5, limit_remaining: 1, limit_reset: "daily" }, "2026-11-30T23:50:00Z"), {}, now);
+  assert.match(dayDetails, /\$1\.00 remaining in the previous period · refresh to update/);
   // A reading from this period is used as is.
   assert.match(summaryOf(renderRow("openrouter", key({ usage: 9, usage_monthly: 9 }, "2026-12-01T00:10:00Z"), {}, now)), /quota-cell-value">\$9\.00</);
 });
@@ -641,6 +644,10 @@ test("the shared OpenRouter total counts a repeated key once and leaves out read
   const firstWithout = renderRow("openrouter", { openrouterKeys: [{ ...key("default", 30), accountBalanceUsd: undefined },
     key("key-1", 30, { duplicateOf: "default" }), key("key-2", 30, { duplicateOf: "default" }), key("key-3", 5)] }, {}, now);
   assert.match(firstWithout, /title="\$5\.00 spent this UTC month \(\$35\.00 across the keys sharing the balance\)/);
+  // An entry with a balance but no monthly amount does not take its key's place in the total.
+  const noMonthly = renderRow("openrouter", { openrouterKeys: [{ ...key("default", 30), windows: [] },
+    key("key-1", 30, { duplicateOf: "default" }), key("key-3", 5)] }, {}, now);
+  assert.match(noMonthly, /title="\$5\.00 spent this UTC month \(\$35\.00 across the keys sharing the balance\)/);
   // A key last read in November adds nothing to December's total.
   const stale = renderRow("openrouter", { openrouterKeys: [key("a", 100, { fetchedAt: "2026-11-30T23:00:00Z" }), key("b", 10)] }, {}, now);
   assert.match(stale, /title="\$10\.00 spent this UTC month · \$40\.00 left"/);
@@ -668,6 +675,8 @@ test("a nearly used OpenRouter limit's tooltip does not round up to the whole li
   assert.doesNotMatch(html, /\$20\.00 of \$20\.00/);
   // A limit under a cent has no "less a cent" to show.
   const tiny = summaryOf(renderRow("openrouter", { openrouterKeys: [{ id: "default", label: "Default", configured: true, status: "ok", ...parseOpenRouterUsage({ data: { usage: 1, limit: 0.004, limit_remaining: 0.002 } }) }] }));
-  assert.match(tiny, /title="<\$0\.01 of \$0\.00 used/);
+  assert.match(tiny, /title="<\$0\.01 of <\$0\.01 used/);
+  assert.match(tiny, /<\$0\.01 left of <\$0\.01/);
+  assert.doesNotMatch(tiny, /\$0\.00/);
   assert.doesNotMatch(tiny, /-\$/);
 });
