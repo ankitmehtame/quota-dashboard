@@ -213,6 +213,13 @@ test("Antigravity separates outages from sign-in problems and unreadable output"
   // Expired, revoked and invalid tokens ask for a new sign-in.
   for (const stderr of ["token expired", "refresh token revoked", "invalid token", "access token has expired"]) assert.equal(await kind(stderr), "authentication", stderr);
   assert.equal(await kind("rpc error: code = DeadlineExceeded desc = request took too long"), "network");
+  for (const stderr of ["Token has been expired or revoked.", "token is expired", "token is invalid"]) assert.equal(await kind(stderr), "authentication", stderr);
+  // Transport timeouts stay outages even inside an authentication request.
+  for (const stderr of ["net/http: TLS handshake timeout", "Get \"https://example.test\": context canceled (Client.Timeout exceeded while awaiting headers)",
+    "authentication request failed: connect: connection timed out"]) assert.equal(await kind(stderr), "network", stderr);
+  // A status without a message is named once.
+  assert.equal((await fetchWith(ok({ status: "ERROR" }))).error, "agy usage reported status ERROR");
+  assert.equal((await fetchWith(ok({ status: "PERMISSION_DENIED" }))).error, "agy usage reported status PERMISSION_DENIED");
   // A status code alone classifies the failure.
   const unauthenticated = await fetchWith(ok({ status: "UNAUTHENTICATED" }));
   assert.equal(unauthenticated.errorKind, "authentication");
