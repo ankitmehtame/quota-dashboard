@@ -133,10 +133,11 @@ test("Antigravity reports agy failures by kind", async () => {
   for (const stderr of ["Failed to run quota check: authentication failed", "Could not use stored credentials: authentication required",
     "Unable to use refresh token, please sign in again", "Cannot use saved credentials: authentication expired.",
     "Failed to run quota check: unable to authenticate", "Could not use stored credentials: failed to sign in",
-    "Failed to use refresh token: login required", "Failed to use saved login credentials"]) {
+    "Failed to use refresh token: login required", "Failed to use saved login credentials", "Failed to run agy: login required"]) {
     assert.match((await fetchWith({ exitCode: 1, stdout: "", stderr, timedOut: false })).error!, /Run agy on the dashboard host to sign in\.$/, stderr);
   }
-  for (const stderr of ["Run `agy` to log in", "run agy auth login", "Please run agy to sign in", "Use `agy login` to authenticate"]) {
+  for (const stderr of ["Run `agy` to log in", "run agy auth login", "Please run agy to sign in", "Use `agy login` to authenticate",
+    "Run `/usr/local/bin/agy` to log in", "Please run 'agy auth login'"]) {
     assert.doesNotMatch((await fetchWith({ exitCode: 1, stdout: "", stderr, timedOut: false })).error!, /dashboard host/, stderr);
   }
   // Outages are network errors, which keep the last reading as stale, even when they happen while refreshing a token.
