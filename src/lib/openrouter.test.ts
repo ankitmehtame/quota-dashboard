@@ -268,7 +268,13 @@ test("an OpenRouter reading is timed when /key answers, not when the account bal
       return Response.json({ data: { total_credits: 10, total_usage: 3 } });
     }
     keyAnsweredAt = Date.now();
-    return Response.json({ data: { usage: 1, usage_monthly: 1 } });
+    // A body that arrives slowly is still timed from when /key answered.
+    const body = JSON.stringify({ data: { usage: 1, usage_monthly: 1 } });
+    return new Response(new ReadableStream({ async start(controller) {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      controller.enqueue(new TextEncoder().encode(body));
+      controller.close();
+    } }), { headers: { "Content-Type": "application/json" } });
   });
   try {
     const [entry] = (await fetchOpenRouter()).openrouterKeys!;
