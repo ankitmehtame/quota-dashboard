@@ -772,6 +772,13 @@ test("an OpenRouter key without a balance shows its month's spend in the expande
   const html = renderRow("openrouter", { openrouterKeys: [{ id: "default", label: "Default", configured: true, status: "ok",
     ...parseOpenRouterUsage({ data: { usage: 2000, usage_monthly: 1234.56 } }) }] }, {}, Date.parse("2026-12-03T12:00:00Z"));
   assert.match(html, /<div class="quota-foot"><span>\$1,?234\.56 spent this UTC month<\/span><\/div>/);
+  // A key with a limit shows its limit instead, with or without a balance.
+  for (const balance of [undefined, 5]) {
+    const limited = renderRow("openrouter", { openrouterKeys: [{ id: "default", label: "Default", configured: true, status: "ok",
+      ...parseOpenRouterUsage({ data: { usage: 300, usage_monthly: 42, limit: 5, limit_remaining: 2, limit_reset: "daily" } }),
+      ...(balance === undefined ? {} : { accountBalanceUsd: balance }) }] }, {}, Date.parse("2026-12-03T12:00:00Z"));
+    assert.doesNotMatch(limited, /spent this UTC month/);
+  }
 });
 
 test("Ollama credits without a billing period say the reset is not reported", () => {
