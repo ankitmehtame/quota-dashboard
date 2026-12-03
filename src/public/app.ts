@@ -540,20 +540,20 @@ function quotaWindowCell(window: QuotaWindow, now: number, refreshedAt: string |
   return `<div class="quota-cell"><div class="quota-cell-reading"><span class="quota-cell-value">${formatPercent(percent)}%</span><span class="quota-cell-label"${title ? ` title="${escapeHtml(title)}"` : ""}>${escapeHtml(name)}${extra}</span></div>${quotaBar(percent, window, now, refreshedAt)}${sub ? `<span class="quota-cell-sub">${escapeHtml(sub)}</span>` : ""}</div>`;
 }
 
-/** Puts the most-used cell for each column in it; the rest compete for Other with Other's own cells, and any cell left
- * without a column is returned as overflow, listed only when the row is expanded. */
+/** Short and Weekly keep the first window reported for them, so a provider's main limits stay in place. Windows
+ * pushed out compete with Other's own for Other, where the most used wins (ties go to the window reported first); any
+ * left without a column are returned as overflow, listed only when the row is expanded. */
 function placeQuotaCells<T extends QuotaCell>(cells: T[]): { placed: Record<QuotaColumn, string | null>; overflow: T[] } {
-  const used = (cell: T) => cell.percent ?? -1;
-  // A stable sort keeps the reported order among cells that are equally used.
-  const mostUsedFirst = (list: T[]) => [...list].sort((left, right) => used(right) - used(left));
   const placed: Record<QuotaColumn, string | null> = { short: null, weekly: null, other: null };
   const displaced: T[] = [];
   for (const column of ["short", "weekly"] as const) {
-    const [top, ...rest] = mostUsedFirst(cells.filter((cell) => cell.column === column));
-    if (top) placed[column] = top.html;
+    const [first, ...rest] = cells.filter((cell) => cell.column === column);
+    if (first) placed[column] = first.html;
     displaced.push(...rest);
   }
-  const [other, ...overflow] = mostUsedFirst([...cells.filter((cell) => cell.column === "other"), ...displaced]);
+  // A stable sort keeps the reported order among equally used candidates.
+  const used = (cell: T) => cell.percent ?? -1;
+  const [other, ...overflow] = cells.filter((cell) => cell.column === "other" || displaced.includes(cell)).sort((left, right) => used(right) - used(left));
   if (other) placed.other = other.html;
   // Overflow keeps the reported order for the expanded list.
   return { placed, overflow: cells.filter((cell) => overflow.includes(cell)) };
