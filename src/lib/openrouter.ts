@@ -146,10 +146,12 @@ async function fetchKey(entry: KeyConfig, balance?: Promise<number | undefined>)
       ? `OpenRouter authentication failed (HTTP ${response.status})` : `OpenRouter returned HTTP ${response.status}` };
     let payload: unknown;
     try { payload = await response.json(); } catch { return { ...base, error: "OpenRouter returned invalid JSON" }; }
+    // The usage was measured when /key answered, before waiting for the account balance, which can take longer.
+    const fetchedAt = new Date().toISOString();
     const usage = parseOpenRouterUsage(payload);
     if (!usage) return { ...base, error: "OpenRouter response did not include valid usage" };
     const accountBalanceUsd = await balance;
-    return { ...base, ...usage, ...(accountBalanceUsd !== undefined ? { accountBalanceUsd } : {}), status: "ok", error: null, fetchedAt: new Date().toISOString() };
+    return { ...base, ...usage, ...(accountBalanceUsd !== undefined ? { accountBalanceUsd } : {}), status: "ok", error: null, fetchedAt };
   } catch {
     // Exceptions and upstream bodies can contain credentials. Return fixed messages only.
     return { ...base, error: "OpenRouter request failed or timed out" };
@@ -177,7 +179,20 @@ export async function fetchOpenRouter(): Promise<ProviderResult> {
   const managementKey = process.env.OPENROUTER_MANAGEMENT_API_KEY?.trim();
   const balance = managementKey && entries.some((entry) => creditIds.has(entry.id) && !entry.error && entry.key)
     ? fetchAccountBalance(managementKey) : undefined;
-  const openrouterKeys = await Promise.all(entries.map((entry) => fetchKey(entry, creditIds.has(entry.id) ? balance : undefined)));
+  // An entry repeating an earlier entry's key reports the same spend; mark it by id so totals count it once.
+  const firstBySecret = new Map<string, string>();
+  const duplicateOf = new Map<string, string>();
+  for (const entry of entries) {
+    if (!entry.key || entry.error) continue;
+    const first = firstBySecret.get(entry.key);
+    if (first) duplicateOf.set(entry.id, first);
+    else firstBySecret.set(entry.key, entry.id);
+  }
+  const openrouterKeys = await Promise.all(entries.map(async (entry) => {
+    const result = await fetchKey(entry, creditIds.has(entry.id) ? balance : undefined);
+    const first = duplicateOf.get(entry.id);
+    return first ? { ...result, duplicateOf: first } : result;
+  }));
   const successes = openrouterKeys.filter((entry) => entry.status === "ok").length;
   return {
     configured: openrouterKeys.some((entry) => entry.configured),

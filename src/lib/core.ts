@@ -55,6 +55,8 @@ export type OpenRouterKeyResult = Pick<ProviderResult, "configured" | "status" |
   spendingLimit?: { limitUsd: number; remainingUsd: number | null; reset: "daily" | "weekly" | "monthly" | "unknown" | null; includesByok: boolean | null };
   effectiveBudget?: { scope: string; limitUsd: number; remainingUsd: number | null };
   accountBalanceUsd?: number;
+  /** The id of an earlier entry holding the same key, so the browser does not count its spend twice. */
+  duplicateOf?: string;
 };
 
 export type ProviderConfig = { enabled: boolean };

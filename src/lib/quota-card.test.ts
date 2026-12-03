@@ -613,7 +613,7 @@ test("an OpenRouter limit without a remaining amount uses its period's spend and
   assert.doesNotMatch(unknown, /class="bar"|this month/);
   // Anything left keeps the reading under 100%.
   const nearly = render({ usage: 50, limit: 20, limit_remaining: 0.004 });
-  assert.match(nearly, /99\.9%<\/span><span class="quota-cell-label"[^>]*><\$0\.01 left of \$20\.00/);
+  assert.match(nearly, /99\.9%<\/span><span class="quota-cell-label" title="[^"]*"><\$0\.01 left of \$20\.00/);
 });
 
 test("grouped windows with no free column are listed in the expanded row", () => {
@@ -627,4 +627,35 @@ test("grouped windows with no free column are listed in the expanded row", () =>
   // Five Hour takes Short, Daily moves to Other, and Hourly has no column left.
   assert.match(details, /quota-window-name">A · Hourly</);
   assert.doesNotMatch(details, /quota-window-name">A · Five Hour</);
+});
+
+test("the shared OpenRouter total counts a repeated key once and leaves out readings from an earlier month", () => {
+  const now = Date.parse("2026-12-16T00:00:00Z");
+  const key = (id: string, monthly: number, extra: Record<string, unknown> = {}) => ({ id, label: id, configured: true, status: "ok", fetchedAt: "2026-12-15T23:00:00Z",
+    ...parseOpenRouterUsage({ data: { usage: monthly, usage_monthly: monthly } }), accountBalanceUsd: 40, ...extra });
+  // The same key under two entries: $30 of $70, not $60 of $100.
+  const repeated = renderRow("openrouter", { openrouterKeys: [key("default", 30), key("key-1", 30, { duplicateOf: "default" })] }, {}, now);
+  assert.doesNotMatch(repeated, /across the keys|is-warning/);
+  assert.equal(repeated.match(/<div class="bar"><span style="width:42\.857/g)?.length, 2);
+  // A key last read in November adds nothing to December's total.
+  const stale = renderRow("openrouter", { openrouterKeys: [key("a", 100, { fetchedAt: "2026-11-30T23:00:00Z" }), key("b", 10)] }, {}, now);
+  assert.match(stale, /title="\$10\.00 spent this UTC month · \$40\.00 left"/);
+  assert.match(stale, /<div class="bar"><span style="width:20%">/);
+});
+
+test("an inferred OpenRouter limit counts BYOK spend when the limit includes it, and a $0 limit has no bar", () => {
+  const now = Date.parse("2026-12-03T12:00:00Z");
+  const render = (data: Record<string, unknown>) => summaryOf(renderRow("openrouter", { openrouterKeys: [{ id: "default", label: "Default", configured: true, status: "ok", ...parseOpenRouterUsage({ data }) }] }, {}, now));
+  const base = { usage: 50, usage_monthly: 4, byok_usage: 20, byok_usage_monthly: 12, limit: 20, limit_reset: "monthly" };
+  assert.match(render({ ...base, include_byok_in_limit: true }), /80%<\/span><span class="quota-cell-label"[^>]*>\$4\.00 left of \$20\.00/);
+  assert.match(render({ ...base, include_byok_in_limit: false }), /20%<\/span><span class="quota-cell-label"[^>]*>\$16\.00 left of \$20\.00/);
+  const zero = render({ usage: 5, usage_monthly: 5, limit: 0, limit_reset: "monthly" });
+  assert.match(zero, /quota-cell-value">\$0\.00<\/span><span class="quota-cell-label">key limit</);
+  assert.doesNotMatch(zero, /class="bar"|this month/);
+});
+
+test("a nearly used OpenRouter limit's tooltip does not round up to the whole limit", () => {
+  const html = summaryOf(renderRow("openrouter", { openrouterKeys: [{ id: "default", label: "Default", configured: true, status: "ok", ...parseOpenRouterUsage({ data: { usage: 50, limit: 20, limit_remaining: 0.004 } }) }] }));
+  assert.match(html, /title=">\$19\.99 of \$20\.00 used/);
+  assert.doesNotMatch(html, /\$20\.00 of \$20\.00/);
 });
