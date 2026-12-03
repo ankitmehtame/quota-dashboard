@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AGY_TIMEOUT_MS, type AgyRun, type AgyRunner, fetchAntigravity, isAgyInstalled, parseAntigravityQuota, resolveAgyBinary, runAgy } from "./antigravity.js";
@@ -149,9 +149,9 @@ test("Antigravity is registered, off by default, and detected without running ag
     assert.equal(await isAgyInstalled({ PATH: "/nonexistent-bin", AGY_PATH: binary }), true);
     assert.equal(await isAgyInstalled({ PATH: root, AGY_PATH: join(root, "missing") }), false);
     // Relative AGY_PATH values and PATH entries resolve against the server's working directory, to the path that is run.
-    assert.equal(await resolveAgyBinary({ AGY_PATH: "./agy" }, root), binary);
-    assert.equal(await resolveAgyBinary({ PATH: "/nonexistent-bin:." }, root), binary);
-    assert.equal(await resolveAgyBinary({ PATH: "" }, root), binary);
+    assert.equal(await resolveAgyBinary({ AGY_PATH: "./agy" }, root), `${root}/./agy`);
+    assert.equal(await resolveAgyBinary({ PATH: "/nonexistent-bin:." }, root), `${root}/./agy`);
+    assert.equal(await resolveAgyBinary({ PATH: "" }, root), `${root}/./agy`);
     // A directory passes access(X_OK) but cannot be run.
     const directory = join(root, "dir");
     await mkdir(join(directory, "agy"), { recursive: true });
@@ -198,6 +198,51 @@ test("The agy runner captures output and stops a CLI that hangs", async () => {
       try { process.kill(pid, 0); } catch { alive = false; }
     }
     assert.equal(alive, false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Antigravity separates outages from sign-in problems and unreadable output", async () => {
+  const fetchWith = (run: AgyRun) => fetchAntigravity({}, async () => run, () => now, found);
+  const kind = async (stderr: string) => (await fetchWith({ exitCode: 1, stdout: "", stderr, timedOut: false })).errorKind;
+  // Timeouts and unavailability that are not transport failures are not outages.
+  assert.equal(await kind("login timed out"), "authentication");
+  assert.equal(await kind("authentication timed out; please log in"), "authentication");
+  assert.equal(await kind("model unavailable"), "server");
+  // Expired, revoked and invalid tokens ask for a new sign-in.
+  for (const stderr of ["token expired", "refresh token revoked", "invalid token", "access token has expired"]) assert.equal(await kind(stderr), "authentication", stderr);
+  assert.equal(await kind("rpc error: code = DeadlineExceeded desc = request took too long"), "network");
+  // A status code alone classifies the failure.
+  const unauthenticated = await fetchWith(ok({ status: "UNAUTHENTICATED" }));
+  assert.equal(unauthenticated.errorKind, "authentication");
+  assert.equal(unauthenticated.error, "agy is not signed in: UNAUTHENTICATED. Run agy on the dashboard host to sign in.");
+  assert.equal((await fetchWith(ok({ status: "UNAVAILABLE", error: "try again later" }))).errorKind, "network");
+  // A JSON value that is not an object is unreadable output, which clears the card instead of keeping a stale reading.
+  for (const stdout of ["[]", "null", "42", "\"SUCCESS\""]) {
+    const result = await fetchWith({ exitCode: 0, stdout, stderr: "", timedOut: false });
+    assert.equal(result.errorKind, "response", stdout);
+    assert.equal(result.error, "agy usage did not return valid JSON");
+  }
+});
+
+test("agy resolves like exec: .. after symlinks, and the default path when PATH is unset", async () => {
+  const root = await mkdtemp(join(tmpdir(), "agy-resolve-"));
+  try {
+    const real = join(root, "real", "bin");
+    await mkdir(real, { recursive: true });
+    const binary = join(root, "real", "agy");
+    await writeFile(binary, "#!/bin/sh\n");
+    await chmod(binary, 0o755);
+    await symlink(real, join(root, "current"));
+    // root/current/../agy is root/real/agy once the symlink is followed, not root/agy.
+    assert.equal(await resolveAgyBinary({ AGY_PATH: join(root, "current") + "/../agy" }), `${root}/current/../agy`);
+    assert.equal(await resolveAgyBinary({ AGY_PATH: "current/../agy" }, root), `${root}/current/../agy`);
+    // With PATH unset, the libc default path is searched rather than the working directory.
+    await writeFile(join(root, "sh"), "#!/bin/sh\n");
+    await chmod(join(root, "sh"), 0o755);
+    const sh = await resolveAgyBinary({ AGY_PATH: "sh" }, root);
+    assert.ok(sh === "/bin/sh" || sh === "/usr/bin/sh", String(sh));
   } finally {
     await rm(root, { recursive: true, force: true });
   }
