@@ -142,12 +142,13 @@ async function fetchKey(entry: KeyConfig, balance?: Promise<number | undefined>)
       headers: { Authorization: `Bearer ${entry.key}`, Accept: "application/json" },
       redirect: "error", signal: AbortSignal.timeout(15_000),
     });
+    // The usage was measured when /key answered: before its body is read, and before waiting for the account balance,
+    // either of which can take long enough to cross a UTC period boundary.
+    const fetchedAt = new Date().toISOString();
     if (!response.ok) return { ...base, error: response.status === 401 || response.status === 403
       ? `OpenRouter authentication failed (HTTP ${response.status})` : `OpenRouter returned HTTP ${response.status}` };
     let payload: unknown;
     try { payload = await response.json(); } catch { return { ...base, error: "OpenRouter returned invalid JSON" }; }
-    // The usage was measured when /key answered, before waiting for the account balance, which can take longer.
-    const fetchedAt = new Date().toISOString();
     const usage = parseOpenRouterUsage(payload);
     if (!usage) return { ...base, error: "OpenRouter response did not include valid usage" };
     const accountBalanceUsd = await balance;

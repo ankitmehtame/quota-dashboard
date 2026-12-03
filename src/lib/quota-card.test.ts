@@ -637,6 +637,10 @@ test("the shared OpenRouter total counts a repeated key once and leaves out read
   const repeated = renderRow("openrouter", { openrouterKeys: [key("default", 30), key("key-1", 30, { duplicateOf: "default" })] }, {}, now);
   assert.doesNotMatch(repeated, /across the keys|is-warning/);
   assert.equal(repeated.match(/<div class="bar"><span style="width:42\.857/g)?.length, 2);
+  // When the first entry for a key has no balance, the repeat that has it still counts, once.
+  const firstWithout = renderRow("openrouter", { openrouterKeys: [{ ...key("default", 30), accountBalanceUsd: undefined },
+    key("key-1", 30, { duplicateOf: "default" }), key("key-2", 30, { duplicateOf: "default" }), key("key-3", 5)] }, {}, now);
+  assert.match(firstWithout, /title="\$5\.00 spent this UTC month \(\$35\.00 across the keys sharing the balance\)/);
   // A key last read in November adds nothing to December's total.
   const stale = renderRow("openrouter", { openrouterKeys: [key("a", 100, { fetchedAt: "2026-11-30T23:00:00Z" }), key("b", 10)] }, {}, now);
   assert.match(stale, /title="\$10\.00 spent this UTC month · \$40\.00 left"/);
@@ -649,6 +653,10 @@ test("an inferred OpenRouter limit counts BYOK spend when the limit includes it,
   const base = { usage: 50, usage_monthly: 4, byok_usage: 20, byok_usage_monthly: 12, limit: 20, limit_reset: "monthly" };
   assert.match(render({ ...base, include_byok_in_limit: true }), /80%<\/span><span class="quota-cell-label"[^>]*>\$4\.00 left of \$20\.00/);
   assert.match(render({ ...base, include_byok_in_limit: false }), /20%<\/span><span class="quota-cell-label"[^>]*>\$16\.00 left of \$20\.00/);
+  // Unknown BYOK spend in the period leaves the use unknown, so only the limit is shown.
+  const unknownByok = render({ usage: 50, usage_monthly: 4, byok_usage: 20, limit: 20, limit_reset: "monthly", include_byok_in_limit: true });
+  assert.match(unknownByok, /quota-cell-value">\$20\.00<\/span><span class="quota-cell-label">key limit</);
+  assert.doesNotMatch(unknownByok, /left of/);
   const zero = render({ usage: 5, usage_monthly: 5, limit: 0, limit_reset: "monthly" });
   assert.match(zero, /quota-cell-value">\$0\.00<\/span><span class="quota-cell-label">key limit</);
   assert.doesNotMatch(zero, /class="bar"|this month/);
@@ -658,4 +666,8 @@ test("a nearly used OpenRouter limit's tooltip does not round up to the whole li
   const html = summaryOf(renderRow("openrouter", { openrouterKeys: [{ id: "default", label: "Default", configured: true, status: "ok", ...parseOpenRouterUsage({ data: { usage: 50, limit: 20, limit_remaining: 0.004 } }) }] }));
   assert.match(html, /title=">\$19\.99 of \$20\.00 used/);
   assert.doesNotMatch(html, /\$20\.00 of \$20\.00/);
+  // A limit under a cent has no "less a cent" to show.
+  const tiny = summaryOf(renderRow("openrouter", { openrouterKeys: [{ id: "default", label: "Default", configured: true, status: "ok", ...parseOpenRouterUsage({ data: { usage: 1, limit: 0.004, limit_remaining: 0.002 } }) }] }));
+  assert.match(tiny, /title="<\$0\.01 of \$0\.00 used/);
+  assert.doesNotMatch(tiny, /-\$/);
 });
