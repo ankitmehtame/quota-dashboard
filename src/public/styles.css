@@ -613,8 +613,9 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
 .quota-row-titles { display: grid; min-width: 0; }
 .quota-row-note { color: var(--muted); font-size: 12px; font-weight: 400; white-space: nowrap; }
 .quota-cell { min-width: 0; }
-.quota-cell-reading { display: flex; align-items: baseline; gap: 8px; min-width: 0; white-space: nowrap; }
-.quota-cell-value { font-size: 17px; font-weight: 600; letter-spacing: -.02em; }
+.quota-cell-reading { display: flex; align-items: baseline; gap: 8px; min-width: 0; overflow: hidden; white-space: nowrap; }
+/* The reading keeps its width; the label beside it is cut first. */
+.quota-cell-value { flex: none; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 17px; font-weight: 600; letter-spacing: -.02em; }
 .quota-cell-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: 12px; }
 .quota-cell-sub { display: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .quota-cell.is-warning .quota-cell-value, .quota-cell.is-warning .quota-cell-label { color: var(--orange); }
@@ -624,7 +625,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
 .quota-row-message { grid-column: short / actions; color: var(--muted); font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; }
 .quota-row-message.is-danger { color: var(--danger); }
 .quota-row-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; white-space: nowrap; }
-.quota-row-status { font-size: 12px; }
+.quota-row-status { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 400; }
 .quota-row-status.is-ok { color: var(--action); }
 .quota-row-status.is-warning { color: var(--orange); }
 .quota-row-status.is-danger { color: var(--danger); }
@@ -667,8 +668,9 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
   .quota-cell-sub { display: block; margin-top: 3px; color: var(--muted); font-size: 11px; }
   .quota-grid { grid-template-columns: [name] minmax(140px, .8fr) [short] minmax(0, 1fr) [weekly] minmax(0, 1fr) [other] minmax(0, 1fr) [actions] auto; column-gap: 14px; }
 }
-/* Phones: the name and actions share the first line, and each window takes a third of the second. */
-@media (max-width: 560px) {
+/* Phones and narrow windows: the name and actions share the first line, and each window takes a third of the second.
+   Below 720px the five desktop columns are too narrow to read. */
+@media (max-width: 720px) {
   .quota-columns { display: none; }
   .quota-grid { display: flex; flex-direction: column; gap: 6px; }
   .quota-row { display: block; padding: 10px 12px; }

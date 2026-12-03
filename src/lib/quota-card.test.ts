@@ -347,12 +347,12 @@ test("Claude stale quota keeps measurement time and error; auth errors have no q
   assert.match(html, /HTTP 429/);
   assert.match(html, /Retry after/);
   assert.match(html, /aria-label="Retry Claude quota \(error\)\. Paused until/);
-  assert.match(html, /quota-row-status is-warning">Paused until/);
+  assert.match(html, /quota-row-status is-warning" title="[^"]*">Paused until/);
   const auth = renderClaude({ windows: [], error: "Sign in again" }, "error");
   assert.doesNotMatch(auth, /class="bar"|Stale|0%/);
   // With no windows to show, the error takes the place of the bars.
   assert.match(auth, /<div class="quota-row-message is-danger">Sign in again<\/div>/);
-  assert.match(auth, /quota-row-status is-danger">Error/);
+  assert.match(auth, /quota-row-status is-danger" title="[^"]*">Error/);
   assert.match(renderClaude({ windows: [], error: "<script>" }, "error"), /&lt;script&gt;/);
 });
 
@@ -397,7 +397,7 @@ test("connected and error rows have a refresh button; setup needed shows a note 
   const failed = renderBadge({}, { windows: [], error: "boom" }, "error");
   assert.match(failed, /class="quota-refresh is-error"[^>]*title="Retry" aria-label="Retry Claude quota \(error\)"/);
   const setup = renderBadge({}, { windows: [] }, "unconfigured", false);
-  assert.match(setup, /quota-row-status is-muted">Setup needed</);
+  assert.match(setup, /quota-row-status is-muted" title="[^"]*">Setup needed</);
   assert.match(setup, /quota-row-message">Configure credentials on server</);
   assert.doesNotMatch(setup, /data-refresh-provider/);
 });
@@ -407,11 +407,11 @@ test("refresh button shows refreshing, updated, paused and full-refresh states",
   assert.match(refreshing, /class="quota-refresh is-refreshing"[^>]*title="Refreshing…"[^>]*aria-busy="true" aria-disabled="true"/);
   const refreshed = renderBadge({ quotaRefreshed: new Set(["claude"]) }, { windows: [] }, "ok");
   assert.match(refreshed, /class="quota-refresh is-refreshed"[^>]*title="Updated"[^>]*aria-disabled="false"/);
-  assert.match(refreshed, /quota-row-status is-ok">Updated</);
+  assert.match(refreshed, /quota-row-status is-ok" title="[^"]*">Updated</);
   assert.doesNotMatch(renderBadge({ quotaRefreshed: new Set(["claude"]) }, { windows: [], error: "HTTP 401" }, "error"), /is-refreshed|>Updated</);
   const paused = renderBadge({}, { windows: [], cooldownUntil: Date.now() + 600_000 }, "ok");
   assert.match(paused, /class="quota-refresh is-paused"[^>]*title="Paused until [^"]+"[^>]*aria-disabled="true"/);
-  assert.match(paused, /quota-row-status is-warning">Paused until /);
+  assert.match(paused, /quota-row-status is-warning" title="[^"]*">Paused until /);
   assert.doesNotMatch(renderBadge({}, { windows: [], cooldownUntil: Date.now() - 1_000 }, "ok"), /is-paused|Paused/);
   const grid = renderBadge({ quotaGridRefreshing: true }, { windows: [] }, "ok");
   assert.match(grid, /title="Refreshing all quotas…"[^>]*aria-disabled="true"/);
@@ -709,12 +709,15 @@ test("OpenRouter rows sharing a balance use the same total, even when a repeated
 });
 
 test("OpenRouter key rows carry the full key name for narrow columns", () => {
-  const html = renderRow("openrouter", { openrouterKeys: [{ id: "key-1", label: "Production analytics", configured: true, status: "ok", ...parseOpenRouterUsage({ data: { usage: 1 } }) }] });
+  const entry = (id: string, label: string) => ({ id, label, configured: true, status: "ok", ...parseOpenRouterUsage({ data: { usage: 1 } }) });
+  const html = renderRow("openrouter", { openrouterKeys: [entry("key-1", "Production analytics"), entry("key-2", "Production backend")] });
   assert.match(html, /class="quota-row-name" title="OpenRouter · Production analytics · Key Production analytics · credit usage in USD"/);
   assert.match(html, /quota-detail-sub">Key Production analytics · credit usage in USD</);
   // The visible name is the label alone; the icon says OpenRouter.
   assert.match(html, /<span class="quota-row-title">Production analytics<\/span>/);
   assert.match(html, /aria-label="Refresh OpenRouter · Production analytics quota/);
+  // A lone key keeps the provider in its name.
+  assert.match(renderRow("openrouter", { openrouterKeys: [entry("default", "Default")] }), /<span class="quota-row-title">OpenRouter · Default<\/span>/);
 });
 
 test("an OpenRouter limit that may include BYOK is unknown while BYOK spend exists", () => {
