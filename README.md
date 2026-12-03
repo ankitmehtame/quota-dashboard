@@ -109,8 +109,9 @@ Collapsed rows show only these windows. Expand a row with its chevron, or by cli
 it, to see pacing, reset dates, plan and renewal, credit balances, errors and
 breakdowns such as Grok's per-product split. One row is open at a time, and the
 browser remembers which. The refresh button at the end of each row refreshes that
-provider; text beside it appears only when something needs attention (paused,
-stale, error, setup needed). Each OpenRouter key has its own row.
+provider. A line under the provider's name appears only when something needs attention
+(paused, stale, error, setup needed). Below 720px wide, each row stacks: name and buttons
+on one line, its windows in three columns underneath. Each OpenRouter key has its own row.
 
 A usage limit reset that expires within 72 hours turns the row's reset chip amber,
 with the time left until the soonest one, and marks the row's left edge. When the

@@ -796,12 +796,14 @@ function quotaRow(key: string, id: string, provider: Provider, quota: Quota, pro
   const expanded = state.quotaExpanded === key;
   const detailsId = `quota-details-${key.replace(/[^a-z0-9_-]/gi, "-")}`;
   const toggle = `<button class="quota-toggle" type="button" data-toggle-row="${escapeHtml(key)}" data-focus-key="${escapeHtml(`toggle:${key}`)}" aria-expanded="${expanded}" aria-controls="${escapeHtml(detailsId)}" aria-label="${escapeHtml(`${expanded ? "Hide" : "Show"} ${provider.shortName} details`)}">${CHEVRON_ICON}</button>`;
-  const actions = `<div class="quota-row-actions">${note ? `<span class="quota-row-status is-${note.tone}">${escapeHtml(note.text)}</span>` : ""}${resetCreditsChip(resetCredits, now)}${quotaRefreshButton(key, id, provider, status, providerQuota?.cooldownUntil, now)}${toggle}</div>`;
+  const actions = `<div class="quota-row-actions">${resetCreditsChip(resetCredits, now)}${quotaRefreshButton(key, id, provider, status, providerQuota?.cooldownUntil, now)}${toggle}</div>`;
+  // Status text sits under the name rather than among the buttons, so a long note cannot squeeze the window columns.
+  const statusNote = note ? `<span class="quota-row-status is-${note.tone}" title="${escapeHtml(note.text)}">${escapeHtml(note.text)}</span>` : "";
   // An OpenRouter key's account balance sits under its name, so the window columns mean the same on every row.
   const balanceNote = id === "openrouter" && quota?.accountBalanceUsd !== undefined ? `${remainingMoney(quota.accountBalanceUsd)} balance` : "";
   // The title gives the full name, which a narrow column can cut (OpenRouter key labels in particular).
   const nameTitle = [provider.shortName, provider.description].filter(Boolean).join(" · ");
-  const name = `<div class="quota-row-name" title="${escapeHtml(nameTitle)}">${sourceIcon(id, 20)}<span class="quota-row-titles"><span class="quota-row-title">${escapeHtml(provider.rowTitle ?? provider.shortName)}</span>${balanceNote ? `<span class="quota-row-note">${escapeHtml(balanceNote)}</span>` : ""}</span></div>`;
+  const name = `<div class="quota-row-name" title="${escapeHtml(nameTitle)}">${sourceIcon(id, 20)}<span class="quota-row-titles"><span class="quota-row-title">${escapeHtml(provider.rowTitle ?? provider.shortName)}</span>${balanceNote ? `<span class="quota-row-note">${escapeHtml(balanceNote)}</span>` : ""}${statusNote}</span></div>`;
   const classes = ["quota-row", expanded ? "is-expanded" : "", expiring ? "has-expiring-reset" : ""].filter(Boolean).join(" ");
   return `<article class="${classes}" data-row-key="${escapeHtml(key)}" data-tool="${escapeHtml(toolId(id))}" style="--tool-color:${toolColorValue(id)}"><div class="quota-row-summary">${name}${summaryCells}${actions}</div><div class="quota-row-details" id="${escapeHtml(detailsId)}"${expanded ? "" : " hidden"}>${quotaDetails(id, provider, quota, windows, grouped, now, refreshedAt)}</div></article>`;
 }
@@ -825,9 +827,10 @@ function quotaRows(id: string, provider: Provider, quota: Quota): string {
     // The latest of their reading times: the combined spend is known up to then.
     const latest = Math.max(...sharing.map((entry) => Date.parse(entry.fetchedAt ?? "")).filter(Number.isFinite));
     const sharedFetchedAt = Number.isFinite(latest) ? new Date(latest).toISOString() : undefined;
-    // The icon already says OpenRouter, so the visible name is the key's label and gets both lines; the full name stays
-    // in the title and in labels for assistive technology.
-    return quota.openrouterKeys.map((entry) => quotaRow(`openrouter:${entry.id}`, id, { ...provider, shortName: `OpenRouter · ${entry.label}`, rowTitle: entry.label,
+    // With several keys, the visible name is the key's label so it gets both lines to tell keys apart; the full name
+    // stays in the title and in labels for assistive technology. A lone key keeps "OpenRouter · <label>", which fits.
+    const several = quota.openrouterKeys.length > 1;
+    return quota.openrouterKeys.map((entry) => quotaRow(`openrouter:${entry.id}`, id, { ...provider, shortName: `OpenRouter · ${entry.label}`, ...(several ? { rowTitle: entry.label } : {}),
       description: `Key ${entry.label} · credit usage in USD`, configured: entry.configured, status: entry.status },
     entry.accountBalanceUsd === undefined ? entry : { ...entry, sharedMonthlyUsd: pooled, sharedKeys: sharing.length, ...(sharedFetchedAt ? { sharedFetchedAt } : {}) }, quota)).join("");
   }
@@ -867,7 +870,8 @@ function toggleQuotaRow(key: string): void {
 function sizeQuotaPanel(): void {
   const grid = $("#quota-grid") as HTMLElement | null;
   if (!grid) return;
-  const phone = window.matchMedia("(max-width: 560px)").matches;
+  // The same width at which rows switch to their stacked layout (styles.css).
+  const phone = window.matchMedia("(max-width: 720px)").matches;
   const top = grid.getBoundingClientRect().top + window.scrollY;
   // Room kept below the list for the Usage heading, totals and the top of the chart.
   const reserve = phone ? 260 : 340;
