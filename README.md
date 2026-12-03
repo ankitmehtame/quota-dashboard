@@ -237,11 +237,12 @@ the endpoint is unavailable, key usage still appears. Each key's row shows the
 account balance under the key's name. If the key has a spending limit, its bar shows
 the limit used, with a tick for the daily, weekly or monthly period when the limit
 resets; when OpenRouter does not report the remaining amount, the spend in that period
-is used. A reading fetched before the current period began asks for a refresh instead
+is used, plus BYOK spend when the limit includes it. A $0 limit shows no bar. A reading fetched before the current period began asks for a refresh instead
 of showing the previous period's spend. Otherwise
 the bar shows this UTC month's key spend out of the spend plus the remaining balance,
 with a tick for how much of the month has passed. Keys that share the account balance
-are filled and projected from their combined spend. A bar ahead of the tick will run
+are filled and projected from their combined spend this month; an entry that repeats
+another entry's key counts once, and a reading from an earlier month counts nothing. A bar ahead of the tick will run
 out before the month ends at the current rate, and from the fourth day of the month
 the row then shows the projected run-out date in warning text. A key that reports
 only lifetime usage shows that instead. The expanded row

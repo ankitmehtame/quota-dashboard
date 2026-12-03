@@ -237,3 +237,46 @@ test("account credits require explicit account association and failures never hi
     Object.assign(process.env, saved);
   }
 });
+
+test("an OpenRouter entry repeating an earlier entry's key is marked so its spend is counted once", async () => {
+  const saved = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.startsWith("OPENROUTER_") || name === "OPENCODE_AUTH_PATH"));
+  for (const name of Object.keys(saved)) delete process.env[name];
+  Object.assign(process.env, { OPENROUTER_API_KEY: "SAME", OPENROUTER_KEY_1: "SAME", OPENROUTER_KEY_1_LABEL: "Copy",
+    OPENROUTER_KEY_2: "OTHER", OPENROUTER_KEY_2_LABEL: "Other", OPENCODE_AUTH_PATH: "/nonexistent/quota-test-auth.json" });
+  mock.method(globalThis, "fetch", async () => Response.json({ data: { usage: 1, usage_monthly: 1 } }));
+  try {
+    const keys = (await fetchOpenRouter()).openrouterKeys!;
+    assert.deepEqual(keys.map((entry) => [entry.id, entry.duplicateOf]), [["default", undefined], ["key-1", "default"], ["key-2", undefined]]);
+    // Only ids are shared with the browser, never the key.
+    assert.doesNotMatch(JSON.stringify(keys), /SAME|OTHER/);
+  } finally {
+    mock.restoreAll();
+    for (const name of Object.keys(process.env)) if (name.startsWith("OPENROUTER_") || name === "OPENCODE_AUTH_PATH") delete process.env[name];
+    Object.assign(process.env, saved);
+  }
+});
+
+test("an OpenRouter reading is timed when /key answers, not when the account balance arrives", async () => {
+  const saved = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.startsWith("OPENROUTER_") || name === "OPENCODE_AUTH_PATH"));
+  for (const name of Object.keys(saved)) delete process.env[name];
+  Object.assign(process.env, { OPENROUTER_API_KEY: "INFERENCE", OPENROUTER_MANAGEMENT_API_KEY: "MANAGEMENT", OPENROUTER_CREDIT_KEYS: "default",
+    OPENCODE_AUTH_PATH: "/nonexistent/quota-test-auth.json" });
+  let keyAnsweredAt = 0;
+  mock.method(globalThis, "fetch", async (url: string | URL | Request) => {
+    if (String(url).endsWith("/credits")) {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      return Response.json({ data: { total_credits: 10, total_usage: 3 } });
+    }
+    keyAnsweredAt = Date.now();
+    return Response.json({ data: { usage: 1, usage_monthly: 1 } });
+  });
+  try {
+    const [entry] = (await fetchOpenRouter()).openrouterKeys!;
+    assert.equal(entry.accountBalanceUsd, 7);
+    assert.ok(Date.parse(entry.fetchedAt) - keyAnsweredAt < 40, `${entry.fetchedAt} vs ${new Date(keyAnsweredAt).toISOString()}`);
+  } finally {
+    mock.restoreAll();
+    for (const name of Object.keys(process.env)) if (name.startsWith("OPENROUTER_") || name === "OPENCODE_AUTH_PATH") delete process.env[name];
+    Object.assign(process.env, saved);
+  }
+});

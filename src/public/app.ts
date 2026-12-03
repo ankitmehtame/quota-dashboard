@@ -1,6 +1,6 @@
 type QuotaWindow = { name?: string; usedPercent?: number | null; usedValue?: number | null; limitValue?: number | null; requestCount?: number | null; windowStart?: string | null; windowEnd?: string | null; unit?: string | null; resetAt?: string | null; windowSeconds?: number | null; valueLabel?: string | null; balanceLabel?: string | null; spentLabel?: string | null; group?: string };
 type Provider = { id: string; name: string; shortName: string; accent: string; description: string; enabled: boolean; configured: boolean; status: string };
-type OpenRouterKeyResult = { id: string; label: string; configured: boolean; status: string; error: string | null; fetchedAt: string; windows: QuotaWindow[]; accountBalanceUsd?: number; byokWindows?: QuotaWindow[]; effectiveBudget?: { scope: string; limitUsd: number; remainingUsd: number | null }; spendingLimit?: { limitUsd: number; remainingUsd: number | null; reset: "daily" | "weekly" | "monthly" | "unknown" | null; includesByok: boolean | null } };
+type OpenRouterKeyResult = { id: string; label: string; configured: boolean; status: string; error: string | null; fetchedAt: string; windows: QuotaWindow[]; accountBalanceUsd?: number; duplicateOf?: string; byokWindows?: QuotaWindow[]; effectiveBudget?: { scope: string; limitUsd: number; remainingUsd: number | null }; spendingLimit?: { limitUsd: number; remainingUsd: number | null; reset: "daily" | "weekly" | "monthly" | "unknown" | null; includesByok: boolean | null } };
 type PricingStatus = { missingPricing?: boolean };
 type ModelUsageItem = PricingStatus & { model: string; costUsd: number; totalTokens?: number };
 type UsageModel = ModelUsageItem & { provider: string };
@@ -575,10 +575,10 @@ function shortDate(timestamp: number): string {
   return new Intl.DateTimeFormat([], { month: "short", day: "numeric" }).format(new Date(timestamp));
 }
 
-/** The window in an OpenRouter key's usage that a spending limit with this reset period counts against. */
-function openRouterPeriodWindow(quota: Quota, reset: string | null | undefined): QuotaWindow | undefined {
+/** The window in an OpenRouter key's usage (or BYOK usage) that a spending limit with this reset period counts against. */
+function openRouterPeriodWindow(quota: Quota, reset: string | null | undefined, byok = false): QuotaWindow | undefined {
   const name = reset === "daily" ? "daily (UTC)" : reset === "weekly" ? "weekly (UTC)" : reset === "monthly" ? "monthly (UTC)" : reset === null ? "total" : "";
-  return quota?.windows?.find((window) => window.name === name);
+  return (byok ? quota?.byokWindows : quota?.windows)?.find((window) => window.name === name);
 }
 
 /** Whether a reading was fetched before a period began, so its spend belongs to the previous period. */
@@ -616,15 +616,19 @@ function openRouterMonthSentence(month: OpenRouterMonth): string {
 /** An OpenRouter key's summary: its spending limit as a quota window, or else this month's spend, or else lifetime spend. */
 function openRouterSummaryCells(quota: Quota, now: number, refreshedAt: string | undefined): QuotaCell[] {
   const limit = quota?.spendingLimit;
-  if (limit && limit.limitUsd > 0) {
+  if (limit) {
     const reset = limit.reset === "daily" || limit.reset === "weekly" || limit.reset === "monthly" ? limit.reset : null;
     const period = reset ? utcPeriod(reset, now) : null;
     const column: QuotaColumn = reset === "daily" ? "short" : reset === "weekly" ? "weekly" : "other";
     if (period && readingPredates(quota, period.start)) return [{ column, html: quotaTextCell("—", `new ${reset === "daily" ? "day" : reset === "weekly" ? "week" : "month"} · refresh to update`) }];
-    // Without a reported remaining amount, the spend in the limit's own period is what counts against it.
-    const periodSpend = openRouterPeriodWindow(quota, limit.reset)?.usedValue ?? null;
+    // Without a reported remaining amount, the spend in the limit's own period is what counts against it, including
+    // BYOK spend when the limit covers it.
+    const credit = openRouterPeriodWindow(quota, limit.reset)?.usedValue;
+    const byok = limit.includesByok ? openRouterPeriodWindow(quota, limit.reset, true)?.usedValue ?? 0 : 0;
+    const periodSpend = credit == null ? null : credit + byok;
     const used = limit.remainingUsd !== null ? Math.max(0, limit.limitUsd - limit.remainingUsd) : periodSpend;
-    if (used === null) return [{ column, html: quotaTextCell(money(limit.limitUsd), "key limit") }];
+    // A $0 limit allows no spend, so it has no share to show.
+    if (used === null || limit.limitUsd === 0) return [{ column, html: quotaTextCell(money(limit.limitUsd), "key limit") }];
     const remaining = limit.remainingUsd ?? limit.limitUsd - used;
     const percent = (used / limit.limitUsd) * 100;
     // A limit with anything left never reads as fully used.
@@ -632,7 +636,9 @@ function openRouterSummaryCells(quota: Quota, now: number, refreshedAt: string |
     const window: QuotaWindow = { name: reset ?? "key limit", usedPercent: percent,
       ...(period ? { windowStart: new Date(period.start).toISOString(), resetAt: new Date(period.end).toISOString(), windowSeconds: (period.end - period.start) / 1000 } : {}) };
     const left = period ? compactDuration(period.end - now) : "";
-    const title = `${remainingMoney(used)} of ${money(limit.limitUsd)} used${period ? ` · ${timeUntil(new Date(period.end).toISOString(), now)}` : reset === null && limit.reset === null ? " · all time" : ""}`;
+    // Rounding must not show the whole limit as used while anything is left.
+    const usedText = remaining > 0 && money(used) === money(limit.limitUsd) ? `>${money(limit.limitUsd - 0.01)}` : remainingMoney(used);
+    const title = `${usedText} of ${money(limit.limitUsd)} used${period ? ` · ${timeUntil(new Date(period.end).toISOString(), now)}` : reset === null && limit.reset === null ? " · all time" : ""}`;
     const html = `<div class="quota-cell"><div class="quota-cell-reading"><span class="quota-cell-value">${formatPercent(shown)}%</span><span class="quota-cell-label" title="${escapeHtml(title)}">${escapeHtml(`${remainingMoney(remaining)} left of ${money(limit.limitUsd)}`)}${left ? `<span class="quota-cell-inline-reset"> · resets ${escapeHtml(left)}</span>` : ""}</span></div>${quotaBar(percent, window, now, refreshedAt)}${left ? `<span class="quota-cell-sub">${escapeHtml(left)}</span>` : ""}</div>`;
     return [{ column, html }];
   }
@@ -785,8 +791,10 @@ function quotaRow(key: string, id: string, provider: Provider, quota: Quota, pro
 /** A provider's rows: one per OpenRouter key, otherwise one. */
 function quotaRows(id: string, provider: Provider, quota: Quota): string {
   if (id === "openrouter" && quota?.openrouterKeys?.length) {
-    // Keys with an account balance share it, so the month's run-out projection uses their combined spend.
-    const sharing = quota.openrouterKeys.filter((entry) => entry.accountBalanceUsd !== undefined);
+    // Keys with an account balance share it, so the month's run-out projection uses their combined spend. A repeated key
+    // is counted once, and a reading from an earlier month has no spend for this one.
+    const monthStart = utcPeriod("monthly", estimatedServerNow()).start;
+    const sharing = quota.openrouterKeys.filter((entry) => entry.accountBalanceUsd !== undefined && !entry.duplicateOf && !readingPredates(entry, monthStart));
     const pooled = sharing.reduce((sum, entry) => sum + (openRouterPeriodWindow(entry, "monthly")?.usedValue ?? 0), 0);
     return quota.openrouterKeys.map((entry) => quotaRow(`openrouter:${entry.id}`, id, { ...provider, shortName: `OpenRouter · ${entry.label}`,
       description: "Key credit usage in USD", configured: entry.configured, status: entry.status },
