@@ -33,7 +33,7 @@ const quotas = {
   'opencode-go': { windows: [window('weekly', 83, 30, 138), window('monthly', 56, 240, 480)] },
   ollama: { windows: [{ ...window('monthly', 36, 240, 480), valueLabel: '$7.20 used', limitValue: 20, unit: 'USD' }], creditBalance: { includedUsd: 12.8, purchasedUsd: 5 } },
   grok: { windows: [{ ...window('Weekly', 38, 102, 66), valueLabel: 'Cursor 26% · Grok Build 12%' }] },
-  antigravity: { windows: [window('Gemini Models · Weekly Limit', 23, 126, 42), window('Gemini Models · Five Hour Limit', 41, 2, 3), { name: 'Claude and GPT models · Weekly Limit', usedPercent: 0, windowSeconds: 604800 }, { name: 'Claude and GPT models · Five Hour Limit', usedPercent: 0, windowSeconds: 18000 }] },
+  antigravity: { windows: [window('Gemini Models · Five Hour Limit', 41, 2, 3), window('Gemini Models · Weekly Limit', 23, 126, 42), { name: 'Claude and GPT models · Five Hour Limit', usedPercent: 0, windowSeconds: 18000 }, { name: 'Claude and GPT models · Weekly Limit', usedPercent: 0, windowSeconds: 604800 }] },
 };
 const models = [['codex', 'gpt-5.4'], ['opencode', 'claude-sonnet-4-6'], ['hermes', 'gemini-3.1-pro']];
 

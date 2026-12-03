@@ -33,23 +33,38 @@ const found = async () => "/usr/local/bin/agy";
 
 test("Antigravity maps every agy bucket to a used-percent window", () => {
   const windows = parseAntigravityQuota(usage, now);
+  // agy lists weekly first; within each group the card shows the 5-hour window first, as Claude and Codex do.
   assert.deepEqual(windows.map((window) => window.name), [
-    "Gemini Models · Weekly Limit", "Gemini Models · Five Hour Limit",
-    "Claude and GPT models · Weekly Limit", "Claude and GPT models · Five Hour Limit",
+    "Gemini Models · Five Hour Limit", "Gemini Models · Weekly Limit",
+    "Claude and GPT models · Five Hour Limit", "Claude and GPT models · Weekly Limit",
   ]);
-  assert.ok(Math.abs(windows[0].usedPercent! - 22.8741466999054) < 1e-9);
-  assert.equal(windows[0].resetAt, "2026-12-08T06:07:34.000Z");
-  assert.equal(windows[0].windowEnd, "2026-12-08T06:07:34.000Z");
-  assert.equal(windows[0].windowStart, "2026-12-01T06:07:34.000Z");
-  assert.equal(windows[0].windowSeconds, 604_800);
+  assert.deepEqual(windows.map((window) => window.windowSeconds), [18_000, 604_800, 18_000, 604_800]);
+  const weekly = windows[1];
+  assert.ok(Math.abs(weekly.usedPercent! - 22.8741466999054) < 1e-9);
+  assert.equal(weekly.resetAt, "2026-12-08T06:07:34.000Z");
+  assert.equal(weekly.windowEnd, "2026-12-08T06:07:34.000Z");
+  assert.equal(weekly.windowStart, "2026-12-01T06:07:34.000Z");
   // An elapsed window and the epoch placeholder of an unused bucket keep their bar but show no reset.
-  for (const window of windows.slice(1)) {
+  for (const window of windows.filter((_, index) => index !== 1)) {
     assert.equal(window.usedPercent, 0);
     assert.equal(window.resetAt, null);
     assert.equal(window.windowStart, null);
     assert.equal(window.windowEnd, null);
   }
-  assert.equal(windows[1].windowSeconds, 18_000);
+});
+
+test("Antigravity orders each group's windows shortest first and keeps unknown windows after them", () => {
+  const windows = parseAntigravityQuota({ command: { data: { groups: [
+    { name: "B", buckets: [
+      { name: "Monthly", window: "monthly", remaining_fraction: 1 },
+      { name: "Weekly", window: "weekly", remaining_fraction: 1 },
+      { name: "Daily", window: "daily", remaining_fraction: 1 },
+      { name: "Five Hour", window: "5h", remaining_fraction: 1 },
+    ] },
+    { name: "A", buckets: [{ name: "Weekly", window: "weekly", remaining_fraction: 1 }, { name: "Five Hour", window: "5h", remaining_fraction: 1 }] },
+  ] } } }, now);
+  // Groups keep agy's order; unknown windows keep their relative order after the known ones.
+  assert.deepEqual(windows.map((window) => window.name), ["B · Five Hour", "B · Weekly", "B · Monthly", "B · Daily", "A · Five Hour", "A · Weekly"]);
 });
 
 test("Antigravity keeps unknown buckets and skips unusable ones", () => {
@@ -62,15 +77,17 @@ test("Antigravity keeps unknown buckets and skips unusable ones", () => {
     { buckets: "nope" },
   ] } } }, now);
   assert.equal(windows.length, 2);
-  assert.equal(windows[0].name, "New Group · Monthly Allowance");
-  assert.ok(Math.abs(windows[0].usedPercent! - 60) < 1e-9);
-  assert.equal(windows[0].windowSeconds, null);
-  assert.equal(windows[0].windowStart, null);
-  assert.equal(windows[0].resetAt, "2026-12-20T00:00:00.000Z");
+  // The weekly bucket sorts ahead of the unknown monthly one.
+  const [over, monthly] = windows;
+  assert.equal(monthly.name, "New Group · Monthly Allowance");
+  assert.ok(Math.abs(monthly.usedPercent! - 60) < 1e-9);
+  assert.equal(monthly.windowSeconds, null);
+  assert.equal(monthly.windowStart, null);
+  assert.equal(monthly.resetAt, "2026-12-20T00:00:00.000Z");
   // The bucket id stands in for a missing name, and the percentage is clamped.
-  assert.equal(windows[1].name, "New Group · over");
-  assert.equal(windows[1].usedPercent, 100);
-  assert.equal(windows[1].resetAt, null);
+  assert.equal(over.name, "New Group · over");
+  assert.equal(over.usedPercent, 100);
+  assert.equal(over.resetAt, null);
   assert.deepEqual(parseAntigravityQuota({}), []);
   assert.deepEqual(parseAntigravityQuota(null), []);
 });
