@@ -103,6 +103,11 @@ function timestamp(value: unknown): number {
   return Date.parse(value.replace(/(\.\d{3})\d+/, "$1"));
 }
 
+/** The length of a bucket's window in seconds, or null when agy reports a window the dashboard does not know. */
+function bucketSeconds(bucket: ObjectValue): number | null {
+  return typeof bucket.window === "string" && Object.hasOwn(windowSeconds, bucket.window) ? windowSeconds[bucket.window] : null;
+}
+
 /** One window per bucket in `command.data.groups[].buckets[]`, named after agy's group and bucket. */
 export function parseAntigravityQuota(payload: unknown, now = Date.now()): QuotaWindow[] {
   const groups = object(object(object(payload).command).data).groups;
@@ -113,7 +118,7 @@ export function parseAntigravityQuota(payload: unknown, now = Date.now()): Quota
     const buckets = (Array.isArray(group.buckets) ? group.buckets : []).map(object);
     // Shortest window first within a group, as the Claude and Codex cards show 5-hour before weekly. agy lists weekly
     // first; buckets with an unknown window keep their order after the known ones (the sort is stable).
-    const length = (bucket: ObjectValue) => typeof bucket.window === "string" && Object.hasOwn(windowSeconds, bucket.window) ? windowSeconds[bucket.window] : Infinity;
+    const length = (bucket: ObjectValue) => bucketSeconds(bucket) ?? Infinity;
     return buckets.sort((left, right) => length(left) === length(right) ? 0 : length(left) - length(right)).flatMap((bucket) => {
       const fraction = bucket.remaining_fraction;
       if (typeof fraction !== "number" || !Number.isFinite(fraction)) return [];
@@ -121,7 +126,7 @@ export function parseAntigravityQuota(payload: unknown, now = Date.now()): Quota
       const bucketName = (typeof bucket.name === "string" ? bucket.name : "").trim().replace(/\s+remaining$/i, "")
         || (typeof bucket.id === "string" ? bucket.id.trim() : "");
       const name = [groupName, bucketName].filter(Boolean).join(" · ") || "Usage";
-      const seconds = typeof bucket.window === "string" && Object.hasOwn(windowSeconds, bucket.window) ? windowSeconds[bucket.window] : null;
+      const seconds = bucketSeconds(bucket);
       // An unused bucket reports the Unix epoch, and an elapsed window keeps its old reset time: neither is a reset to show.
       const reset = timestamp(bucket.reset_time);
       const active = Number.isFinite(reset) && reset > now;
