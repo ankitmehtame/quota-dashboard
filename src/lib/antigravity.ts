@@ -133,6 +133,7 @@ export function parseAntigravityQuota(payload: unknown, now = Date.now()): Quota
       const resetAt = active ? new Date(reset).toISOString() : null;
       return [usageWindow({
         name,
+        ...(groupName ? { group: groupName } : {}),
         usedPercent: (1 - fraction) * 100,
         resetAt,
         windowEnd: resetAt,

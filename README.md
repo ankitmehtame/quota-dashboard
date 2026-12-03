@@ -96,6 +96,28 @@ multi-agent rows are included whenever at least one usage source is enabled.
 Discovery scans are cached for 30 seconds and invalidated after each successful ingest.
 Files added directly by another process appear after the cache expires.
 
+### Quota list
+
+Each enabled provider is one row, in the order set in Settings; rows are never
+re-sorted. A row has three columns: the short window (5-hour or daily), the weekly
+window, and Other. Each window sits in the column that matches its length. A second
+weekly limit, such as Claude's Fable limit, goes to Other, and a window with no free
+column is listed only when the row is expanded. Each bar has a tick for how much of
+its window has passed. A reset time that has already passed is not shown.
+
+Collapsed rows show only these windows. Expand a row with its chevron, or by clicking
+it, to see pacing, reset dates, plan and renewal, credit balances, errors and
+breakdowns such as Grok's per-product split. One row is open at a time, and the
+browser remembers which. The refresh button at the end of each row refreshes that
+provider; text beside it appears only when something needs attention (paused,
+stale, error, setup needed). Each OpenRouter key has its own row.
+
+A usage limit reset that expires within 72 hours turns the row's reset chip amber,
+with the time left until the soonest one, and marks the row's left edge. When the
+list has more rows than fit, it scrolls inside a capped height so the Usage section
+stays on screen, and the line below the list counts the rows still below, including
+any with a reset about to expire.
+
 ### Provider and tool icons
 
 Known providers and usage tools display locally served SVG icons. Unknown tools keep
@@ -211,9 +233,15 @@ key. Entries named in `OPENROUTER_INACTIVE_KEYS` are not queried, and
 `OPENROUTER_QUOTA_KEYS` limits which cards appear. An optional management-key request
 to `GET https://openrouter.ai/api/v1/credits` retrieves one account-wide balance per
 refresh, shown only on cards selected by `OPENROUTER_CREDIT_KEYS` (see below). If
-the endpoint is unavailable, key usage still appears. Each card shows
-total lifetime OpenRouter credit usage in USD, plus the key's
-spending limit, remaining amount, and reset period when reported. Zero usage is
+the endpoint is unavailable, key usage still appears. Each key's row shows the
+account balance. If the key has a spending limit, its bar shows the limit used,
+with a tick for the daily, weekly or monthly period when the limit resets. Otherwise
+the bar shows this UTC month's key spend out of the spend plus the remaining balance,
+with a tick for how much of the month has passed: a bar ahead of the tick will run
+out before the month ends at the current rate, and from the fourth day of the month
+the row then shows the projected run-out date in warning text. The expanded row
+shows total lifetime OpenRouter credit usage in USD, plus the key's spending limit,
+remaining amount, and reset period when reported. Zero usage is
 valid; missing usage stays "Not reported". Authentication errors, invalid responses,
 timeouts, and API failures affect only that entry. Refreshes use the existing
 provider cache, 120 seconds by default, and concurrent refreshes share requests.
@@ -222,15 +250,15 @@ separately when reported.
 
 API clients should read `openrouterKeys`: the provider-level `windows` now contains
 the first entry's four USD usage windows, not the previous `credits` window. It is
-empty if that entry fails, even when another succeeds. The dashboard displays only
-the lifetime total; the other windows remain in the API.
+empty if that entry fails, even when another succeeds. The dashboard uses the lifetime
+total and the monthly window; the daily and weekly windows remain in the API.
 
 Daily periods start at midnight UTC, weekly periods run Monday through Sunday UTC,
 and monthly periods use UTC calendar months. These periods do not follow the chart
 date selector or `USAGE_TIMEZONE`.
 
 BYOK lifetime usage appears separately when reported and
-is not added to credit usage. Limits may include BYOK, as indicated on the card.
+is not added to credit usage. Limits may include BYOK, as indicated in the expanded row.
 Account-wide balances are not per-key spending limits.
 
 Usage belongs to the API key, not to an application or machine. A shared key reports
@@ -404,11 +432,11 @@ Local usage is collected in the background for one date at a time. The parsed re
 
 ### Grok (X Subscription) usage pool
 
-Enable Grok in Manage providers. It defaults to disabled. The card shows the weekly
+Enable Grok in Manage providers. It defaults to disabled. The row shows the weekly
 usage pool that The X Subscription shares between Grok and Cursor: the percentage
-used, the reset time, and how much of it each product used (for example
-`Cursor 2% · Grok Build 1%`). Cursor usage counts toward this pool, so the card also
-covers Cursor on X Subscription plans.
+used and the reset time. The expanded row adds how much of it each product used (for
+example `Cursor 2% · Grok Build 1%`). Cursor usage counts toward this pool, so the row
+also covers Cursor on X Subscription plans.
 
 Credentials come from the Grok CLI's own login on the host running the dashboard,
 looked up the same way as the CLI: `GROK_AUTH_PATH`, then `$GROK_HOME/auth.json`,
@@ -435,14 +463,15 @@ of a zero. Grok uses the default `QUOTA_CACHE_TTL_SECONDS` cache and the same
 
 ### Antigravity quota
 
-Enable Antigravity in Manage providers. It defaults to disabled. The card shows one
-bar per limit that `agy usage --json` reports, named after agy's model group and
-limit with the trailing "Remaining" dropped (for example
-`Gemini Models · Weekly Limit`). Models in a group share its weekly and 5-hour
-limits. Groups keep agy's order, and within a group the 5-hour limit is shown
-before the weekly one, as on the Claude and Codex cards. A limit agy has not
-started yet reports a placeholder reset time, and an elapsed window keeps its old
-one; the card shows those bars without a reset time.
+Enable Antigravity in Manage providers. It defaults to disabled. Models in an agy
+model group share its weekly and 5-hour limits. Collapsed, the row shows the most-used
+group's 5-hour and weekly limits. Expanded, it shows one line per group, in agy's
+order, with a bar for each limit that `agy usage --json` reports. The API names each
+limit after agy's group and limit with the trailing "Remaining" dropped (for example
+`Gemini Models · Weekly Limit`), and gives the group separately as `group`. Within a
+group the 5-hour limit comes before the weekly one. A limit agy has not started yet
+reports a placeholder reset time, and an elapsed window keeps its old one; those
+bars show no reset time.
 
 The dashboard only runs the official Antigravity CLI on the host running the
 dashboard: `AGY_PATH` if set, otherwise `agy` on `PATH`. It never reads agy's login

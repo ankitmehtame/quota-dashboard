@@ -54,26 +54,15 @@ h1, h2 { margin: 0; }
 .section-heading .eyebrow { margin-bottom: 7px; }
 .text-button { border: 0; background: none; color: var(--action); font-size: 12px; padding: 5px 0; }
 .text-button span { font-size: 15px; margin-left: 5px; }
-.quota-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
-.quota-card, .chart-card, .models-card { background: var(--surface); border: 1px solid var(--line); border-radius: 5px; }
-.quota-card { padding: 21px 19px 18px; min-height: 187px; position: relative; overflow: hidden; }
-.quota-card::before { content: ''; position: absolute; top: 0; left: 0; right: 0; height: 2px; background: var(--accent); }
-.provider-head { display: flex; justify-content: space-between; align-items: start; }
+.chart-card, .models-card { background: var(--surface); border: 1px solid var(--line); border-radius: 5px; }
 .provider-name { font: 600 14px var(--display); }
 .provider-sub { color: var(--muted); font-size: 11px; margin-top: 5px; }
-.provider-badge { color: var(--accent); font: 10px var(--mono); text-transform: uppercase; }
-.quota-main { margin-top: 25px; }
 .quota-percent { font: 500 31px var(--mono); letter-spacing: -.08em; }
-.quota-percentage { display: flex; align-items: baseline; gap: 7px; }
-.quota-used-percent small { color: var(--muted); font: 11px var(--mono); letter-spacing: 0; }
-.quota-expected-percent { color: var(--muted); font: 13px var(--mono); letter-spacing: -.05em; }
 .quota-percent.unavailable { font: 500 16px var(--display); letter-spacing: -.03em; color: var(--muted); }
-.quota-label { color: var(--muted); font-size: 11px; margin-left: 5px; }
 .bar { height: 5px; background: var(--surface-inset); border-radius: 10px; margin: 13px 0 10px; overflow: hidden; }
 .bar span { display: block; height: 100%; border-radius: inherit; background: var(--accent); }
 .quota-foot { display: flex; justify-content: space-between; color: var(--muted); font: 10px var(--mono); }
 .quota-error { color: var(--danger); font-size: 11px; line-height: 1.4; margin-top: 13px; }
-.quota-empty { color: var(--faint); font-size: 11px; margin-top: 21px; }
 .stale { color: var(--orange); }
 .usage-section { margin-top: 67px; }
 .usage-heading { margin-bottom: 21px; }
@@ -87,7 +76,6 @@ h1, h2 { margin: 0; }
 .chart-topline span { color: var(--muted); display: block; font-size: 11px; margin-top: 4px; }
 .chart-legend { color: var(--muted); display: flex; gap: 8px; align-items: center; font-size: 10px !important; margin-top: 5px; }
 .legend-key, .tooltip-harness-dot, .chart-segment { background: var(--tool-color, var(--neutral)); }
-.quota-card { --accent: var(--tool-color, var(--neutral)); }
 .chart-legend button.chart-legend-item { --source-color: var(--tool-color); }
 .legend-key, .today-key i { display: inline-block; width: 7px; height: 7px; border-radius: 1px; margin-left: 6px; }
 .chart { height: 175px; margin-top: 26px; position: relative; display: flex; align-items: end; gap: 5px; border-bottom: 1px solid var(--line); background: repeating-linear-gradient(to bottom, transparent 0, transparent 43px, var(--line) 44px); padding: 0 2px; }
@@ -149,7 +137,7 @@ dialog::backdrop { background: color-mix(in srgb, var(--bg) 72%, transparent); b
 .chart-tooltip .harness-row .harness-name { color: var(--text); }
 .chart-tooltip .harness-row.hovered .harness-name { color: var(--action); font-weight: 700; }
 .chart-segment:hover .chart-tooltip, .chart-column:focus .chart-tooltip { display: block; }
-@media (max-width: 850px) { .app-shell { padding: 0 22px; }.quota-grid { grid-template-columns: repeat(2, 1fr); }.usage-layout { grid-template-columns: 1fr; } }
+@media (max-width: 850px) { .app-shell { padding: 0 22px; }.usage-layout { grid-template-columns: 1fr; } }
 .chart-column { border: 0; padding: 0; background: transparent; color: inherit; cursor: pointer; }.day-details-content { margin-top: 22px; }.detail-group { border-top: 1px solid var(--line); padding: 13px 0; }.detail-group h3 { margin: 0 0 8px; font: 600 12px var(--display); text-transform: capitalize; }.detail-model { display: flex; justify-content: space-between; gap: 14px; color: var(--muted); font: 10px var(--mono); padding: 7px 0; }.detail-model span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.detail-model span:last-child { flex-shrink: 0; }
 .day-details-summary { display: flex; gap: 12px; margin-top: 8px; color: var(--muted); font: 10px var(--mono); }
 .day-details-summary strong { color: var(--text); font-weight: 500; }
@@ -164,14 +152,11 @@ dialog::backdrop { background: color-mix(in srgb, var(--bg) 72%, transparent); b
 .model-name-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .model-provider { color: var(--muted); font: 10px var(--mono); margin-top: 3px; display: flex; align-items: center; gap: 6px; min-width: 0; }
 .model-provider-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.quota-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); }
-.quota-window-separated { border-top: 1px solid var(--line); margin-top: 19px; padding-top: 17px; }
 .quota-window-name { color: var(--accent); font: 10px var(--mono); letter-spacing: .08em; margin-bottom: 10px; text-transform: uppercase; }
 .range-picker { display: flex; align-items: center; gap: 7px; }.range-tab, .range-menu-button { border: 1px solid var(--line); border-radius: 4px; background: var(--surface); color: var(--muted); font: 11px var(--mono); padding: 8px 11px; }.range-tab.active, .range-tab:hover, .range-menu-button:hover { border-color: var(--action); color: var(--action); }.range-menu { position: relative; }.range-menu-button span { color: var(--action); margin-left: 7px; }.range-menu-items { display: none; position: absolute; z-index: 10; top: calc(100% + 5px); right: 0; min-width: 110px; padding: 4px; border: 1px solid var(--line); border-radius: 4px; background: var(--surface-raised); box-shadow: 0 8px 25px #0008; }.range-menu-items.open { display: grid; }.range-menu-items button { border: 0; border-radius: 3px; background: transparent; color: var(--muted); text-align: left; font: 11px var(--mono); padding: 8px; }.range-menu-items button:hover { color: var(--action); background: color-mix(in srgb, var(--action) 10%, transparent); }
 .bar { position: relative; }
 .bar { overflow: visible; }
 .quota-now-marker { padding: 0; border: 0; text-align: left; }
-.quota-card { overflow: visible; }
 .bar > span { display: block; height: 100%; border-radius: inherit; background: var(--accent); }
 .quota-now-tooltip { display: none !important; height: auto !important; min-height: 0 !important; width: max-content; max-width: 240px; background: var(--surface-raised) !important; }
 .quota-now-tooltip span { height: auto !important; width: auto !important; background: transparent !important; }
@@ -205,7 +190,6 @@ dialog::backdrop { background: color-mix(in srgb, var(--bg) 72%, transparent); b
 .chart-legend button.chart-legend-item .icon-fallback { visibility: hidden; }
 .chart-legend .legend-key { flex-shrink: 0; margin: 0; }
 .detail-group h3 .legend-key { margin: 0 6px 0 0; }
-.quota-card .provider-name { display: flex; align-items: center; gap: 7px; }
 .setting-row .provider-name { display: flex; align-items: center; gap: 6px; }
 .model-provider > .legend-key, .setting-row .provider-name > .legend-key { margin: 0; flex-shrink: 0; }
 .source-icon, .chart-topline .source-icon, .chart-tooltip .source-icon { display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; flex: 0 0 14px; margin: 0; vertical-align: middle; }
@@ -217,7 +201,7 @@ dialog::backdrop { background: color-mix(in srgb, var(--bg) 72%, transparent); b
 .source-icon .legend-key, .source-icon .tooltip-harness-dot, .detail-group h3 .source-icon .legend-key { margin: 0; }
 .detail-group h3 > .source-icon, .chart-tooltip .harness-row > .source-icon { margin-right: 6px; }
 .tooltip-harness-dot { display: inline-block; width: 7px; height: 7px; border-radius: 1px; margin-right: 6px; }
-@media (max-width: 560px) { .quota-grid { grid-template-columns: 1fr; }.quota-card { min-height: 165px; }.usage-section { margin-top: 51px; }.section-heading { align-items: start; gap: 15px; }.usage-heading { display: block; }.segmented { margin-top: 17px; width: fit-content; }.chart-card, .models-card { padding: 17px; }.status-strip { align-items: start; }footer { flex-wrap: wrap; }.footer-version { width: 100%; margin: 4px 0 0; } }
+@media (max-width: 560px) { .usage-section { margin-top: 51px; }.section-heading { align-items: start; gap: 15px; }.usage-heading { display: block; }.segmented { margin-top: 17px; width: fit-content; }.chart-card, .models-card { padding: 17px; }.status-strip { align-items: start; }footer { flex-wrap: wrap; }.footer-version { width: 100%; margin: 4px 0 0; } }
 @media (max-width: 560px) {
   .cold-date-row { grid-template-columns: 1fr; gap: 0; }
 }
@@ -405,44 +389,12 @@ h1 { font-size: 28px; line-height: 1.2; font-weight: 500; letter-spacing: -.035e
 h2 { font-size: 22px; line-height: 1.3; letter-spacing: -.025em; font-weight: 500; }
 .dashboard-heading p { color: var(--muted); margin: 0 0 0 auto; line-height: 1.6; max-width: 70ch; text-align: right; }
 .text-button { color: var(--action); font-size: 14px; min-height: 40px; }
-.quota-grid { gap: 16px; align-items: stretch; grid-template-columns: repeat(auto-fit, minmax(min(100%, 265px), 1fr)); }
-/* Share header, account metadata, and body tracks within each desktop row. */
-.quota-card { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: subgrid; grid-row: span 3; row-gap: 0; padding: 22px; border: 0; border-radius: 10px; min-height: 210px; }
-.quota-card > .provider-head, .quota-meta, .quota-main { align-self: start; min-width: 0; }
-.quota-card::before { content: none; }
-.provider-head { gap: 12px; }
 .provider-name { font-size: 16px; font-weight: 600; }
 .provider-sub { font-size: 13px; line-height: 1.45; }
-.provider-badge { color: var(--muted); font-size: 12px; text-transform: capitalize; white-space: nowrap; }
-/* Status badge doubles as a per-provider quota refresh. The label keeps the badge's size; on hover devices the
-   button covers only the icon at the badge's right edge, and on touch it covers the whole label. */
-.provider-refresh-wrap { position: relative; display: inline-grid; align-items: center; justify-items: end; min-height: 16px; }
-.provider-refresh { appearance: none; position: absolute; top: 50%; right: -5px; display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--muted); transform: translateY(-50%); cursor: pointer; }
-.provider-refresh .refresh-icon { visibility: hidden; }
-.provider-refresh:focus-visible { outline: 2px solid var(--action); outline-offset: 1px; }
-.provider-refresh:focus-visible + .provider-badge-label, .provider-refresh.is-refreshing + .provider-badge-label, .provider-refresh.is-refreshed + .provider-badge-label { visibility: hidden; }
-.provider-refresh:focus-visible .refresh-icon, .provider-refresh.is-refreshing .refresh-icon, .provider-refresh.is-refreshed .refresh-icon { visibility: visible; }
-@media (hover: hover) {
-  .quota-card:hover .provider-refresh + .provider-badge-label { visibility: hidden; }
-  .quota-card:hover .provider-refresh .refresh-icon { visibility: visible; }
-  .provider-refresh:hover:not([aria-disabled="true"]) { color: var(--action); background: color-mix(in srgb, var(--action) 12%, transparent); }
-}
-@media (hover: none) {
-  /* Touch shows the label rather than the icon, so dim the label while the badge is paused. */
-  .provider-refresh.is-paused + .provider-badge-label { opacity: .4; }
-  .provider-refresh { top: -4px; right: -4px; bottom: -4px; left: -4px; width: auto; height: auto; place-items: center end; padding-right: 4px; transform: none; }
-}
-.provider-refresh[aria-disabled="true"] { cursor: not-allowed; }
-.provider-refresh.is-refreshing { cursor: wait; color: var(--action); }
-.provider-refresh[aria-disabled="true"]:not(.is-refreshing) .refresh-icon { opacity: .4; }
 .quota-plan { color: var(--muted); font-size: 13px; letter-spacing: 0; text-transform: none; margin-top: 16px; }
 .quota-renewal { font-size: 12px; }
-.quota-main { margin-top: 20px; }
 .quota-window-name { color: var(--text); font-size: 14px; letter-spacing: 0; text-transform: capitalize; margin-bottom: 8px; }
-.quota-window-separated { margin-top: 22px; padding-top: 18px; }
-.quota-reading { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; }
 .quota-percent { font-size: 28px; letter-spacing: -.035em; }
-.quota-used-percent small { font-size: 14px; }
 .quota-reset-label { font-size: 12px; color: var(--muted); }
 .bar { height: 9px; margin: 16px 0 12px; background: var(--surface-inset); border-radius: 3px; }
 .bar > span { border-radius: 3px; }
@@ -566,8 +518,6 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
   .top-actions { display: flex; flex-wrap: wrap; justify-content: end; gap: 8px; max-width: 280px; }
   .header-refresh { order: 3; flex-basis: 100%; text-align: right; font-size: 12px; }
   .dashboard-heading { padding-top: 26px; }
-  .quota-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .quota-card { padding: 18px; }
   .usage-controls { gap: 12px; }
 }
 @media (max-width: 560px) {
@@ -579,9 +529,6 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
   .top-actions { max-width: 190px; }
   .dashboard-heading { align-items: start; flex-direction: column; gap: 6px; }
   .dashboard-heading p { margin-left: 0; text-align: left; }
-  .quota-grid { grid-template-columns: 1fr; }
-  .quota-card { display: block; grid-row: auto; }
-  .quota-meta:empty { display: none; }
   .usage-heading { display: flex; }
   .usage-controls { margin-top: 0; justify-content: start; width: 100%; }
   .usage-refresh-button { order: 3; }
@@ -650,3 +597,93 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
 .import-notes { display: grid; gap: 4px; margin: 10px 0 0; padding-left: 18px; color: var(--muted); font-size: 12px; }
 .import-warning, .import-stat.import-warning .import-stat-value { color: var(--orange); }
 @media (max-width: 520px) { .import-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+/* Quota rows: one row per provider in a list that scrolls inside a capped height, so Usage stays on screen.
+   Rows share the list's columns through subgrid, so bars line up from row to row. */
+.quota-grid { position: relative; display: grid; grid-template-columns: [name] minmax(150px, 1.1fr) [short] minmax(0, 1fr) [weekly] minmax(0, 1fr) [other] minmax(0, 1fr) [actions] auto; column-gap: 22px; row-gap: 6px; align-content: start; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
+.quota-grid.has-more { -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 36px), transparent); mask-image: linear-gradient(to bottom, #000 calc(100% - 36px), transparent); }
+.quota-columns, .quota-row, .quota-row-summary, .quota-row-details, .quota-subrow { grid-column: 1 / -1; display: grid; grid-template-columns: subgrid; }
+.quota-columns { position: sticky; top: 0; z-index: 3; margin-bottom: -6px; padding: 0 16px 12px; background: linear-gradient(var(--bg) calc(100% - 6px), transparent); color: var(--muted); font-size: 12px; }
+.quota-row { --accent: var(--tool-color, var(--neutral)); padding: 12px 16px; border-radius: 10px; background: var(--surface); }
+.quota-row.has-expiring-reset { box-shadow: inset 3px 0 0 var(--orange); }
+.quota-row-summary { align-items: center; cursor: pointer; }
+.quota-row-name { display: flex; align-items: center; gap: 9px; min-width: 0; font-size: 15px; font-weight: 600; }
+.quota-row-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.quota-cell { min-width: 0; }
+.quota-cell-reading { display: flex; align-items: baseline; gap: 8px; min-width: 0; white-space: nowrap; }
+.quota-cell-value { font-size: 17px; font-weight: 600; letter-spacing: -.02em; }
+.quota-cell-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: 12px; }
+.quota-cell-sub { display: none; }
+.quota-cell.is-warning .quota-cell-value, .quota-cell.is-warning .quota-cell-label { color: var(--orange); }
+.quota-cell.is-empty::before { content: '—'; color: var(--faint); }
+.quota-row .bar { height: 6px; margin: 7px 0 0; }
+.quota-row .quota-now-marker { top: -4px; bottom: -4px; width: 2px; }
+.quota-row-message { grid-column: short / actions; color: var(--muted); font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; }
+.quota-row-message.is-danger { color: var(--danger); }
+.quota-row-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; white-space: nowrap; }
+.quota-row-status { font-size: 12px; }
+.quota-row-status.is-ok { color: var(--action); }
+.quota-row-status.is-warning { color: var(--orange); }
+.quota-row-status.is-danger { color: var(--danger); }
+.quota-row-status.is-muted { color: var(--muted); }
+.quota-reset-chip { padding: 2px 9px; border: 1px solid transparent; border-radius: 999px; background: var(--surface-raised); color: var(--muted); font-size: 12px; }
+.quota-reset-chip.is-expiring { border-color: color-mix(in srgb, var(--orange) 45%, transparent); background: color-mix(in srgb, var(--orange) 15%, transparent); color: var(--orange); }
+.quota-refresh, .quota-toggle { appearance: none; display: grid; place-items: center; width: 30px; height: 30px; padding: 0; border: 1px solid var(--line); border-radius: 7px; background: transparent; color: var(--muted); }
+.quota-toggle { border-color: transparent; }
+.quota-toggle svg { transition: transform .15s; }
+.quota-row.is-expanded .quota-toggle svg { transform: rotate(180deg); }
+.quota-refresh:hover:not([aria-disabled="true"]), .quota-toggle:hover { color: var(--action); background: color-mix(in srgb, var(--action) 12%, transparent); }
+.quota-refresh:focus-visible, .quota-toggle:focus-visible { outline: 2px solid var(--action); outline-offset: 1px; }
+.quota-refresh[aria-disabled="true"] { cursor: not-allowed; }
+.quota-refresh[aria-disabled="true"]:not(.is-refreshing) .refresh-icon { opacity: .4; }
+.quota-refresh.is-refreshing { border-color: var(--action); color: var(--action); cursor: wait; }
+.quota-refresh.is-refreshed { border-color: var(--action); }
+.quota-refresh.is-error { border-color: color-mix(in srgb, var(--danger) 55%, transparent); color: var(--danger); }
+.quota-row-details { row-gap: 10px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); cursor: auto; }
+.quota-row-details[hidden] { display: none; }
+.quota-subrow { align-items: center; }
+.quota-subrow-name { padding-left: 29px; color: var(--muted); font-size: 13px; }
+.quota-detail-body { grid-column: short / -1; display: grid; gap: 10px; font-size: 13px; }
+.quota-detail-sub { color: var(--muted); }
+.quota-detail-reading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; }
+.quota-detail-window .quota-window-name { margin: 0; font-size: 13px; font-weight: 500; }
+.quota-detail-value { color: var(--muted); }
+.quota-row-details .quota-pacing { justify-content: flex-start; margin-top: 2px; }
+.quota-row-details .quota-plan, .quota-row-details .quota-error, .quota-row-details .quota-credit-balance { margin-top: 0; }
+.quota-row-details .quota-resets { margin-top: 0; padding-top: 10px; }
+.quota-row-details .quota-foot { margin-top: 4px; }
+.quota-row-details .quota-balance { font-size: 17px; }
+.quota-reset.is-expiring .quota-reset-title, .quota-reset.is-expiring .quota-reset-expiry { color: var(--orange); }
+.quota-more { display: block; min-height: 30px; margin: 4px auto 0; padding: 4px 10px; border: 0; background: none; color: var(--muted); font-size: 12px; }
+.quota-more[hidden] { display: none; }
+.quota-more:hover { color: var(--action); }
+.quota-more-warning { color: var(--orange); }
+.quota-empty-row { grid-column: 1 / -1; padding: 16px; border-radius: 10px; background: var(--surface); color: var(--faint); font-size: 13px; }
+@media (max-width: 900px) {
+  .quota-chip-long, .quota-cell-inline-reset { display: none; }
+  .quota-cell-sub { display: block; margin-top: 3px; color: var(--muted); font-size: 11px; }
+  .quota-grid { grid-template-columns: [name] minmax(120px, .8fr) [short] minmax(0, 1fr) [weekly] minmax(0, 1fr) [other] minmax(0, 1fr) [actions] auto; column-gap: 14px; }
+}
+/* Phones: the name and actions share the first line, and each window takes a third of the second. */
+@media (max-width: 560px) {
+  .quota-columns { display: none; }
+  .quota-grid { display: flex; flex-direction: column; gap: 6px; }
+  .quota-row { display: block; padding: 10px 12px; }
+  .quota-row-summary, .quota-subrow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
+  .quota-row-summary::after { content: ''; order: 2; flex-basis: 100%; }
+  .quota-row-name { order: 1; flex: 1 1 0; }
+  .quota-row-actions { order: 1; gap: 6px; }
+  .quota-row-summary > .quota-cell, .quota-subrow > .quota-cell { order: 3; flex: 0 0 calc((100% - 20px) / 3); }
+  .quota-row-message { order: 3; flex: 1 1 100%; }
+  .quota-cell.is-empty::before { content: none; }
+  .quota-cell-reading { flex-direction: row-reverse; justify-content: space-between; gap: 4px; }
+  .quota-cell-value { font-size: 13px; }
+  .quota-cell-label { font-size: 11px; }
+  .quota-cell-inline-reset, .quota-cell-group { display: none; }
+  .quota-cell-sub { display: block; margin-top: 3px; color: var(--muted); font-size: 10px; }
+  .quota-row .bar { margin-top: 4px; }
+  .quota-row-details { display: block; margin-top: 10px; padding-top: 10px; }
+  .quota-subrow { margin-bottom: 10px; }
+  .quota-subrow-name { flex: 1 1 100%; padding-left: 0; }
+  .quota-subrow-end { display: none; }
+}

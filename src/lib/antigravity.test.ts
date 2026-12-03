@@ -39,6 +39,9 @@ test("Antigravity maps every agy bucket to a used-percent window", () => {
     "Claude and GPT models · Five Hour Limit", "Claude and GPT models · Weekly Limit",
   ]);
   assert.deepEqual(windows.map((window) => window.windowSeconds), [18_000, 604_800, 18_000, 604_800]);
+  // The dashboard groups rows by agy's group name, so it is kept apart from the display name.
+  assert.deepEqual(windows.map((window) => window.group), ["Gemini Models", "Gemini Models", "Claude and GPT models", "Claude and GPT models"]);
+  assert.equal(parseAntigravityQuota({ command: { data: { groups: [{ buckets: [{ name: "Weekly", window: "weekly", remaining_fraction: 1 }] }] } } }, now)[0].group, undefined);
   const weekly = windows[1];
   assert.ok(Math.abs(weekly.usedPercent! - 22.8741466999054) < 1e-9);
   assert.equal(weekly.resetAt, "2026-12-08T06:07:34.000Z");

@@ -20,6 +20,8 @@ export type QuotaWindow = {
   requestCount: number | null;
   unit: string | null;
   source: string;
+  /** A provider's own grouping of windows, such as an Antigravity model group. Absent when the provider has none. */
+  group?: string;
 };
 
 export type RateLimitResetCredit = {
@@ -239,6 +241,7 @@ export function usageWindow(input: Partial<QuotaWindow> & { name: string }): Quo
     requestCount: input.requestCount == null ? null : numberOrNull(input.requestCount),
     unit: input.unit ?? null,
     source: input.source ?? "provider",
+    ...(input.group ? { group: input.group } : {}),
   };
 }
 
