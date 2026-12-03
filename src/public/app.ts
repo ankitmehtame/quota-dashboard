@@ -939,8 +939,9 @@ function renderQuotas(data: Dashboard): void {
   const rows = providerOrder.filter((id) => data.providers[id]?.enabled).map((id) => quotaRows(id, data.providers[id], data.quotas[id])).join("");
   grid.innerHTML = rows ? `${quotaColumnsHeader()}${rows}` : `<div class="quota-empty-row">No providers enabled. Open Settings to begin.</div>`;
   grid.scrollTop = scrollTop;
-  if (focusKey) grid.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(focusKey)}"]`)?.focus({ preventScroll: true });
+  // Bind first so restoring focus to a reset chip reopens its tooltip.
   bindQuotaTooltips();
+  if (focusKey) grid.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(focusKey)}"]`)?.focus({ preventScroll: true });
   scheduleCooldownRender(data);
   sizeQuotaPanel();
 }
