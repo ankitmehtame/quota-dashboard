@@ -22,4 +22,7 @@ test("quota rerenders close active card tooltips without closing the header tool
   assert.match(render, /closeActiveQuotaTooltip\(\)/);
   assert.match(render, /\.innerHTML\s*=/);
   assert.match(render, /bindQuotaTooltips\(\)/);
+  // Tooltips are bound before focus returns, so a focused reset chip shows its list again after the redraw.
+  const body = render.slice(0, render.indexOf("function toggleQuotaRow("));
+  assert.ok(body.indexOf("bindQuotaTooltips()") < body.indexOf(".focus({ preventScroll: true })"));
 });
