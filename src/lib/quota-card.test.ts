@@ -520,12 +520,23 @@ test("rows place windows in the short, weekly and other columns and keep extra w
   // The second weekly window goes to Other; a third has no free column and is listed only when expanded.
   assert.deepEqual(cells, ["14% 5h", "16% weekly", "3% Sonnet wk"]);
   assert.match(html, /quota-window-name">Fable \(Weekly\)</);
-  // The most-used window wins a shared column: a fully used Fable limit takes Other from Sonnet at 3%.
+  // The most-used window wins Other: a fully used Fable limit takes it from Sonnet at 3%.
   const full = renderRow("claude", { windows: parseClaudeQuota({ five_hour: { utilization: 14 }, seven_day: { utilization: 16 },
     seven_day_sonnet: { utilization: 3 }, limits: [{ kind: "weekly_scoped", scope: { model: { display_name: "Fable" } }, percent: 100 }] }) });
   assert.match(summaryOf(full), /quota-cell-value">100%<\/span><span class="quota-cell-label"[^>]*>Fable wk/);
   assert.doesNotMatch(summaryOf(full), /Sonnet wk/);
   assert.match(full, /quota-window-name">Sonnet \(Weekly\)</);
+  // The account-wide weekly limit, reported first, keeps Weekly however full the model limits are.
+  const busy = summaryOf(renderRow("claude", { windows: parseClaudeQuota({ five_hour: { utilization: 14 }, seven_day: { utilization: 40 },
+    seven_day_sonnet: { utilization: 50 }, limits: [{ kind: "weekly_scoped", scope: { model: { display_name: "Fable" } }, percent: 100 }] }) }));
+  assert.match(busy, /40%<\/span><span class="quota-cell-label"[^>]*>weekly</);
+  assert.match(busy, /100%<\/span><span class="quota-cell-label"[^>]*>Fable wk</);
+  // Equal use goes to the window reported first, including one displaced from another column.
+  const tie = summaryOf(renderRow("codex", { windows: [
+    { name: "A", usedPercent: 50, windowSeconds: 18_000 }, { name: "B", usedPercent: 25, windowSeconds: 18_000 }, { name: "C", usedPercent: 25, windowSeconds: 2_592_000 },
+  ] }));
+  assert.match(tie, />B</);
+  assert.doesNotMatch(tie, />C</);
   assert.equal(renderRow("grok", { windows: [{ name: "Weekly", usedPercent: 5, windowSeconds: 604_800 }] }).match(/quota-cell is-empty/g)?.length, 2);
   // A weekly length worked out from period timestamps can be a little short of seven days.
   const nearlyWeekly = summaryOf(renderRow("grok", { windows: [{ name: "Weekly", usedPercent: 5, windowSeconds: 604_799.983 }] }));
@@ -648,9 +659,9 @@ test("grouped windows with no free column are listed in the expanded row", () =>
   ];
   const html = renderRow("antigravity", { windows });
   const details = html.slice(html.indexOf('<div class="quota-row-details"'));
-  // The most used win the columns: Hourly (30%) takes Short, Daily (20%) moves to Other, and Five Hour (10%) has none left.
-  assert.match(details, /quota-window-name">A · Five Hour</);
-  assert.doesNotMatch(details, /quota-window-name">A · Hourly</);
+  // Five Hour, reported first, keeps Short; of the windows pushed out, Hourly (30%) takes Other and Daily (20%) has none.
+  assert.match(details, /quota-window-name">A · Daily</);
+  assert.doesNotMatch(details, /quota-window-name">A · (Hourly|Five Hour)</);
 });
 
 test("the shared OpenRouter total counts a repeated key once and leaves out readings from an earlier month", () => {
