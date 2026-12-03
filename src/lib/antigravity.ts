@@ -143,7 +143,12 @@ const maxMessageInput = 4_000;
 function cleanMessage(value: string): string {
   let input = value.slice(0, maxMessageInput);
   // The word cut by the limit may be the part of an address before its "@", so it is dropped.
-  if (value.length > maxMessageInput) input = input.replace(/\S*$/, "");
+  if (value.length > maxMessageInput) {
+    // A backward scan, since /\S*$/ rescans from every start position.
+    let end = input.length;
+    while (end > 0 && !/\s/.test(input[end - 1])) end--;
+    input = input.slice(0, end);
+  }
   const words = input.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").replace(/[\x00-\x1f\x7f]+/g, " ").split(/\s+/);
   // Any word with an "@" is treated as an account: a linear scan, and it also catches dot-less or long addresses.
   const text = words.map((word) => word.includes("@") ? "[account]" : word).join(" ").trim();
@@ -164,7 +169,8 @@ function payloadMessage(payload: ObjectValue): string {
 // outage, not a signed-out account, while "login timed out" or "model unavailable" are not outages.
 const networkFailure = /\b(dial tcp|no such host|connection (?:refused|reset)|network (?:is )?unreachable|i\/o timeout|connection timed out|TLS handshake timeout|Client\.Timeout exceeded|context deadline exceeded|code = (?:Unavailable|DeadlineExceeded)|service unavailable|temporary failure in name resolution|ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN)\b/i;
 const loginFailure = /\b(log(?:ged)? ?in|sign(?:ed)? ?in|unauthenticated|unauthori[sz]ed|credentials?|invalid_grant|authenticat\w*|reauth\w*|token (?:(?:has )?been |is |has )?(?:expired|revoked|invalid)|(?:expired|revoked|invalid) (?:access |refresh )?token)\b/i;
-const signInInstruction = /\b(?:run|use)\b[^.;]*\b(?:to (?:log ?in|sign ?in|auth(?:enticate)?)|auth login|login)\b/i;
+// An instruction names agy right after its verb, so "Failed to use saved login credentials" is not one.
+const signInInstruction = /\b(?:run|use)\s+`?agy\b[^.;]*?\b(?:to (?:log ?in|sign ?in|auth(?:enticate)?)|auth login|login)\b/i;
 // gRPC-style status codes agy may report in place of SUCCESS.
 const statusKinds: Record<string, ProviderResult["errorKind"]> = { UNAUTHENTICATED: "authentication", UNAVAILABLE: "network", DEADLINE_EXCEEDED: "network" };
 
