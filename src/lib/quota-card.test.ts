@@ -761,3 +761,20 @@ test("OpenRouter rows sharing a balance project from one reading time", () => {
   assert.equal(dates.length, 2);
   assert.equal(dates[0], dates[1]);
 });
+
+test("OpenRouter use stays unknown when the limit may cover BYOK and only lifetime BYOK spend is reported", () => {
+  const html = summaryOf(renderRow("openrouter", { openrouterKeys: [{ id: "default", label: "Default", configured: true, status: "ok",
+    ...parseOpenRouterUsage({ data: { usage: 50, usage_monthly: 4, byok_usage: 20, limit: 20, limit_reset: "monthly" } }) }] }, {}, Date.parse("2026-12-03T12:00:00Z")));
+  assert.match(html, /quota-cell-value">\$20\.00<\/span><span class="quota-cell-label">key limit</);
+});
+
+test("an OpenRouter key without a balance shows its month's spend in the expanded row", () => {
+  const html = renderRow("openrouter", { openrouterKeys: [{ id: "default", label: "Default", configured: true, status: "ok",
+    ...parseOpenRouterUsage({ data: { usage: 2000, usage_monthly: 1234.56 } }) }] }, {}, Date.parse("2026-12-03T12:00:00Z"));
+  assert.match(html, /<div class="quota-foot"><span>\$1,?234\.56 spent this UTC month<\/span><\/div>/);
+});
+
+test("Ollama credits without a billing period say the reset is not reported", () => {
+  const html = renderOllama({ included: { balance_usd: 2.06662, allowance_usd: 2.5 }, purchased: { balance_usd: 0 } });
+  assert.match(html, /quota-reset-label">Reset not reported</);
+});

@@ -99,7 +99,8 @@ Files added directly by another process appear after the cache expires.
 ### Quota list
 
 Each enabled provider is one row, in the order set in Settings; rows are never
-re-sorted. A row has three columns: the short window (5-hour or daily), the weekly
+re-sorted. A row has three columns: the short window (any window up to a day, such as
+5-hour or daily), the weekly
 window, and Other. Each window sits in the column that matches its length. When two
 windows want Short or Weekly, the one the provider reports first keeps it, so a
 provider's main limits stay in place. The others compete for Other with Other's own

@@ -63,6 +63,8 @@ h1, h2 { margin: 0; }
 .bar span { display: block; height: 100%; border-radius: inherit; background: var(--accent); }
 .quota-foot { display: flex; justify-content: space-between; color: var(--muted); font: 10px var(--mono); }
 .quota-error { color: var(--danger); font-size: 11px; line-height: 1.4; margin-top: 13px; }
+/* Empty states in the Usage section and its dialogs. */
+.quota-empty { color: var(--faint); font-size: 11px; margin-top: 21px; }
 .stale { color: var(--orange); }
 .usage-section { margin-top: 67px; }
 .usage-heading { margin-bottom: 21px; }
