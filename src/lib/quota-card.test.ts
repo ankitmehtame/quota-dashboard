@@ -597,7 +597,7 @@ test("OpenRouter period readings from before the current period ask for a refres
   const key = (data: Record<string, unknown>, fetchedAt: string) => ({ openrouterKeys: [{ id: "default", label: "Default", configured: true, status: "ok", fetchedAt, ...parseOpenRouterUsage({ data }), accountBalanceUsd: 5 }] });
   const now = Date.parse("2026-12-01T00:30:00Z");
   const month = summaryOf(renderRow("openrouter", key({ usage: 9, usage_monthly: 9 }, "2026-11-30T23:50:00Z"), {}, now));
-  assert.match(month, /title="This reading is from the previous month \(UTC\); refresh to update"><div class="quota-cell-reading"><span class="quota-cell-value">—<\/span><span class="quota-cell-label">refresh</);
+  assert.match(month, /title="This reading is from the previous month \(UTC\); refresh to update"><div class="quota-cell-reading"><span class="quota-cell-value">Refresh<\/span><\/div>/);
   // The expanded row says so too.
   assert.match(renderRow("openrouter", key({ usage: 9, usage_monthly: 9 }, "2026-11-30T23:50:00Z"), {}, now), /the last reading is from the previous month · refresh to update/);
   assert.doesNotMatch(month, /class="bar"/);
@@ -606,6 +606,9 @@ test("OpenRouter period readings from before the current period ask for a refres
   // The expanded limit line says its remaining amount is from the previous period.
   const dayDetails = renderRow("openrouter", key({ usage: 9, usage_daily: 4, limit: 5, limit_remaining: 1, limit_reset: "daily" }, "2026-11-30T23:50:00Z"), {}, now);
   assert.match(dayDetails, /\$1\.00 remaining in the previous period · refresh to update/);
+  // Also when the limit reports no remaining amount.
+  const monthDetails = renderRow("openrouter", key({ usage: 9, usage_monthly: 4, limit: 5, limit_reset: "monthly" }, "2026-11-30T23:50:00Z"), {}, now);
+  assert.match(monthDetails, /remaining not reported · the last reading is from the previous period, refresh to update/);
   // A reading from this period is used as is.
   assert.match(summaryOf(renderRow("openrouter", key({ usage: 9, usage_monthly: 9 }, "2026-12-01T00:10:00Z"), {}, now)), /quota-cell-value">\$9\.00</);
 });
@@ -709,6 +712,9 @@ test("OpenRouter key rows carry the full key name for narrow columns", () => {
   const html = renderRow("openrouter", { openrouterKeys: [{ id: "key-1", label: "Production analytics", configured: true, status: "ok", ...parseOpenRouterUsage({ data: { usage: 1 } }) }] });
   assert.match(html, /class="quota-row-name" title="OpenRouter · Production analytics · Key Production analytics · credit usage in USD"/);
   assert.match(html, /quota-detail-sub">Key Production analytics · credit usage in USD</);
+  // The visible name is the label alone; the icon says OpenRouter.
+  assert.match(html, /<span class="quota-row-title">Production analytics<\/span>/);
+  assert.match(html, /aria-label="Refresh OpenRouter · Production analytics quota/);
 });
 
 test("an OpenRouter limit that may include BYOK is unknown while BYOK spend exists", () => {
@@ -717,4 +723,14 @@ test("an OpenRouter limit that may include BYOK is unknown while BYOK spend exis
   // No BYOK spend leaves no doubt.
   assert.match(render({ usage: 50, usage_monthly: 4, byok_usage: 0, byok_usage_monthly: 0, limit: 20, limit_reset: "monthly" }), /\$16\.00 left of \$20\.00/);
   assert.match(render({ usage: 50, usage_monthly: 4, limit: 20, limit_reset: "monthly" }), /\$16\.00 left of \$20\.00/);
+});
+
+test("OpenRouter rows sharing a balance project from one reading time", () => {
+  const now = Date.parse("2026-12-16T00:00:00Z");
+  const key = (id: string, fetchedAt: string) => ({ id, label: id, configured: true, status: "ok", fetchedAt,
+    ...parseOpenRouterUsage({ data: { usage: 15, usage_monthly: 15 } }), accountBalanceUsd: 10 });
+  const html = renderRow("openrouter", { openrouterKeys: [key("a", "2026-12-14T00:00:00Z"), key("b", "2026-12-15T12:00:00Z")] }, {}, now);
+  const dates = [...html.matchAll(/out ~([A-Za-z]+ \d+)/g)].map((match) => match[1]);
+  assert.equal(dates.length, 2);
+  assert.equal(dates[0], dates[1]);
 });

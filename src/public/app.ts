@@ -1,5 +1,5 @@
 type QuotaWindow = { name?: string; usedPercent?: number | null; usedValue?: number | null; limitValue?: number | null; requestCount?: number | null; windowStart?: string | null; windowEnd?: string | null; unit?: string | null; resetAt?: string | null; windowSeconds?: number | null; valueLabel?: string | null; balanceLabel?: string | null; spentLabel?: string | null; group?: string };
-type Provider = { id: string; name: string; shortName: string; accent: string; description: string; enabled: boolean; configured: boolean; status: string };
+type Provider = { id: string; name: string; shortName: string; accent: string; description: string; enabled: boolean; configured: boolean; status: string; rowTitle?: string };
 type OpenRouterKeyResult = { id: string; label: string; configured: boolean; status: string; error: string | null; fetchedAt: string; windows: QuotaWindow[]; accountBalanceUsd?: number; duplicateOf?: string; byokWindows?: QuotaWindow[]; effectiveBudget?: { scope: string; limitUsd: number; remainingUsd: number | null }; spendingLimit?: { limitUsd: number; remainingUsd: number | null; reset: "daily" | "weekly" | "monthly" | "unknown" | null; includesByok: boolean | null } };
 type PricingStatus = { missingPricing?: boolean };
 type ModelUsageItem = PricingStatus & { model: string; costUsd: number; totalTokens?: number };
@@ -12,7 +12,7 @@ type UsageBucket = UsageDay & { from: string; to: string; days: UsageDay[] };
 type UsageRecord = PricingStatus & { hostId?: string; date: string; provider: string; model: string; inputTokens: number; cachedInputTokens: number; cacheCreationTokens: number; outputTokens: number; reasoningTokens: number; costUsd: number };
 type UsageHost = { hostId: string; generatedAt?: string | null; category?: string | null; status: string; severity?: "warning" | "error" | null; error?: string | null; stale?: boolean; local?: boolean; active?: boolean; included?: boolean; complete?: boolean; missingDates?: string[]; usable?: boolean; disabledReason?: string | null };
 type Usage = PricingStatus & { totalCostUsd: number; totalTokens?: number; from?: string; to?: string; providers?: string[]; sourceLabels?: Record<string, string>; analyticsRefreshing?: boolean; daily?: UsageDay[]; byModel?: UsageModel[]; byProvider?: Array<PricingStatus & { provider: string; costUsd: number; totalTokens: number }>; records?: UsageRecord[]; error?: string | null; hosts?: UsageHost[]; mqtt?: { configured: boolean; connection: string } };
-type Dashboard = { version: string; providerOrder: string[]; providers: Record<string, Provider>; quotas: Record<string, { windows?: QuotaWindow[]; openrouterKeys?: OpenRouterKeyResult[]; accountBalanceUsd?: number; sharedMonthlyUsd?: number; sharedKeys?: number; byokWindows?: QuotaWindow[]; effectiveBudget?: OpenRouterKeyResult["effectiveBudget"]; spendingLimit?: OpenRouterKeyResult["spendingLimit"]; creditBalance?: { includedUsd: number; purchasedUsd: number | null }; planType?: string; subscriptionActiveUntil?: string | null; resetCredits?: Array<{ id: string; title: string; description?: string | null; expiresAt?: string | null }>; fetchedAt?: string; error?: string | null; status?: string; errorKind?: string; cooldownUntil?: number; stale?: boolean; cached?: boolean }>; usage: Usage; serverNow: string; cache?: { fetchedAt?: string } };
+type Dashboard = { version: string; providerOrder: string[]; providers: Record<string, Provider>; quotas: Record<string, { windows?: QuotaWindow[]; openrouterKeys?: OpenRouterKeyResult[]; accountBalanceUsd?: number; sharedMonthlyUsd?: number; sharedKeys?: number; sharedFetchedAt?: string; byokWindows?: QuotaWindow[]; effectiveBudget?: OpenRouterKeyResult["effectiveBudget"]; spendingLimit?: OpenRouterKeyResult["spendingLimit"]; creditBalance?: { includedUsd: number; purchasedUsd: number | null }; planType?: string; subscriptionActiveUntil?: string | null; resetCredits?: Array<{ id: string; title: string; description?: string | null; expiresAt?: string | null }>; fetchedAt?: string; error?: string | null; status?: string; errorKind?: string; cooldownUntil?: number; stale?: boolean; cached?: boolean }>; usage: Usage; serverNow: string; cache?: { fetchedAt?: string } };
 type UsageResponse = { version: string; apiVersion: number; serverNow: string; timezone: string; from: string; to: string; usage: Usage };
 type ProvidersResponse = { providerOrder: string[]; providers: Record<string, Provider>; usageSources: Record<string, UsageSourceConfig>; usageSourceLabels?: Record<string, string> };
 type AppState = { days: number; range: string; modelsRange: "today" | "selected"; representation: ChartRepresentation; dashboard: Dashboard | null; hostSelections: Map<string, boolean>; sourceSelections: Map<string, boolean>; chartScrollLeft: number; serverClock?: { time: number; monotonic: number }; quotaRefreshing: Set<string>; quotaRefreshed: Set<string>; quotaGridRefreshing: boolean; quotaExpanded?: string | null };
@@ -608,7 +608,8 @@ function openRouterMonth(quota: Quota, now: number): OpenRouterMonth | null {
   const window: QuotaWindow = { name: "monthly", usedPercent: percent, windowStart: new Date(period.start).toISOString(), resetAt: new Date(period.end).toISOString() };
   // The spend was read at the snapshot, so the rate and the run-out date are measured from then; re-rendering later
   // without a new reading must not move them.
-  const fetched = Date.parse(quota?.fetchedAt ?? "");
+  // Rows sharing a balance project from one reading time, so they agree on the date too.
+  const fetched = Date.parse(quota?.sharedFetchedAt ?? quota?.fetchedAt ?? "");
   const snapshot = Number.isFinite(fetched) ? Math.min(fetched, now) : now;
   const elapsed = snapshot - period.start;
   const rate = elapsed > 0 ? pooled / elapsed : 0;
@@ -628,7 +629,7 @@ function openRouterSummaryCells(quota: Quota, now: number, refreshedAt: string |
     const reset = limit.reset === "daily" || limit.reset === "weekly" || limit.reset === "monthly" ? limit.reset : null;
     const period = reset ? utcPeriod(reset, now) : null;
     const column: QuotaColumn = reset === "daily" ? "short" : reset === "weekly" ? "weekly" : "other";
-    if (period && readingPredates(quota, period.start)) return [{ column, html: quotaTextCell("—", "refresh", "", `This reading is from the previous ${reset === "daily" ? "day" : reset === "weekly" ? "week" : "month"} (UTC); refresh to update`) }];
+    if (period && readingPredates(quota, period.start)) return [{ column, html: quotaTextCell("Refresh", "", "", `This reading is from the previous ${reset === "daily" ? "day" : reset === "weekly" ? "week" : "month"} (UTC); refresh to update`) }];
     // Without a reported remaining amount, the spend in the limit's own period is what counts against it, including
     // BYOK spend when the limit covers it. Unknown BYOK spend leaves the use unknown rather than assumed to be zero.
     const credit = openRouterPeriodWindow(quota, limit.reset)?.usedValue;
@@ -655,7 +656,7 @@ function openRouterSummaryCells(quota: Quota, now: number, refreshedAt: string |
   }
   const spent = openRouterPeriodWindow(quota, "monthly")?.usedValue;
   if (spent != null) {
-    if (readingPredates(quota, utcPeriod("monthly", now).start)) return [{ column: "other", html: quotaTextCell("—", "refresh", "", "This reading is from the previous month (UTC); refresh to update") }];
+    if (readingPredates(quota, utcPeriod("monthly", now).start)) return [{ column: "other", html: quotaTextCell("Refresh", "", "", "This reading is from the previous month (UTC); refresh to update") }];
     const month = openRouterMonth(quota, now);
     if (!month) return [{ column: "other", html: quotaTextCell(remainingMoney(spent), "this month") }];
     // The run-out date leads the label so a narrow column cuts the less important part.
@@ -766,7 +767,7 @@ function quotaDetails(id: string, provider: Provider, quota: Quota, windows: Quo
     const month = openRouterMonth(quota, now);
     const monthStale = !limit && openRouterPeriodWindow(quota, "monthly")?.usedValue != null && readingPredates(quota, utcPeriod("monthly", now).start);
     openrouter = `${month ? `<div class="quota-foot"><span>${escapeHtml(openRouterMonthSentence(month))}</span></div>` : ""}${monthStale ? `<div class="quota-foot"><span>This month's spend is not read yet; the last reading is from the previous month · refresh to update</span></div>` : ""}${total?.valueLabel ? `<div class="quota-foot"><span>${escapeHtml(`${total.valueLabel} (key, all time)`)}</span></div>` : ""}<div class="quota-resets"><div class="quota-resets-title">Key spending limit</div><div class="quota-foot"><span>${escapeHtml(limit
-      ? `${remainingMoney(limit.limitUsd)} · ${limit.reset === null ? "all time" : limit.reset === "unknown" ? "reset period not reported" : `${limit.reset} (UTC)`} · ${limit.remainingUsd === null ? "remaining not reported" : `${remainingMoney(limit.remainingUsd)} remaining${limitReadingStale ? " in the previous period · refresh to update" : ""}`}${limit.includesByok === null ? "" : limit.includesByok ? " · includes BYOK" : " · excludes BYOK"}`
+      ? `${remainingMoney(limit.limitUsd)} · ${limit.reset === null ? "all time" : limit.reset === "unknown" ? "reset period not reported" : `${limit.reset} (UTC)`} · ${limit.remainingUsd === null ? `remaining not reported${limitReadingStale ? " · the last reading is from the previous period, refresh to update" : ""}` : `${remainingMoney(limit.remainingUsd)} remaining${limitReadingStale ? " in the previous period · refresh to update" : ""}`}${limit.includesByok === null ? "" : limit.includesByok ? " · includes BYOK" : " · excludes BYOK"}`
       : "No key spending limit reported")}</span></div></div>${budget ? `<div class="quota-resets"><div class="quota-resets-title">Effective budget</div><div class="quota-foot"><span>${escapeHtml(`${budget.scope.replaceAll("_", " ")} · ${money(budget.limitUsd)} · ${budget.remainingUsd === null ? "remaining not reported" : `${remainingMoney(budget.remainingUsd)} remaining`}`)}</span></div></div>` : ""}${quota.byokWindows?.some((window) => window.name === "total") ? `<div class="quota-resets"><div class="quota-resets-title">BYOK usage · separate from credits</div>${quota.byokWindows.filter((window) => window.name === "total").map((window) => `<div class="quota-foot"><span>${escapeHtml(window.name)}: ${escapeHtml(window.valueLabel)}</span></div>`).join("")}</div>` : ""}`;
   }
   const groups = grouped ? quotaGroupRows(windows, now, refreshedAt) : null;
@@ -800,7 +801,7 @@ function quotaRow(key: string, id: string, provider: Provider, quota: Quota, pro
   const balanceNote = id === "openrouter" && quota?.accountBalanceUsd !== undefined ? `${remainingMoney(quota.accountBalanceUsd)} balance` : "";
   // The title gives the full name, which a narrow column can cut (OpenRouter key labels in particular).
   const nameTitle = [provider.shortName, provider.description].filter(Boolean).join(" · ");
-  const name = `<div class="quota-row-name" title="${escapeHtml(nameTitle)}">${sourceIcon(id, 20)}<span class="quota-row-titles"><span class="quota-row-title">${escapeHtml(provider.shortName)}</span>${balanceNote ? `<span class="quota-row-note">${escapeHtml(balanceNote)}</span>` : ""}</span></div>`;
+  const name = `<div class="quota-row-name" title="${escapeHtml(nameTitle)}">${sourceIcon(id, 20)}<span class="quota-row-titles"><span class="quota-row-title">${escapeHtml(provider.rowTitle ?? provider.shortName)}</span>${balanceNote ? `<span class="quota-row-note">${escapeHtml(balanceNote)}</span>` : ""}</span></div>`;
   const classes = ["quota-row", expanded ? "is-expanded" : "", expiring ? "has-expiring-reset" : ""].filter(Boolean).join(" ");
   return `<article class="${classes}" data-row-key="${escapeHtml(key)}" data-tool="${escapeHtml(toolId(id))}" style="--tool-color:${toolColorValue(id)}"><div class="quota-row-summary">${name}${summaryCells}${actions}</div><div class="quota-row-details" id="${escapeHtml(detailsId)}"${expanded ? "" : " hidden"}>${quotaDetails(id, provider, quota, windows, grouped, now, refreshedAt)}</div></article>`;
 }
@@ -821,9 +822,14 @@ function quotaRows(id: string, provider: Provider, quota: Quota): string {
       return true;
     });
     const pooled = sharing.reduce((sum, entry) => sum + (openRouterPeriodWindow(entry, "monthly")?.usedValue ?? 0), 0);
-    return quota.openrouterKeys.map((entry) => quotaRow(`openrouter:${entry.id}`, id, { ...provider, shortName: `OpenRouter · ${entry.label}`,
+    // The latest of their reading times: the combined spend is known up to then.
+    const latest = Math.max(...sharing.map((entry) => Date.parse(entry.fetchedAt ?? "")).filter(Number.isFinite));
+    const sharedFetchedAt = Number.isFinite(latest) ? new Date(latest).toISOString() : undefined;
+    // The icon already says OpenRouter, so the visible name is the key's label and gets both lines; the full name stays
+    // in the title and in labels for assistive technology.
+    return quota.openrouterKeys.map((entry) => quotaRow(`openrouter:${entry.id}`, id, { ...provider, shortName: `OpenRouter · ${entry.label}`, rowTitle: entry.label,
       description: `Key ${entry.label} · credit usage in USD`, configured: entry.configured, status: entry.status },
-    entry.accountBalanceUsd === undefined ? entry : { ...entry, sharedMonthlyUsd: pooled, sharedKeys: sharing.length }, quota)).join("");
+    entry.accountBalanceUsd === undefined ? entry : { ...entry, sharedMonthlyUsd: pooled, sharedKeys: sharing.length, ...(sharedFetchedAt ? { sharedFetchedAt } : {}) }, quota)).join("");
   }
   return quotaRow(id, id, provider, quota);
 }
