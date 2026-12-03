@@ -428,6 +428,8 @@ test("every OpenRouter key row refreshes the whole provider and shares its coold
   assert.equal([...html.matchAll(/<article class="quota-row"/g)].length, 2);
   assert.match(html, /data-row-key="openrouter:key-2"[^]*quota-row-message is-danger">HTTP 401</);
   assert.match(html, /aria-label="Retry OpenRouter · Second quota \(error\)\. Paused until/);
+  // Each key's details show when the provider's pause ends.
+  assert.equal(html.match(/<div class="quota-foot">Retry after /g)?.length, 2);
 });
 
 const refresher = app.slice(app.indexOf("const refreshedQuotaTimers ="), app.indexOf('$("#quota-grid").addEventListener('));

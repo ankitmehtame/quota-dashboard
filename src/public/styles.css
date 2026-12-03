@@ -625,7 +625,8 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
 .quota-row-message { grid-column: short / actions; color: var(--muted); font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; }
 .quota-row-message.is-danger { color: var(--danger); }
 .quota-row-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; white-space: nowrap; }
-.quota-row-status { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 400; }
+/* A status note wraps onto a second line rather than lose its time in a narrow name column. */
+.quota-row-status { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow-wrap: break-word; font-size: 12px; font-weight: 400; line-height: 1.3; }
 .quota-row-status.is-ok { color: var(--action); }
 .quota-row-status.is-warning { color: var(--orange); }
 .quota-row-status.is-danger { color: var(--danger); }

@@ -741,7 +741,7 @@ function quotaStatusNote(id: string, status: string, quota: Quota, cooldownUntil
 }
 
 /** The expanded part of a row: everything the summary leaves out. */
-function quotaDetails(id: string, provider: Provider, quota: Quota, windows: QuotaWindow[], grouped: boolean, now: number, refreshedAt: string | undefined): string {
+function quotaDetails(id: string, provider: Provider, quota: Quota, windows: QuotaWindow[], grouped: boolean, now: number, refreshedAt: string | undefined, cooldownUntil = quota?.cooldownUntil): string {
   const subtitle = quota?.planType ? `${quota.planType} subscription` : provider.description;
   const renewalDate = formatRenewalDate(quota?.subscriptionActiveUntil, true);
   const plan = renewalDate ? `<div class="quota-plan"><span class="quota-renewal">Renews ${escapeHtml(renewalDate)}</span></div>` : "";
@@ -773,7 +773,8 @@ function quotaDetails(id: string, provider: Provider, quota: Quota, windows: Quo
   const groups = grouped ? quotaGroupRows(windows, now, refreshedAt) : null;
   const windowLines = id === "openrouter" ? "" : (groups ? groups.overflow : windows).map((window) => quotaDetailWindow(window, now)).join("");
   const error = quota?.error ? `<div class="quota-error">${escapeHtml(quota.error)}</div>` : "";
-  const cooldown = quota?.cooldownUntil && quota.cooldownUntil > now ? `<div class="quota-foot">Retry after ${escapeHtml(formatRefreshTime(new Date(quota.cooldownUntil).toISOString()))}</div>` : "";
+  // An OpenRouter key row is paused by its provider's cooldown, so that time is shown on each key's details.
+  const cooldown = cooldownUntil && cooldownUntil > now ? `<div class="quota-foot">Retry after ${escapeHtml(formatRefreshTime(new Date(cooldownUntil).toISOString()))}</div>` : "";
   const body = `${subtitle ? `<div class="quota-detail-sub">${escapeHtml(subtitle)}</div>` : ""}${plan}${stale}${windowLines}${openrouter}${creditBalance}${resets}${error}${cooldown}`;
   return `${groups?.rows ?? ""}<div class="quota-detail-body">${body}</div>`;
 }
@@ -805,7 +806,7 @@ function quotaRow(key: string, id: string, provider: Provider, quota: Quota, pro
   const nameTitle = [provider.shortName, provider.description].filter(Boolean).join(" · ");
   const name = `<div class="quota-row-name" title="${escapeHtml(nameTitle)}">${sourceIcon(id, 20)}<span class="quota-row-titles"><span class="quota-row-title">${escapeHtml(provider.rowTitle ?? provider.shortName)}</span>${balanceNote ? `<span class="quota-row-note">${escapeHtml(balanceNote)}</span>` : ""}${statusNote}</span></div>`;
   const classes = ["quota-row", expanded ? "is-expanded" : "", expiring ? "has-expiring-reset" : ""].filter(Boolean).join(" ");
-  return `<article class="${classes}" data-row-key="${escapeHtml(key)}" data-tool="${escapeHtml(toolId(id))}" style="--tool-color:${toolColorValue(id)}"><div class="quota-row-summary">${name}${summaryCells}${actions}</div><div class="quota-row-details" id="${escapeHtml(detailsId)}"${expanded ? "" : " hidden"}>${quotaDetails(id, provider, quota, windows, grouped, now, refreshedAt)}</div></article>`;
+  return `<article class="${classes}" data-row-key="${escapeHtml(key)}" data-tool="${escapeHtml(toolId(id))}" style="--tool-color:${toolColorValue(id)}"><div class="quota-row-summary">${name}${summaryCells}${actions}</div><div class="quota-row-details" id="${escapeHtml(detailsId)}"${expanded ? "" : " hidden"}>${quotaDetails(id, provider, quota, windows, grouped, now, refreshedAt, quota?.cooldownUntil ?? providerQuota?.cooldownUntil)}</div></article>`;
 }
 
 /** A provider's rows: one per OpenRouter key, otherwise one. */
