@@ -61,7 +61,16 @@ test("shared quota and refresh tooltip triggers support hover, focus, touch clic
   type TooltipEvent = { pointerType?: string; target?: object; key?: string };
   const triggerEvents = new Map<string, (event: TooltipEvent) => void>();
   const documentEvents = new Map<string, (event: TooltipEvent) => void>();
-  const tooltip: { hidden: boolean; parentElement?: unknown } = { hidden: true };
+  const tooltipEvents = new Map<string, (event: TooltipEvent) => void>();
+  const tooltip: { hidden: boolean; parentElement?: unknown; addEventListener(name: string, handler: (event: TooltipEvent) => void): void; contains(target: object): boolean } = {
+    hidden: true,
+    addEventListener(name, handler) { tooltipEvents.set(name, handler); },
+    contains(target) { return target === this; },
+  };
+  // Hiding after the pointer leaves waits for a timer, so tests run it by hand.
+  let pendingHide: (() => void) | null = null;
+  const window = { setTimeout(handler: () => void) { pendingHide = handler; return 1; }, clearTimeout() { pendingHide = null; } };
+  const runPendingHide = () => { const handler = pendingHide; pendingHide = null; handler?.(); };
   const body = { appendChild(node: typeof tooltip) { node.parentElement = body; } };
   const trigger = {
     addEventListener(name: string, handler: (event: TooltipEvent) => void) { triggerEvents.set(name, handler); },
@@ -72,6 +81,7 @@ test("shared quota and refresh tooltip triggers support hover, focus, touch clic
   runInNewContext(`${binding}\nbindQuotaTooltipTrigger(trigger, tooltip); bindQuotaTooltipDismissal();`, {
     trigger,
     tooltip,
+    window,
     document: { body, addEventListener(name: string, handler: (event: TooltipEvent) => void) { documentEvents.set(name, handler); } },
     activeQuotaTooltip: null,
     positionQuotaTooltip(anchor: unknown, target: unknown) { assert.equal(anchor, trigger); assert.equal(target, tooltip); },
@@ -80,6 +90,17 @@ test("shared quota and refresh tooltip triggers support hover, focus, touch clic
   triggerEvents.get("pointerenter")!({ pointerType: "mouse" });
   assert.equal(tooltip.hidden, false);
   triggerEvents.get("pointerleave")!({ pointerType: "mouse" });
+  // The pointer can move onto the tooltip before it hides, and the tooltip stays open while hovered.
+  assert.equal(tooltip.hidden, false);
+  tooltipEvents.get("pointerenter")!({ pointerType: "mouse" });
+  runPendingHide();
+  assert.equal(tooltip.hidden, false);
+  tooltipEvents.get("pointerleave")!({ pointerType: "mouse" });
+  runPendingHide();
+  assert.equal(tooltip.hidden, true);
+  triggerEvents.get("pointerenter")!({ pointerType: "mouse" });
+  triggerEvents.get("pointerleave")!({ pointerType: "mouse" });
+  runPendingHide();
   assert.equal(tooltip.hidden, true);
   triggerEvents.get("pointerenter")!({ pointerType: "touch" });
   assert.equal(tooltip.hidden, true);
@@ -87,6 +108,9 @@ test("shared quota and refresh tooltip triggers support hover, focus, touch clic
   triggerEvents.get("pointerleave")!({ pointerType: "touch" });
   assert.equal(tooltip.hidden, false);
   documentEvents.get("pointerdown")!({ target: trigger });
+  assert.equal(tooltip.hidden, false);
+  // Selecting text inside the tooltip does not close it.
+  documentEvents.get("pointerdown")!({ target: tooltip });
   assert.equal(tooltip.hidden, false);
   documentEvents.get("pointerdown")!({ target: {} });
   assert.equal(tooltip.hidden, true);
