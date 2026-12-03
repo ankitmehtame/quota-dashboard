@@ -169,8 +169,9 @@ function payloadMessage(payload: ObjectValue): string {
 // outage, not a signed-out account, while "login timed out" or "model unavailable" are not outages.
 const networkFailure = /\b(dial tcp|no such host|connection (?:refused|reset)|network (?:is )?unreachable|i\/o timeout|connection timed out|TLS handshake timeout|Client\.Timeout exceeded|context deadline exceeded|code = (?:Unavailable|DeadlineExceeded)|service unavailable|temporary failure in name resolution|ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN)\b/i;
 const loginFailure = /\b(log(?:ged)? ?in|sign(?:ed)? ?in|unauthenticated|unauthori[sz]ed|credentials?|invalid_grant|authenticat\w*|reauth\w*|token (?:(?:has )?been |is |has )?(?:expired|revoked|invalid)|(?:expired|revoked|invalid) (?:access |refresh )?token)\b/i;
-// An instruction names agy right after its verb, so "Failed to use saved login credentials" is not one.
-const signInInstruction = /\b(?:run|use)\s+`?agy\b[^.;]*?\b(?:to (?:log ?in|sign ?in|auth(?:enticate)?)|auth login|login)\b/i;
+// An instruction names agy (or a path to it) right after its verb and does not cross a clause, so "Failed to use saved
+// login credentials" and "Failed to run agy: login required" are not instructions.
+const signInInstruction = /\b(?:run|use)\s+[`'"]?(?:[^\s`'"]*\/)?agy\b[^.;:]*?\b(?:to (?:log ?in|sign ?in|auth(?:enticate)?)|auth login|login)\b/i;
 // gRPC-style status codes agy may report in place of SUCCESS.
 const statusKinds: Record<string, ProviderResult["errorKind"]> = { UNAUTHENTICATED: "authentication", UNAVAILABLE: "network", DEADLINE_EXCEEDED: "network" };
 
