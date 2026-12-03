@@ -515,12 +515,21 @@ const summaryOf = (html: string) => html.slice(0, html.indexOf('<div class="quot
 
 test("rows place windows in the short, weekly and other columns and keep extra windows for the details", () => {
   const html = renderRow("claude", { windows: parseClaudeQuota({ five_hour: { utilization: 14 }, seven_day: { utilization: 16 },
-    seven_day_sonnet: { utilization: 3 }, limits: [{ kind: "weekly_scoped", scope: { model: { display_name: "Fable" } }, utilization: 0 }] }) });
+    seven_day_sonnet: { utilization: 3 }, limits: [{ kind: "weekly_scoped", scope: { model: { display_name: "Fable" } }, percent: 0 }] }) });
   const cells = [...summaryOf(html).matchAll(/<div class="quota-cell[^"]*"[^>]*>(?:<div class="quota-cell-reading"><span class="quota-cell-value">([^<]*)<\/span><span class="quota-cell-label"[^>]*>([^<]*))?/g)].map((match) => match[1] ? `${match[1]} ${match[2]}` : "empty");
   // The second weekly window goes to Other; a third has no free column and is listed only when expanded.
   assert.deepEqual(cells, ["14% 5h", "16% weekly", "3% Sonnet wk"]);
   assert.match(html, /quota-window-name">Fable \(Weekly\)</);
+  // The most-used window wins a shared column: a fully used Fable limit takes Other from Sonnet at 3%.
+  const full = renderRow("claude", { windows: parseClaudeQuota({ five_hour: { utilization: 14 }, seven_day: { utilization: 16 },
+    seven_day_sonnet: { utilization: 3 }, limits: [{ kind: "weekly_scoped", scope: { model: { display_name: "Fable" } }, percent: 100 }] }) });
+  assert.match(summaryOf(full), /quota-cell-value">100%<\/span><span class="quota-cell-label"[^>]*>Fable wk/);
+  assert.doesNotMatch(summaryOf(full), /Sonnet wk/);
+  assert.match(full, /quota-window-name">Sonnet \(Weekly\)</);
   assert.equal(renderRow("grok", { windows: [{ name: "Weekly", usedPercent: 5, windowSeconds: 604_800 }] }).match(/quota-cell is-empty/g)?.length, 2);
+  // A weekly length worked out from period timestamps can be a little short of seven days.
+  const nearlyWeekly = summaryOf(renderRow("grok", { windows: [{ name: "Weekly", usedPercent: 5, windowSeconds: 604_799.983 }] }));
+  assert.match(nearlyWeekly, /<div class="quota-cell is-empty" aria-hidden="true"><\/div><div class="quota-cell">.*?>weekly</);
 });
 
 test("rows show their details only when expanded", () => {
@@ -563,7 +572,9 @@ test("OpenRouter without a spending limit shows this month's spend against what 
   assert.match(summary, /class="quota-now-marker" style="left:8\.06/);
   // Spending past the tick after the first three days projects a run-out date in warning text; the bar keeps its colour.
   const hot = summaryOf(renderRow("openrouter", key(14.6, 3.4), {}, Date.parse("2026-12-17T00:00:00Z")));
-  assert.match(hot, /<div class="quota-cell is-warning"><div class="quota-cell-reading"><span class="quota-cell-value">\$14\.60<\/span><span class="quota-cell-label" title="[^"]*runs out around Dec 2[01]">out ~Dec 2[01] · \$3\.40 left</); // Dec 20 17:30 UTC, shown in local time
+  assert.match(hot, /<div class="quota-cell is-warning"><div class="quota-cell-reading"><span class="quota-cell-value">\$14\.60<\/span><span class="quota-cell-label" title="[^"]*runs out around Dec 2[01]"><span class="quota-cell-inline-reset">out ~Dec 2[01] · <\/span>\$3\.40 left</); // Dec 20 17:30 UTC, shown in local time
+  // Below 900px the date moves under the bar, so a narrow label cannot cut it.
+  assert.match(hot, /<span class="quota-cell-sub">out ~Dec 2[01]<\/span>/);
   assert.match(hot, /<div class="bar"><span style="width:[\d.]+%"><\/span>/);
   // Too early in the month to project.
   assert.doesNotMatch(renderRow("openrouter", key(5, 1), {}, Date.parse("2026-12-02T00:00:00Z")), /is-warning|out ~/);
@@ -637,9 +648,9 @@ test("grouped windows with no free column are listed in the expanded row", () =>
   ];
   const html = renderRow("antigravity", { windows });
   const details = html.slice(html.indexOf('<div class="quota-row-details"'));
-  // Five Hour takes Short, Daily moves to Other, and Hourly has no column left.
-  assert.match(details, /quota-window-name">A · Hourly</);
-  assert.doesNotMatch(details, /quota-window-name">A · Five Hour</);
+  // The most used win the columns: Hourly (30%) takes Short, Daily (20%) moves to Other, and Five Hour (10%) has none left.
+  assert.match(details, /quota-window-name">A · Five Hour</);
+  assert.doesNotMatch(details, /quota-window-name">A · Hourly</);
 });
 
 test("the shared OpenRouter total counts a repeated key once and leaves out readings from an earlier month", () => {
@@ -735,7 +746,7 @@ test("OpenRouter rows sharing a balance project from one reading time", () => {
   const key = (id: string, fetchedAt: string) => ({ id, label: id, configured: true, status: "ok", fetchedAt,
     ...parseOpenRouterUsage({ data: { usage: 15, usage_monthly: 15 } }), accountBalanceUsd: 10 });
   const html = renderRow("openrouter", { openrouterKeys: [key("a", "2026-12-14T00:00:00Z"), key("b", "2026-12-15T12:00:00Z")] }, {}, now);
-  const dates = [...html.matchAll(/out ~([A-Za-z]+ \d+)/g)].map((match) => match[1]);
+  const dates = [...html.matchAll(/<span class="quota-cell-sub">out ~([A-Za-z]+ \d+)<\/span>/g)].map((match) => match[1]);
   assert.equal(dates.length, 2);
   assert.equal(dates[0], dates[1]);
 });

@@ -618,7 +618,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
 .quota-cell-value { flex: 0 0 auto; max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 17px; font-weight: 600; letter-spacing: -.02em; }
 .quota-cell-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: 12px; }
 .quota-cell-sub { display: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.quota-cell.is-warning .quota-cell-value, .quota-cell.is-warning .quota-cell-label { color: var(--orange); }
+.quota-cell.is-warning .quota-cell-value, .quota-cell.is-warning .quota-cell-label, .quota-cell.is-warning .quota-cell-sub { color: var(--orange); }
 .quota-cell.is-empty::before { content: '—'; color: var(--faint); }
 .quota-row .bar { height: 6px; margin: 7px 0 0; }
 .quota-row .quota-now-marker { top: -4px; bottom: -4px; width: 2px; }
@@ -665,7 +665,8 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
 .quota-more-warning { color: var(--orange); }
 .quota-empty-row { grid-column: 1 / -1; padding: 16px; border-radius: 10px; background: var(--surface); color: var(--faint); font-size: 13px; }
 @media (max-width: 900px) {
-  .quota-chip-long, .quota-cell-inline-reset { display: none; }
+  /* The line under the bar carries the countdown, or a grouped cell's group, from here down. */
+  .quota-chip-long, .quota-cell-inline-reset, .quota-cell-group { display: none; }
   .quota-cell-sub { display: block; margin-top: 3px; color: var(--muted); font-size: 11px; }
   .quota-grid { grid-template-columns: [name] minmax(140px, .8fr) [short] minmax(0, 1fr) [weekly] minmax(0, 1fr) [other] minmax(0, 1fr) [actions] auto; column-gap: 14px; }
 }
@@ -685,7 +686,6 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
   .quota-cell-reading { flex-direction: row-reverse; justify-content: space-between; gap: 4px; }
   .quota-cell-value { font-size: 13px; }
   .quota-cell-label { font-size: 11px; }
-  .quota-cell-inline-reset, .quota-cell-group { display: none; }
   .quota-cell-sub { display: block; margin-top: 3px; color: var(--muted); font-size: 10px; }
   .quota-row .bar { margin-top: 4px; }
   .quota-row-details { display: block; margin-top: 10px; padding-top: 10px; }
