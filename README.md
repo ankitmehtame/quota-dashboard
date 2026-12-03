@@ -445,11 +445,16 @@ elapsed window keeps its old one; the card shows those bars without a reset time
 The dashboard only runs the official Antigravity CLI on the host running the
 dashboard: `AGY_PATH` if set, otherwise `agy` on `PATH`. It never reads agy's login
 files or calls a Google or Gemini API itself. Sign in by running `agy` on that host.
-Settings shows Antigravity as detected when the binary is executable, without
-running it. A run that takes longer than 30 seconds is stopped and shown as a
-network error, which keeps the last good reading as stale. Each run takes a few
-seconds, so results are cached for 300 seconds, as for Claude. Error messages from
-agy are shortened and have email addresses removed before they reach the browser.
+A relative `AGY_PATH` or `PATH` entry is resolved against the dashboard's working
+directory. Settings shows Antigravity as detected when that resolves to an
+executable file, without running it, and quota fetches run that same file.
+A run that takes longer than 30 seconds is stopped. A timeout, an unreachable
+service, or any other failure agy does not explain keeps the last good reading on
+the card as stale; a signed-out agy or output that cannot be read clears it. A
+countdown that passes while a reading is cached is hidden until the next fetch.
+Each run takes a few seconds, so results are cached for 300 seconds, as for Claude.
+Error messages from agy are shortened and have email addresses removed before they
+reach the browser.
 
 ### Cursor usage import
 

@@ -515,7 +515,9 @@ function quotaCard(id: string, provider: Provider, quota: Dashboard["quotas"][st
     const limitLabel = formattedLimit === null ? "" : `limit ${formattedLimit}`;
     const requestLabel = window?.requestCount == null ? "" : `${window.requestCount.toLocaleString("en-US")} ${window.requestCount === 1 ? "request" : "requests"}`;
     const footLabel = [label, limitLabel, requestLabel].filter(Boolean).join(" · ");
-    const resetLabel = window?.resetAt ? timeUntil(window.resetAt, now).split(" · ")[0].replace(/^resets/, "Resets") : provider.id === "ollama" && window?.name === "monthly" ? "Reset not reported" : "";
+    // agy's 5-hour and weekly windows roll over without a new fetch, so a cached Antigravity reset that has passed is not shown.
+    const resetPassed = id === "antigravity" && Date.parse(window?.resetAt ?? "") <= now;
+    const resetLabel = window?.resetAt && !resetPassed ? timeUntil(window.resetAt, now).split(" · ")[0].replace(/^resets/, "Resets") : provider.id === "ollama" && window?.name === "monthly" ? "Reset not reported" : "";
     const nowDescription = `${nowExpected}% of window elapsed`;
     const showWindowName = windows.length > 1 || ["codex", "ollama", "claude", "grok", "antigravity"].includes(provider.id);
     const reset = resetLabel ? `<span class="quota-reset-label" title="${escapeHtml(timeUntil(window?.resetAt, now))}">${escapeHtml(resetLabel)}</span>` : "";
