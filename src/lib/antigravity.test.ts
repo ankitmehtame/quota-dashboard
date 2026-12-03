@@ -108,6 +108,17 @@ test("Antigravity reports agy failures by kind", async () => {
   const pleaseLogIn = await fetchWith({ exitCode: 1, stdout: "", stderr: "Not signed in. Please log in.\n", timedOut: false });
   assert.equal(pleaseLogIn.error, "agy is not signed in: Not signed in. Please log in. Run agy on the dashboard host to sign in.");
   assert.equal((await fetchWith({ exitCode: 1, stdout: "", stderr: "oauth: invalid_grant", timedOut: false })).errorKind, "authentication");
+  // agy's own sign-in instruction is kept and not followed by the dashboard's.
+  const instructed = await fetchWith({ exitCode: 1, stdout: "", stderr: "Error: not logged in. Run `agy` to log in.", timedOut: false });
+  assert.equal(instructed.error, "agy is not signed in: Error: not logged in. Run `agy` to log in");
+  // A long message is redacted in linear time, including an address cut off by the input limit.
+  const long = await fetchWith({ exitCode: 2, stdout: "", stderr: "x".repeat(1_048_576), timedOut: false });
+  assert.equal(long.errorKind, "server");
+  const started = performance.now();
+  await fetchWith({ exitCode: 2, stdout: "", stderr: "y".repeat(1_048_576), timedOut: false });
+  assert.ok(performance.now() - started < 500, "redaction is not quadratic");
+  const cut = await fetchWith({ exitCode: 2, stdout: "", stderr: `${" ".repeat(3_990)}abc me@example.com`, timedOut: false });
+  assert.doesNotMatch(cut.error!, /me@|@exa/);
   // Outages are network errors, which keep the last reading as stale, even when they happen while refreshing a token.
   for (const stderr of ["failed to refresh token: dial tcp: lookup oauth2.googleapis.com: no such host",
     "rpc error: code = Unavailable desc = connection refused", "context deadline exceeded"]) {

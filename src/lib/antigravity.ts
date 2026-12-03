@@ -137,9 +137,16 @@ export function parseAntigravityQuota(payload: unknown, now = Date.now()): Quota
 }
 
 // agy's messages can name the signed-in account; keep them short, printable, and without email addresses.
+// Only the start of a message is shown, so at most this much is scanned. The regexes run synchronously on the server,
+// and an unbounded email pattern is quadratic on a long string without "@".
+const maxMessageInput = 4_000;
+
 function cleanMessage(value: string): string {
-  const text = value.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").replace(/[\x00-\x1f\x7f]+/g, " ")
-    .replace(/[^\s@]+@[^\s@]+\.[^\s@]+/g, "[account]").replace(/\s+/g, " ").trim();
+  const text = value.slice(0, maxMessageInput).replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").replace(/[\x00-\x1f\x7f]+/g, " ")
+    .replace(/[^\s@]{1,64}@[^\s@]{1,255}\.[^\s@]{1,63}/g, "[account]")
+    // An address cut off by the input limit is removed too.
+    .replace(/[^\s@]{1,64}@[^\s@]*$/, "[account]")
+    .replace(/\s+/g, " ").trim();
   return (text.length > 200 ? `${text.slice(0, 199)}…` : text).replace(/[.\s]+$/, "");
 }
 
@@ -157,6 +164,7 @@ function payloadMessage(payload: ObjectValue): string {
 // outage, not a signed-out account, while "login timed out" or "model unavailable" are not outages.
 const networkFailure = /\b(dial tcp|no such host|connection (?:refused|reset)|network (?:is )?unreachable|i\/o timeout|connection timed out|TLS handshake timeout|Client\.Timeout exceeded|context deadline exceeded|code = (?:Unavailable|DeadlineExceeded)|service unavailable|temporary failure in name resolution|ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN)\b/i;
 const loginFailure = /\b(log(?:ged)? ?in|sign(?:ed)? ?in|unauthenticated|unauthori[sz]ed|credentials?|invalid_grant|authenticat\w*|reauth\w*|token (?:(?:has )?been |is |has )?(?:expired|revoked|invalid)|(?:expired|revoked|invalid) (?:access |refresh )?token)\b/i;
+const signInInstruction = /\b(?:run|use)\b[^.;]*\b(?:log ?in|sign ?in|auth\w*)\b/i;
 // gRPC-style status codes agy may report in place of SUCCESS.
 const statusKinds: Record<string, ProviderResult["errorKind"]> = { UNAUTHENTICATED: "authentication", UNAVAILABLE: "network", DEADLINE_EXCEEDED: "network" };
 
@@ -188,7 +196,10 @@ export async function fetchAntigravity(env: NodeJS.ProcessEnv = process.env, run
     const text = detail || status;
     const statusKind = Object.hasOwn(statusKinds, status.toUpperCase()) ? statusKinds[status.toUpperCase()] : undefined;
     if (statusKind === "network" || (!statusKind && networkFailure.test(text))) return fail("network", `agy could not reach the Antigravity service: ${text}`);
-    if (statusKind === "authentication" || loginFailure.test(text)) return fail("authentication", `agy is not signed in: ${text}. ${loginGuidance}`);
+    // agy's own sign-in instruction is not repeated.
+    if (statusKind === "authentication" || loginFailure.test(text)) {
+      return fail("authentication", `agy is not signed in: ${text}${signInInstruction.test(text) ? "" : `. ${loginGuidance}`}`);
+    }
     const reason = result.signal ? `was stopped by ${result.signal}`
       : result.exitCode === null ? "failed while running"
       : result.exitCode !== 0 ? `exited with code ${result.exitCode}`
