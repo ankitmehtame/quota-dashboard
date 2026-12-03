@@ -220,6 +220,11 @@ test("Antigravity separates outages from sign-in problems and unreadable output"
   // A status without a message is named once.
   assert.equal((await fetchWith(ok({ status: "ERROR" }))).error, "agy usage reported status ERROR");
   assert.equal((await fetchWith(ok({ status: "PERMISSION_DENIED" }))).error, "agy usage reported status PERMISSION_DENIED");
+  // A status without a message is still classified, and kept in the message when the reason does not name it.
+  for (const status of ["UNAUTHORIZED", "AUTHENTICATION_FAILED"]) assert.equal((await fetchWith(ok({ status }))).errorKind, "authentication", status);
+  const exited = await fetchWith({ exitCode: 1, stdout: JSON.stringify({ status: "PERMISSION_DENIED" }), stderr: "", timedOut: false });
+  assert.equal(exited.errorKind, "server");
+  assert.equal(exited.error, "agy usage exited with code 1: PERMISSION_DENIED");
   // A status code alone classifies the failure.
   const unauthenticated = await fetchWith(ok({ status: "UNAUTHENTICATED" }));
   assert.equal(unauthenticated.errorKind, "authentication");
