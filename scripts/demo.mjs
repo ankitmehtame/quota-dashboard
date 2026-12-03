@@ -24,7 +24,8 @@ const providers = Object.fromEntries([
 ].map(([id, name, shortName, accent, description]) => [id, { id, name, shortName, accent, description, enabled: true, configured: true, status: 'connected' }]));
 let providerOrder = Object.keys(providers);
 const toolColors = {};
-const usageSources = { codex: { enabled: true }, opencode: { enabled: true }, hermes: { enabled: true } };
+// gemini and cursor are stored as their own sources; the dashboard shows them as Antigravity and Grok Build.
+const usageSources = { codex: { enabled: true }, opencode: { enabled: true }, hermes: { enabled: true }, antigravity: { enabled: true }, gemini: { enabled: true }, grok: { enabled: true }, cursor: { enabled: true } };
 const window = (name, usedPercent, hours, elapsed) => ({ name, usedPercent, resetAt: at(hours), windowStart: at(-elapsed), windowEnd: at(hours), windowSeconds: (hours + elapsed) * 3600 });
 const quotas = {
   claude: { windows: [window('5-hour', 24, 3, 2), window('weekly', 42, 70, 98), window('Fable (Weekly)', 18, 70, 98)], planType: 'Max' },
@@ -35,7 +36,8 @@ const quotas = {
   grok: { windows: [{ ...window('Weekly', 38, 102, 66), valueLabel: 'Cursor 26% · Grok Build 12%' }] },
   antigravity: { windows: [{ ...window('Gemini Models · Five Hour Limit', 41, 2, 3), group: 'Gemini Models' }, { ...window('Gemini Models · Weekly Limit', 23, 126, 42), group: 'Gemini Models' }, { name: 'Claude and GPT models · Five Hour Limit', group: 'Claude and GPT models', usedPercent: 0, windowSeconds: 18000 }, { name: 'Claude and GPT models · Weekly Limit', group: 'Claude and GPT models', usedPercent: 0, windowSeconds: 604800 }] },
 };
-const models = [['codex', 'gpt-5.4'], ['opencode', 'claude-sonnet-4-6'], ['hermes', 'gemini-3.1-pro']];
+// [source, model, spend scale, used every N days]
+const models = [['codex', 'gpt-5.4'], ['opencode', 'claude-sonnet-4-6'], ['hermes', 'gemini-3.1-pro'], ['antigravity', 'gemini-4-neon', 1.4], ['antigravity', 'gemini-4-hydrogen-high', .6, 2], ['gemini', 'gemini-3.1-pro-preview', .15, 4], ['grok', 'grok-4.7-build-fast', 1.2, 3], ['grok', 'grok-4.7-build', .4, 3], ['cursor', 'gemini-4-neon-medium', .5, 2], ['cursor', 'grok-4.7-low', .3, 3]];
 
 function usage(url) {
   if (refreshReadyAt && Date.now() >= refreshReadyAt) {
@@ -51,10 +53,11 @@ function usage(url) {
   const records = [];
   for (let offset = 1 - days; offset <= 0; offset++) {
     for (const [hostIndex, hostId] of ['workstation', 'macbook-pro'].entries()) {
-      for (const [index, [provider, model]] of models.entries()) {
+      for (const [index, [provider, model, scale = 1, every = 1]] of models.entries()) {
         if (!usageSources[provider].enabled) continue;
         const seed = Math.floor(today.getTime() / dayMs) + offset;
-        const costUsd = Number(((2.4 + Math.sin(seed * .83 + index) * 1.7 + ((seed + index) % 5) * .45) * (hostIndex ? .46 : 1)).toFixed(2));
+        if ((seed + index) % every) continue;
+        const costUsd = Number(((2.4 + Math.sin(seed * .83 + index) * 1.7 + ((seed + index) % 5) * .45) * scale * (hostIndex ? .46 : 1)).toFixed(2));
         records.push({ hostId, date: date(offset), provider, model, inputTokens: Math.round(costUsd * 22000), cachedInputTokens: Math.round(costUsd * 8000), cacheCreationTokens: 0, outputTokens: Math.round(costUsd * 3000), reasoningTokens: 0, costUsd });
       }
     }

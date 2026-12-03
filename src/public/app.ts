@@ -27,7 +27,51 @@ const state: AppState & { hour12: boolean } = { days: 1, range: "today", modelsR
 const $ = (selector: string): any => document.querySelector(selector);
 const element = (target: EventTarget | null): HTMLElement => target as HTMLElement;
 const escapeHtml = (value: unknown): string => String(value ?? "").replace(/[&<>"']/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[character] || character);
-const usageSourceNames: Record<string, string> = { codex: "Codex", opencode: "OpenCode", hermes: "Hermes", antigravity: "Antigravity", claude: "Claude", cursor: "Cursor", shared: "Shared" };
+const usageSourceNames: Record<string, string> = { codex: "Codex", opencode: "OpenCode", hermes: "Hermes", antigravity: "Antigravity", claude: "Claude", grok: "Grok Build", cursor: "Cursor", shared: "Shared" };
+// Sources the server stores separately but the usage view shows as one tool: Gemini CLI became Antigravity,
+// and Cursor on the xAI plan is now part of Grok Build. Settings still toggle each stored source.
+const mergedUsageSources: Record<string, string> = { gemini: "antigravity", "gemini-cli": "antigravity", cursor: "grok" };
+function usageDisplaySource(id: string): string {
+  return Object.hasOwn(mergedUsageSources, id) ? mergedUsageSources[id] : id;
+}
+type ProviderTotals = PricingStatus & { costUsd: number; totalTokens: number };
+function mergeProviderTotals(entries: Array<[string, ProviderTotals]>): Map<string, ProviderTotals> {
+  const merged = new Map<string, ProviderTotals>();
+  for (const [id, entry] of entries) {
+    const key = usageDisplaySource(id);
+    const total = merged.get(key);
+    merged.set(key, total ? { ...total, costUsd: total.costUsd + entry.costUsd, totalTokens: total.totalTokens + entry.totalTokens, missingPricing: Boolean(total.missingPricing || entry.missingPricing) } : { ...entry });
+  }
+  return merged;
+}
+function mergeModelGroups(groups: UsageModelGroup[]): UsageModelGroup[] {
+  const merged = new Map<string, Map<string, ModelUsageItem>>();
+  for (const group of groups) {
+    const key = usageDisplaySource(group.provider);
+    const models = merged.get(key) ?? new Map<string, ModelUsageItem>();
+    merged.set(key, models);
+    for (const model of group.models) {
+      const total = models.get(model.model);
+      models.set(model.model, total ? { ...total, costUsd: total.costUsd + model.costUsd, totalTokens: (total.totalTokens ?? 0) + (model.totalTokens ?? 0), missingPricing: Boolean(total.missingPricing || model.missingPricing) } : { ...model });
+    }
+  }
+  return [...merged].map(([provider, models]) => ({ provider, models: [...models.values()] }));
+}
+/** Relabels merged sources in a usage response so every view (chart, legend, models, details) sees one tool. */
+function mergeUsageSources(usage: Usage): Usage {
+  if (!usage) return usage;
+  const merges = (id: string) => Object.hasOwn(mergedUsageSources, id);
+  const touched = usage.providers?.some(merges) || usage.records?.some((record) => merges(record.provider)) || usage.byProvider?.some((entry) => merges(entry.provider));
+  if (!touched) return usage;
+  return {
+    ...usage,
+    providers: usage.providers && [...new Set(usage.providers.map(usageDisplaySource))],
+    records: usage.records?.map((record) => merges(record.provider) ? { ...record, provider: usageDisplaySource(record.provider) } : record),
+    byProvider: usage.byProvider && [...mergeProviderTotals(usage.byProvider.map((entry) => [entry.provider, entry]))].map(([provider, entry]) => ({ ...entry, provider })),
+    byModel: usage.byModel && mergeModelGroups(usage.byModel.map(({ provider, ...model }) => ({ provider, models: [model] }))).flatMap((group) => group.models.map((model) => ({ ...model, provider: group.provider }))).sort((a, b) => b.costUsd - a.costUsd),
+    daily: usage.daily?.map((day) => ({ ...day, ...(day.byProvider ? { byProvider: Object.fromEntries(mergeProviderTotals(Object.entries(day.byProvider))) } : {}), ...(day.byModel ? { byModel: mergeModelGroups(day.byModel) } : {}) })),
+  };
+}
 let settingsUsageSourceLabels: Record<string, string> = {};
 const usageSourceColors: Record<string, string> = { codex: "mint", opencode: "violet", hermes: "yellow", antigravity: "antigravity", claude: "claude", gemini: "gemini", "gemini-cli": "gemini", openrouter: "teal", ollama: "neutral", grok: "grok", cursor: "cursor", shared: "neutral" };
 const usageColorPalette = ["mint", "violet", "neutral", "rose", "yellow", "teal"] as const;
@@ -211,7 +255,7 @@ function bindQuotaTooltipDismissal(): void {
 }
 
 function bindQuotaTooltips(): void {
-  document.querySelectorAll<HTMLElement>(".quota-now-marker").forEach((marker) => {
+  document.querySelectorAll<HTMLElement>(".quota-now-marker, .quota-reset-chip").forEach((marker) => {
     const tooltip = marker.querySelector<HTMLElement>(".quota-now-tooltip");
     if (tooltip) bindQuotaTooltipTrigger(marker, tooltip);
   });
@@ -722,12 +766,25 @@ function expiringSoon(expiresAt: string | null | undefined, now: number): boolea
   return Number.isFinite(time) && time > now && time - now <= RESET_EXPIRY_WARNING_MS;
 }
 
+function resetCreditsTooltip(credits: ReturnType<typeof activeResetCredits>, now: number): string {
+  const sorted = [...credits].sort((a, b) => (a.expiresAt ? Date.parse(a.expiresAt) : Infinity) - (b.expiresAt ? Date.parse(b.expiresAt) : Infinity));
+  const items = sorted.map((credit) => {
+    const expiry = formatRenewalDate(credit.expiresAt, true);
+    const left = credit.expiresAt ? compactDuration(Date.parse(credit.expiresAt) - now) : "";
+    const soon = expiringSoon(credit.expiresAt, now);
+    return `<span class="quota-reset-tip-item${soon ? " is-expiring" : ""}"><strong>${escapeHtml(credit.title)}</strong>${credit.description ? `<span>${escapeHtml(credit.description)}</span>` : ""}<span class="quota-reset-tip-expiry">${expiry ? `Expires in ${escapeHtml(left)} · ${escapeHtml(expiry)}` : "Expiration not reported"}</span></span>`;
+  }).join("");
+  return `<span class="quota-now-tooltip quota-reset-tooltip" role="tooltip" hidden><span class="quota-reset-tip-title">Usage limit resets</span>${items}</span>`;
+}
+
 function resetCreditsChip(credits: ReturnType<typeof activeResetCredits>, now: number): string {
   if (!credits.length) return "";
   const soonest = credits.filter((credit) => expiringSoon(credit.expiresAt, now)).map((credit) => Date.parse(credit.expiresAt!)).sort((a, b) => a - b)[0];
-  if (soonest === undefined) return `<span class="quota-reset-chip">${credits.length} ${credits.length === 1 ? "reset" : "resets"}</span>`;
+  const count = `${credits.length} ${credits.length === 1 ? "reset" : "resets"}`;
+  const tooltip = resetCreditsTooltip(credits, now);
+  if (soonest === undefined) return `<button class="quota-reset-chip" type="button" aria-label="${escapeHtml(`${count}. Show details`)}">${count}${tooltip}</button>`;
   const left = compactDuration(soonest - now);
-  return `<span class="quota-reset-chip is-expiring" title="${escapeHtml(`Usage limit reset expires ${formatRenewalDate(new Date(soonest).toISOString(), true)}`)}">⏳ <span class="quota-chip-long">Reset expires in </span>${escapeHtml(left)}</span>`;
+  return `<button class="quota-reset-chip is-expiring" type="button" aria-label="${escapeHtml(`Reset expires in ${left}. Show resets`)}">⏳ <span class="quota-chip-long">Reset expires in </span>${escapeHtml(left)}${tooltip}</button>`;
 }
 
 function quotaRefreshButton(key: string, id: string, provider: Provider, status: string, cooldownUntil: number | undefined, now: number): string {
@@ -1012,8 +1069,8 @@ $("#quota-grid").addEventListener("scroll", () => {
   updateQuotaMore();
 }, { passive: true });
 window.addEventListener("resize", () => sizeQuotaPanel());
-// The heading above the list changes height when its summary text arrives, which moves the list.
-if (typeof ResizeObserver !== "undefined") new ResizeObserver(() => sizeQuotaPanel()).observe($(".dashboard-heading"));
+// The top bar above the list can change height (it wraps on narrow screens), which moves the list.
+if (typeof ResizeObserver !== "undefined") new ResizeObserver(() => sizeQuotaPanel()).observe($(".topbar"));
 
 function recordTokens(record: UsageRecord): number {
   return record.inputTokens + record.cachedInputTokens + record.cacheCreationTokens + record.outputTokens + record.reasoningTokens;
@@ -1712,10 +1769,11 @@ async function loadUsage(silent = false): Promise<Usage | null> {
     if (!response.ok) throw new Error("Usage request failed");
     const data = await response.json() as UsageResponse;
     sampleServerClock(data.serverNow);
-    state.dashboard = { ...state.dashboard, usage: data.usage, serverNow: data.serverNow };
-    renderUsage(data.usage, "preserve");
+    const usage = mergeUsageSources(data.usage);
+    state.dashboard = { ...state.dashboard, usage, serverNow: data.serverNow };
+    renderUsage(usage, "preserve");
     renderStatus(state.dashboard);
-    return data.usage;
+    return usage;
   } catch (error) {
     const message = error instanceof Error ? error.message : "Usage request failed";
     if (!silent) {
@@ -1749,7 +1807,8 @@ async function loadDashboard(refresh = false): Promise<void> {
   try {
     const [response] = await Promise.all([fetch(`/api/v1/dashboard?${usageQuery()}${refresh ? "&refresh=1" : ""}`), fetchToolColors(), fetchLabelIcons()]);
     if (!response.ok) throw new Error("Dashboard request failed");
-    state.dashboard = await response.json();
+    const loaded = await response.json() as Dashboard;
+    state.dashboard = { ...loaded, usage: mergeUsageSources(loaded.usage) };
     sampleServerClock(state.dashboard?.serverNow);
     endGridLoad();
     const dashboard = state.dashboard;
@@ -1903,7 +1962,7 @@ async function loadSettings(): Promise<void> {
     if (leftIndex >= 0 || rightIndex >= 0) return (leftIndex < 0 ? Number.MAX_SAFE_INTEGER : leftIndex) - (rightIndex < 0 ? Number.MAX_SAFE_INTEGER : rightIndex);
     return left.localeCompare(right);
   });
-  const usageSettings = usageIds.map((id) => `<label class="setting-row"><div class="setting-copy"><div class="provider-name">${sourceIcon(id)}${escapeHtml(usageNames(id))} usage</div><div class="provider-sub">${id === "cursor" ? "Imported from the xAI usage CSV" : "Provider group from shared ccusage output"}</div></div><input class="switch" type="checkbox" data-kind="usage" data-provider="${escapeHtml(id)}" ${data.usageSources?.[id]?.enabled ? "checked" : ""} aria-label="Enable ${escapeHtml(usageNames(id))} usage" /></label>`).join("");
+  const usageSettings = usageIds.map((id) => `<label class="setting-row"><div class="setting-copy"><div class="provider-name">${sourceIcon(id)}${escapeHtml(usageNames(id))} usage</div><div class="provider-sub">${id === "cursor" ? "Imported from the xAI usage CSV" : "Provider group from shared ccusage output"}${usageDisplaySource(id) !== id ? ` · shown as ${escapeHtml(usageNames(usageDisplaySource(id)))}` : ""}</div></div><input class="switch" type="checkbox" data-kind="usage" data-provider="${escapeHtml(id)}" ${data.usageSources?.[id]?.enabled ? "checked" : ""} aria-label="Enable ${escapeHtml(usageNames(id))} usage" /></label>`).join("");
   $("#provider-settings").innerHTML = `<p class="settings-group">Quota providers</p>${quotaSettings}<p class="settings-group">Usage sources</p>${usageSettings}`;
   renderAppearanceSettings(data, usageIds);
   renderCursorImportSettings(state.dashboard?.usage);

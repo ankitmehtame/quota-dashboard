@@ -40,7 +40,13 @@ test("chart dollar ticks share the bars' maximum and dates include an intermedia
 
 test("dashboard has one period control, no promotional hero, and settings sections", () => {
   const html = readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
-  assert.match(html, /<h1>Your AI accounts<\/h1>/);
+  // The page heading is for screen readers only; the quota rows start right under the top bar.
+  assert.match(html, /<h1 class="visually-hidden" id="quota-heading">Your AI accounts<\/h1>/);
+  assert.doesNotMatch(html, /dashboard-heading/);
+  assert.match(html, /<header class="topbar">[\s\S]*id="account-summary"[\s\S]*<\/header>/);
+  // Source and machine filters sit under the chart, after the data they filter.
+  assert.ok(html.indexOf('id="usage-chart"') < html.indexOf('class="chart-filters"'));
+  assert.ok(html.indexOf('class="chart-filters"') < html.indexOf('class="chart-legend"') && html.indexOf('class="chart-legend"') < html.indexOf('id="usage-hosts"'));
   assert.equal((html.match(/id="usage-range"/g) || []).length, 1);
   assert.doesNotMatch(html, /class="hero"|class="live-dot"|id="now-time"|id="last-refresh"/);
   assert.doesNotMatch(html, /manage-button|Manage providers/i);
