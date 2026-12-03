@@ -23,9 +23,11 @@ test("isolated UI demo serves the application, sample ranges, and in-memory sett
   assert.match(html, /id="usage-range"/);
   const app = await (await fetch(`${origin}/app.js`)).text();
   assert.match(app, /days: 30, range: "relative-30"/);
-  const data = await (await fetch(`${origin}/api/v1/dashboard?days=30&range=relative`)).json() as { version: string; quotas: { codex: { resetCredits: Array<{ title: string; expiresAt: string }> } }; usage: { records: unknown[]; hosts: Array<{ severity?: string }> } };
+  const data = await (await fetch(`${origin}/api/v1/dashboard?days=30&range=relative`)).json() as { version: string; quotas: { codex: { resetCredits: Array<{ title: string; expiresAt: string }> } }; usage: { records: Array<{ provider: string }>; hosts: Array<{ severity?: string }> } };
   assert.equal(data.version, "demo");
-  assert.equal(data.usage.records.length, 180);
+  // Codex, OpenCode and Hermes report every day on both hosts; the sources shown merged (Gemini, Cursor) appear too.
+  assert.equal(data.usage.records.filter((record) => ["codex", "opencode", "hermes"].includes(record.provider)).length, 180);
+  for (const source of ["antigravity", "gemini", "grok", "cursor"]) assert.ok(data.usage.records.some((record) => record.provider === source), source);
   assert.equal(data.usage.hosts[1].severity, "warning");
   assert.equal(data.quotas.codex.resetCredits[0].title, "Full reset");
   assert.ok(Date.parse(data.quotas.codex.resetCredits[0].expiresAt) > Date.now());

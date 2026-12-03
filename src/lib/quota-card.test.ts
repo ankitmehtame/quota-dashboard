@@ -263,7 +263,8 @@ test("Claude cards render available reset grants in the existing usage limit res
     assert.match(html, /quota-reset-expiry">Expires /);
     assert.match(html, /Nov 17, 2099/);
     assert.match(html, /12\.5%/);
-    assert.doesNotMatch(html, /<button(?! class="quota-(refresh|toggle))|redeem|quota-credit-balance/);
+    // The only extra button is the reset chip, which shows details on hover; nothing offers to redeem a reset.
+    assert.doesNotMatch(html, /<button(?! class="quota-(refresh|toggle|reset-chip))|redeem|quota-credit-balance/);
   }
   for (const resetCredits of [undefined, []]) assert.doesNotMatch(renderClaude({ resetCredits }), /Usage limit resets/);
 });
@@ -560,14 +561,18 @@ test("a usage limit reset that expires within 72 hours is highlighted; later and
   const at = (offset: number) => new Date(Date.now() + offset).toISOString();
   const soon = renderRow("codex", { resetCredits: [{ id: "a", title: "Full reset", expiresAt: at(30 * hour + 60_000) }, { id: "b", title: "Later reset", expiresAt: at(400 * hour) }] });
   assert.match(soon, /<article class="quota-row has-expiring-reset"/);
-  assert.match(soon, /class="quota-reset-chip is-expiring"[^>]*>⏳ <span class="quota-chip-long">Reset expires in <\/span>1d 6h<\/span>/);
+  assert.match(soon, /<button class="quota-reset-chip is-expiring" type="button"[^>]*>⏳ <span class="quota-chip-long">Reset expires in <\/span>1d 6h<span class="quota-now-tooltip quota-reset-tooltip" role="tooltip" hidden>/);
+  // Hovering the chip lists every reset, soonest first, with the expiring one marked.
+  const tip = soon.match(/<span class="quota-now-tooltip quota-reset-tooltip"[\s\S]*?<\/button>/)![0];
+  assert.match(tip, /quota-reset-tip-item is-expiring"><strong>Full reset<\/strong><span class="quota-reset-tip-expiry">Expires in 1d 6h · [^<]+<\/span><\/span><span class="quota-reset-tip-item"><strong>Later reset<\/strong>/);
   assert.doesNotMatch(soon, /1 of 2|2 resets/);
   // The details list both, with the soon one highlighted and counted down.
   assert.match(soon, /class="quota-reset is-expiring"><span class="quota-reset-title">Full reset<\/span><span class="quota-reset-expiry">Expires in 1d 6h · /);
   assert.match(soon, /class="quota-reset"><span class="quota-reset-title">Later reset/);
   const later = renderRow("codex", { resetCredits: [{ id: "b", title: "Later reset", expiresAt: at(73 * hour) }, { id: "c", title: "No date", expiresAt: null }] });
   assert.doesNotMatch(later, /is-expiring|has-expiring-reset/);
-  assert.match(later, /<span class="quota-reset-chip">2 resets<\/span>/);
+  assert.match(later, /<button class="quota-reset-chip" type="button" aria-label="2 resets\. Show details">2 resets<span class="quota-now-tooltip quota-reset-tooltip"/);
+  assert.match(later, /<strong>Later reset<\/strong>[\s\S]*<strong>No date<\/strong><span class="quota-reset-tip-expiry">Expiration not reported/);
   const expired = renderRow("codex", { resetCredits: [{ id: "d", title: "Gone", expiresAt: at(-hour) }] });
   assert.doesNotMatch(expired, /quota-reset-chip|Gone|Usage limit resets/);
 });

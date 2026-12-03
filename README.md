@@ -541,6 +541,11 @@ curl -X POST -H 'Content-Type: text/csv' --data-binary @personal-unified-usage.c
 After the first import, a Cursor usage source appears in Settings → Sources, where
 you can turn it off like the others.
 
+The usage chart, legend and Top models show Cursor usage together with ccusage's
+`grok` source as one tool, Grok Build. In the same way, ccusage's `gemini` source is
+shown as Antigravity. Both sources are still stored and toggled separately in
+Settings → Sources.
+
 ## Remote usage
 
 Each remote publisher runs a hot collection for today and yesterday at startup and every

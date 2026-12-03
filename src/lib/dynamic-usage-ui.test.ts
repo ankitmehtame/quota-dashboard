@@ -497,3 +497,25 @@ test("settings sections use hash URLs, replaceState for switching, and keep the 
   assert.match(bind, /window\.addEventListener\("pageshow", \(event\) => \{\s*if \(!event\.persisted\)\s*return;\s*void fetchToolColors\(\)/);
   assert.match(bind, /history\.back\(\)/);
 });
+
+test("usage shows Gemini as Antigravity and Cursor as Grok Build without touching other sources", () => {
+  const record = (provider: string, model: string, costUsd: number) => ({ hostId: "h", date: "2026-12-01", provider, model, inputTokens: 1, cachedInputTokens: 0, cacheCreationTokens: 0, outputTokens: 1, reasoningTokens: 0, costUsd });
+  const usage = {
+    totalCostUsd: 10,
+    providers: ["codex", "antigravity", "gemini", "grok", "cursor"],
+    records: [record("gemini", "gemini-3-pro", 1), record("cursor", "grok-4.7-medium", 2), record("grok", "grok-4.7-build", 3), record("codex", "gpt", 4)],
+    byProvider: [{ provider: "grok", costUsd: 3, totalTokens: 2 }, { provider: "cursor", costUsd: 2, totalTokens: 2, missingPricing: true }],
+    byModel: [{ provider: "cursor", model: "m", costUsd: 2 }, { provider: "grok", model: "m", costUsd: 3 }],
+    daily: [{ date: "2026-12-01", costUsd: 10, totalTokens: 8, byProvider: { gemini: { costUsd: 1, totalTokens: 2 }, antigravity: { costUsd: 1, totalTokens: 2 } }, byModel: [{ provider: "cursor", models: [{ model: "m", costUsd: 2 }] }, { provider: "grok", models: [{ model: "m", costUsd: 3 }] }] }],
+  };
+  const merged = JSON.parse(JSON.stringify(runInNewContext(`${presentation}; mergeUsageSources(usage)`, { usage, state: undefined })));
+  assert.deepEqual(merged.providers, ["codex", "antigravity", "grok"]);
+  assert.deepEqual(merged.records.map((entry: { provider: string }) => entry.provider), ["antigravity", "grok", "grok", "codex"]);
+  assert.deepEqual(merged.byProvider, [{ provider: "grok", costUsd: 5, totalTokens: 4, missingPricing: true }]);
+  assert.deepEqual(merged.byModel, [{ provider: "grok", model: "m", costUsd: 5, totalTokens: 0, missingPricing: false }]);
+  assert.deepEqual(merged.daily[0].byProvider, { antigravity: { costUsd: 2, totalTokens: 4, missingPricing: false } });
+  assert.deepEqual(merged.daily[0].byModel, [{ provider: "grok", models: [{ model: "m", costUsd: 5, totalTokens: 0, missingPricing: false }] }]);
+  assert.equal(runInNewContext(`${presentation}; usageSourceName("grok")`, { state: undefined }), "Grok Build");
+  const untouched = { totalCostUsd: 1, providers: ["codex"], records: [record("codex", "gpt", 1)] };
+  assert.equal(runInNewContext(`${presentation}; mergeUsageSources(usage) === usage`, { usage: untouched, state: undefined }), true);
+});

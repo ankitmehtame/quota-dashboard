@@ -245,7 +245,7 @@ dialog::backdrop { background: color-mix(in srgb, var(--bg) 72%, transparent); b
 .usage-layout { align-items: stretch; min-width: 0; }
 .chart-card, .models-card { height: 375px; min-height: 375px; min-width: 0; }
 .chart-card { display: flex; flex-direction: column; }
-.chart-topline, .usage-hosts { flex: 0 0 auto; }
+.chart-topline, .chart-filters { flex: 0 0 auto; }
 .chart-scroll { min-width: 0; min-height: 225px; flex: 1; overflow-x: auto; overflow-y: hidden; scrollbar-color: var(--line) transparent; }
 .chart, .chart-axis { min-width: max(100%, var(--chart-min-width, 10px)); }
 .chart-scroll .chart { flex: 0 0 175px; margin-top: 10px; }
@@ -385,11 +385,11 @@ body { font-size: 14px; font-variant-numeric: tabular-nums; }
 .brand-mark span { background: var(--action); }
 .refresh-button, .settings-button { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 40px; padding: 8px 13px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: var(--text); font: 500 14px var(--sans); }
 .refresh-button:hover, .settings-button:hover { background: var(--surface); border-color: var(--action); color: var(--text); }
-.dashboard-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 12px 24px; padding: 34px 0 24px; }
-.dashboard-heading h1 { flex-shrink: 0; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+.topbar-summary { flex: 1 1 auto; min-width: 0; margin: 0; color: var(--muted); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.quota-panel { padding-top: 20px; }
 h1 { font-size: 28px; line-height: 1.2; font-weight: 500; letter-spacing: -.035em; }
 h2 { font-size: 22px; line-height: 1.3; letter-spacing: -.025em; font-weight: 500; }
-.dashboard-heading p { color: var(--muted); margin: 0 0 0 auto; line-height: 1.6; max-width: 70ch; text-align: right; }
 .text-button { color: var(--action); font-size: 14px; min-height: 40px; }
 .provider-name { font-size: 16px; font-weight: 600; }
 .provider-sub { font-size: 13px; line-height: 1.45; }
@@ -437,9 +437,10 @@ h2 { font-size: 22px; line-height: 1.3; letter-spacing: -.025em; font-weight: 50
 .chart-topline { flex-wrap: wrap; gap: 12px; }
 .chart-topline strong { font-size: 28px; letter-spacing: -.035em; }
 .chart-topline span { font-size: 13px; }
-.chart-topline .chart-legend { display: flex; flex-wrap: wrap; gap: 8px 16px; font-size: 13px !important; margin-top: 8px; }
+.chart-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 0 32px; min-width: 0; margin-top: 6px; }
+.chart-filters .chart-legend { display: flex; flex-wrap: wrap; gap: 0 16px; font-size: 13px !important; margin-top: 0; }
 .chart-legend .legend-key { width: 8px; height: 8px; }
-.usage-hosts { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 20px; min-width: 0; margin: 14px 0 8px; }
+.usage-hosts { display: flex; flex-wrap: wrap; align-items: center; gap: 0 20px; min-width: 0; margin: 0; }
 .usage-hosts-label, .usage-hosts-empty { color: var(--muted); font-size: 13px; }
 .usage-host-pill { display: inline-flex; align-items: center; position: relative; min-width: 0; max-width: 100%; gap: 2px; }
 .usage-host { appearance: none; display: inline-flex; align-items: center; gap: 7px; position: relative; min-height: 44px; min-width: 0; max-width: 100%; padding: 10px 2px; border: 0; border-radius: 0; background: transparent; color: var(--muted); font: 13px var(--sans); text-align: left; cursor: pointer; }
@@ -458,7 +459,7 @@ h2 { font-size: 22px; line-height: 1.3; letter-spacing: -.025em; font-weight: 50
 .usage-host-pill.warning .usage-host-alert, .usage-host-pill.informational .usage-host-alert { color: var(--muted); }
 .usage-host-pill.warning .usage-host-alert:hover, .usage-host-pill.warning .usage-host-alert[aria-expanded="true"] { color: var(--orange); }
 .usage-host-pill.informational .usage-host-alert:hover, .usage-host-pill.informational .usage-host-alert[aria-expanded="true"] { color: var(--action); }
-.chart-plot { display: flex; gap: 10px; min-height: 235px; }
+.chart-plot { display: flex; gap: 10px; min-height: 235px; margin-top: 18px; }
 .chart-scale { flex: 0 0 48px; display: flex; flex-direction: column; justify-content: space-between; height: 185px; padding-top: 7px; color: var(--muted); font-size: 12px; text-align: right; }
 .chart-scroll { flex: 1; }
 .chart { height: 175px; background: repeating-linear-gradient(to top, transparent 0, transparent calc(25% - 1px), var(--line) calc(25% - 1px), var(--line) 25%); }
@@ -519,7 +520,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
   .topbar .brand { margin-top: 8px; }
   .top-actions { display: flex; flex-wrap: wrap; justify-content: end; gap: 8px; max-width: 280px; }
   .header-refresh { order: 3; flex-basis: 100%; text-align: right; font-size: 12px; }
-  .dashboard-heading { padding-top: 26px; }
+  .topbar-summary { display: none; }
   .usage-controls { gap: 12px; }
 }
 @media (max-width: 560px) {
@@ -529,8 +530,6 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
   .settings-button span { display: none; }
   .topbar .brand { font-size: 16px; gap: 8px; }
   .top-actions { max-width: 190px; }
-  .dashboard-heading { align-items: start; flex-direction: column; gap: 6px; }
-  .dashboard-heading p { margin-left: 0; text-align: left; }
   .usage-heading { display: flex; }
   .usage-controls { margin-top: 0; justify-content: start; width: 100%; }
   .usage-refresh-button { order: 3; }
@@ -635,6 +634,15 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
 .quota-row-status.is-muted { color: var(--muted); }
 .quota-reset-chip { padding: 2px 9px; border: 1px solid transparent; border-radius: 999px; background: var(--surface-raised); color: var(--muted); font-size: 12px; }
 .quota-reset-chip.is-expiring { border-color: color-mix(in srgb, var(--orange) 45%, transparent); background: color-mix(in srgb, var(--orange) 15%, transparent); color: var(--orange); }
+button.quota-reset-chip { appearance: none; font: inherit; font-size: 12px; cursor: default; }
+button.quota-reset-chip:hover { border-color: var(--line); color: var(--text); }
+button.quota-reset-chip.is-expiring:hover { border-color: var(--orange); color: var(--orange); }
+.quota-reset-tooltip.is-positioned { width: min(280px, calc(100vw - 16px)); padding: 10px 12px; font: 12px var(--sans); text-align: left; white-space: normal; }
+.quota-reset-tooltip .quota-reset-tip-title { color: var(--muted); font: 10px var(--mono); letter-spacing: .08em; text-transform: uppercase; margin: 0 0 6px; }
+.quota-reset-tooltip .quota-reset-tip-item { display: block; margin-top: 0; padding: 6px 0; border-top: 1px solid var(--line); color: var(--text); font: 12px var(--sans); }
+.quota-reset-tooltip .quota-reset-tip-item strong { display: block; font: 600 12px var(--sans); }
+.quota-reset-tooltip .quota-reset-tip-item span { display: block; color: var(--muted); font: 12px var(--sans); margin-top: 2px; }
+.quota-reset-tooltip .quota-reset-tip-item.is-expiring .quota-reset-tip-expiry { color: var(--orange); }
 .quota-refresh, .quota-toggle { appearance: none; display: grid; place-items: center; width: 30px; height: 30px; padding: 0; border: 1px solid var(--line); border-radius: 7px; background: transparent; color: var(--muted); }
 .quota-toggle { border-color: transparent; }
 .quota-toggle svg { transition: transform .15s; }

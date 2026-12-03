@@ -17,6 +17,7 @@
           <span class="brand-mark"><span></span><span></span><span></span></span>
           <span>quota<span class="brand-slash">/</span>usage</span>
         </a>
+        <p class="topbar-summary" id="account-summary">Loading quota measurements…</p>
         <div class="top-actions">
           <button class="refresh-button" id="refresh-button" type="button" aria-label="Refresh quotas and usage" title="Force-refresh quotas and start usage refresh"><svg class="refresh-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 6.1A8 8 0 0 1 20 12M4 12a8 8 0 0 0 13.9 5.9"/></svg><span class="refresh-label"><span class="refresh-idle">Refresh all</span><span class="refresh-pending" aria-hidden="true">Refreshing…</span></span></button>
           <button class="header-refresh" id="header-refresh" type="button" aria-labelledby="header-refresh-label" aria-describedby="header-refresh-tooltip"><span id="header-refresh-label">Refreshed —</span><span class="quota-now-tooltip" id="header-refresh-tooltip" role="tooltip" hidden>Refresh time unavailable</span></button>
@@ -25,12 +26,8 @@
       </header>
 
       <main id="top">
-        <section class="dashboard-heading">
-          <h1>Your AI accounts</h1>
-          <p id="account-summary">Loading quota measurements…</p>
-        </section>
-
-        <section class="quota-panel" aria-label="Quota windows">
+        <section class="quota-panel" aria-labelledby="quota-heading">
+          <h1 class="visually-hidden" id="quota-heading">Your AI accounts</h1>
           <div class="quota-grid" id="quota-grid" aria-live="polite"></div>
           <button class="quota-more" id="quota-more" type="button" hidden></button>
         </section>
@@ -82,9 +79,7 @@
                     <span id="today-caption">Today so far</span>
                   </div>
                 </div>
-                <div class="chart-legend"><span class="chart-legend-item"><span class="source-icon" aria-hidden="true"><span class="icon-fallback"><span class="legend-key" data-tool="codex" style="--tool-color:var(--mint)"></span></span><img data-icon="openai" src="/icons/openai.svg" width="14" height="14" alt="" /></span>Codex</span><span class="chart-legend-item"><span class="source-icon" aria-hidden="true"><span class="icon-fallback"><span class="legend-key" data-tool="opencode" style="--tool-color:var(--violet)"></span></span><img data-icon="opencode" src="/icons/opencode.svg" width="14" height="14" alt="" /></span>OpenCode</span><span class="chart-legend-item"><span class="source-icon" aria-hidden="true"><span class="icon-fallback"><span class="legend-key" data-tool="hermes" style="--tool-color:var(--yellow)"></span></span><img data-icon="hermes" src="/icons/hermes.svg" width="14" height="14" alt="" /></span>Hermes</span><span class="chart-legend-item"><span class="source-icon" aria-hidden="true"><span class="icon-fallback"><span class="legend-key" data-tool="antigravity" style="--tool-color:var(--antigravity)"></span></span><img data-icon="antigravity" src="/icons/antigravity.svg" width="14" height="14" alt="" /></span>Antigravity</span></div>
               </div>
-              <div class="usage-hosts" id="usage-hosts" role="group" aria-label="Usage hosts"></div>
               <div class="models-status" id="pricing-status" role="status" hidden></div>
               <div class="chart-plot">
                 <div id="chart-scale" class="chart-scale" aria-label="Estimated spend scale"></div>
@@ -92,6 +87,10 @@
                 <div class="chart" id="usage-chart"><div class="chart-empty">Waiting for usage data</div></div>
                   <div class="chart-axis" id="chart-dates"></div>
                 </div>
+              </div>
+              <div class="chart-filters">
+                <div class="chart-legend"><span class="chart-legend-item"><span class="source-icon" aria-hidden="true"><span class="icon-fallback"><span class="legend-key" data-tool="codex" style="--tool-color:var(--mint)"></span></span><img data-icon="openai" src="/icons/openai.svg" width="14" height="14" alt="" /></span>Codex</span><span class="chart-legend-item"><span class="source-icon" aria-hidden="true"><span class="icon-fallback"><span class="legend-key" data-tool="opencode" style="--tool-color:var(--violet)"></span></span><img data-icon="opencode" src="/icons/opencode.svg" width="14" height="14" alt="" /></span>OpenCode</span><span class="chart-legend-item"><span class="source-icon" aria-hidden="true"><span class="icon-fallback"><span class="legend-key" data-tool="hermes" style="--tool-color:var(--yellow)"></span></span><img data-icon="hermes" src="/icons/hermes.svg" width="14" height="14" alt="" /></span>Hermes</span><span class="chart-legend-item"><span class="source-icon" aria-hidden="true"><span class="icon-fallback"><span class="legend-key" data-tool="antigravity" style="--tool-color:var(--antigravity)"></span></span><img data-icon="antigravity" src="/icons/antigravity.svg" width="14" height="14" alt="" /></span>Antigravity</span></div>
+                <div class="usage-hosts" id="usage-hosts" role="group" aria-label="Usage hosts"></div>
               </div>
             </article>
             <article class="models-card">
