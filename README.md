@@ -100,9 +100,10 @@ Files added directly by another process appear after the cache expires.
 
 Each enabled provider is one row, in the order set in Settings; rows are never
 re-sorted. A row has three columns: the short window (5-hour or daily), the weekly
-window, and Other. Each window sits in the column that matches its length. A second
-weekly limit, such as Claude's Fable limit, goes to Other, and a window with no free
-column is listed only when the row is expanded. Each bar has a tick for how much of
+window, and Other. Each window sits in the column that matches its length. When two
+windows want the same column, the more used one gets it; the other competes for Other
+(so a second weekly limit, such as Claude's Fable limit, usually lands there), and a
+window left without a column is listed only when the row is expanded. Each bar has a tick for how much of
 its window has passed. A reset time that has already passed is not shown.
 
 Collapsed rows show only these windows. Expand a row with its chevron, or by clicking

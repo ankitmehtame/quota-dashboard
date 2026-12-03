@@ -468,7 +468,7 @@ function remainingMoney(value: number): string {
 type Quota = Dashboard["quotas"][string];
 type QuotaColumn = "short" | "weekly" | "other";
 /** A summary cell's content, placed in its preferred column when that column is free. */
-type QuotaCell = { column: QuotaColumn; html: string };
+type QuotaCell = { column: QuotaColumn; html: string; percent?: number | null };
 type QuotaStatusNote = { text: string; tone: "ok" | "warning" | "danger" | "muted" };
 
 function compactDuration(ms: number): string {
@@ -479,10 +479,15 @@ function compactDuration(ms: number): string {
   return days > 0 ? `${days}d ${hours}h` : hours > 0 ? `${hours}h ${remainder}m` : `${remainder}m`;
 }
 
+/** Whether a window length is a nominal one; lengths worked out from period timestamps can be off by a little. */
+function nearSeconds(seconds: number, nominal: number): boolean {
+  return Math.abs(seconds - nominal) <= 3_600;
+}
+
 /** Which summary column a window belongs in, from its length when known and its name otherwise. */
 function quotaColumn(window: QuotaWindow): QuotaColumn {
   const seconds = window.windowSeconds;
-  if (seconds) return seconds <= 86_400 ? "short" : seconds === 604_800 ? "weekly" : "other";
+  if (seconds) return seconds <= 86_400 + 3_600 ? "short" : nearSeconds(seconds, 604_800) ? "weekly" : "other";
   const name = (window.name || "").toLowerCase();
   return /\b5.?h|five.hour|daily/.test(name) ? "short" : /week/.test(name) ? "weekly" : "other";
 }
@@ -493,9 +498,9 @@ function windowShortName(window: QuotaWindow): string {
   const plain = Boolean(window.group) || /^(5-hour|weekly|monthly|daily)$/i.test(name);
   if (!plain) return name.replace(/\s*\(weekly\)$/i, " wk");
   const seconds = window.windowSeconds;
-  if (seconds === 18_000) return "5h";
-  if (seconds === 86_400) return "daily";
-  if (seconds === 604_800) return "weekly";
+  if (seconds && nearSeconds(seconds, 18_000)) return "5h";
+  if (seconds && nearSeconds(seconds, 86_400)) return "daily";
+  if (seconds && nearSeconds(seconds, 604_800)) return "weekly";
   if (seconds && seconds >= 28 * 86_400 && seconds <= 31 * 86_400) return "monthly";
   return window.group ? name.slice(window.group.length).replace(/^\s*·\s*/, "").replace(/\s+limit$/i, "").toLowerCase() || name : name.toLowerCase();
 }
@@ -535,16 +540,23 @@ function quotaWindowCell(window: QuotaWindow, now: number, refreshedAt: string |
   return `<div class="quota-cell"><div class="quota-cell-reading"><span class="quota-cell-value">${formatPercent(percent)}%</span><span class="quota-cell-label"${title ? ` title="${escapeHtml(title)}"` : ""}>${escapeHtml(name)}${extra}</span></div>${quotaBar(percent, window, now, refreshedAt)}${sub ? `<span class="quota-cell-sub">${escapeHtml(sub)}</span>` : ""}</div>`;
 }
 
-/** Puts each cell in its preferred column, or else in Other; a cell with no free column is returned as overflow. */
+/** Puts the most-used cell for each column in it; the rest compete for Other with Other's own cells, and any cell left
+ * without a column is returned as overflow, listed only when the row is expanded. */
 function placeQuotaCells<T extends QuotaCell>(cells: T[]): { placed: Record<QuotaColumn, string | null>; overflow: T[] } {
+  const used = (cell: T) => cell.percent ?? -1;
+  // A stable sort keeps the reported order among cells that are equally used.
+  const mostUsedFirst = (list: T[]) => [...list].sort((left, right) => used(right) - used(left));
   const placed: Record<QuotaColumn, string | null> = { short: null, weekly: null, other: null };
-  const overflow: T[] = [];
-  for (const cell of cells) {
-    const column = placed[cell.column] === null ? cell.column : placed.other === null ? "other" : null;
-    if (column) placed[column] = cell.html;
-    else overflow.push(cell);
+  const displaced: T[] = [];
+  for (const column of ["short", "weekly"] as const) {
+    const [top, ...rest] = mostUsedFirst(cells.filter((cell) => cell.column === column));
+    if (top) placed[column] = top.html;
+    displaced.push(...rest);
   }
-  return { placed, overflow };
+  const [other, ...overflow] = mostUsedFirst([...cells.filter((cell) => cell.column === "other"), ...displaced]);
+  if (other) placed.other = other.html;
+  // Overflow keeps the reported order for the expanded list.
+  return { placed, overflow: cells.filter((cell) => overflow.includes(cell)) };
 }
 
 function quotaCellsHtml(placed: Record<QuotaColumn, string | null>): string {
@@ -660,8 +672,11 @@ function openRouterSummaryCells(quota: Quota, now: number, refreshedAt: string |
     const month = openRouterMonth(quota, now);
     if (!month) return [{ column: "other", html: quotaTextCell(remainingMoney(spent), "this month") }];
     // The run-out date leads the label so a narrow column cuts the less important part.
-    const label = month.runsOut === null ? `this month · ${remainingMoney(month.balance)} left` : `out ~${shortDate(month.runsOut)} · ${remainingMoney(month.balance)} left`;
-    return [{ column: "other", html: `<div class="quota-cell${month.runsOut === null ? "" : " is-warning"}"><div class="quota-cell-reading"><span class="quota-cell-value">${escapeHtml(remainingMoney(month.spent))}</span><span class="quota-cell-label" title="${escapeHtml(openRouterMonthSentence(month))}">${escapeHtml(label)}</span></div>${quotaBar(month.percent, month.window, now, refreshedAt)}</div>` }];
+    // The run-out date leads the label on wide screens so a narrow column cuts the balance, not the date; below 900px
+    // it moves to the line under the bar, where countdowns go.
+    const out = month.runsOut === null ? "" : `out ~${shortDate(month.runsOut)}`;
+    const label = out ? `<span class="quota-cell-inline-reset">${escapeHtml(out)} · </span>${escapeHtml(`${remainingMoney(month.balance)} left`)}` : escapeHtml(`this month · ${remainingMoney(month.balance)} left`);
+    return [{ column: "other", html: `<div class="quota-cell${out ? " is-warning" : ""}"><div class="quota-cell-reading"><span class="quota-cell-value">${escapeHtml(remainingMoney(month.spent))}</span><span class="quota-cell-label" title="${escapeHtml(openRouterMonthSentence(month))}">${label}</span></div>${quotaBar(month.percent, month.window, now, refreshedAt)}${out ? `<span class="quota-cell-sub">${escapeHtml(out)}</span>` : ""}</div>` }];
   }
   const total = openRouterPeriodWindow(quota, null);
   return total?.valueLabel ? [{ column: "other", html: quotaTextCell(total.valueLabel, "all time") }] : [];
@@ -687,7 +702,7 @@ function quotaGroupRows(windows: QuotaWindow[], now: number, refreshedAt: string
   for (const window of windows) groups.set(window.group ?? "", [...(groups.get(window.group ?? "") ?? []), window]);
   const overflow: QuotaWindow[] = [];
   const rows = [...groups].map(([group, members]) => {
-    const { placed, overflow: extra } = placeQuotaCells(members.map((window) => ({ column: quotaColumn(window), html: quotaWindowCell(window, now, refreshedAt), window })));
+    const { placed, overflow: extra } = placeQuotaCells(members.map((window) => ({ column: quotaColumn(window), html: quotaWindowCell(window, now, refreshedAt), percent: window.usedPercent, window })));
     overflow.push(...extra.map((cell) => cell.window));
     return `<div class="quota-subrow"><div class="quota-subrow-name">${escapeHtml(group || "Other")}</div>${quotaCellsHtml(placed)}<div class="quota-subrow-end"></div></div>`;
   }).join("");
@@ -788,7 +803,7 @@ function quotaRow(key: string, id: string, provider: Provider, quota: Quota, pro
   const status = provider.status === "disabled" ? "off" : provider.status === "error" ? "error" : provider.configured ? "connected" : "setup needed";
   const cells = id === "openrouter" ? openRouterSummaryCells(quota, now, refreshedAt)
     : grouped ? groupedSummaryCells(windows, now, refreshedAt)
-      : windows.map((window) => ({ column: quotaColumn(window), html: quotaWindowCell(window, now, refreshedAt) }));
+      : windows.map((window) => ({ column: quotaColumn(window), html: quotaWindowCell(window, now, refreshedAt), percent: window.usedPercent }));
   const message = quota?.error || (provider.configured ? "Not available" : "Configure credentials on server");
   const summaryCells = cells.length ? quotaCellsHtml(placeQuotaCells(cells).placed) : `<div class="quota-row-message${quota?.error ? " is-danger" : ""}">${escapeHtml(message)}</div>`;
   const resetCredits = activeResetCredits(quota, now);
@@ -981,6 +996,8 @@ $("#quota-more").addEventListener("click", () => {
   const header = grid.querySelector<HTMLElement>(".quota-columns");
   const offset = header && header.offsetParent !== null ? header.offsetHeight : 0;
   grid.scrollTo({ top: target.offsetTop - offset, behavior: "smooth" });
+  // The button can disappear once the last rows are in view, so keyboard focus moves to the revealed row.
+  target.querySelector<HTMLElement>("[data-toggle-row]")?.focus({ preventScroll: true });
 });
 $("#quota-grid").addEventListener("scroll", () => {
   // A tick's tooltip is fixed to the viewport, so it would stay behind while the list scrolls.
