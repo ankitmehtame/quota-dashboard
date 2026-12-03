@@ -168,7 +168,7 @@ No machine-specific absolute paths or identifiers are stored in the application.
 - `OPENROUTER_API_KEY`
 - `OPENROUTER_KEY_<number>_LABEL` and `OPENROUTER_KEY_<number>` (multiple labeled OpenRouter keys)
 - `OPENROUTER_MANAGEMENT_API_KEY`, `OPENROUTER_USAGE_KEYS`, `OPENROUTER_QUOTA_KEYS`, `OPENROUTER_INACTIVE_KEYS` (OpenRouter model and token usage; see below)
-- `OPENROUTER_CREDIT_KEYS` (explicit association of quota cards with the management key's account balance; see below)
+- `OPENROUTER_CREDIT_KEYS` (explicit association of quota rows with the management key's account balance; see below)
 - `OLLAMA_API_KEY` (reserved for Ollama Cloud API requests)
 - `OPENCODE_GO_WORKSPACE_ID`
 - `OPENCODE_GO_AUTH_COOKIE`
@@ -190,7 +190,7 @@ No machine-specific absolute paths or identifiers are stored in the application.
 Ollama Cloud reads `OLLAMA_API_KEY` from the environment or from
 `~/.config/quota-dashboard/.env`. Usage is fetched from
 `https://ollama.com/api/balance`. Monthly quota usage is calculated as
-`(allowance_usd - balance_usd) / allowance_usd * 100`. The card shows included
+`(allowance_usd - balance_usd) / allowance_usd * 100`. The row shows included
 credits remaining, credits used, the monthly allowance, and the reported reset
 date. Elapsed time uses the API's actual billing-period dates. A balance summary
 below the quota windows shows total available credits with an included/purchased
@@ -224,22 +224,27 @@ Incomplete pairs display a configuration error without blocking valid entries.
 numbered keys. When it is absent or empty, the existing OpenCode `openrouter`
 credential remains the default fallback, read from `OPENCODE_AUTH_PATH` or
 `~/.local/share/opencode/auth.json`, even with numbered keys; it can create an
-additional or duplicate card. Quote labels containing ` #`, e.g. `"Home #2"`.
+additional or duplicate row. Quote labels containing ` #`, e.g. `"Home #2"`.
 No credentials can be entered, edited, or
 viewed in the browser.
 
 Each active entry independently calls `GET https://openrouter.ai/api/v1/key` with its own
 key. Entries named in `OPENROUTER_INACTIVE_KEYS` are not queried, and
-`OPENROUTER_QUOTA_KEYS` limits which cards appear. An optional management-key request
+`OPENROUTER_QUOTA_KEYS` limits which rows appear. An optional management-key request
 to `GET https://openrouter.ai/api/v1/credits` retrieves one account-wide balance per
-refresh, shown only on cards selected by `OPENROUTER_CREDIT_KEYS` (see below). If
+refresh, shown only on rows selected by `OPENROUTER_CREDIT_KEYS` (see below). If
 the endpoint is unavailable, key usage still appears. Each key's row shows the
-account balance. If the key has a spending limit, its bar shows the limit used,
-with a tick for the daily, weekly or monthly period when the limit resets. Otherwise
+account balance under the key's name. If the key has a spending limit, its bar shows
+the limit used, with a tick for the daily, weekly or monthly period when the limit
+resets; when OpenRouter does not report the remaining amount, the spend in that period
+is used. A reading fetched before the current period began asks for a refresh instead
+of showing the previous period's spend. Otherwise
 the bar shows this UTC month's key spend out of the spend plus the remaining balance,
-with a tick for how much of the month has passed: a bar ahead of the tick will run
+with a tick for how much of the month has passed. Keys that share the account balance
+are filled and projected from their combined spend. A bar ahead of the tick will run
 out before the month ends at the current rate, and from the fourth day of the month
-the row then shows the projected run-out date in warning text. The expanded row
+the row then shows the projected run-out date in warning text. A key that reports
+only lifetime usage shows that instead. The expanded row
 shows total lifetime OpenRouter credit usage in USD, plus the key's spending limit,
 remaining amount, and reset period when reported. Zero usage is
 valid; missing usage stays "Not reported". Authentication errors, invalid responses,
@@ -276,11 +281,11 @@ keep it as private as the keys above.
 
 ```dotenv
 OPENROUTER_MANAGEMENT_API_KEY=sk-or-v1-replace-me
-# Optional: cards belonging to this management key's account.
+# Optional: quota rows belonging to this management key's account.
 OPENROUTER_CREDIT_KEYS=1,2
 # Optional: usage selector, default is every numbered key.
 OPENROUTER_USAGE_KEYS=1,2
-# Optional: quota card selector, default is every key including the default.
+# Optional: quota row selector, default is every key including the default.
 OPENROUTER_QUOTA_KEYS=1,2
 # Optional: keys that are never queried, for usage or quota.
 OPENROUTER_INACTIVE_KEYS=2
@@ -340,7 +345,7 @@ partial; other keys and days are unaffected. A successful empty response replace
 day with zero. Cache reads and reasoning tokens are stored as part of prompt and
 completion tokens, never added on top, so token totals equal OpenRouter's. Treat the
 result as operational analytics, not a billing ledger: OpenRouter's history and
-delivery can be incomplete. Quota cards stay on `GET /api/v1/key` and show lifetime spend.
+delivery can be incomplete. Quota rows stay on `GET /api/v1/key`: they show this month's spend or the key's limit, and lifetime spend when expanded.
 
 **Privacy and storage.** Snapshots are stored under `openrouter-usage` beside the
 usage data directory, separated by `USAGE_TIMEZONE`, in `0700` directories with `0600`
@@ -400,9 +405,9 @@ grants reappear; if the token refreshes again within that window, its grants sta
 until the next scheduled check. A `Retry-After` after HTTP 429
 also pauses the normal quota request, since the penalty covers the whole account.
 Checks run after the normal quota request succeeds and has no active cooldown, and
-the card waits at most 3 seconds for them. Grants are only shown for the token that
+the row waits at most 3 seconds for them. Grants are only shown for the token that
 fetched them, and expired grants are dropped from cached and stale results. Failures retain known,
-unexpired grants without changing quota windows or card status. Paused, exhausted,
+unexpired grants without changing quota windows or row status. Paused, exhausted,
 and expired grants are hidden; multiple resets show their remaining count.
 This cache is in memory and does not survive server restarts. The dashboard never
 redeems resets or calls the reset mutation endpoint.
@@ -449,14 +454,14 @@ When the token in the file has expired, the dashboard runs `grok models` once
 (`$GROK_HOME/bin/grok`, default `~/.grok/bin/grok`, then `grok` on `PATH`) so the CLI
 renews it, then reads the file again. This only happens on an expired token, at most
 once every 5 minutes, and nothing happens if grok is not installed. If the token is
-still expired, the card asks you to run `grok` on that host. Tokens,
+still expired, the row asks you to run `grok` on that host. Tokens,
 the login's email address, and private cache fingerprints never go to the browser or logs.
 
 Usage comes from the undocumented
 `https://cli-chat-proxy.grok.com/v1/billing?format=credits` endpoint, which the
 Grok CLI itself uses for plan usage. It is not a published API and may change.
 The response also reports a prepaid balance, but its unit is not documented and has
-not been verified with a non-zero balance, so the card does not show it. Logins
+not been verified with a non-zero balance, so the row does not show it. Logins
 that are not on The X Subscription have no shared pool and show an error instead
 of a zero. Grok uses the default `QUOTA_CACHE_TTL_SECONDS` cache and the same
 `Retry-After`, 429 backoff, and stale-data rules as Claude.
@@ -481,7 +486,7 @@ directory. Settings shows Antigravity as detected when that resolves to an
 executable file, without running it, and quota fetches run that same file.
 A run that takes longer than 30 seconds is stopped. A timeout, an unreachable
 service, or any other failure agy does not explain keeps the last good reading on
-the card as stale; a signed-out agy or output that cannot be read clears it. A
+the row as stale; a signed-out agy or output that cannot be read clears it. A
 countdown that passes while a reading is cached is hidden until the next fetch.
 Each run takes a few seconds, so results are cached for 300 seconds, as for Claude.
 Error messages from agy are shortened and have email addresses removed before they
@@ -683,7 +688,7 @@ The normalized, versioned API is designed for native clients and widgets:
 
 `GET /api/v1/usage` and the dashboard expose `usage.status`, `severity`, `error`,
 `sources`, `sourceLabels`, `analyticsRefreshing`, and normalized records. Analytics failures can make usage
-partial even when quota cards and usage hosts are healthy; saved data may be stale.
+partial even when quota rows and usage hosts are healthy; saved data may be stale.
 `GET /api/v1/providers` exposes `usageSourceLabels` for display names. `POST
 /api/v1/quotas/:id/refresh` force-fetches one enabled provider's quota and returns
 `{ provider, quota, serverNow }`; it returns 404 for an unknown provider and 409 for a

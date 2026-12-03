@@ -609,6 +609,8 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
 .quota-row-summary { align-items: center; cursor: pointer; }
 .quota-row-name { display: flex; align-items: center; gap: 9px; min-width: 0; font-size: 15px; font-weight: 600; }
 .quota-row-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.quota-row-titles { display: grid; min-width: 0; }
+.quota-row-note { color: var(--muted); font-size: 12px; font-weight: 400; white-space: nowrap; }
 .quota-cell { min-width: 0; }
 .quota-cell-reading { display: flex; align-items: baseline; gap: 8px; min-width: 0; white-space: nowrap; }
 .quota-cell-value { font-size: 17px; font-weight: 600; letter-spacing: -.02em; }
