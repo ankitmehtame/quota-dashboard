@@ -30,7 +30,10 @@
           <p id="account-summary">Loading quota measurements…</p>
         </section>
 
-        <section class="quota-grid" id="quota-grid" aria-label="Quota windows" aria-live="polite"></section>
+        <section class="quota-panel" aria-label="Quota windows">
+          <div class="quota-grid" id="quota-grid" aria-live="polite"></div>
+          <button class="quota-more" id="quota-more" type="button" hidden></button>
+        </section>
 
         <section class="usage-section">
           <div class="section-heading usage-heading">

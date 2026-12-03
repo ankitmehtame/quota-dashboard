@@ -1,4 +1,4 @@
-type QuotaWindow = { name?: string; usedPercent?: number | null; usedValue?: number | null; limitValue?: number | null; requestCount?: number | null; windowStart?: string | null; windowEnd?: string | null; unit?: string | null; resetAt?: string | null; windowSeconds?: number | null; valueLabel?: string | null; balanceLabel?: string | null; spentLabel?: string | null };
+type QuotaWindow = { name?: string; usedPercent?: number | null; usedValue?: number | null; limitValue?: number | null; requestCount?: number | null; windowStart?: string | null; windowEnd?: string | null; unit?: string | null; resetAt?: string | null; windowSeconds?: number | null; valueLabel?: string | null; balanceLabel?: string | null; spentLabel?: string | null; group?: string };
 type Provider = { id: string; name: string; shortName: string; accent: string; description: string; enabled: boolean; configured: boolean; status: string };
 type OpenRouterKeyResult = { id: string; label: string; configured: boolean; status: string; error: string | null; fetchedAt: string; windows: QuotaWindow[]; accountBalanceUsd?: number; byokWindows?: QuotaWindow[]; effectiveBudget?: { scope: string; limitUsd: number; remainingUsd: number | null }; spendingLimit?: { limitUsd: number; remainingUsd: number | null; reset: "daily" | "weekly" | "monthly" | "unknown" | null; includesByok: boolean | null } };
 type PricingStatus = { missingPricing?: boolean };
@@ -12,14 +12,18 @@ type UsageBucket = UsageDay & { from: string; to: string; days: UsageDay[] };
 type UsageRecord = PricingStatus & { hostId?: string; date: string; provider: string; model: string; inputTokens: number; cachedInputTokens: number; cacheCreationTokens: number; outputTokens: number; reasoningTokens: number; costUsd: number };
 type UsageHost = { hostId: string; generatedAt?: string | null; category?: string | null; status: string; severity?: "warning" | "error" | null; error?: string | null; stale?: boolean; local?: boolean; active?: boolean; included?: boolean; complete?: boolean; missingDates?: string[]; usable?: boolean; disabledReason?: string | null };
 type Usage = PricingStatus & { totalCostUsd: number; totalTokens?: number; from?: string; to?: string; providers?: string[]; sourceLabels?: Record<string, string>; analyticsRefreshing?: boolean; daily?: UsageDay[]; byModel?: UsageModel[]; byProvider?: Array<PricingStatus & { provider: string; costUsd: number; totalTokens: number }>; records?: UsageRecord[]; error?: string | null; hosts?: UsageHost[]; mqtt?: { configured: boolean; connection: string } };
-type Dashboard = { version: string; providerOrder: string[]; providers: Record<string, Provider>; quotas: Record<string, { windows?: QuotaWindow[]; openrouterKeys?: OpenRouterKeyResult[]; byokWindows?: QuotaWindow[]; effectiveBudget?: OpenRouterKeyResult["effectiveBudget"]; spendingLimit?: OpenRouterKeyResult["spendingLimit"]; creditBalance?: { includedUsd: number; purchasedUsd: number | null }; planType?: string; subscriptionActiveUntil?: string | null; resetCredits?: Array<{ id: string; title: string; description?: string | null; expiresAt?: string | null }>; fetchedAt?: string; error?: string | null; status?: string; errorKind?: string; cooldownUntil?: number; stale?: boolean; cached?: boolean }>; usage: Usage; serverNow: string; cache?: { fetchedAt?: string } };
+type Dashboard = { version: string; providerOrder: string[]; providers: Record<string, Provider>; quotas: Record<string, { windows?: QuotaWindow[]; openrouterKeys?: OpenRouterKeyResult[]; accountBalanceUsd?: number; byokWindows?: QuotaWindow[]; effectiveBudget?: OpenRouterKeyResult["effectiveBudget"]; spendingLimit?: OpenRouterKeyResult["spendingLimit"]; creditBalance?: { includedUsd: number; purchasedUsd: number | null }; planType?: string; subscriptionActiveUntil?: string | null; resetCredits?: Array<{ id: string; title: string; description?: string | null; expiresAt?: string | null }>; fetchedAt?: string; error?: string | null; status?: string; errorKind?: string; cooldownUntil?: number; stale?: boolean; cached?: boolean }>; usage: Usage; serverNow: string; cache?: { fetchedAt?: string } };
 type UsageResponse = { version: string; apiVersion: number; serverNow: string; timezone: string; from: string; to: string; usage: Usage };
 type ProvidersResponse = { providerOrder: string[]; providers: Record<string, Provider>; usageSources: Record<string, UsageSourceConfig>; usageSourceLabels?: Record<string, string> };
-type AppState = { days: number; range: string; modelsRange: "today" | "selected"; representation: ChartRepresentation; dashboard: Dashboard | null; hostSelections: Map<string, boolean>; sourceSelections: Map<string, boolean>; chartScrollLeft: number; serverClock?: { time: number; monotonic: number }; quotaRefreshing: Set<string>; quotaRefreshed: Set<string>; quotaGridRefreshing: boolean };
+type AppState = { days: number; range: string; modelsRange: "today" | "selected"; representation: ChartRepresentation; dashboard: Dashboard | null; hostSelections: Map<string, boolean>; sourceSelections: Map<string, boolean>; chartScrollLeft: number; serverClock?: { time: number; monotonic: number }; quotaRefreshing: Set<string>; quotaRefreshed: Set<string>; quotaGridRefreshing: boolean; quotaExpanded?: string | null };
 const timeFormatStorageKey = "quota-dashboard.time-format";
 const storedTimeFormat = localStorage.getItem(timeFormatStorageKey);
+const quotaExpandedStorageKey = "quota-dashboard.expanded-quota-row";
+function storedQuotaExpanded(): string | null {
+  try { return localStorage.getItem(quotaExpandedStorageKey); } catch { return null; }
+}
 const defaultHour12 = new Intl.DateTimeFormat([], { hour: "numeric" }).resolvedOptions().hour12 ?? true;
-const state: AppState & { hour12: boolean } = { days: 1, range: "today", modelsRange: "today", representation: "auto", dashboard: null, hostSelections: new Map(), sourceSelections: new Map(), chartScrollLeft: 0, quotaRefreshing: new Set(), quotaRefreshed: new Set(), quotaGridRefreshing: false, hour12: storedTimeFormat === "12" || (storedTimeFormat !== "24" && defaultHour12) };
+const state: AppState & { hour12: boolean } = { days: 1, range: "today", modelsRange: "today", representation: "auto", dashboard: null, hostSelections: new Map(), sourceSelections: new Map(), chartScrollLeft: 0, quotaRefreshing: new Set(), quotaRefreshed: new Set(), quotaGridRefreshing: false, quotaExpanded: storedQuotaExpanded(), hour12: storedTimeFormat === "12" || (storedTimeFormat !== "24" && defaultHour12) };
 const $ = (selector: string): any => document.querySelector(selector);
 const element = (target: EventTarget | null): HTMLElement => target as HTMLElement;
 const escapeHtml = (value: unknown): string => String(value ?? "").replace(/[&<>"']/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[character] || character);
@@ -76,6 +80,16 @@ function sourceIcon(id: string, size = 14, tooltip = false): string {
   if (!icon) return swatch;
   return `<span class="source-icon${size === 20 ? " source-icon-large" : ""}" aria-hidden="true"><span class="icon-fallback">${swatch}</span><img data-icon="${icon}" src="${sourceIconUrl(icon)}" width="${size}" height="${size}" alt="" /></span>`;
 }
+// Quota rows (see quotaRow): kept outside the renderer so the renderer can be evaluated more than once in tests.
+const QUOTA_COLUMNS: QuotaColumn[] = ["short", "weekly", "other"];
+const QUOTA_COLUMN_TITLES: Record<QuotaColumn, string> = { short: "Short window", weekly: "Weekly", other: "Other" };
+/** Usage limit resets that expire within this long are highlighted. */
+const RESET_EXPIRY_WARNING_MS = 72 * 3_600_000;
+/** A month-to-date spend rate is too noisy to project from before this much of the month has passed. */
+const MONTH_PROJECTION_GRACE_MS = 3 * 86_400_000;
+const REFRESH_ICON = `<svg class="refresh-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 6.1A8 8 0 0 1 20 12M4 12a8 8 0 0 0 13.9 5.9"/></svg>`;
+const CHEVRON_ICON = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>`;
+
 let providerOrder = ["codex", "openrouter", "opencode-go", "ollama", "claude", "grok", "antigravity"];
 type UsageSourceConfig = { enabled: boolean };
 const HOT_USAGE_POLL_INTERVAL_MS = 5_000;
@@ -451,11 +465,203 @@ function remainingMoney(value: number): string {
   return money(value);
 }
 
-function quotaRefreshBadge(id: string, provider: Provider, status: string, cooldownUntil: number | undefined, now: number): string {
-  const icon = `<svg class="refresh-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 6.1A8 8 0 0 1 20 12M4 12a8 8 0 0 0 13.9 5.9"/></svg>`;
-  if (status !== "connected" && status !== "error") return `<span class="provider-badge">${escapeHtml(status)}</span>`;
+type Quota = Dashboard["quotas"][string];
+type QuotaColumn = "short" | "weekly" | "other";
+/** A summary cell's content, placed in its preferred column when that column is free. */
+type QuotaCell = { column: QuotaColumn | null; html: string };
+type QuotaStatusNote = { text: string; tone: "ok" | "warning" | "danger" | "muted" };
+
+function compactDuration(ms: number): string {
+  const minutes = Math.max(0, Math.round(ms / 60_000));
+  const days = Math.floor(minutes / 1440);
+  const hours = Math.floor((minutes % 1440) / 60);
+  const remainder = minutes % 60;
+  return days > 0 ? `${days}d ${hours}h` : hours > 0 ? `${hours}h ${remainder}m` : `${remainder}m`;
+}
+
+/** Which summary column a window belongs in, from its length when known and its name otherwise. */
+function quotaColumn(window: QuotaWindow): QuotaColumn {
+  const seconds = window.windowSeconds;
+  if (seconds) return seconds <= 86_400 ? "short" : seconds === 604_800 ? "weekly" : "other";
+  const name = (window.name || "").toLowerCase();
+  return /\b5.?h|five.hour|daily/.test(name) ? "short" : /week/.test(name) ? "weekly" : "other";
+}
+
+/** A window's name as a summary cell shows it: "5h" and "weekly" for plain windows, the model for scoped ones. */
+function windowShortName(window: QuotaWindow): string {
+  const name = window.name || "usage";
+  const plain = Boolean(window.group) || /^(5-hour|weekly|monthly|daily)$/i.test(name);
+  if (!plain) return name.replace(/\s*\(weekly\)$/i, " wk");
+  const seconds = window.windowSeconds;
+  if (seconds === 18_000) return "5h";
+  if (seconds === 86_400) return "daily";
+  if (seconds === 604_800) return "weekly";
+  if (seconds && seconds >= 28 * 86_400 && seconds <= 31 * 86_400) return "monthly";
+  return window.group ? name.slice(window.group.length).replace(/^\s*·\s*/, "").replace(/\s+limit$/i, "").toLowerCase() || name : name.toLowerCase();
+}
+
+/** A reset still ahead; a cached reading whose window has rolled over shows no countdown. */
+function upcomingReset(window: QuotaWindow | undefined, now: number): string | null {
+  return window?.resetAt && Date.parse(window.resetAt) > now ? window.resetAt : null;
+}
+
+function quotaMarker(window: QuotaWindow, nowPosition: number | null, refreshedAt: string | undefined): string {
+  if (nowPosition === null) return "";
+  const elapsed = Math.floor(nowPosition * 10) / 10;
+  return `<button class="quota-now-marker" style="left:${nowPosition}%" type="button" aria-label="Current quota window position"><span class="quota-now-tooltip"><strong>Time elapsed</strong><span>${elapsed}% of window elapsed</span><span>Resets: ${escapeHtml(formatRefreshTime(window.resetAt))}</span><span>Snapshot: ${escapeHtml(formatRefreshTime(refreshedAt))}</span></span></button>`;
+}
+
+function quotaBar(percent: number, window: QuotaWindow, now: number, refreshedAt: string | undefined): string {
+  return `<div class="bar"><span style="width:${Math.min(Math.max(percent, 0), 100)}%"></span>${quotaMarker(window, quotaNowPosition(window, now), refreshedAt)}</div>`;
+}
+
+function quotaTextCell(value: string, label = "", tone = ""): string {
+  return `<div class="quota-cell${tone ? ` is-${tone}` : ""}"><div class="quota-cell-reading"><span class="quota-cell-value">${escapeHtml(value)}</span>${label ? `<span class="quota-cell-label">${escapeHtml(label)}</span>` : ""}</div></div>`;
+}
+
+/** A summary cell: used percent, short name and reset countdown over a bar with the elapsed-time tick. A grouped summary
+ * names the group instead of the countdown, which its group row shows. */
+function quotaWindowCell(window: QuotaWindow, now: number, refreshedAt: string | undefined, group?: string): string {
+  const name = group ? `${windowShortName(window)} max` : windowShortName(window);
+  const percent = window.usedPercent;
+  if (percent == null) return window.valueLabel ? quotaTextCell(window.valueLabel, name) : `<div class="quota-cell is-unavailable"><div class="quota-cell-reading"><span class="quota-cell-label">${escapeHtml(name)} · Not available</span></div></div>`;
+  const reset = upcomingReset(window, now);
+  const left = reset ? compactDuration(Date.parse(reset) - now) : "";
+  // Phones show the countdown under the bar instead of beside the name, and leave out the group name.
+  const extra = group ? `<span class="quota-cell-group"> · ${escapeHtml(group)}</span>` : left ? `<span class="quota-cell-inline-reset"> · resets ${escapeHtml(left)}</span>` : "";
+  return `<div class="quota-cell"><div class="quota-cell-reading"><span class="quota-cell-value">${formatPercent(percent)}%</span><span class="quota-cell-label"${reset ? ` title="${escapeHtml(timeUntil(reset, now))}"` : ""}>${escapeHtml(name)}${extra}</span></div>${quotaBar(percent, window, now, refreshedAt)}${left ? `<span class="quota-cell-sub">${escapeHtml(left)}</span>` : ""}</div>`;
+}
+
+/** Puts each cell in its preferred column, then in Other, then cells without a preference in the first free column. */
+function placeQuotaCells(cells: QuotaCell[]): Record<QuotaColumn, string | null> {
+  const placed: Record<QuotaColumn, string | null> = { short: null, weekly: null, other: null };
+  const loose: QuotaCell[] = [];
+  for (const cell of cells) {
+    if (!cell.column) { loose.push(cell); continue; }
+    const column = placed[cell.column] === null ? cell.column : placed.other === null ? "other" : null;
+    // A window with no free column is listed only when the row is expanded.
+    if (column) placed[column] = cell.html;
+  }
+  for (const cell of loose) {
+    const column = QUOTA_COLUMNS.find((candidate) => placed[candidate] === null);
+    if (column) placed[column] = cell.html;
+  }
+  return placed;
+}
+
+function quotaCellsHtml(placed: Record<QuotaColumn, string | null>): string {
+  return QUOTA_COLUMNS.map((column) => placed[column] ?? `<div class="quota-cell is-empty" aria-hidden="true"></div>`).join("");
+}
+
+/** The summary for windows split into groups: the most-used window of each column, named after its group. */
+function groupedSummaryCells(windows: QuotaWindow[], now: number, refreshedAt: string | undefined): QuotaCell[] {
+  const worst = new Map<QuotaColumn, QuotaWindow>();
+  for (const window of windows) {
+    const column = quotaColumn(window);
+    const current = worst.get(column);
+    if (!current || (window.usedPercent ?? -1) > (current.usedPercent ?? -1)) worst.set(column, window);
+  }
+  return [...worst].map(([column, window]) => ({ column, html: quotaWindowCell(window, now, refreshedAt, window.group) }));
+}
+
+function utcPeriod(reset: "daily" | "weekly" | "monthly", now: number): { start: number; end: number } {
+  const date = new Date(now);
+  const day = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate());
+  if (reset === "daily") return { start: day, end: day + 86_400_000 };
+  if (reset === "weekly") {
+    // OpenRouter's UTC weeks start on Monday.
+    const start = day - ((date.getUTCDay() + 6) % 7) * 86_400_000;
+    return { start, end: start + 7 * 86_400_000 };
+  }
+  return { start: Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1), end: Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1) };
+}
+
+function shortDate(timestamp: number): string {
+  return new Intl.DateTimeFormat([], { month: "short", day: "numeric" }).format(new Date(timestamp));
+}
+
+/** An OpenRouter key's summary: account balance, then its spending limit as a quota window, or else this month's spend. */
+function openRouterSummaryCells(quota: Quota, now: number, refreshedAt: string | undefined): QuotaCell[] {
+  const cells: QuotaCell[] = [];
+  const balance = quota?.accountBalanceUsd;
+  if (balance !== undefined) cells.push({ column: null, html: quotaTextCell(remainingMoney(balance), "balance") });
+  const limit = quota?.spendingLimit;
+  if (limit && limit.limitUsd > 0 && limit.remainingUsd !== null) {
+    const used = Math.max(0, limit.limitUsd - limit.remainingUsd);
+    const reset = limit.reset === "daily" || limit.reset === "weekly" || limit.reset === "monthly" ? limit.reset : null;
+    const period = reset ? utcPeriod(reset, now) : null;
+    const window: QuotaWindow = { name: reset ?? "key limit", usedPercent: (used / limit.limitUsd) * 100,
+      ...(period ? { windowStart: new Date(period.start).toISOString(), resetAt: new Date(period.end).toISOString(), windowSeconds: (period.end - period.start) / 1000 } : {}) };
+    const label = `${remainingMoney(used)} of ${money(limit.limitUsd)}${period ? ` · resets ${compactDuration(period.end - now)}` : reset === null ? " key limit" : ""}`;
+    const html = `<div class="quota-cell"><div class="quota-cell-reading"><span class="quota-cell-value">${formatPercent(window.usedPercent!)}%</span><span class="quota-cell-label">${escapeHtml(label)}</span></div>${quotaBar(window.usedPercent!, window, now, refreshedAt)}</div>`;
+    cells.push({ column: reset === "daily" ? "short" : reset === "weekly" ? "weekly" : "other", html });
+    return cells;
+  }
+  const monthly = quota?.windows?.find((window) => window.name === "monthly (UTC)")?.usedValue;
+  if (monthly == null) return cells;
+  if (balance === undefined) {
+    cells.push({ column: "other", html: quotaTextCell(remainingMoney(monthly), "this month") });
+    return cells;
+  }
+  // The month's budget is what was spent so far plus what is left, so a fill on the tick runs out at month end.
+  const period = utcPeriod("monthly", now);
+  const available = monthly + Math.max(0, balance);
+  const percent = available > 0 ? (monthly / available) * 100 : 0;
+  const window: QuotaWindow = { name: "monthly", usedPercent: percent, windowStart: new Date(period.start).toISOString(), resetAt: new Date(period.end).toISOString() };
+  const elapsed = now - period.start;
+  const position = quotaNowPosition(window, now);
+  const rate = elapsed > 0 ? monthly / elapsed : 0;
+  const runsOut = elapsed >= MONTH_PROJECTION_GRACE_MS && position !== null && percent > position && rate > 0 ? now + Math.max(0, balance) / rate : null;
+  const label = `this month · ${remainingMoney(balance)} left${runsOut === null ? "" : ` · out ~${shortDate(runsOut)}`}`;
+  cells.push({ column: "other", html: `<div class="quota-cell${runsOut === null ? "" : " is-warning"}"><div class="quota-cell-reading"><span class="quota-cell-value">${escapeHtml(remainingMoney(monthly))}</span><span class="quota-cell-label">${escapeHtml(label)}</span></div>${quotaBar(percent, window, now, refreshedAt)}</div>` });
+  return cells;
+}
+
+/** The details line for one window: name, reading and reset, then pacing and any provider breakdown. */
+function quotaDetailWindow(window: QuotaWindow, now: number): string {
+  const percent = window.usedPercent;
+  const reset = upcomingReset(window, now);
+  const nowPosition = quotaNowPosition(window, now);
+  const reading = percent == null ? escapeHtml(window.valueLabel || "Not available") : `${formatPercent(percent)}% used`;
+  const resetLabel = reset ? `<span class="quota-reset-label" title="${escapeHtml(timeUntil(reset, now))}">${escapeHtml(timeUntil(reset, now).split(" · ")[0].replace(/^resets/, "Resets"))}</span>` : "";
+  const pacing = nowPosition === null || percent == null ? "" : `<div class="quota-pacing"><span>${formatPercent(percent)}% used</span><span>${formatPercent(Math.floor(nowPosition * 10) / 10)}% of window elapsed</span></div>`;
+  const formattedLimit = window.unit === "USD" && window.limitValue != null ? money(window.limitValue) : quotaValue(window.limitValue, window.unit);
+  const requests = window.requestCount == null ? "" : `${window.requestCount.toLocaleString("en-US")} ${window.requestCount === 1 ? "request" : "requests"}`;
+  const foot = [percent == null ? "" : window.valueLabel || "", formattedLimit === null ? "" : `limit ${formattedLimit}`, requests].filter(Boolean).join(" · ");
+  return `<div class="quota-detail-window"><div class="quota-detail-reading"><span class="quota-window-name">${escapeHtml(window.name || "Usage")}</span><span class="quota-detail-value">${pacing ? "" : reading}</span>${resetLabel}</div>${pacing}${foot ? `<div class="quota-foot"><span>${escapeHtml(foot)}</span></div>` : ""}</div>`;
+}
+
+function quotaGroupRows(windows: QuotaWindow[], now: number, refreshedAt: string | undefined): string {
+  const groups = new Map<string, QuotaWindow[]>();
+  for (const window of windows) groups.set(window.group ?? "", [...(groups.get(window.group ?? "") ?? []), window]);
+  return [...groups].map(([group, members]) => {
+    const placed = placeQuotaCells(members.map((window) => ({ column: quotaColumn(window), html: quotaWindowCell(window, now, refreshedAt) })));
+    return `<div class="quota-subrow"><div class="quota-subrow-name">${escapeHtml(group || "Other")}</div>${quotaCellsHtml(placed)}<div class="quota-subrow-end"></div></div>`;
+  }).join("");
+}
+
+function activeResetCredits(quota: Quota, now: number): NonNullable<NonNullable<Quota>["resetCredits"]> {
+  // Codex lists a reset until its next fetch even after it expires.
+  return (quota?.resetCredits ?? []).filter((credit) => !credit.expiresAt || !(Date.parse(credit.expiresAt) <= now));
+}
+
+function expiringSoon(expiresAt: string | null | undefined, now: number): boolean {
+  const time = expiresAt ? Date.parse(expiresAt) : NaN;
+  return Number.isFinite(time) && time > now && time - now <= RESET_EXPIRY_WARNING_MS;
+}
+
+function resetCreditsChip(credits: ReturnType<typeof activeResetCredits>, now: number): string {
+  if (!credits.length) return "";
+  const soonest = credits.filter((credit) => expiringSoon(credit.expiresAt, now)).map((credit) => Date.parse(credit.expiresAt!)).sort((a, b) => a - b)[0];
+  if (soonest === undefined) return `<span class="quota-reset-chip">${credits.length} ${credits.length === 1 ? "reset" : "resets"}</span>`;
+  const left = compactDuration(soonest - now);
+  return `<span class="quota-reset-chip is-expiring" title="${escapeHtml(`Usage limit reset expires ${formatRenewalDate(new Date(soonest).toISOString(), true)}`)}">⏳ <span class="quota-chip-long">Reset expires in </span>${escapeHtml(left)}</span>`;
+}
+
+function quotaRefreshButton(key: string, id: string, provider: Provider, status: string, cooldownUntil: number | undefined, now: number): string {
+  if (status !== "connected" && status !== "error") return "";
   const refreshing = Boolean(state.quotaRefreshing?.has(id));
-  // A key card that is still in error never shows the ✓, even when the provider refresh succeeded overall.
+  // A key row that is still in error never shows the ✓, even when the provider refresh succeeded overall.
   const refreshed = !refreshing && status !== "error" && Boolean(state.quotaRefreshed?.has(id));
   const gridRefreshing = Boolean(state.quotaGridRefreshing);
   const coolingDown = !refreshing && cooldownUntil !== undefined && cooldownUntil > now;
@@ -463,89 +669,144 @@ function quotaRefreshBadge(id: string, provider: Provider, status: string, coold
   const title = refreshing ? "Refreshing…" : refreshed ? "Updated" : coolingDown
     ? `Paused until ${formatRefreshTime(new Date(cooldownUntil).toISOString())}` : gridRefreshing ? "Refreshing all quotas…" : action;
   const disabled = refreshing || coolingDown || gridRefreshing;
-  const classes = ["provider-refresh", refreshing ? "is-refreshing" : "", refreshed ? "is-refreshed" : "", coolingDown ? "is-paused" : ""].filter(Boolean).join(" ");
+  const classes = ["quota-refresh", refreshing ? "is-refreshing" : "", refreshed ? "is-refreshed" : "", coolingDown ? "is-paused" : "", status === "error" ? "is-error" : ""].filter(Boolean).join(" ");
   const label = `${action} ${provider.shortName} quota (${status})${refreshing ? ". Refreshing" : refreshed ? ". Updated" : coolingDown ? `. ${title}` : ""}`;
-  // The label sizes the badge; the button covers only the icon on hover devices and the whole badge on touch.
-  return `<span class="provider-badge provider-refresh-wrap"><button class="${classes}" type="button" data-refresh-provider="${escapeHtml(id)}" title="${escapeHtml(title)}" aria-label="${escapeHtml(label)}" aria-busy="${refreshing}" aria-disabled="${disabled}">${icon}</button><span class="provider-badge-label" aria-hidden="true">${escapeHtml(status)}</span></span>`;
+  return `<button class="${classes}" type="button" data-refresh-provider="${escapeHtml(id)}" data-focus-key="${escapeHtml(`refresh:${key}`)}" title="${escapeHtml(title)}" aria-label="${escapeHtml(label)}" aria-busy="${refreshing}" aria-disabled="${disabled}">${REFRESH_ICON}</button>`;
 }
 
-function quotaCard(id: string, provider: Provider, quota: Dashboard["quotas"][string], providerQuota: Dashboard["quotas"][string] = quota): string {
-  if (id === "openrouter" && quota?.openrouterKeys?.length) {
-    return quota.openrouterKeys.map((entry) => quotaCard(id, { ...provider, shortName: `OpenRouter · ${entry.label}`,
-      description: "Key credit usage in USD", configured: entry.configured, status: entry.status }, { ...entry, windows: entry.windows.map((window) => window.name === "total" && entry.accountBalanceUsd !== undefined ? { ...window, balanceLabel: remainingMoney(entry.accountBalanceUsd), spentLabel: `${window.valueLabel} (key, all time)` } : window) }, quota)).join("");
-  }
-  const now = estimatedServerNow();
-  const visibleWindows = id === "openrouter" ? quota?.windows?.filter((window) => window.name === "total") : quota?.windows;
-  const windows = visibleWindows?.length ? visibleWindows : [undefined];
-  const status = provider.status === "disabled" ? "off" : provider.status === "error" ? "error" : provider.configured ? "connected" : "setup needed";
-  const renewalDate = formatRenewalDate(quota?.subscriptionActiveUntil, true);
+/** Text beside the refresh button only when something needs attention; a healthy row says nothing. */
+function quotaStatusNote(id: string, status: string, quota: Quota, cooldownUntil: number | undefined, now: number): QuotaStatusNote | null {
+  if (state.quotaRefreshing?.has(id)) return null;
+  if (status !== "error" && state.quotaRefreshed?.has(id)) return { text: "Updated", tone: "ok" };
+  if (cooldownUntil !== undefined && cooldownUntil > now) return { text: `Paused until ${formatRefreshTime(new Date(cooldownUntil).toISOString())}`, tone: "warning" };
+  if (quota?.stale) return { text: `Stale · ${formatRefreshTime(quota.fetchedAt)}`, tone: "warning" };
+  if (status === "error") return { text: "Error", tone: "danger" };
+  if (status === "setup needed") return { text: "Setup needed", tone: "muted" };
+  if (status === "off") return { text: "Off", tone: "muted" };
+  return null;
+}
+
+/** The expanded part of a row: everything the summary leaves out. */
+function quotaDetails(id: string, provider: Provider, quota: Quota, windows: QuotaWindow[], grouped: boolean, now: number, refreshedAt: string | undefined): string {
   const subtitle = quota?.planType ? `${quota.planType} subscription` : provider.description;
-  const plan = renewalDate
-    ? `<div class="quota-plan"><span class="quota-renewal">Renews ${escapeHtml(renewalDate)}</span></div>`
-    : "";
-  const resetCredits = quota?.resetCredits?.length ? `<div class="quota-resets"><div class="quota-resets-title">Usage limit resets</div>${quota.resetCredits.map((credit) => {
-    const expiry = formatRenewalDate(credit.expiresAt, true);
-    return `<div class="quota-reset"><span class="quota-reset-title">${escapeHtml(credit.title)}</span><span class="quota-reset-expiry">${expiry ? `Expires ${escapeHtml(expiry)}` : "Expiration not reported"}</span></div>`;
-  }).join("")}</div>` : "";
-  const refreshedAt = quota?.fetchedAt || state.dashboard?.cache?.fetchedAt;
+  const renewalDate = formatRenewalDate(quota?.subscriptionActiveUntil, true);
+  const plan = renewalDate ? `<div class="quota-plan"><span class="quota-renewal">Renews ${escapeHtml(renewalDate)}</span></div>` : "";
+  const stale = quota?.stale ? `<div class="quota-error">Stale · last known quota measured ${escapeHtml(formatRefreshTime(quota.fetchedAt))}</div>` : "";
   const credits = quota?.creditBalance;
   const totalBalance = credits ? money(credits.includedUsd + (credits.purchasedUsd ?? 0)) : "";
   const showIncludedBalance = credits && money(credits.includedUsd) !== totalBalance;
   const creditBalance = credits ? `<div class="quota-percent quota-balance quota-credit-balance${showIncludedBalance ? "" : " quota-credit-balance-inline"}"><span class="quota-balance-primary">${escapeHtml(credits.purchasedUsd === null ? `${money(credits.includedUsd)} included balance` : `${totalBalance} balance`)}</span><span class="quota-balance-secondary">${escapeHtml(`${showIncludedBalance ? `${money(credits.includedUsd)} included · ` : ""}${credits.purchasedUsd === null ? "Purchased balance not reported" : `${money(credits.purchasedUsd)} purchased`}`)}</span></div>` : "";
-  const limit = quota?.spendingLimit;
-  const budget = quota?.effectiveBudget;
-  const openrouterDetails = id === "openrouter" && quota?.windows?.length ? `<div class="quota-resets"><div class="quota-resets-title">Key spending limit</div><div class="quota-foot"><span>${escapeHtml(limit
-    ? `${money(limit.limitUsd)} · ${limit.reset === null ? "all time" : limit.reset === "unknown" ? "reset period not reported" : `${limit.reset} (UTC)`} · ${limit.remainingUsd === null ? "remaining not reported" : `${remainingMoney(limit.remainingUsd)} remaining`}${limit.includesByok === null ? "" : limit.includesByok ? " · includes BYOK" : " · excludes BYOK"}`
-    : "No key spending limit reported")}</span></div></div>${budget ? `<div class="quota-resets"><div class="quota-resets-title">Effective budget</div><div class="quota-foot"><span>${escapeHtml(`${budget.scope.replaceAll("_", " ")} · ${money(budget.limitUsd)} · ${budget.remainingUsd === null ? "remaining not reported" : `${remainingMoney(budget.remainingUsd)} remaining`}`)}</span></div></div>` : ""}${quota.byokWindows?.some((window) => window.name === "total") ? `<div class="quota-resets"><div class="quota-resets-title">BYOK usage · separate from credits</div>${quota.byokWindows.filter((window) => window.name === "total").map((window) => `<div class="quota-foot"><span>${escapeHtml(window.name)}: ${escapeHtml(window.valueLabel)}</span></div>`).join("")}</div>` : ""}` : "";
-  const content = windows.map((window, index) => {
-    const percent = window?.usedPercent;
-    const value = window?.balanceLabel ? `<span class="quota-balance-primary">${escapeHtml(window.balanceLabel)}${id === "openrouter" ? ' <small class="quota-balance-label">account balance</small>' : ""}</span><span class="quota-balance-secondary">${escapeHtml(window.spentLabel || "")}</span>` : escapeHtml(window?.valueLabel || "Not available");
-    const nowPosition = quotaNowPosition(window, now);
-    const nowExpected = nowPosition === null ? null : Math.floor(nowPosition * 10) / 10;
-    const percentageValue = percent == null
-      ? value
-      : `<span class="quota-used-percent">${formatPercent(percent)}% <small>used</small></span>`;
-    const label = id === "openrouter" ? "" : windows.length > 1
-      ? window?.valueLabel || ""
-      : percent == null && window?.valueLabel
-        ? ""
-        : window?.valueLabel || (["codex", "claude", "grok", "antigravity"].includes(provider.id) ? "" : provider.configured ? "No balance reported" : "Configure credentials on server");
-    const formattedLimit = window?.unit === "USD" && window.limitValue != null
-      ? money(window.limitValue) : quotaValue(window?.limitValue, window?.unit);
-    const limitLabel = formattedLimit === null ? "" : `limit ${formattedLimit}`;
-    const requestLabel = window?.requestCount == null ? "" : `${window.requestCount.toLocaleString("en-US")} ${window.requestCount === 1 ? "request" : "requests"}`;
-    const footLabel = [label, limitLabel, requestLabel].filter(Boolean).join(" · ");
-    // agy's 5-hour and weekly windows roll over without a new fetch, so a cached Antigravity reset that has passed is not shown.
-    const resetPassed = id === "antigravity" && Date.parse(window?.resetAt ?? "") <= now;
-    const resetLabel = window?.resetAt && !resetPassed ? timeUntil(window.resetAt, now).split(" · ")[0].replace(/^resets/, "Resets") : provider.id === "ollama" && window?.name === "monthly" ? "Reset not reported" : "";
-    const nowDescription = `${nowExpected}% of window elapsed`;
-    const showWindowName = windows.length > 1 || ["codex", "ollama", "claude", "grok", "antigravity"].includes(provider.id);
-    const reset = resetLabel ? `<span class="quota-reset-label" title="${escapeHtml(timeUntil(window?.resetAt, now))}">${escapeHtml(resetLabel)}</span>` : "";
-    const marker = nowPosition === null ? "" : `<button class="quota-now-marker" style="left:${nowPosition}%" type="button" aria-label="Current quota window position"><span class="quota-now-tooltip"><strong>Time elapsed</strong><span>${nowDescription}</span><span>Resets: ${escapeHtml(formatRefreshTime(window?.resetAt))}</span><span>Snapshot: ${escapeHtml(formatRefreshTime(refreshedAt))}</span></span></button>`;
-    const pacing = nowExpected === null || percent == null ? "" : `<div class="quota-pacing"><span>${formatPercent(percent)}% used</span><span>${formatPercent(nowExpected)}% of window elapsed</span></div>`;
-    return `<div class="quota-window${index ? " quota-window-separated" : ""}">
-      ${showWindowName ? `<div class="quota-window-name">${escapeHtml(window?.name || "Usage")}</div>` : ""}
-      <div class="quota-reading"><div class="quota-percent ${percent == null && !window?.valueLabel ? "unavailable" : percent == null ? "quota-balance" : "quota-percentage"}">${percentageValue}</div>${reset}</div>
-      ${percent != null ? `<div class="bar"><span style="width:${Math.min(percent, 100)}%"></span>${marker}</div>${pacing}` : ""}
-      ${footLabel ? `<div class="quota-foot"><span>${escapeHtml(footLabel)}</span></div>` : ""}
-    </div>`;
-  }).join("");
-  const stale = quota?.stale ? `<div class="quota-error">Stale · last known quota measured ${escapeHtml(formatRefreshTime(quota.fetchedAt))}</div>` : "";
+  const resetCredits = activeResetCredits(quota, now);
+  const resets = resetCredits.length ? `<div class="quota-resets"><div class="quota-resets-title">Usage limit resets</div>${resetCredits.map((credit) => {
+    const expiry = formatRenewalDate(credit.expiresAt, true);
+    const soon = expiringSoon(credit.expiresAt, now);
+    return `<div class="quota-reset${soon ? " is-expiring" : ""}"><span class="quota-reset-title">${escapeHtml(credit.title)}</span><span class="quota-reset-expiry">${expiry ? `Expires ${soon ? `in ${escapeHtml(compactDuration(Date.parse(credit.expiresAt!) - now))} · ` : ""}${escapeHtml(expiry)}` : "Expiration not reported"}</span></div>`;
+  }).join("")}</div>` : "";
+  let openrouter = "";
+  if (id === "openrouter" && quota?.windows?.length) {
+    const limit = quota.spendingLimit;
+    const budget = quota.effectiveBudget;
+    const total = quota.windows.find((window) => window.name === "total");
+    openrouter = `${total?.valueLabel ? `<div class="quota-foot"><span>${escapeHtml(`${total.valueLabel} (key, all time)`)}</span></div>` : ""}<div class="quota-resets"><div class="quota-resets-title">Key spending limit</div><div class="quota-foot"><span>${escapeHtml(limit
+      ? `${money(limit.limitUsd)} · ${limit.reset === null ? "all time" : limit.reset === "unknown" ? "reset period not reported" : `${limit.reset} (UTC)`} · ${limit.remainingUsd === null ? "remaining not reported" : `${remainingMoney(limit.remainingUsd)} remaining`}${limit.includesByok === null ? "" : limit.includesByok ? " · includes BYOK" : " · excludes BYOK"}`
+      : "No key spending limit reported")}</span></div></div>${budget ? `<div class="quota-resets"><div class="quota-resets-title">Effective budget</div><div class="quota-foot"><span>${escapeHtml(`${budget.scope.replaceAll("_", " ")} · ${money(budget.limitUsd)} · ${budget.remainingUsd === null ? "remaining not reported" : `${remainingMoney(budget.remainingUsd)} remaining`}`)}</span></div></div>` : ""}${quota.byokWindows?.some((window) => window.name === "total") ? `<div class="quota-resets"><div class="quota-resets-title">BYOK usage · separate from credits</div>${quota.byokWindows.filter((window) => window.name === "total").map((window) => `<div class="quota-foot"><span>${escapeHtml(window.name)}: ${escapeHtml(window.valueLabel)}</span></div>`).join("")}</div>` : ""}`;
+  }
+  const windowLines = id === "openrouter" || grouped ? "" : windows.map((window) => quotaDetailWindow(window, now)).join("");
+  const groups = grouped ? quotaGroupRows(windows, now, refreshedAt) : "";
+  const error = quota?.error ? `<div class="quota-error">${escapeHtml(quota.error)}</div>` : "";
   const cooldown = quota?.cooldownUntil && quota.cooldownUntil > now ? `<div class="quota-foot">Retry after ${escapeHtml(formatRefreshTime(new Date(quota.cooldownUntil).toISOString()))}</div>` : "";
-  return `<article class="quota-card" data-tool="${escapeHtml(toolId(id))}" style="--tool-color:${toolColorValue(id)}"><div class="provider-head"><div><div class="provider-name">${sourceIcon(id, 20)}${escapeHtml(provider.shortName)}</div><div class="provider-sub">${escapeHtml(subtitle)}</div></div>${quotaRefreshBadge(id, provider, status, providerQuota?.cooldownUntil, now)}</div><div class="quota-meta">${plan}${stale}</div><div class="quota-main">${content}${openrouterDetails}${creditBalance}${resetCredits}${quota?.error ? `<div class="quota-error">${escapeHtml(quota.error)}</div>` : ""}${cooldown}</div></article>`;
+  const body = `<div class="quota-detail-sub">${escapeHtml(subtitle)}</div>${plan}${stale}${windowLines}${openrouter}${creditBalance}${resets}${error}${cooldown}`;
+  return `${groups}<div class="quota-detail-body">${body}</div>`;
+}
+
+/** One provider row (or one OpenRouter key row): summary cells, actions, and details shown when expanded. */
+function quotaRow(key: string, id: string, provider: Provider, quota: Quota, providerQuota: Quota = quota): string {
+  const now = estimatedServerNow();
+  const refreshedAt = quota?.fetchedAt || state.dashboard?.cache?.fetchedAt;
+  const windows = id === "openrouter" ? [] : quota?.windows ?? [];
+  const grouped = windows.some((window) => window.group);
+  const status = provider.status === "disabled" ? "off" : provider.status === "error" ? "error" : provider.configured ? "connected" : "setup needed";
+  const cells = id === "openrouter" ? openRouterSummaryCells(quota, now, refreshedAt)
+    : grouped ? groupedSummaryCells(windows, now, refreshedAt)
+      : windows.map((window) => ({ column: quotaColumn(window), html: quotaWindowCell(window, now, refreshedAt) }));
+  const message = quota?.error || (provider.configured ? "Not available" : "Configure credentials on server");
+  const summaryCells = cells.length ? quotaCellsHtml(placeQuotaCells(cells)) : `<div class="quota-row-message${quota?.error ? " is-danger" : ""}">${escapeHtml(message)}</div>`;
+  const resetCredits = activeResetCredits(quota, now);
+  const expiring = resetCredits.some((credit) => expiringSoon(credit.expiresAt, now));
+  const note = quotaStatusNote(id, status, quota, providerQuota?.cooldownUntil, now);
+  const expanded = state.quotaExpanded === key;
+  const detailsId = `quota-details-${key.replace(/[^a-z0-9_-]/gi, "-")}`;
+  const toggle = `<button class="quota-toggle" type="button" data-toggle-row="${escapeHtml(key)}" data-focus-key="${escapeHtml(`toggle:${key}`)}" aria-expanded="${expanded}" aria-controls="${escapeHtml(detailsId)}" aria-label="${escapeHtml(`${expanded ? "Hide" : "Show"} ${provider.shortName} details`)}">${CHEVRON_ICON}</button>`;
+  const actions = `<div class="quota-row-actions">${note ? `<span class="quota-row-status is-${note.tone}">${escapeHtml(note.text)}</span>` : ""}${resetCreditsChip(resetCredits, now)}${quotaRefreshButton(key, id, provider, status, providerQuota?.cooldownUntil, now)}${toggle}</div>`;
+  const name = `<div class="quota-row-name" title="${escapeHtml(provider.description || "")}">${sourceIcon(id, 20)}<span class="quota-row-title">${escapeHtml(provider.shortName)}</span></div>`;
+  const classes = ["quota-row", expanded ? "is-expanded" : "", expiring ? "has-expiring-reset" : ""].filter(Boolean).join(" ");
+  return `<article class="${classes}" data-row-key="${escapeHtml(key)}" data-tool="${escapeHtml(toolId(id))}" style="--tool-color:${toolColorValue(id)}"><div class="quota-row-summary">${name}${summaryCells}${actions}</div><div class="quota-row-details" id="${escapeHtml(detailsId)}"${expanded ? "" : " hidden"}>${quotaDetails(id, provider, quota, windows, grouped, now, refreshedAt)}</div></article>`;
+}
+
+/** A provider's rows: one per OpenRouter key, otherwise one. */
+function quotaRows(id: string, provider: Provider, quota: Quota): string {
+  if (id === "openrouter" && quota?.openrouterKeys?.length) {
+    return quota.openrouterKeys.map((entry) => quotaRow(`openrouter:${entry.id}`, id, { ...provider, shortName: `OpenRouter · ${entry.label}`,
+      description: "Key credit usage in USD", configured: entry.configured, status: entry.status }, entry, quota)).join("");
+  }
+  return quotaRow(id, id, provider, quota);
+}
+
+function quotaColumnsHeader(): string {
+  return `<div class="quota-columns" aria-hidden="true"><span>Provider</span>${QUOTA_COLUMNS.map((column) => `<span>${QUOTA_COLUMN_TITLES[column]}</span>`).join("")}<span></span></div>`;
 }
 
 function renderQuotas(data: Dashboard): void {
   if (activeQuotaTooltip?.anchor.closest("#quota-grid")) closeActiveQuotaTooltip();
   const grid = $("#quota-grid") as HTMLElement;
-  // Re-rendering replaces the badge buttons; keep keyboard focus on the same card's button.
-  const focused = document.activeElement instanceof HTMLElement && grid.contains(document.activeElement) ? document.activeElement.closest<HTMLElement>("[data-refresh-provider]") : null;
-  const focusedId = focused?.dataset.refreshProvider;
-  const focusedIndex = focused ? Array.prototype.indexOf.call(grid.querySelectorAll(`[data-refresh-provider="${focusedId}"]`), focused) : -1;
-  grid.innerHTML = providerOrder.filter((id) => data.providers[id]?.enabled).map((id) => quotaCard(id, data.providers[id], data.quotas[id])).join("") || `<div class="quota-card"><div class="quota-empty">No providers enabled. Open Settings to begin.</div></div>`;
-  if (focusedId) grid.querySelectorAll<HTMLElement>(`[data-refresh-provider="${focusedId}"]`)[Math.max(0, focusedIndex)]?.focus({ preventScroll: true });
+  // Re-rendering replaces the row buttons; keep keyboard focus on the same row's button and the list where it was.
+  const focusKey = document.activeElement instanceof HTMLElement && grid.contains(document.activeElement) ? document.activeElement.closest<HTMLElement>("[data-focus-key]")?.dataset.focusKey : undefined;
+  const scrollTop = grid.scrollTop;
+  const rows = providerOrder.filter((id) => data.providers[id]?.enabled).map((id) => quotaRows(id, data.providers[id], data.quotas[id])).join("");
+  grid.innerHTML = rows ? `${quotaColumnsHeader()}${rows}` : `<div class="quota-empty-row">No providers enabled. Open Settings to begin.</div>`;
+  grid.scrollTop = scrollTop;
+  if (focusKey) grid.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(focusKey)}"]`)?.focus({ preventScroll: true });
   bindQuotaTooltips();
   scheduleCooldownRender(data);
+  sizeQuotaPanel();
+}
+
+function toggleQuotaRow(key: string): void {
+  state.quotaExpanded = state.quotaExpanded === key ? null : key;
+  try {
+    if (state.quotaExpanded) localStorage.setItem(quotaExpandedStorageKey, state.quotaExpanded);
+    else localStorage.removeItem(quotaExpandedStorageKey);
+  } catch { /* The open row is a convenience; it is not remembered without storage. */ }
+  rerenderQuotas();
+  if (state.quotaExpanded) $("#quota-grid").querySelector(`[data-row-key="${CSS.escape(state.quotaExpanded)}"]`)?.scrollIntoView({ block: "nearest" });
+}
+
+/** Caps the provider list so the Usage section starts on screen; the list scrolls inside when it has more rows. */
+function sizeQuotaPanel(): void {
+  const grid = $("#quota-grid") as HTMLElement | null;
+  if (!grid) return;
+  const phone = window.matchMedia("(max-width: 560px)").matches;
+  const top = grid.getBoundingClientRect().top + window.scrollY;
+  // Room kept below the list for the Usage heading, totals and the top of the chart.
+  const reserve = phone ? 260 : 340;
+  let height = window.innerHeight - top - reserve;
+  if (phone) height = Math.min(height, window.innerHeight * 0.45);
+  grid.style.maxHeight = `${Math.max(150, Math.floor(height))}px`;
+  updateQuotaMore();
+}
+
+/** The line under a scrolled list: how many rows are below, and whether one of them has a reset about to expire. */
+function updateQuotaMore(): void {
+  const grid = $("#quota-grid") as HTMLElement | null;
+  const more = $("#quota-more") as HTMLButtonElement | null;
+  if (!grid || !more) return;
+  const bottom = grid.scrollTop + grid.clientHeight;
+  const hidden = Array.from(grid.querySelectorAll<HTMLElement>(".quota-row")).filter((row) => row.offsetTop + row.offsetHeight / 2 > bottom);
+  grid.classList.toggle("has-more", hidden.length > 0);
+  more.hidden = hidden.length === 0;
+  if (!hidden.length) return;
+  const expiring = hidden.filter((row) => row.classList.contains("has-expiring-reset")).length;
+  more.innerHTML = `${hidden.length} more <span aria-hidden="true">⌄</span>${expiring ? ` · <span class="quota-more-warning">⏳ ${expiring} ${expiring === 1 ? "reset" : "resets"} expiring soon</span>` : ""}`;
 }
 
 const refreshedQuotaTimers = new Map<string, number>();
@@ -606,9 +867,25 @@ async function refreshProviderQuota(id: string): Promise<void> {
 }
 
 $("#quota-grid").addEventListener("click", (event: MouseEvent) => {
-  const button = element(event.target).closest<HTMLButtonElement>("[data-refresh-provider]");
-  if (button?.dataset.refreshProvider) void refreshProviderQuota(button.dataset.refreshProvider);
+  const target = element(event.target);
+  const refresh = target.closest<HTMLButtonElement>("[data-refresh-provider]");
+  if (refresh?.dataset.refreshProvider) { void refreshProviderQuota(refresh.dataset.refreshProvider); return; }
+  const toggle = target.closest<HTMLButtonElement>("[data-toggle-row]");
+  if (toggle?.dataset.toggleRow) { toggleQuotaRow(toggle.dataset.toggleRow); return; }
+  // Clicking anywhere else on a row's summary opens it, except on its tick markers and other controls.
+  if (target.closest("button, a, .quota-now-tooltip")) return;
+  const key = target.closest<HTMLElement>(".quota-row-summary")?.closest<HTMLElement>("[data-row-key]")?.dataset.rowKey;
+  if (key) toggleQuotaRow(key);
 });
+$("#quota-more").addEventListener("click", () => {
+  const grid = $("#quota-grid") as HTMLElement;
+  const bottom = grid.scrollTop + grid.clientHeight;
+  const hidden = Array.from(grid.querySelectorAll<HTMLElement>(".quota-row")).filter((row) => row.offsetTop + row.offsetHeight / 2 > bottom);
+  const target = hidden.find((row) => row.classList.contains("has-expiring-reset")) ?? hidden[0];
+  target?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+});
+$("#quota-grid").addEventListener("scroll", () => updateQuotaMore(), { passive: true });
+window.addEventListener("resize", () => sizeQuotaPanel());
 
 function recordTokens(record: UsageRecord): number {
   return record.inputTokens + record.cachedInputTokens + record.cacheCreationTokens + record.outputTokens + record.reasoningTokens;

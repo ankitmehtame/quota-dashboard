@@ -28,12 +28,12 @@ const usageSources = { codex: { enabled: true }, opencode: { enabled: true }, he
 const window = (name, usedPercent, hours, elapsed) => ({ name, usedPercent, resetAt: at(hours), windowStart: at(-elapsed), windowEnd: at(hours), windowSeconds: (hours + elapsed) * 3600 });
 const quotas = {
   claude: { windows: [window('5-hour', 24, 3, 2), window('weekly', 42, 70, 98), window('Fable (Weekly)', 18, 70, 98)], planType: 'Max' },
-  codex: { windows: [window('5-hour', 67, 1, 4), window('weekly', 31, 102, 66)], planType: 'Plus', resetCredits: [{ id: 'demo-reset', title: 'Full reset', expiresAt: at(168) }] },
-  openrouter: { openrouterKeys: [{ id: 'default', label: 'Default', configured: true, status: 'ok', error: null, fetchedAt: now(), accountBalanceUsd: 15.16, windows: [{ name: 'total', usedPercent: null, usedValue: 9.84, limitValue: null, unit: 'USD', valueLabel: '$9.84 spent' }], byokWindows: [{ name: 'total', valueLabel: '$7.41 spent' }] }] },
+  codex: { windows: [window('5-hour', 67, 1, 4), window('weekly', 31, 102, 66)], planType: 'Plus', resetCredits: [{ id: 'demo-reset', title: 'Full reset', expiresAt: at(30) }, { id: 'demo-reset-later', title: 'Full reset', expiresAt: at(400) }] },
+  openrouter: { openrouterKeys: [{ id: 'default', label: 'Default', configured: true, status: 'ok', error: null, fetchedAt: now(), accountBalanceUsd: 15.16, windows: [{ name: 'total', usedPercent: null, usedValue: 9.84, limitValue: null, unit: 'USD', valueLabel: '$9.84 spent' }, { name: 'monthly (UTC)', usedPercent: null, usedValue: 2.1, limitValue: null, unit: 'USD', valueLabel: '$2.10 spent' }], byokWindows: [{ name: 'total', valueLabel: '$7.41 spent' }] }] },
   'opencode-go': { windows: [window('weekly', 83, 30, 138), window('monthly', 56, 240, 480)] },
   ollama: { windows: [{ ...window('monthly', 36, 240, 480), valueLabel: '$7.20 used', limitValue: 20, unit: 'USD' }], creditBalance: { includedUsd: 12.8, purchasedUsd: 5 } },
   grok: { windows: [{ ...window('Weekly', 38, 102, 66), valueLabel: 'Cursor 26% · Grok Build 12%' }] },
-  antigravity: { windows: [window('Gemini Models · Five Hour Limit', 41, 2, 3), window('Gemini Models · Weekly Limit', 23, 126, 42), { name: 'Claude and GPT models · Five Hour Limit', usedPercent: 0, windowSeconds: 18000 }, { name: 'Claude and GPT models · Weekly Limit', usedPercent: 0, windowSeconds: 604800 }] },
+  antigravity: { windows: [{ ...window('Gemini Models · Five Hour Limit', 41, 2, 3), group: 'Gemini Models' }, { ...window('Gemini Models · Weekly Limit', 23, 126, 42), group: 'Gemini Models' }, { name: 'Claude and GPT models · Five Hour Limit', group: 'Claude and GPT models', usedPercent: 0, windowSeconds: 18000 }, { name: 'Claude and GPT models · Weekly Limit', group: 'Claude and GPT models', usedPercent: 0, windowSeconds: 604800 }] },
 };
 const models = [['codex', 'gpt-5.4'], ['opencode', 'claude-sonnet-4-6'], ['hermes', 'gemini-3.1-pro']];
 

@@ -13,7 +13,7 @@ const renderer = app.slice(app.indexOf("function formatTokens("), app.indexOf("f
 test("OpenRouter renders labeled independent cards, UTC USD usage, limits and separate BYOK with escaped labels", () => {
   const usage = parseOpenRouterUsage({ data: { usage: 100, usage_daily: 0, usage_weekly: 4, usage_monthly: 8,
     limit: 20, limit_remaining: 9, limit_reset: "monthly", include_byok_in_limit: true, byok_usage: 10 } });
-  const html = runInNewContext(`${icons}\n${renderer}\nquotaCard("openrouter", provider, quota);`, {
+  const html = runInNewContext(`${icons}\n${renderer}\nquotaRows("openrouter", provider, quota);`, {
     provider: { id: "openrouter", shortName: "OpenRouter", description: "Per-key usage", configured: true, status: "partial" },
     quota: { openrouterKeys: [
       { id: "key-1", label: "Home <Assistant>", configured: true, status: "ok", ...usage },
@@ -25,7 +25,9 @@ test("OpenRouter renders labeled independent cards, UTC USD usage, limits and se
     escapeHtml: (value: unknown) => String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;"),
   });
   assert.equal([...html.matchAll(/<article/g)].length, 3);
-  for (const text of ["Home &lt;Assistant&gt;", "OpenRouter · Automations", "connected", "error", "total",
+  // A key's monthly spending limit is its quota bar: $11 of $20 used.
+  assert.match(html, /quota-cell-value">55%<\/span><span class="quota-cell-label">\$11\.00 of \$20\.00 · resets /);
+  for (const text of ["Home &lt;Assistant&gt;", "OpenRouter · Automations", "error", "total",
     "$100.00 spent", "$20.00", "$9.00 remaining", "includes BYOK", "BYOK usage · separate from credits", "$10.00 spent", "HTTP 401", "OPENROUTER_KEY_3_LABEL is missing"]) {
     assert.ok(html.includes(text), `Missing ${text}`);
   }
@@ -35,7 +37,7 @@ test("OpenRouter renders labeled independent cards, UTC USD usage, limits and se
 });
 
 test("OpenRouter shows unavailable periods and no reported limit without invented zeros or BYOK totals", () => {
-  const html = runInNewContext(`${icons}\n${renderer}\nquotaCard("openrouter", provider, quota);`, {
+  const html = runInNewContext(`${icons}\n${renderer}\nquotaRows("openrouter", provider, quota);`, {
     provider: { id: "openrouter", shortName: "OpenRouter", description: "Per-key usage", configured: true, status: "ok" },
     quota: parseOpenRouterUsage({ data: { usage: 1 } }), state: { hour12: false }, escapeHtml: String,
   });
@@ -45,7 +47,7 @@ test("OpenRouter shows unavailable periods and no reported limit without invente
 });
 
 test("OpenRouter renders effective budget and sub-cent credit and BYOK usage", () => {
-  const html = runInNewContext(`${icons}\n${renderer}\nquotaCard("openrouter", provider, quota);`, {
+  const html = runInNewContext(`${icons}\n${renderer}\nquotaRows("openrouter", provider, quota);`, {
     provider: { id: "openrouter", shortName: "OpenRouter", description: "Per-key usage", configured: true, status: "ok" },
     quota: parseOpenRouterUsage({ data: { usage: 0.004, byok_usage: 0.001, limit: null,
       effective_budget: { scope: "member", limit_usd: 50, remaining_usd: 0 } } }),
@@ -58,7 +60,7 @@ test("OpenRouter renders effective budget and sub-cent credit and BYOK usage", (
 });
 
 test("OpenRouter distinguishes sub-cent remaining balances from zero", () => {
-  const html = runInNewContext(`${icons}\n${renderer}\nquotaCard("openrouter", provider, quota);`, {
+  const html = runInNewContext(`${icons}\n${renderer}\nquotaRows("openrouter", provider, quota);`, {
     provider: { id: "openrouter", shortName: "OpenRouter", configured: true, status: "ok" },
     quota: parseOpenRouterUsage({ data: { usage: 0, limit: 20, limit_remaining: 0.004,
       effective_budget: { scope: "member", limit_usd: 50, remaining_usd: -0.004 } } }),
@@ -71,19 +73,19 @@ test("OpenRouter distinguishes sub-cent remaining balances from zero", () => {
 test("OpenRouter shows account balance separately from key spending", () => {
   const usage = parseOpenRouterUsage({ data: { usage: 9.84 } });
   for (const [balance, expected] of [[7.5, "$7.50"], [0, "$0.00"], [0.004, "<$0.01"]] as const) {
-    const html = runInNewContext(`${icons}\n${renderer}\nquotaCard("openrouter", provider, quota);`, {
+    const html = runInNewContext(`${icons}\n${renderer}\nquotaRows("openrouter", provider, quota);`, {
       provider: { id: "openrouter", shortName: "OpenRouter", configured: true, status: "ok" },
       quota: { openrouterKeys: [{ id: "default", label: "Default", configured: true, status: "ok", ...usage, accountBalanceUsd: balance }] },
       state: { hour12: false }, money: (value: number) => `$${value.toFixed(2)}`, escapeHtml: String,
     });
-    assert.ok(html.includes(`${expected} <small class="quota-balance-label">account balance</small>`));
+    assert.ok(html.includes(`quota-cell-value">${expected}</span><span class="quota-cell-label">balance</span>`));
     assert.ok(html.includes("$9.84 spent (key, all time)"));
     assert.ok(html.includes("No key spending limit reported"));
   }
 });
 
 function renderOllama(payload: unknown): string {
-  return runInNewContext(`${icons}\n${renderer}\nquotaCard("ollama", provider, quota);`, {
+  return runInNewContext(`${icons}\n${renderer}\nquotaRows("ollama", provider, quota);`, {
     provider: { id: "ollama", shortName: "Ollama", description: "Monthly cloud credits and balance", accent: "orange", configured: true, status: "ok" },
     quota: { windows: parseOllamaBalance(payload), creditBalance: parseOllamaCreditBalance(payload) },
     state: { hour12: false },
@@ -92,10 +94,12 @@ function renderOllama(payload: unknown): string {
   });
 }
 
-test("Ollama balance card shows 17.3 percent used, credits, and the actual reset date", () => {
+test("Ollama balance row shows 17.3 percent used, credits, and the actual reset date", () => {
+  const until = new Date(Date.now() + 15 * 86_400_000);
+  const day = new Intl.DateTimeFormat([], { month: "short", day: "numeric" }).format(until);
   const html = renderOllama({ included: { balance_usd: 2.06662, allowance_usd: 2.5,
-    period: { from: "2026-09-19T00:50:25Z", until: "2026-10-19T00:50:25Z" } }, purchased: { balance_usd: 0 } });
-  for (const text of ["connected", "monthly", "17.3%", "$2.07 remaining", "$0.43 used", "limit $2.50", "resets in", "Oct 19"]) {
+    period: { from: new Date(Date.now() - 15 * 86_400_000).toISOString().replace(/\.\d{3}Z$/, "Z"), until: until.toISOString().replace(/\.\d{3}Z$/, "Z") } }, purchased: { balance_usd: 0 } });
+  for (const text of ["monthly", "17.3%", "$2.07 remaining", "$0.43 used", "limit $2.50", "resets in", day]) {
     assert.ok(html.includes(text), `Missing ${text}`);
   }
   assert.match(html, /class="bar"/);
@@ -103,9 +107,9 @@ test("Ollama balance card shows 17.3 percent used, credits, and the actual reset
   assert.match(html, /quota-balance-secondary">\$0\.00 purchased/);
   assert.match(html, /quota-credit-balance-inline/);
   assert.doesNotMatch(html, /\$2\.07 included/);
-  assert.ok(html.indexOf("provider-head") < html.indexOf("quota-credit-balance"));
-  assert.ok(html.indexOf("quota-window") < html.indexOf("quota-credit-balance"));
-  assert.match(html, /class="quota-reset-label" title="resets in [^"]*Oct 19[^"]*">Resets in/);
+  assert.ok(html.indexOf("quota-row-summary") < html.indexOf("quota-credit-balance"));
+  assert.ok(html.indexOf("quota-detail-window") < html.indexOf("quota-credit-balance"));
+  assert.ok(html.includes(`class="quota-reset-label" title="resets in `) && html.includes(`">Resets in 1`));
   assert.match(html, /<div class="quota-foot"><span>\$2\.07 remaining · \$0\.43 used · limit \$2\.50<\/span><\/div>/);
   assert.doesNotMatch(html, /reset not reported|No balance reported|Not available|quota-error|approx|inferred/);
 });
@@ -147,7 +151,7 @@ test("known window times do not turn missing utilization into zero", () => {
 });
 
 function renderCodex(quota: Record<string, unknown>, hour12 = false, timeZone = "America/Los_Angeles"): string {
-  return runInNewContext(`${icons}\n${renderer}\nquotaCard("codex", provider, quota);`, {
+  return runInNewContext(`${icons}\n${renderer}\nquotaRows("codex", provider, quota);`, {
     provider: { id: "codex", shortName: "Codex", description: "Subscription quota", accent: "mint", configured: true, status: "ok" },
     quota, state: { hour12 }, escapeHtml: String,
     Intl: { DateTimeFormat: class extends Intl.DateTimeFormat {
@@ -188,10 +192,10 @@ test("Codex hides unavailable renewal data without empty plan rows", () => {
 test("Codex renewal preserves stale data, quota resets, and credit expiration date and time", () => {
   const quota = {
     windows: parseCodexQuota({ rate_limit: {
-      primary_window: { used_percent: 12, limit_window_seconds: 18_000, reset_at: 1787012669 },
-      secondary_window: { used_percent: 34, limit_window_seconds: 604_800, reset_at: 1787617469 },
+      primary_window: { used_percent: 12, limit_window_seconds: 18_000, reset_at: Math.floor(Date.now() / 1000) + 3_600 },
+      secondary_window: { used_percent: 34, limit_window_seconds: 604_800, reset_at: Math.floor(Date.now() / 1000) + 86_400 },
     } }),
-    resetCredits: [{ title: "Full reset", expiresAt: "2026-09-21T13:34:22Z" }],
+    resetCredits: [{ title: "Full reset", expiresAt: "2099-09-21T13:34:22Z" }],
     stale: true, fetchedAt: "2026-08-15T13:04:00Z",
   };
   for (const hour12 of [true, false]) {
@@ -204,14 +208,19 @@ test("Codex renewal preserves stale data, quota resets, and credit expiration da
     assert.match(html, /resets in/);
     const expiry = new Intl.DateTimeFormat("en-US", {
       year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12, timeZone: "America/Los_Angeles",
-    }).format(new Date("2026-09-21T13:34:22Z"));
+    }).format(new Date("2099-09-21T13:34:22Z"));
     assert.ok(html.includes(`quota-reset-expiry">Expires ${expiry}</span>`));
-    assert.equal(html.slice(html.indexOf('<div class="quota-main">')), withoutRenewal.slice(withoutRenewal.indexOf('<div class="quota-main">')));
+    // The renewal date only adds a line to the details; the summary and everything after it are unchanged.
+    // Tick positions move between the two renders, so they are left out of the comparison.
+    const summary = (value: string) => value.slice(0, value.indexOf('<div class="quota-row-details"')).replace(/left:[\d.]+%/g, "");
+    const afterPlan = (value: string) => value.slice(value.indexOf('<div class="quota-error">'));
+    assert.equal(summary(html), summary(withoutRenewal));
+    assert.equal(afterPlan(html), afterPlan(withoutRenewal));
   }
 });
 
 test("reset expiry time follows browser timezone and 12/24-hour preference", () => {
-  const expiresAt = "2026-09-21T01:34:22Z";
+  const expiresAt = "2099-09-21T01:34:22Z";
   for (const timeZone of ["America/Los_Angeles", "Asia/Kolkata", "UTC"]) {
     for (const hour12 of [true, false]) {
       const expected = new Intl.DateTimeFormat("en-US", {
@@ -224,7 +233,7 @@ test("reset expiry time follows browser timezone and 12/24-hour preference", () 
 });
 
 function renderClaude(quota: Record<string, unknown>, status = "ok"): string {
-  return runInNewContext(`${icons}\n${renderer}\nquotaCard("claude", provider, quota);`, {
+  return runInNewContext(`${icons}\n${renderer}\nquotaRows("claude", provider, quota);`, {
     provider: { id: "claude", shortName: "Claude", description: "Subscription quota", accent: "orange", configured: true, status },
     quota, state: { hour12: false },
     escapeHtml: (value: unknown) => String(value).replaceAll("<", "&lt;").replaceAll(">", "&gt;"),
@@ -232,7 +241,7 @@ function renderClaude(quota: Record<string, unknown>, status = "ok"): string {
 }
 
 test("Claude cards label even one window and do not invent a balance", () => {
-  const html = renderClaude({ windows: parseClaudeQuota({ five_hour: { utilization: 12.5, resets_at: "2026-10-16T18:00:00Z" } }) });
+  const html = renderClaude({ windows: parseClaudeQuota({ five_hour: { utilization: 12.5, resets_at: new Date(Date.now() + 3_600_000).toISOString() } }) });
   assert.match(html, /5-hour/);
   assert.match(html, /12\.5%/);
   assert.match(html, /resets in/);
@@ -242,29 +251,33 @@ test("Claude cards label even one window and do not invent a balance", () => {
 test("Claude cards render available reset grants in the existing usage limit resets block", () => {
   const quota = { windows: parseClaudeQuota({ five_hour: { utilization: 12.5 } }),
     resetCredits: parseClaudeResetCredits({ cedar_ember: { eligible: true, grants: [
-      { id: "launch", label: "Launch <reset>", resets_left: 2, ends_at: "2026-11-17T07:59:00+00:00" },
-    ] } }, Date.parse("2026-11-12T00:00:00Z")) };
+      { id: "launch", label: "Launch <reset>", resets_left: 2, ends_at: "2099-11-17T07:59:00+00:00" },
+    ] } }, Date.parse("2099-11-12T00:00:00Z")) };
   for (const stale of [false, true]) {
     const html = renderClaude({ ...quota, stale }, stale ? "error" : "ok");
     assert.match(html, /Usage limit resets/);
     assert.match(html, /Launch &lt;reset&gt; \(2 resets remaining\)/);
     assert.match(html, /quota-reset-expiry">Expires /);
-    assert.match(html, /Nov 17, 2026/);
+    assert.match(html, /Nov 17, 2099/);
     assert.match(html, /12\.5%/);
-    assert.doesNotMatch(html, /<button(?! class="provider-refresh)|redeem|quota-credit-balance/);
+    assert.doesNotMatch(html, /<button(?! class="quota-(refresh|toggle))|redeem|quota-credit-balance/);
   }
   for (const resetCredits of [undefined, []]) assert.doesNotMatch(renderClaude({ resetCredits }), /Usage limit resets/);
 });
 
 test("Grok cards name the weekly pool, show the product split, and do not invent a balance", () => {
-  const html = runInNewContext(`${icons}\n${renderer}\nquotaCard("grok", provider, quota);`, {
+  const html = runInNewContext(`${icons}\n${renderer}\nquotaRows("grok", provider, quota);`, {
     provider: { id: "grok", shortName: "Grok", description: "Weekly usage pool shared by Grok and Cursor", accent: "grok", configured: true, status: "ok" },
     quota: { windows: parseGrokQuota({ config: { creditUsagePercent: 3, productUsage: [{ product: "Cursor", usagePercent: 2 }, { product: "GrokBuild", usagePercent: 1 }],
-      currentPeriod: { type: "USAGE_PERIOD_TYPE_WEEKLY", start: "2026-11-27T01:20:13.017+00:00", end: "2026-12-04T01:20:13.017+00:00" } } }) },
+      currentPeriod: { type: "USAGE_PERIOD_TYPE_WEEKLY", start: new Date(Date.now() - 3 * 86_400_000).toISOString(), end: new Date(Date.now() + 4 * 86_400_000).toISOString() } } }) },
     state: { hour12: false }, escapeHtml: String,
   });
   for (const text of ["Grok", "Weekly", "3%", "resets in", "Cursor 2% · Grok Build 1%", 'data-icon="grok"', "var(--grok)"]) assert.ok(html.includes(text), `Missing ${text}`);
   assert.match(html, /class="bar"/);
+  // The product split is a detail: the collapsed summary shows only the weekly window.
+  const summary = html.slice(0, html.indexOf('<div class="quota-row-details"'));
+  assert.doesNotMatch(summary, /Cursor 2%/);
+  assert.match(summary, /quota-cell-value">3%<\/span><span class="quota-cell-label"[^>]*>weekly<span class="quota-cell-inline-reset"> · resets \d+d \d+h/);
   assert.doesNotMatch(html, /No balance reported|quota-credit-balance|limit /);
 });
 
@@ -280,29 +293,36 @@ test("Antigravity cards name every agy bucket and show no reset that is unknown 
       { id: "3p-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" },
     ] },
   ] } } });
-  const render = (quota: unknown) => runInNewContext(`${icons}\n${renderer}\nquotaCard("antigravity", provider, quota);`, {
+  const render = (quota: unknown) => runInNewContext(`${icons}\n${renderer}\nquotaRows("antigravity", provider, quota);`, {
     provider: { id: "antigravity", shortName: "Antigravity", description: "Weekly and 5-hour limits per model group", accent: "antigravity", configured: true, status: "ok" },
     quota, state: { hour12: false }, escapeHtml: String,
   });
   const html = render({ windows });
-  for (const text of ["Gemini Models · Weekly Limit", "Gemini Models · Five Hour Limit", "Claude and GPT models · Weekly Limit", "23%", "50%", 'data-icon="antigravity"', "var(--antigravity)"]) {
-    assert.ok(html.includes(text), `Missing ${text}`);
-  }
+  const summary = html.slice(0, html.indexOf('<div class="quota-row-details"'));
+  // Collapsed, each column shows its most-used group.
+  assert.match(summary, /quota-cell-value">50%<\/span><span class="quota-cell-label"[^>]*>5h max<span class="quota-cell-group"> · Gemini Models<\/span>/);
+  assert.match(summary, /quota-cell-value">23%<\/span><span class="quota-cell-label"[^>]*>weekly max<span class="quota-cell-group"> · Gemini Models<\/span>/);
+  // Expanded, every group gets its own row with the same columns.
+  const groups = [...html.matchAll(/class="quota-subrow-name">([^<]*)</g)].map((match) => match[1]);
+  assert.deepEqual(groups, ["Gemini Models", "Claude and GPT models"]);
+  for (const text of ['data-icon="antigravity"', "var(--antigravity)"]) assert.ok(html.includes(text), `Missing ${text}`);
   // A 1970 date renders with its year followed by a comma; the bare digits can appear in the marker's raw position.
   assert.doesNotMatch(html, /Remaining|No balance reported|1970,/);
-  assert.equal(html.match(/class="quota-reset-label"/g)?.length, 2);
-  // The 5-hour bar comes before the weekly one, as on the Claude and Codex cards.
-  assert.ok(html.indexOf("Gemini Models · Five Hour Limit") < html.indexOf("Gemini Models · Weekly Limit"));
+  // Countdowns appear in the group rows; the collapsed summary names the group instead.
+  assert.equal(html.match(/class="quota-cell-inline-reset"/g)?.length, 2);
+  // The 5-hour cell comes before the weekly one in each group row.
+  const gemini = html.slice(html.indexOf('quota-subrow-name">Gemini Models'));
+  assert.ok(gemini.indexOf(">5h<") < gemini.indexOf(">weekly<"));
   // A cached reading whose 5-hour reset has since passed keeps its bar but not its countdown.
   const cached = render({ windows: windows.map((window) => window.windowSeconds === 18_000 ? { ...window, resetAt: iso(-hour), windowEnd: iso(-hour) } : window) });
   assert.ok(cached.includes("50%"));
-  assert.equal(cached.match(/class="quota-reset-label"/g)?.length, 1);
-  assert.doesNotMatch(cached, /Resets in 0m/);
+  assert.equal(cached.match(/class="quota-cell-inline-reset"/g)?.length, 1);
+  assert.doesNotMatch(cached, /resets 0m/);
 });
 
 test("quota cards use 20px decorative icons for every provider, including Go", () => {
   for (const [id, icon] of Object.entries({ claude: "claude", codex: "openai", openrouter: "openrouter", ollama: "ollama", "opencode-go": "opencode", grok: "grok", antigravity: "antigravity" })) {
-    const html = runInNewContext(`${icons}\n${renderer}\nquotaCard(id, provider, { windows: [] });`, {
+    const html = runInNewContext(`${icons}\n${renderer}\nquotaRows(id, provider, { windows: [] });`, {
       id, provider: { shortName: id === "opencode-go" ? "Go" : id, accent: "mint", description: "", configured: false, status: "unconfigured" },
       state: { hour12: false }, escapeHtml: String,
     });
@@ -320,10 +340,13 @@ test("Claude stale quota keeps measurement time and error; auth errors have no q
   assert.match(html, /Weekly/);
   assert.match(html, /HTTP 429/);
   assert.match(html, /Retry after/);
-  assert.match(html, /provider-badge-label" aria-hidden="true">error/);
+  assert.match(html, /aria-label="Retry Claude quota \(error\)\. Paused until/);
+  assert.match(html, /quota-row-status is-warning">Paused until/);
   const auth = renderClaude({ windows: [], error: "Sign in again" }, "error");
   assert.doesNotMatch(auth, /class="bar"|Stale|0%/);
-  assert.match(auth, /Sign in again/);
+  // With no windows to show, the error takes the place of the bars.
+  assert.match(auth, /<div class="quota-row-message is-danger">Sign in again<\/div>/);
+  assert.match(auth, /quota-row-status is-danger">Error/);
   assert.match(renderClaude({ windows: [], error: "<script>" }, "error"), /&lt;script&gt;/);
 });
 
@@ -354,42 +377,50 @@ test("server clock estimate drives markers and countdowns despite wall-clock ske
 });
 
 function renderBadge(refresh: Record<string, unknown>, quota: Record<string, unknown>, status: string, configured = true, id = "claude"): string {
-  return runInNewContext(`${icons}\n${renderer}\nquotaCard(id, provider, quota);`, {
+  return runInNewContext(`${icons}\n${renderer}\nquotaRows(id, provider, quota);`, {
     id, quota, provider: { id, shortName: "Claude", description: "", accent: "orange", configured, status },
     state: { hour12: false, ...refresh }, escapeHtml: (value: unknown) => String(value ?? "").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;"),
   });
 }
 
-test("connected and error badges are per-provider refresh buttons; setup needed stays a label", () => {
+test("connected and error rows have a refresh button; setup needed shows a note instead", () => {
   const connected = renderBadge({}, { windows: [] }, "ok");
-  assert.match(connected, /<span class="provider-badge provider-refresh-wrap"><button class="provider-refresh" type="button" data-refresh-provider="claude" title="Refresh" aria-label="Refresh Claude quota \(connected\)" aria-busy="false" aria-disabled="false"><svg class="refresh-icon"[^]*?<\/svg><\/button><span class="provider-badge-label" aria-hidden="true">connected<\/span><\/span>/);
+  assert.match(connected, /<button class="quota-refresh" type="button" data-refresh-provider="claude" data-focus-key="refresh:claude" title="Refresh" aria-label="Refresh Claude quota \(connected\)" aria-busy="false" aria-disabled="false"><svg class="refresh-icon"[^]*?<\/svg><\/button>/);
+  // A healthy row has no status text.
+  assert.doesNotMatch(connected, /quota-row-status|connected</);
   const failed = renderBadge({}, { windows: [], error: "boom" }, "error");
-  assert.match(failed, /title="Retry" aria-label="Retry Claude quota \(error\)"/);
+  assert.match(failed, /class="quota-refresh is-error"[^>]*title="Retry" aria-label="Retry Claude quota \(error\)"/);
   const setup = renderBadge({}, { windows: [] }, "unconfigured", false);
-  assert.match(setup, /<span class="provider-badge">setup needed<\/span>/);
+  assert.match(setup, /quota-row-status is-muted">Setup needed</);
+  assert.match(setup, /quota-row-message">Configure credentials on server</);
   assert.doesNotMatch(setup, /data-refresh-provider/);
 });
 
-test("refresh badge shows refreshing, updated, paused and full-refresh states", () => {
+test("refresh button shows refreshing, updated, paused and full-refresh states", () => {
   const refreshing = renderBadge({ quotaRefreshing: new Set(["claude"]) }, { windows: [] }, "ok");
-  assert.match(refreshing, /class="provider-refresh is-refreshing"[^>]*title="Refreshing…"[^>]*aria-busy="true" aria-disabled="true"/);
+  assert.match(refreshing, /class="quota-refresh is-refreshing"[^>]*title="Refreshing…"[^>]*aria-busy="true" aria-disabled="true"/);
   const refreshed = renderBadge({ quotaRefreshed: new Set(["claude"]) }, { windows: [] }, "ok");
-  assert.match(refreshed, /class="provider-refresh is-refreshed"[^>]*title="Updated"[^>]*aria-disabled="false"/);
-  assert.doesNotMatch(renderBadge({ quotaRefreshed: new Set(["claude"]) }, { windows: [], error: "HTTP 401" }, "error"), /is-refreshed/);
+  assert.match(refreshed, /class="quota-refresh is-refreshed"[^>]*title="Updated"[^>]*aria-disabled="false"/);
+  assert.match(refreshed, /quota-row-status is-ok">Updated</);
+  assert.doesNotMatch(renderBadge({ quotaRefreshed: new Set(["claude"]) }, { windows: [], error: "HTTP 401" }, "error"), /is-refreshed|>Updated</);
   const paused = renderBadge({}, { windows: [], cooldownUntil: Date.now() + 600_000 }, "ok");
-  assert.match(paused, /class="provider-refresh is-paused"[^>]*title="Paused until [^"]+"[^>]*aria-disabled="true"/);
-  assert.doesNotMatch(renderBadge({}, { windows: [], cooldownUntil: Date.now() - 1_000 }, "ok"), /is-paused/);
+  assert.match(paused, /class="quota-refresh is-paused"[^>]*title="Paused until [^"]+"[^>]*aria-disabled="true"/);
+  assert.match(paused, /quota-row-status is-warning">Paused until /);
+  assert.doesNotMatch(renderBadge({}, { windows: [], cooldownUntil: Date.now() - 1_000 }, "ok"), /is-paused|Paused/);
   const grid = renderBadge({ quotaGridRefreshing: true }, { windows: [] }, "ok");
   assert.match(grid, /title="Refreshing all quotas…"[^>]*aria-disabled="true"/);
 });
 
-test("every OpenRouter key card refreshes the whole provider and shares its cooldown", () => {
+test("every OpenRouter key row refreshes the whole provider and shares its cooldown", () => {
   const html = renderBadge({}, { cooldownUntil: Date.now() + 600_000, openrouterKeys: [
     { id: "key-1", label: "Default", configured: true, status: "ok", windows: [] },
     { id: "key-2", label: "Second", configured: true, status: "error", windows: [], error: "HTTP 401" },
   ] }, "partial", true, "openrouter");
   assert.equal([...html.matchAll(/data-refresh-provider="openrouter"/g)].length, 2);
-  assert.equal([...html.matchAll(/is-paused/g)].length, 2);
+  assert.equal([...html.matchAll(/class="quota-refresh is-paused/g)].length, 2);
+  // Every key keeps its own full row, including one in error.
+  assert.equal([...html.matchAll(/<article class="quota-row"/g)].length, 2);
+  assert.match(html, /data-row-key="openrouter:key-2"[^]*quota-row-message is-danger">HTTP 401</);
   assert.match(html, /aria-label="Retry OpenRouter · Second quota \(error\)\. Paused until/);
 });
 
@@ -462,4 +493,86 @@ test("paused badges re-render when the earliest cooldown ends", () => {
   assert.equal(renders.length, 1);
   scheduleCooldownRender({ quotas: { claude: { cooldownUntil: Date.now() - 1 } } });
   assert.equal(timers.length, 1);
+});
+
+function renderRow(id: string, quota: Record<string, unknown>, extraState: Record<string, unknown> = {}, now?: number): string {
+  return runInNewContext(`${icons}\n${renderer}\nquotaRows(id, provider, quota);`, {
+    id, quota, provider: { id, shortName: id, description: "", accent: "mint", configured: true, status: "ok" },
+    state: { hour12: false, ...extraState }, escapeHtml: String, money: (value: number) => `$${value.toFixed(2)}`,
+    ...(now === undefined ? {} : { Date: class extends Date { static now() { return now!; } } }),
+  });
+}
+
+const summaryOf = (html: string) => html.slice(0, html.indexOf('<div class="quota-row-details"'));
+
+test("rows place windows in the short, weekly and other columns and keep extra windows for the details", () => {
+  const html = renderRow("claude", { windows: parseClaudeQuota({ five_hour: { utilization: 14 }, seven_day: { utilization: 16 },
+    seven_day_sonnet: { utilization: 3 }, limits: [{ kind: "weekly_scoped", scope: { model: { display_name: "Fable" } }, utilization: 0 }] }) });
+  const cells = [...summaryOf(html).matchAll(/<div class="quota-cell[^"]*"[^>]*>(?:<div class="quota-cell-reading"><span class="quota-cell-value">([^<]*)<\/span><span class="quota-cell-label"[^>]*>([^<]*))?/g)].map((match) => match[1] ? `${match[1]} ${match[2]}` : "empty");
+  // The second weekly window goes to Other; a third has no free column and is listed only when expanded.
+  assert.deepEqual(cells, ["14% 5h", "16% weekly", "3% Sonnet wk"]);
+  assert.match(html, /quota-window-name">Fable \(Weekly\)</);
+  assert.equal(renderRow("grok", { windows: [{ name: "Weekly", usedPercent: 5, windowSeconds: 604_800 }] }).match(/quota-cell is-empty/g)?.length, 2);
+});
+
+test("rows show their details only when expanded", () => {
+  const quota = { windows: [{ name: "weekly", usedPercent: 10, windowSeconds: 604_800 }] };
+  assert.match(renderRow("codex", quota), /class="quota-row-details" id="quota-details-codex" hidden>/);
+  assert.match(renderRow("codex", quota), /aria-expanded="false" aria-controls="quota-details-codex" aria-label="Show codex details"/);
+  const open = renderRow("codex", quota, { quotaExpanded: "codex" });
+  assert.match(open, /<article class="quota-row is-expanded"/);
+  assert.match(open, /class="quota-row-details" id="quota-details-codex">/);
+  assert.match(open, /aria-expanded="true"[^>]*aria-label="Hide codex details"/);
+  // Another row being open does not open this one.
+  assert.match(renderRow("codex", quota, { quotaExpanded: "claude" }), /quota-details-codex" hidden>/);
+});
+
+test("a usage limit reset that expires within 72 hours is highlighted; later and expired ones are not", () => {
+  const hour = 3_600_000;
+  const at = (offset: number) => new Date(Date.now() + offset).toISOString();
+  const soon = renderRow("codex", { resetCredits: [{ id: "a", title: "Full reset", expiresAt: at(30 * hour + 60_000) }, { id: "b", title: "Later reset", expiresAt: at(400 * hour) }] });
+  assert.match(soon, /<article class="quota-row has-expiring-reset"/);
+  assert.match(soon, /class="quota-reset-chip is-expiring"[^>]*>⏳ <span class="quota-chip-long">Reset expires in <\/span>1d 6h<\/span>/);
+  assert.doesNotMatch(soon, /1 of 2|2 resets/);
+  // The details list both, with the soon one highlighted and counted down.
+  assert.match(soon, /class="quota-reset is-expiring"><span class="quota-reset-title">Full reset<\/span><span class="quota-reset-expiry">Expires in 1d 6h · /);
+  assert.match(soon, /class="quota-reset"><span class="quota-reset-title">Later reset/);
+  const later = renderRow("codex", { resetCredits: [{ id: "b", title: "Later reset", expiresAt: at(73 * hour) }, { id: "c", title: "No date", expiresAt: null }] });
+  assert.doesNotMatch(later, /is-expiring|has-expiring-reset/);
+  assert.match(later, /<span class="quota-reset-chip">2 resets<\/span>/);
+  const expired = renderRow("codex", { resetCredits: [{ id: "d", title: "Gone", expiresAt: at(-hour) }] });
+  assert.doesNotMatch(expired, /quota-reset-chip|Gone|Usage limit resets/);
+});
+
+test("OpenRouter without a spending limit shows this month's spend against what was available, with a month tick", () => {
+  const now = Date.parse("2026-12-03T12:00:00Z");
+  const key = (monthly: number, balance: number) => ({ openrouterKeys: [{ id: "default", label: "Default", configured: true, status: "ok",
+    ...parseOpenRouterUsage({ data: { usage: 9.84, usage_monthly: monthly } }), accountBalanceUsd: balance }] });
+  const summary = summaryOf(renderRow("openrouter", key(0.6, 8.1), {}, now));
+  assert.match(summary, /quota-cell-value">\$8\.10<\/span><span class="quota-cell-label">balance</);
+  // $0.60 of $8.70 is 6.9%; Dec 3 12:00 is 8.06% of December.
+  assert.match(summary, /<div class="quota-cell"><div class="quota-cell-reading"><span class="quota-cell-value">\$0\.60<\/span><span class="quota-cell-label">this month · \$8\.10 left<\/span><\/div><div class="bar"><span style="width:6\.89/);
+  assert.match(summary, /class="quota-now-marker" style="left:8\.06/);
+  // Spending past the tick after the first three days projects a run-out date in warning text; the bar keeps its colour.
+  const hot = summaryOf(renderRow("openrouter", key(14.6, 3.4), {}, Date.parse("2026-12-17T00:00:00Z")));
+  assert.match(hot, /<div class="quota-cell is-warning"><div class="quota-cell-reading"><span class="quota-cell-value">\$14\.60<\/span><span class="quota-cell-label">this month · \$3\.40 left · out ~Dec 2[01]</); // Dec 20 17:30 UTC, shown in local time
+  assert.match(hot, /<div class="bar"><span style="width:[\d.]+%"><\/span>/);
+  // Too early in the month to project.
+  assert.doesNotMatch(renderRow("openrouter", key(5, 1), {}, Date.parse("2026-12-02T00:00:00Z")), /is-warning|out ~/);
+  // Without an account balance there is no budget to fill, so only the amount is shown.
+  const noBalance = renderRow("openrouter", { openrouterKeys: [{ id: "default", label: "Default", configured: true, status: "ok", ...parseOpenRouterUsage({ data: { usage: 1, usage_monthly: 0.5 } }) }] }, {}, now);
+  assert.match(summaryOf(noBalance), /quota-cell-value">\$0\.50<\/span><span class="quota-cell-label">this month</);
+  assert.doesNotMatch(summaryOf(noBalance), /class="bar"/);
+});
+
+test("an OpenRouter spending limit with a reset is a quota window in its period's column", () => {
+  const now = Date.parse("2026-12-03T12:00:00Z"); // A Thursday.
+  const html = summaryOf(renderRow("openrouter", { openrouterKeys: [{ id: "default", label: "Default", configured: true, status: "ok",
+    ...parseOpenRouterUsage({ data: { usage: 30, usage_monthly: 12, limit: 25, limit_remaining: 15, limit_reset: "weekly" } }), accountBalanceUsd: 8.1 }] }, {}, now));
+  const cells = html.split(/<div class="quota-cell(?=["\s])/).slice(1);
+  assert.match(cells[0], /\$8\.10/);
+  // Weeks start on Monday (UTC), so Thursday noon is 3.5 of 7 days in.
+  assert.match(cells[1], /40%<\/span><span class="quota-cell-label">\$10\.00 of \$25\.00 · resets 3d 12h/);
+  assert.match(cells[1], /quota-now-marker" style="left:50%/);
+  assert.doesNotMatch(html, /this month/);
 });
