@@ -319,7 +319,8 @@ test("settings list the Grok usage source with the other known tools, before unk
 test("appearance lists each tool once by canonical id with color controls and the per-device clock toggle", () => {
   const elements = new Map<string, { innerHTML: string }>();
   const providerOrder = ["codex", "openrouter", "opencode-go", "ollama", "claude"];
-  const usageIds = ["codex", "opencode", "gemini-cli", "custom-agent", "claude"];
+  // gemini-cli and cursor are drawn as Antigravity and Grok Build, so they share those rows instead of getting their own.
+  const usageIds = ["codex", "opencode", "gemini-cli", "custom-agent", "claude", "cursor", "antigravity"];
   runInNewContext(`${escape}\n${presentation}\n${colorState}\n${appearance}\nrenderAppearanceSettings(data, usageIds);`, {
     data: { providerOrder, providers: Object.fromEntries(providerOrder.map((id) => [id, { name: `Provider ${id}` }])) }, usageIds,
     state: { hour12: true }, document: { querySelectorAll: () => [] },
@@ -327,13 +328,13 @@ test("appearance lists each tool once by canonical id with color controls and th
   });
   const html = elements.get("#appearance-settings")!.innerHTML;
   const rows = [...html.matchAll(/data-tool-row="([^"]+)"/g)].map((match) => match[1]);
-  assert.deepEqual(rows, ["codex", "openrouter", "opencode", "ollama", "claude", "gemini", "custom-agent"]);
+  assert.deepEqual(rows, ["codex", "openrouter", "opencode", "ollama", "claude", "antigravity", "custom-agent", "grok"]);
   assert.match(html, /<input class="switch" type="checkbox" data-kind="time-format" checked/);
   assert.ok(html.indexOf("12-hour times") < html.indexOf('class="settings-group">Colors'));
   assert.match(html, /data-tool-color="openrouter" value="#66c9bf"/);
   assert.match(html, /data-tool-color="opencode" value="#c7b8ff"/);
-  assert.equal((html.match(/<button[^>]*data-color-reset[^>]* hidden/g) || []).length, 7);
-  assert.equal((html.match(/<button[^>]*data-color-undo[^>]* hidden/g) || []).length, 7);
+  assert.equal((html.match(/<button[^>]*data-color-reset[^>]* hidden/g) || []).length, 8);
+  assert.equal((html.match(/<button[^>]*data-color-undo[^>]* hidden/g) || []).length, 8);
 });
 
 test("default tool colors match the stylesheet and overrides win only for the canonical tool", () => {

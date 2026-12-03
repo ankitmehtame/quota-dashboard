@@ -239,9 +239,15 @@ function bindQuotaTooltipTrigger(anchor: HTMLElement, tooltip: HTMLElement, show
     activeQuotaTooltip = { anchor, tooltip };
     positionQuotaTooltip(anchor, tooltip);
   };
-  const hide = () => { if (activeQuotaTooltip?.tooltip === tooltip) closeActiveQuotaTooltip(); };
-  anchor.addEventListener("pointerenter", (event) => { if (event.pointerType !== "touch") show(); });
-  anchor.addEventListener("pointerleave", (event) => { if (event.pointerType !== "touch") hide(); });
+  let hideTimer: number | undefined;
+  const cancelHide = () => { if (hideTimer !== undefined) window.clearTimeout(hideTimer); hideTimer = undefined; };
+  const hide = () => { cancelHide(); if (activeQuotaTooltip?.tooltip === tooltip) closeActiveQuotaTooltip(); };
+  // A short grace period lets the pointer cross the gap and stay on the tooltip to read it (WCAG 1.4.13).
+  const hideSoon = () => { cancelHide(); hideTimer = window.setTimeout(hide, 200); };
+  anchor.addEventListener("pointerenter", (event) => { if (event.pointerType !== "touch") { cancelHide(); show(); } });
+  anchor.addEventListener("pointerleave", (event) => { if (event.pointerType !== "touch") hideSoon(); });
+  tooltip.addEventListener("pointerenter", (event) => { if (event.pointerType !== "touch") cancelHide(); });
+  tooltip.addEventListener("pointerleave", (event) => { if (event.pointerType !== "touch") hideSoon(); });
   if (showOnClick) anchor.addEventListener("click", show);
   anchor.addEventListener("focus", show);
   anchor.addEventListener("blur", hide);
@@ -249,7 +255,7 @@ function bindQuotaTooltipTrigger(anchor: HTMLElement, tooltip: HTMLElement, show
 
 function bindQuotaTooltipDismissal(): void {
   document.addEventListener("pointerdown", (event) => {
-    if (activeQuotaTooltip && !activeQuotaTooltip.anchor.contains(event.target as Node)) closeActiveQuotaTooltip();
+    if (activeQuotaTooltip && !activeQuotaTooltip.anchor.contains(event.target as Node) && !activeQuotaTooltip.tooltip.contains(event.target as Node)) closeActiveQuotaTooltip();
   });
   document.addEventListener("keydown", (event) => { if (event.key === "Escape") closeActiveQuotaTooltip(); });
 }
@@ -766,7 +772,7 @@ function expiringSoon(expiresAt: string | null | undefined, now: number): boolea
   return Number.isFinite(time) && time > now && time - now <= RESET_EXPIRY_WARNING_MS;
 }
 
-function resetCreditsTooltip(credits: ReturnType<typeof activeResetCredits>, now: number): string {
+function resetCreditsTooltip(credits: ReturnType<typeof activeResetCredits>, now: number, tooltipId: string): string {
   const sorted = [...credits].sort((a, b) => (a.expiresAt ? Date.parse(a.expiresAt) : Infinity) - (b.expiresAt ? Date.parse(b.expiresAt) : Infinity));
   const items = sorted.map((credit) => {
     const expiry = formatRenewalDate(credit.expiresAt, true);
@@ -774,17 +780,20 @@ function resetCreditsTooltip(credits: ReturnType<typeof activeResetCredits>, now
     const soon = expiringSoon(credit.expiresAt, now);
     return `<span class="quota-reset-tip-item${soon ? " is-expiring" : ""}"><strong>${escapeHtml(credit.title)}</strong>${credit.description ? `<span>${escapeHtml(credit.description)}</span>` : ""}<span class="quota-reset-tip-expiry">${expiry ? `Expires in ${escapeHtml(left)} · ${escapeHtml(expiry)}` : "Expiration not reported"}</span></span>`;
   }).join("");
-  return `<span class="quota-now-tooltip quota-reset-tooltip" role="tooltip" hidden><span class="quota-reset-tip-title">Usage limit resets</span>${items}</span>`;
+  return `<span class="quota-now-tooltip quota-reset-tooltip" id="${escapeHtml(tooltipId)}" role="tooltip" hidden><span class="quota-reset-tip-title">Usage limit resets</span>${items}</span>`;
 }
 
-function resetCreditsChip(credits: ReturnType<typeof activeResetCredits>, now: number): string {
+function resetCreditsChip(credits: ReturnType<typeof activeResetCredits>, now: number, key: string): string {
   if (!credits.length) return "";
+  // The tooltip moves to <body> while shown, so it is linked by id; the focus key keeps focus across the minute redraw.
+  const tooltipId = `quota-resets-tip-${key.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+  const attributes = `type="button" data-focus-key="${escapeHtml(`resets:${key}`)}" aria-describedby="${escapeHtml(tooltipId)}"`;
   const soonest = credits.filter((credit) => expiringSoon(credit.expiresAt, now)).map((credit) => Date.parse(credit.expiresAt!)).sort((a, b) => a - b)[0];
   const count = `${credits.length} ${credits.length === 1 ? "reset" : "resets"}`;
-  const tooltip = resetCreditsTooltip(credits, now);
-  if (soonest === undefined) return `<button class="quota-reset-chip" type="button" aria-label="${escapeHtml(`${count}. Show details`)}">${count}${tooltip}</button>`;
+  const tooltip = resetCreditsTooltip(credits, now, tooltipId);
+  if (soonest === undefined) return `<button class="quota-reset-chip" ${attributes} aria-label="${escapeHtml(`${count}. Show details`)}">${count}${tooltip}</button>`;
   const left = compactDuration(soonest - now);
-  return `<button class="quota-reset-chip is-expiring" type="button" aria-label="${escapeHtml(`Reset expires in ${left}. Show resets`)}">⏳ <span class="quota-chip-long">Reset expires in </span>${escapeHtml(left)}${tooltip}</button>`;
+  return `<button class="quota-reset-chip is-expiring" ${attributes} aria-label="${escapeHtml(`Reset expires in ${left}. Show resets`)}">⏳ <span class="quota-chip-long">Reset expires in </span>${escapeHtml(left)}${tooltip}</button>`;
 }
 
 function quotaRefreshButton(key: string, id: string, provider: Provider, status: string, cooldownUntil: number | undefined, now: number): string {
@@ -876,7 +885,7 @@ function quotaRow(key: string, id: string, provider: Provider, quota: Quota, pro
   const expanded = state.quotaExpanded === key;
   const detailsId = `quota-details-${key.replace(/[^a-z0-9_-]/gi, "-")}`;
   const toggle = `<button class="quota-toggle" type="button" data-toggle-row="${escapeHtml(key)}" data-focus-key="${escapeHtml(`toggle:${key}`)}" aria-expanded="${expanded}" aria-controls="${escapeHtml(detailsId)}" aria-label="${escapeHtml(`${expanded ? "Hide" : "Show"} ${provider.shortName} details`)}">${CHEVRON_ICON}</button>`;
-  const actions = `<div class="quota-row-actions">${resetCreditsChip(resetCredits, now)}${quotaRefreshButton(key, id, provider, status, providerQuota?.cooldownUntil, now)}${toggle}</div>`;
+  const actions = `<div class="quota-row-actions">${resetCreditsChip(resetCredits, now, key)}${quotaRefreshButton(key, id, provider, status, providerQuota?.cooldownUntil, now)}${toggle}</div>`;
   // Status text sits under the name rather than among the buttons, so a long note cannot squeeze the window columns.
   const statusNote = note ? `<span class="quota-row-status is-${note.tone}" title="${escapeHtml(note.text)}">${escapeHtml(note.text)}</span>` : "";
   // An OpenRouter key's account balance sits under its name, so the window columns mean the same on every row.
@@ -1557,7 +1566,10 @@ function renderStatus(data: Dashboard): void {
   const measured = enabled.filter((provider) => data.quotas[provider.id]?.windows?.some((window) => window.usedPercent != null || window.balanceLabel)
     || data.quotas[provider.id]?.openrouterKeys?.some((entry) => entry.windows.some((window) => window.usedValue != null)));
   const stale = enabled.filter((provider) => data.quotas[provider.id]?.stale).length;
-  $("#account-summary").textContent = `${measured.length} of ${enabled.length} accounts reporting quota${stale ? `, ${stale} with older measurements` : ""}. Usage across ${hosts.length} machine${hosts.length === 1 ? "" : "s"}.`;
+  const accountSummary = `${measured.length} of ${enabled.length} accounts reporting quota${stale ? `, ${stale} with older measurements` : ""}. Usage across ${hosts.length} machine${hosts.length === 1 ? "" : "s"}.`;
+  $("#account-summary").textContent = accountSummary;
+  // The top bar cuts the summary off with an ellipsis on narrow desktops; the full text stays on hover.
+  $("#account-summary").title = accountSummary;
   renderHeaderRefresh();
   $("#app-version").textContent = `Build ${data.version}`;
   $("#app-version").setAttribute("title", `Build ${data.version}`);
@@ -2214,7 +2226,8 @@ function renderAppearanceSettings(data: ProvidersResponse, usageIds: string[]): 
   for (const [id, error] of labelIconErrors) if (error === "Use lowercase letters, numbers and hyphens, not a URL.") labelIconErrors.delete(id);
   const tools = new Map<string, string>();
   for (const id of data.providerOrder) { const tool = toolId(id); if (!tools.has(tool)) tools.set(tool, tool === id ? data.providers[id]?.name || usageSourceName(tool) : usageSourceName(tool)); }
-  for (const id of usageIds) { const tool = toolId(id); if (!tools.has(tool)) tools.set(tool, usageSourceName(tool)); }
+  // Merged sources (Gemini, Cursor) are drawn with their display tool, so they get no color row of their own.
+  for (const id of usageIds) { const tool = toolId(usageDisplaySource(id)); if (!tools.has(tool)) tools.set(tool, usageSourceName(tool)); }
   for (const [id, name] of Object.entries(configuredLabelNames)) tools.set(id, name);
   const rows = [...tools].map(([id, name]) => `<div class="setting-row color-row" data-tool-row="${escapeHtml(id)}"><div class="setting-copy"><div class="provider-name">${sourceIcon(id)}${escapeHtml(name)}</div>${appearanceIconField(id, name)}</div><div class="color-actions"><button class="text-button color-action" type="button" data-color-undo="${escapeHtml(id)}" aria-label="Undo ${escapeHtml(name)} color change" hidden>Undo</button><button class="text-button color-action" type="button" data-color-reset="${escapeHtml(id)}" aria-label="Reset ${escapeHtml(name)} color to default" hidden>Reset</button><input class="color-input" type="color" data-tool-color="${escapeHtml(id)}" value="${toolColorHex(id)}" aria-label="${escapeHtml(name)} color" /></div></div>`).join("");
   const container = $("#appearance-settings") as HTMLElement;
