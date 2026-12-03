@@ -288,11 +288,12 @@ test("Antigravity cards name every agy bucket and show no reset that is unknown 
   for (const text of ["Gemini Models · Weekly Limit", "Gemini Models · Five Hour Limit", "Claude and GPT models · Weekly Limit", "23%", "50%", 'data-icon="antigravity"', "var(--antigravity)"]) {
     assert.ok(html.includes(text), `Missing ${text}`);
   }
-  assert.doesNotMatch(html, /Remaining|No balance reported|1970/);
+  // A 1970 date renders with its year followed by a comma; the bare digits can appear in the marker's raw position.
+  assert.doesNotMatch(html, /Remaining|No balance reported|1970,/);
   assert.equal(html.match(/class="quota-reset-label"/g)?.length, 2);
-  // A cached reading whose 5-hour reset has since passed keeps its bar but not its countdown.
   // The 5-hour bar comes before the weekly one, as on the Claude and Codex cards.
   assert.ok(html.indexOf("Gemini Models · Five Hour Limit") < html.indexOf("Gemini Models · Weekly Limit"));
+  // A cached reading whose 5-hour reset has since passed keeps its bar but not its countdown.
   const cached = render({ windows: windows.map((window) => window.windowSeconds === 18_000 ? { ...window, resetAt: iso(-hour), windowEnd: iso(-hour) } : window) });
   assert.ok(cached.includes("50%"));
   assert.equal(cached.match(/class="quota-reset-label"/g)?.length, 1);
