@@ -628,7 +628,7 @@ function openRouterSummaryCells(quota: Quota, now: number, refreshedAt: string |
     const periodSpend = credit == null || byok == null ? null : credit + byok;
     const used = limit.remainingUsd !== null ? Math.max(0, limit.limitUsd - limit.remainingUsd) : periodSpend;
     // A $0 limit allows no spend, so it has no share to show.
-    if (used === null || limit.limitUsd === 0) return [{ column, html: quotaTextCell(money(limit.limitUsd), "key limit") }];
+    if (used === null || limit.limitUsd === 0) return [{ column, html: quotaTextCell(remainingMoney(limit.limitUsd), "key limit") }];
     const remaining = limit.remainingUsd ?? limit.limitUsd - used;
     const percent = (used / limit.limitUsd) * 100;
     // A limit with anything left never reads as fully used.
@@ -639,8 +639,8 @@ function openRouterSummaryCells(quota: Quota, now: number, refreshedAt: string |
     // Rounding must not show the whole limit as used while anything is left.
     const roundsToLimit = remaining > 0 && money(used) === money(limit.limitUsd);
     const usedText = roundsToLimit ? limit.limitUsd >= 0.01 ? `>${money(limit.limitUsd - 0.01)}` : "<$0.01" : remainingMoney(used);
-    const title = `${usedText} of ${money(limit.limitUsd)} used${period ? ` · ${timeUntil(new Date(period.end).toISOString(), now)}` : reset === null && limit.reset === null ? " · all time" : ""}`;
-    const html = `<div class="quota-cell"><div class="quota-cell-reading"><span class="quota-cell-value">${formatPercent(shown)}%</span><span class="quota-cell-label" title="${escapeHtml(title)}">${escapeHtml(`${remainingMoney(remaining)} left of ${money(limit.limitUsd)}`)}${left ? `<span class="quota-cell-inline-reset"> · resets ${escapeHtml(left)}</span>` : ""}</span></div>${quotaBar(percent, window, now, refreshedAt)}${left ? `<span class="quota-cell-sub">${escapeHtml(left)}</span>` : ""}</div>`;
+    const title = `${usedText} of ${remainingMoney(limit.limitUsd)} used${period ? ` · ${timeUntil(new Date(period.end).toISOString(), now)}` : reset === null && limit.reset === null ? " · all time" : ""}`;
+    const html = `<div class="quota-cell"><div class="quota-cell-reading"><span class="quota-cell-value">${formatPercent(shown)}%</span><span class="quota-cell-label" title="${escapeHtml(title)}">${escapeHtml(`${remainingMoney(remaining)} left of ${remainingMoney(limit.limitUsd)}`)}${left ? `<span class="quota-cell-inline-reset"> · resets ${escapeHtml(left)}</span>` : ""}</span></div>${quotaBar(percent, window, now, refreshedAt)}${left ? `<span class="quota-cell-sub">${escapeHtml(left)}</span>` : ""}</div>`;
     return [{ column, html }];
   }
   const spent = openRouterPeriodWindow(quota, "monthly")?.usedValue;
@@ -748,11 +748,14 @@ function quotaDetails(id: string, provider: Provider, quota: Quota, windows: Quo
   let openrouter = "";
   if (id === "openrouter" && quota?.windows?.length) {
     const limit = quota.spendingLimit;
+    // A remaining amount read before the limit's current period began belongs to the previous one.
+    const limitReset = limit?.reset === "daily" || limit?.reset === "weekly" || limit?.reset === "monthly" ? limit.reset : null;
+    const limitReadingStale = limitReset !== null && readingPredates(quota, utcPeriod(limitReset, now).start);
     const budget = quota.effectiveBudget;
     const total = quota.windows.find((window) => window.name === "total");
     const month = openRouterMonth(quota, now);
     openrouter = `${month ? `<div class="quota-foot"><span>${escapeHtml(openRouterMonthSentence(month))}</span></div>` : ""}${total?.valueLabel ? `<div class="quota-foot"><span>${escapeHtml(`${total.valueLabel} (key, all time)`)}</span></div>` : ""}<div class="quota-resets"><div class="quota-resets-title">Key spending limit</div><div class="quota-foot"><span>${escapeHtml(limit
-      ? `${money(limit.limitUsd)} · ${limit.reset === null ? "all time" : limit.reset === "unknown" ? "reset period not reported" : `${limit.reset} (UTC)`} · ${limit.remainingUsd === null ? "remaining not reported" : `${remainingMoney(limit.remainingUsd)} remaining`}${limit.includesByok === null ? "" : limit.includesByok ? " · includes BYOK" : " · excludes BYOK"}`
+      ? `${remainingMoney(limit.limitUsd)} · ${limit.reset === null ? "all time" : limit.reset === "unknown" ? "reset period not reported" : `${limit.reset} (UTC)`} · ${limit.remainingUsd === null ? "remaining not reported" : `${remainingMoney(limit.remainingUsd)} remaining${limitReadingStale ? " in the previous period · refresh to update" : ""}`}${limit.includesByok === null ? "" : limit.includesByok ? " · includes BYOK" : " · excludes BYOK"}`
       : "No key spending limit reported")}</span></div></div>${budget ? `<div class="quota-resets"><div class="quota-resets-title">Effective budget</div><div class="quota-foot"><span>${escapeHtml(`${budget.scope.replaceAll("_", " ")} · ${money(budget.limitUsd)} · ${budget.remainingUsd === null ? "remaining not reported" : `${remainingMoney(budget.remainingUsd)} remaining`}`)}</span></div></div>` : ""}${quota.byokWindows?.some((window) => window.name === "total") ? `<div class="quota-resets"><div class="quota-resets-title">BYOK usage · separate from credits</div>${quota.byokWindows.filter((window) => window.name === "total").map((window) => `<div class="quota-foot"><span>${escapeHtml(window.name)}: ${escapeHtml(window.valueLabel)}</span></div>`).join("")}</div>` : ""}`;
   }
   const groups = grouped ? quotaGroupRows(windows, now, refreshedAt) : null;
@@ -798,7 +801,7 @@ function quotaRows(id: string, provider: Provider, quota: Quota): string {
     const monthStart = utcPeriod("monthly", estimatedServerNow()).start;
     const secrets = new Set<string>();
     const sharing = quota.openrouterKeys.filter((entry) => {
-      if (entry.accountBalanceUsd === undefined || readingPredates(entry, monthStart)) return false;
+      if (entry.accountBalanceUsd === undefined || readingPredates(entry, monthStart) || openRouterPeriodWindow(entry, "monthly")?.usedValue == null) return false;
       const secret = entry.duplicateOf ?? entry.id;
       if (secrets.has(secret)) return false;
       secrets.add(secret);
