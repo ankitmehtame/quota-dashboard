@@ -615,7 +615,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
 .quota-cell { min-width: 0; }
 .quota-cell-reading { display: flex; align-items: baseline; gap: 8px; min-width: 0; overflow: hidden; white-space: nowrap; }
 /* The reading keeps its width; the label beside it is cut first. */
-.quota-cell-value { flex: none; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 17px; font-weight: 600; letter-spacing: -.02em; }
+.quota-cell-value { flex: 0 0 auto; max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 17px; font-weight: 600; letter-spacing: -.02em; }
 .quota-cell-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: 12px; }
 .quota-cell-sub { display: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .quota-cell.is-warning .quota-cell-value, .quota-cell.is-warning .quota-cell-label { color: var(--orange); }
