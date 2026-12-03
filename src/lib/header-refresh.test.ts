@@ -62,8 +62,10 @@ test("shared quota and refresh tooltip triggers support hover, focus, touch clic
   const triggerEvents = new Map<string, (event: TooltipEvent) => void>();
   const documentEvents = new Map<string, (event: TooltipEvent) => void>();
   const tooltipEvents = new Map<string, (event: TooltipEvent) => void>();
-  const tooltip: { hidden: boolean; parentElement?: unknown; addEventListener(name: string, handler: (event: TooltipEvent) => void): void; contains(target: object): boolean } = {
+  let hovered = false;
+  const tooltip: { hidden: boolean; parentElement?: unknown; addEventListener(name: string, handler: (event: TooltipEvent) => void): void; contains(target: object): boolean; matches(selector: string): boolean } = {
     hidden: true,
+    matches(selector) { return selector === ":hover" && hovered; },
     addEventListener(name, handler) { tooltipEvents.set(name, handler); },
     contains(target) { return target === this; },
   };
@@ -84,6 +86,7 @@ test("shared quota and refresh tooltip triggers support hover, focus, touch clic
     window,
     document: { body, addEventListener(name: string, handler: (event: TooltipEvent) => void) { documentEvents.set(name, handler); } },
     activeQuotaTooltip: null,
+    suppressQuotaTooltipFocus: false,
     positionQuotaTooltip(anchor: unknown, target: unknown) { assert.equal(anchor, trigger); assert.equal(target, tooltip); },
     clearQuotaTooltip(target: unknown) { assert.equal(target, tooltip); },
   });
@@ -121,4 +124,20 @@ test("shared quota and refresh tooltip triggers support hover, focus, touch clic
   triggerEvents.get("focus")!({});
   triggerEvents.get("blur")!({});
   assert.equal(tooltip.hidden, true);
+  // Pressing on the tooltip's text blurs the chip; the tooltip stays while the pointer is on it.
+  triggerEvents.get("focus")!({});
+  hovered = true;
+  triggerEvents.get("blur")!({});
+  assert.equal(tooltip.hidden, false);
+  hovered = false;
+  documentEvents.get("keydown")!({ key: "Escape" });
+  assert.equal(tooltip.hidden, true);
+});
+
+test("a quota redraw reopens a focused tooltip only if it was open", () => {
+  const render = app.slice(app.indexOf("function renderQuotas("), app.indexOf("function toggleQuotaRow("));
+  const bind = app.slice(app.indexOf("function bindQuotaTooltipTrigger("), app.indexOf("function bindQuotaTooltipDismissal("));
+  assert.match(bind, /addEventListener\("focus", \(\) => \{\s*if \(!suppressQuotaTooltipFocus\)\s*show\(\);\s*\}\)/);
+  assert.ok(render.indexOf("const tooltipWasOpen") < render.indexOf("closeActiveQuotaTooltip()"));
+  assert.match(render, /suppressQuotaTooltipFocus = !tooltipWasOpen;[\s\S]*\.focus\(\{ preventScroll: true \}\)[\s\S]*finally \{\s*suppressQuotaTooltipFocus = false;\s*\}/);
 });
