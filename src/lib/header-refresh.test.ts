@@ -87,6 +87,7 @@ test("shared quota and refresh tooltip triggers support hover, focus, touch clic
     document: { body, addEventListener(name: string, handler: (event: TooltipEvent) => void) { documentEvents.set(name, handler); } },
     activeQuotaTooltip: null,
     suppressQuotaTooltipFocus: false,
+    quotaTooltipOpeners: new WeakMap(),
     positionQuotaTooltip(anchor: unknown, target: unknown) { assert.equal(anchor, trigger); assert.equal(target, tooltip); },
     clearQuotaTooltip(target: unknown) { assert.equal(target, tooltip); },
   });
@@ -132,6 +133,16 @@ test("shared quota and refresh tooltip triggers support hover, focus, touch clic
   hovered = false;
   documentEvents.get("keydown")!({ key: "Escape" });
   assert.equal(tooltip.hidden, true);
+});
+
+test("a quota redraw brings back a hover-opened reset tooltip while the pointer is on it", () => {
+  const render = app.slice(app.indexOf("function renderQuotas("), app.indexOf("function toggleQuotaRow("));
+  const bind = app.slice(app.indexOf("function bindQuotaTooltipTrigger("), app.indexOf("function bindQuotaTooltipDismissal("));
+  assert.match(bind, /quotaTooltipOpeners\.set\(anchor, show\)/);
+  // Only a tooltip that is open, not focus-restored, and under the pointer is remembered, by its chip's focus key.
+  assert.match(render, /const pointedKey = open && !tooltipWasOpen && \(open\.anchor\.matches\?\.\(":hover"\) \|\| open\.tooltip\.matches\?\.\(":hover"\)\) \? open\.anchor\.dataset\.focusKey : undefined;/);
+  assert.ok(render.indexOf("const pointedKey") < render.indexOf("closeActiveQuotaTooltip()"));
+  assert.ok(render.indexOf("bindQuotaTooltips()") < render.indexOf("quotaTooltipOpeners.get(pointedAnchor)"));
 });
 
 test("a quota redraw reopens a focused tooltip only if it was open", () => {
