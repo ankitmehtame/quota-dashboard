@@ -155,8 +155,8 @@ function payloadMessage(payload: ObjectValue): string {
 
 // Transport-level failures only, checked before the login patterns, so "failed to refresh token: dial tcp …" is an
 // outage, not a signed-out account, while "login timed out" or "model unavailable" are not outages.
-const networkFailure = /\b(dial tcp|no such host|connection (?:refused|reset)|network (?:is )?unreachable|i\/o timeout|context deadline exceeded|code = (?:Unavailable|DeadlineExceeded)|service unavailable|temporary failure in name resolution|ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN)\b/i;
-const loginFailure = /\b(log(?:ged)? ?in|sign(?:ed)? ?in|unauthenticated|unauthori[sz]ed|credentials?|invalid_grant|authenticat\w*|reauth\w*|(?:access |refresh )?token (?:has )?(?:expired|been revoked|revoked|is invalid)|(?:expired|revoked|invalid) (?:access |refresh )?token)\b/i;
+const networkFailure = /\b(dial tcp|no such host|connection (?:refused|reset)|network (?:is )?unreachable|i\/o timeout|connection timed out|TLS handshake timeout|Client\.Timeout exceeded|context deadline exceeded|code = (?:Unavailable|DeadlineExceeded)|service unavailable|temporary failure in name resolution|ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN)\b/i;
+const loginFailure = /\b(log(?:ged)? ?in|sign(?:ed)? ?in|unauthenticated|unauthori[sz]ed|credentials?|invalid_grant|authenticat\w*|reauth\w*|token (?:(?:has )?been |is |has )?(?:expired|revoked|invalid)|(?:expired|revoked|invalid) (?:access |refresh )?token)\b/i;
 // gRPC-style status codes agy may report in place of SUCCESS.
 const statusKinds: Record<string, ProviderResult["errorKind"]> = { UNAUTHENTICATED: "authentication", UNAVAILABLE: "network", DEADLINE_EXCEEDED: "network" };
 
@@ -183,10 +183,11 @@ export async function fetchAntigravity(env: NodeJS.ProcessEnv = process.env, run
   if (result.exitCode === 0 && !payload) return fail("response", "agy usage did not return valid JSON");
   if (result.exitCode !== 0 || payload?.status !== "SUCCESS") {
     const status = typeof payload?.status === "string" ? cleanMessage(payload.status) : "";
-    const detail = cleanMessage((payload ? payloadMessage(payload) : "") || result.stderr || (payload ? "" : result.stdout)) || status;
+    const detail = cleanMessage((payload ? payloadMessage(payload) : "") || result.stderr || (payload ? "" : result.stdout));
     const statusKind = Object.hasOwn(statusKinds, status.toUpperCase()) ? statusKinds[status.toUpperCase()] : undefined;
-    if (statusKind === "network" || (!statusKind && networkFailure.test(detail))) return fail("network", `agy could not reach the Antigravity service: ${detail}`);
-    if (statusKind === "authentication" || loginFailure.test(detail)) return fail("authentication", `agy is not signed in: ${detail}. ${loginGuidance}`);
+    // The status stands in for a missing message here; the server message below already names it.
+    if (statusKind === "network" || (!statusKind && networkFailure.test(detail))) return fail("network", `agy could not reach the Antigravity service: ${detail || status}`);
+    if (statusKind === "authentication" || loginFailure.test(detail)) return fail("authentication", `agy is not signed in: ${detail || status}. ${loginGuidance}`);
     const reason = result.signal ? `was stopped by ${result.signal}`
       : result.exitCode === null ? "failed while running"
       : result.exitCode !== 0 ? `exited with code ${result.exitCode}`
