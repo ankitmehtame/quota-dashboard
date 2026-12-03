@@ -439,7 +439,8 @@ Enable Antigravity in Manage providers. It defaults to disabled. The card shows 
 bar per limit that `agy usage --json` reports, named after agy's model group and
 limit with the trailing "Remaining" dropped (for example
 `Gemini Models · Weekly Limit`). Models in a group share its weekly and 5-hour
-limits. A limit agy has not started yet reports a placeholder reset time, and an
+limits. Groups keep agy's order, and within a group the 5-hour limit is shown
+before the weekly one, as on the Claude and Codex cards. A limit agy has not started yet reports a placeholder reset time, and an
 elapsed window keeps its old one; the card shows those bars without a reset time.
 
 The dashboard only runs the official Antigravity CLI on the host running the

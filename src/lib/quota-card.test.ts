@@ -291,7 +291,9 @@ test("Antigravity cards name every agy bucket and show no reset that is unknown 
   assert.doesNotMatch(html, /Remaining|No balance reported|1970/);
   assert.equal(html.match(/class="quota-reset-label"/g)?.length, 2);
   // A cached reading whose 5-hour reset has since passed keeps its bar but not its countdown.
-  const cached = render({ windows: windows.map((window, index) => index === 1 ? { ...window, resetAt: iso(-hour), windowEnd: iso(-hour) } : window) });
+  // The 5-hour bar comes before the weekly one, as on the Claude and Codex cards.
+  assert.ok(html.indexOf("Gemini Models · Five Hour Limit") < html.indexOf("Gemini Models · Weekly Limit"));
+  const cached = render({ windows: windows.map((window) => window.windowSeconds === 18_000 ? { ...window, resetAt: iso(-hour), windowEnd: iso(-hour) } : window) });
   assert.ok(cached.includes("50%"));
   assert.equal(cached.match(/class="quota-reset-label"/g)?.length, 1);
   assert.doesNotMatch(cached, /Resets in 0m/);

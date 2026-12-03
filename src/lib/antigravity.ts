@@ -110,8 +110,11 @@ export function parseAntigravityQuota(payload: unknown, now = Date.now()): Quota
   return groups.flatMap((rawGroup) => {
     const group = object(rawGroup);
     const groupName = typeof group.name === "string" ? group.name.trim() : "";
-    return (Array.isArray(group.buckets) ? group.buckets : []).flatMap((rawBucket) => {
-      const bucket = object(rawBucket);
+    const buckets = (Array.isArray(group.buckets) ? group.buckets : []).map(object);
+    // Shortest window first within a group, as the Claude and Codex cards show 5-hour before weekly. agy lists weekly
+    // first; buckets with an unknown window keep their order after the known ones (the sort is stable).
+    const length = (bucket: ObjectValue) => typeof bucket.window === "string" && Object.hasOwn(windowSeconds, bucket.window) ? windowSeconds[bucket.window] : Infinity;
+    return buckets.sort((left, right) => length(left) === length(right) ? 0 : length(left) - length(right)).flatMap((bucket) => {
       const fraction = bucket.remaining_fraction;
       if (typeof fraction !== "number" || !Number.isFinite(fraction)) return [];
       // The card shows the share used, so agy's "… Remaining" suffix is dropped.
