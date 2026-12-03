@@ -470,8 +470,9 @@ of a zero. Grok uses the default `QUOTA_CACHE_TTL_SECONDS` cache and the same
 ### Antigravity quota
 
 Enable Antigravity in Manage providers. It defaults to disabled. Models in an agy
-model group share its weekly and 5-hour limits. Collapsed, the row shows the most-used
-group's 5-hour and weekly limits. Expanded, it shows one line per group, in agy's
+model group share its weekly and 5-hour limits. Collapsed, each column shows its most-used
+limit across the groups, named with its group, so the 5-hour and weekly cells can come
+from different groups. Expanded, it shows one line per group, in agy's
 order, with a bar for each limit that `agy usage --json` reports. The API names each
 limit after agy's group and limit with the trailing "Remaining" dropped (for example
 `Gemini Models · Weekly Limit`), and gives the group separately as `group`. Within a
