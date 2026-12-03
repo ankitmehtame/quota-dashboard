@@ -119,6 +119,20 @@ test("Antigravity reports agy failures by kind", async () => {
   assert.ok(performance.now() - started < 500, "redaction is not quadratic");
   const cut = await fetchWith({ exitCode: 2, stdout: "", stderr: `${" ".repeat(3_990)}abc me@example.com`, timedOut: false });
   assert.doesNotMatch(cut.error!, /me@|@exa/);
+  // A cut just before the "@" does not leave the account name visible.
+  const beforeAt = await fetchWith({ exitCode: 2, stdout: "", stderr: `${" ".repeat(3_990)}account-id@example.com`, timedOut: false });
+  assert.doesNotMatch(beforeAt.error!, /account-id/);
+  // A local part longer than an address allows is still hidden in full.
+  const longLocal = await fetchWith({ exitCode: 2, stdout: "", stderr: `failed for ${"a".repeat(100)}@example.com`, timedOut: false });
+  assert.equal(longLocal.error, "agy usage exited with code 2: failed for [account]");
+  // Only an actual instruction suppresses the dashboard's sign-in guidance.
+  for (const stderr of ["Failed to run quota check: authentication failed", "Could not use stored credentials: authentication required",
+    "Unable to use refresh token, please sign in again", "Cannot use saved credentials: authentication expired."]) {
+    assert.match((await fetchWith({ exitCode: 1, stdout: "", stderr, timedOut: false })).error!, /Run agy on the dashboard host to sign in\.$/, stderr);
+  }
+  for (const stderr of ["Run `agy` to log in", "run agy auth login", "Please run agy to sign in"]) {
+    assert.doesNotMatch((await fetchWith({ exitCode: 1, stdout: "", stderr, timedOut: false })).error!, /dashboard host/, stderr);
+  }
   // Outages are network errors, which keep the last reading as stale, even when they happen while refreshing a token.
   for (const stderr of ["failed to refresh token: dial tcp: lookup oauth2.googleapis.com: no such host",
     "rpc error: code = Unavailable desc = connection refused", "context deadline exceeded"]) {
