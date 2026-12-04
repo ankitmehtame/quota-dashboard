@@ -221,3 +221,28 @@ test("both refresh controls use decorative icons and motion respects user prefer
   assert.match(css, /@media \(prefers-reduced-motion: reduce\)[\s\S]*animation: none !important/);
   assert.match(css, /\.usage-refresh-status\s*\{ position: absolute; width: 1px; height: 1px;/);
 });
+
+test("a refresh before the first dashboard load gives up at its deadline", async () => {
+  const start = app.indexOf("async function loadUsage(");
+  const loadUsageSource = app.slice(start, app.indexOf("\nasync function ", start + 1));
+  let finishLoad: () => void = () => {};
+  let failLoad: (error: Error) => void = () => {};
+  const context = {
+    state: { dashboard: null as unknown },
+    loadDashboard: () => new Promise<void>((resolve, reject) => { finishLoad = resolve; failLoad = reject; }),
+    AbortController, Promise,
+  };
+  const loadUsage = runInNewContext(`${loadUsageSource}; loadUsage`, context) as (silent: boolean, signal?: AbortSignal) => Promise<unknown>;
+  const deadline = new AbortController();
+  const result = loadUsage(false, deadline.signal);
+  deadline.abort();
+  assert.equal(await result, null);
+  failLoad(new Error("late failure"));
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const usage = { hosts: [] };
+  const unbounded = loadUsage(false);
+  context.state.dashboard = { usage };
+  finishLoad();
+  assert.equal(await unbounded, usage);
+});

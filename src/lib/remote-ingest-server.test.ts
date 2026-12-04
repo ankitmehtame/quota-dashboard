@@ -297,7 +297,8 @@ test("a gateway error is unreachable, but a host that fetches its command while 
     request.resume();
     const answer = answers.length > 1 ? answers.shift()! : answers[0];
     wakes++;
-    if (answer === "gateway") { response.writeHead(502); response.end(); } else hung.push(response);
+    // 530: Cloudflare answering for a tunnel that is down.
+    if (answer === "gateway") { response.writeHead(530); response.end(); } else hung.push(response);
   });
   await new Promise<void>((resolve) => triggerServer.listen(0, "127.0.0.1", resolve));
   const address = triggerServer.address();
@@ -313,7 +314,7 @@ test("a gateway error is unreachable, but a host that fetches its command while 
     };
     const poll = () => fetch(`${base}/api/v1/remote/commands?hostId=laptop`, { headers: { Authorization: `Bearer ${TOKEN}` } });
 
-    // A reverse proxy answers 502 for an agent it cannot reach.
+    // A proxy or tunnel answers 5xx for an agent it cannot reach.
     assert.equal((await fetch(`${base}/api/v1/usage/refresh`, { method: "POST" })).status, 202);
     await waitFor(async () => Boolean((await laptop())?.unreachable));
     assert.equal((await laptop())?.unreachable, true, output());
