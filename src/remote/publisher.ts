@@ -643,6 +643,9 @@ export class RemoteHttpPublisher {
       throw error;
     }
 
+    // Every chunk carries the time the range was collected, not the time it is sent: the controller compares it with
+    // newer usage, and a chunk sent late (after retries) must not look newer than the collection it came from.
+    const generatedAt = this.dependencies.now().toISOString();
     let sent = 0;
     for (let index = 0; index < dates.length; index += COLD_CHUNK_DAYS) {
       if (this.stopped) return;
@@ -651,7 +654,7 @@ export class RemoteHttpPublisher {
       const label = `${chunk.at(-1)}..${chunk[0]}`;
       const chunkStartedAt = Date.now();
       this.logCold(job.runId, `chunk ${label} start days=${chunk.length}`, !verbose);
-      await this.sendColdChunk(job, { category: "cold", runId: job.runId, generatedAt: this.dependencies.now().toISOString(), days }, label);
+      await this.sendColdChunk(job, { category: "cold", runId: job.runId, generatedAt, days }, label);
       sent += chunk.length;
       this.logCold(job.runId, `chunk ${label} end elapsed=${((Date.now() - chunkStartedAt) / 1000).toFixed(3)}s`, !verbose);
     }
