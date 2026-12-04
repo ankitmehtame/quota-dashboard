@@ -699,7 +699,9 @@ async function buildUsage(url: URL, config: AppConfig) {
     const state = remoteState.hosts[hostId];
     const latest = latestByHost.get(hostId) || null;
     const generatedAt = latest?.generatedAt ?? state?.usage?.generatedAt ?? null;
-    const generatedTime = generatedAt ? Date.parse(generatedAt) : NaN;
+    // A host is stale by its newest run of any kind; generatedAt and category describe its latest hot run.
+    const lastRunAt = latest?.lastGeneratedAt ?? generatedAt;
+    const generatedTime = lastRunAt ? Date.parse(lastRunAt) : NaN;
     const hostRecords = records.filter((record) => record.hostId === hostId);
     const isLocal = hostId === localHostId;
     const ingestError = remotePersistenceErrors.get(hostId) || state?.ingestError || null;
@@ -713,7 +715,7 @@ async function buildUsage(url: URL, config: AppConfig) {
     const status = error ? "error" : state?.status?.status || (hostRecords.length ? "ok" : "unknown");
     const included = !error && (latest?.timezone ?? state?.usage?.timezone ?? usageTimezone) === usageTimezone;
     const healthy = ["ok", "online"].includes(status) && !error && !stale && included && (isLocal || complete);
-    const warning = offlineUsageWarning({ local: isLocal, brokerConnected: remoteState.configured && remoteState.connection === "connected", publisherStatus: state?.status?.status, error, included, generatedAt, missingDates, today });
+    const warning = offlineUsageWarning({ local: isLocal, brokerConnected: remoteState.configured && remoteState.connection === "connected", publisherStatus: state?.status?.status, error, included, generatedAt: lastRunAt, missingDates, today });
     const severity: UsageSeverity = warning ? "warning" : healthy ? null : "error";
     return {
       hostId,

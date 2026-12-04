@@ -80,6 +80,10 @@ printf '{"daily":[]}\\n'
   await store.ingest({ schemaVersion: 2, hostId: "idle-mac", date: today, timezone: "UTC", category: "hot", runId: "hot-run", generatedAt: remoteHotAt, data: { daily: [] } });
   // A cold run for today that found nothing finished after the hot run. The hot run still decides freshness.
   await store.ingest({ schemaVersion: 2, hostId: "idle-mac", date: today, timezone: "UTC", category: "cold", runId: "same-day-cold", generatedAt: new Date(now.getTime() - 20_000).toISOString(), data: { daily: [] } });
+  // Another host's hot run is 30 minutes old, but it ran a cold backfill for today a minute ago. It is not stale.
+  const oldHotAt = new Date(now.getTime() - 30 * 60_000).toISOString();
+  await store.ingest({ schemaVersion: 2, hostId: "backfill-mac", date: today, timezone: "UTC", category: "hot", runId: "old-hot", generatedAt: oldHotAt, data: { daily: [] } });
+  await store.ingest({ schemaVersion: 2, hostId: "backfill-mac", date: today, timezone: "UTC", category: "cold", runId: "new-cold", generatedAt: remoteHotAt, data: { daily: [] } });
   // A backfill that reached into a future date found nothing. It must not hide today's hot run.
   const future = new Date(now.getTime() + 2 * 86_400_000).toISOString().slice(0, 10);
   await store.ingest({ schemaVersion: 2, hostId: "idle-mac", date: future, timezone: "UTC", category: "cold", runId: "future-cold", generatedAt: new Date(now.getTime() - 30_000).toISOString(), data: { daily: [] } });
@@ -129,6 +133,10 @@ printf '{"daily":[]}\\n'
       assert.equal(remote?.category, "hot");
       assert.equal(remote?.generatedAt, remoteHotAt);
       assert.equal(remote?.stale, false);
+      const backfill = hosts.find((host) => host.hostId === "backfill-mac");
+      assert.equal(backfill?.category, "hot");
+      assert.equal(backfill?.generatedAt, oldHotAt);
+      assert.equal(backfill?.stale, false);
     }
     await new Promise((resolve) => setTimeout(resolve, 500));
     assert.equal(await hotRuns(counter), runsAfterStartup, "usage requests must not queue more hot runs");
