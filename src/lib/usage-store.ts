@@ -662,7 +662,8 @@ export class FilesystemUsageStore {
  * to yesterday once today is recorded, as `main` did. Records from a clock that ran ahead can't block later runs:
  * - one that ends after the store's today (a clock ahead across midnight) is replaced by any run that ends on or
  *   after the record's first date. A run that ends earlier is older, whatever the store's date says now, and one that
- *   ends within the record's range can't complete again, because the record overwrote those dates;
+ *   ends within the record's range can't complete again, because the record overwrote those dates. A record that
+ *   starts after today and is stamped more than a day ahead came from a clock days ahead, and any run replaces it;
  * - one stamped ahead of the store's clock is replaced by any run that ends on the same date, so a same-day clock
  *   correction takes effect at once. An older run for that date can't complete, because the newer run overwrote it.
  * A run that ends earlier never replaces a record that ends today, however far ahead its clock was.
@@ -670,7 +671,12 @@ export class FilesystemUsageStore {
 function replacesHotRun(existing: StoredHotRun, run: StoredHotRun, now: Date): boolean {
   let today: string;
   try { today = localDate(now, existing.timezone); } catch { return true; }
-  if (existing.range.to > today) return run.range.to >= existing.range.from;
+  if (existing.range.to > today) {
+    // A record that starts after today, stamped more than a day ahead, came from a clock (the publisher's or the
+    // store's own) that ran days ahead and has since been corrected. Any run replaces it, or it would hold for days.
+    if (existing.range.from > today && Date.parse(existing.generatedAt) > now.getTime() + 86_400_000) return true;
+    return run.range.to >= existing.range.from;
+  }
   if (run.range.to !== existing.range.to) return run.range.to > existing.range.to;
   return Date.parse(run.generatedAt) > Date.parse(existing.generatedAt) || Date.parse(existing.generatedAt) > now.getTime() + 60_000;
 }
