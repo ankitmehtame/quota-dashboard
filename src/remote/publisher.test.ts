@@ -344,6 +344,32 @@ test("on-demand hot commands log their lifecycle to both destinations", async (t
   assert.equal(closed, true);
 });
 
+test("a hot command delivered again after its job finished sends a new run id", async (t) => {
+  const { publisher, client } = startPublisher({
+    runCcusage: (async () => ({ document: { daily: [] }, stdout: "{}", stderr: "" })) as never,
+  });
+  t.after(() => publisher.stop());
+  publisher.start();
+  client.emit("connect");
+  await flush();
+  client.publications.length = 0;
+  const command = JSON.stringify({ schemaVersion: 2, requestId: "hot-123", category: "hot", from: "2026-09-12", to: "2026-09-13", mode: "online" });
+  const topic = "quota-dashboard/v1/hosts/workstation/command";
+  assert.equal(publisher.processCommand(topic, command), true);
+  await flush();
+  assert.equal(publisher.processCommand(topic, command), true);
+  await flush();
+  const runIds = client.publications
+    .filter((publication) => publication.topic.includes("/usage/"))
+    .map((publication) => JSON.parse(publication.payload).runId as string);
+  assert.equal(runIds.length, 4);
+  // Each execution shares one id across its dates, and the two executions differ.
+  assert.equal(runIds[0], runIds[1]);
+  assert.equal(runIds[2], runIds[3]);
+  assert.notEqual(runIds[0], runIds[2]);
+  assert.ok(runIds.every((runId) => runId.startsWith("hot-123:")));
+});
+
 test("daily logs omit ccusage parse payloads while MQTT error payloads stay unchanged", async () => {
   const logs: string[] = [];
   const payload = '{"daily":[{"apiKey":"sensitive-value"}]}';

@@ -505,11 +505,16 @@ export class RemoteMqttPublisher {
         runner: this.dependencies.execFileRunner,
       });
       const documents = new Map(dates.map((date) => [date, sliceCcusageDocument(result.document, date)]));
+      // The server records a hot run once every date in its range holds its runId. A command can be delivered again
+      // after its job finished, so each execution gets its own id: a repeat's yesterday must not complete the first
+      // execution's run while its today is still being sent. The command's requestId stays as the prefix for logs.
+      const runId = job.commandRequestId ? `${job.runId.slice(0, 91)}:${randomUUID()}` : job.runId;
+      if (runId !== job.runId) this.log(`[hot] [${job.runId}] usage run=${runId}`, quiet);
       for (const date of dates) {
         currentDate = date;
         if (this.stopped || !this.client) return;
         // The range tells the server which dates make up the run, so it reports the run only once all are stored.
-        const metadata = { ...this.nextMetadata(date, job.category, job.runId), range: { from: job.range.from, to: job.range.to } };
+        const metadata = { ...this.nextMetadata(date, job.category, runId), range: { from: job.range.from, to: job.range.to } };
         const message = makeUsageSnapshot(metadata, documents.get(date) ?? { daily: [] });
         await this.send(this.client, makeUsageTopic(this.config.mqttPrefix, this.config.hostId, date), message);
       }

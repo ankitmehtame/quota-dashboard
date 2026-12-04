@@ -587,10 +587,54 @@ test("a hot run whose range ends after the day it ran is never recorded", async 
     await store.ingest(hotDay("2026-09-23", "run-2", "2026-09-18T11:00:00.000Z", future));
     assert.equal((await store.ingest(hotDay("2026-09-24", "run-2", "2026-09-18T11:00:01.000Z", future))).hotRunRecorded, undefined);
     assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-1");
+    // The server's command crossed midnight before the publisher's clock did: the range ends the day after it ran.
+    const early = { from: "2026-09-18", to: "2026-09-19" };
+    await store.ingest(hotDay("2026-09-18", "run-4", "2026-09-18T11:30:00.000Z", early));
+    assert.equal((await store.ingest(hotDay("2026-09-19", "run-4", "2026-09-18T11:30:01.000Z", early))).hotRunRecorded, true);
     // A run that crossed midnight while it ran ends on the day before its messages, which is fine.
     const late = { from: "2026-09-17", to: "2026-09-18" };
     await store.ingest(hotDay("2026-09-17", "run-3", "2026-09-19T00:00:10.000Z", late));
-    assert.equal((await store.ingest(hotDay("2026-09-18", "run-3", "2026-09-19T00:00:11.000Z", late))).hotRunRecorded, true);
+    assert.equal((await store.ingest(hotDay("2026-09-18", "run-3", "2026-09-19T00:00:11.000Z", late))).hotRunRecorded, true, "a record ending tomorrow yields to a run ending today");
+  });
+});
+
+test("a host minutes ahead across midnight can't be rolled back by a retained older run", async () => {
+  const root = await mkdtemp(join(tmpdir(), "quota-dashboard-store-"));
+  try {
+    // The store's clock reads 23:57Z on the 18th; the host's already reads 00:02Z on the 19th.
+    const store = new FilesystemUsageStore({ dataRoot: root, now: () => new Date("2026-09-18T23:57:00.000Z"), log: () => undefined });
+    const ahead = { from: "2026-09-18", to: "2026-09-19" };
+    await store.ingest(hotDay("2026-09-18", "run-2", "2026-09-19T00:02:00.000Z", ahead));
+    await store.ingest(hotDay("2026-09-19", "run-2", "2026-09-19T00:02:01.000Z", ahead));
+    assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-2");
+    // The record ends after the store's today, but a retained run that ended days ago still can't replace it.
+    const old = { from: "2026-09-09", to: "2026-09-10" };
+    await store.ingest(hotDay("2026-09-09", "run-1", "2026-09-10T12:00:00.000Z", old));
+    await store.ingest(hotDay("2026-09-10", "run-1", "2026-09-10T12:00:01.000Z", old));
+    assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-2");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("an I/O error reading the hot run record fails the ingest", async (t) => {
+  await withStore(async (store) => {
+    await store.ingest(hotDay("2026-09-17", "run-2", "2026-09-18T11:00:00.000Z"));
+    await store.ingest(hotDay("2026-09-18", "run-2", "2026-09-18T11:00:01.000Z"));
+    const old = { from: "2026-09-09", to: "2026-09-10" };
+    await store.ingest(hotDay("2026-09-09", "run-1", "2026-09-10T12:00:00.000Z", old));
+    const readFile = fs.readFile;
+    const reads = t.mock.method(fs, "readFile", async (...args: Parameters<typeof fs.readFile>) => {
+      if (String(args[0]).endsWith(join("my-laptop", "hot-run.json"))) throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+      return readFile(...args);
+    });
+    syncBuiltinESMExports();
+    t.after(() => { reads.mock.restore(); syncBuiltinESMExports(); });
+    // Treating the error as "no record" would let this older run replace the newest one.
+    await assert.rejects(store.ingest(hotDay("2026-09-10", "run-1", "2026-09-10T12:00:01.000Z", old)), /EIO/);
+    reads.mock.restore();
+    syncBuiltinESMExports();
+    assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-2");
   });
 });
 
