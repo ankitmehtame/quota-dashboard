@@ -652,16 +652,18 @@ export class FilesystemUsageStore {
 /**
  * Whether a completed run replaces the recorded one: it ends on a later date, or on the same date with a newer
  * timestamp. Ordering by end date keeps an older publisher's run (one date per message) from moving the record back
- * to yesterday once today is recorded, as `main` did. A record that ends after the store's today came from a clock a
- * day or more ahead; any run replaces it, or it would block every later run until that date. A host whose clock is
- * only minutes ahead keeps the ordering, so replayed older runs can't move its record back.
+ * to yesterday once today is recorded, as `main` did. Records from a clock that ran ahead can't block later runs:
+ * - one that ends after the store's today (a clock a day or more ahead) is replaced by any run;
+ * - one stamped ahead of the store's clock is replaced by any run that ends on the same date, so a same-day clock
+ *   correction takes effect at once. An older run for that date can't complete, because the newer run overwrote it.
+ * A run that ends earlier never replaces a record that ends today, however far ahead its clock was.
  */
 function replacesHotRun(existing: StoredHotRun, run: StoredHotRun, now: Date): boolean {
   let today: string;
   try { today = localDate(now, existing.timezone); } catch { return true; }
   if (existing.range.to > today) return true;
   if (run.range.to !== existing.range.to) return run.range.to > existing.range.to;
-  return Date.parse(run.generatedAt) > Date.parse(existing.generatedAt);
+  return Date.parse(run.generatedAt) > Date.parse(existing.generatedAt) || Date.parse(existing.generatedAt) > now.getTime() + 60_000;
 }
 
 /** The calendar date of `time` in `timeZone`, as YYYY-MM-DD. */

@@ -566,6 +566,18 @@ test("a host whose clock is minutes ahead keeps the ordering", async () => {
   });
 });
 
+test("a same-day clock correction replaces a record stamped ahead", async () => {
+  await withStore(async (store) => {
+    // The store's clock reads 12:00Z. The host's clock read 17:00Z, then was corrected.
+    await store.ingest(hotDay("2026-09-17", "run-1", "2026-09-18T17:00:00.000Z"));
+    await store.ingest(hotDay("2026-09-18", "run-1", "2026-09-18T17:00:01.000Z"));
+    await store.ingest(hotDay("2026-09-17", "run-2", "2026-09-18T12:01:00.000Z"));
+    assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-1", "the corrected run still waits for all its dates");
+    await store.ingest(hotDay("2026-09-18", "run-2", "2026-09-18T12:01:01.000Z"));
+    assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-2");
+  });
+});
+
 test("a hot run whose range ends after the day it ran is never recorded", async () => {
   await withStore(async (store) => {
     await store.ingest(hotDay("2026-09-17", "run-1", "2026-09-18T10:00:00.000Z"));
