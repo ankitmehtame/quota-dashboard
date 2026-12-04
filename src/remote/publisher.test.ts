@@ -122,6 +122,16 @@ test("cold runs use offline mode and the cold timeout, and go up newest-first in
   assert.deepEqual(runs[1]!.days.at(-1)!.data, { daily: [] });
 });
 
+test("every cold chunk carries the time the range was collected, however late it is sent", async () => {
+  let clock = Date.parse("2026-09-13T12:00:00.000Z");
+  const { publisher, controller } = makePublisher({ now: () => new Date(clock += 60_000) });
+  publisher.requestCold("2026-08-01", "2026-09-09");
+  await flush(20);
+  const runs = controller.runs("cold");
+  assert.equal(runs.length, 2);
+  assert.equal(runs[0]!.generatedAt, runs[1]!.generatedAt);
+});
+
 test("a cold chunk is retried after network or server failures, then the job carries on", async () => {
   const sleeps: number[] = [];
   const { publisher, controller } = makePublisher({ sleep: async (milliseconds) => { sleeps.push(milliseconds); } }, { coldRetryDelaysMs: [5, 10, 20] });
