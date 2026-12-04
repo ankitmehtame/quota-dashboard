@@ -84,7 +84,7 @@ test("a host's hot run counts as fresh only once all its dates are stored", { ti
       CCUSAGE_HOT_INTERVAL_MS: "600000",
       CCUSAGE_COLD_INTERVAL_MS: "600000",
       CCUSAGE_COLD_MODE: "offline",
-      MQTT_ENABLED: "false",
+     
     },
     stdio: ["ignore", "pipe", "pipe"],
   });

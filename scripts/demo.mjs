@@ -1,4 +1,4 @@
-// Isolated UI demo. No credentials, usage files, MQTT, or upstream APIs are read.
+// Isolated UI demo. No credentials, usage files, remote agents, or upstream APIs are read.
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -71,7 +71,6 @@ function usage(url) {
       { hostId: 'workstation', status: 'ok', category: 'hot', local: true, active: true, usable: true, included: true, complete: true, generatedAt: usageGeneratedAt },
       { hostId: 'macbook-pro', status: 'offline', severity: 'warning', error: 'Publisher offline. Stored usage is complete for this period.', active: false, usable: true, included: true, complete: true, generatedAt: at(-2) },
     ],
-    mqtt: { configured: true, connection: 'connected' },
   };
 }
 

@@ -65,7 +65,7 @@ globalThis.fetch = async (url, init) => {
   const child = spawn(process.execPath, ["--import", preload, fileURLToPath(new URL("../server.js", import.meta.url))], {
     env: { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("OPENROUTER_"))), HOME: home, HOST: "127.0.0.1", PORT: String(port),
       CONFIG_PATH: configPath, OPENCODE_AUTH_PATH: join(root, "missing-auth.json"), USAGE_DATA_DIR: join(root, "usage"), QUOTA_LOG_DIR: join(root, "logs"),
-      MQTT_ENABLED: "false", MQTT_URL: "", MQTT_BROKER_URL: "", CCUSAGE_BIN: join(root, "missing-ccusage"), TEST_CALLS_PATH: callsPath, TEST_ROWS_PATH: rowsPath,
+      CCUSAGE_BIN: join(root, "missing-ccusage"), TEST_CALLS_PATH: callsPath, TEST_ROWS_PATH: rowsPath,
       OPENROUTER_MANAGEMENT_API_KEY: "MANAGEMENT_SECRET", ...env },
     stdio: ["ignore", "pipe", "pipe"],
   });

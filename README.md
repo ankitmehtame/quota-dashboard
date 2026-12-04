@@ -2,7 +2,7 @@
 
 A Node service and installable PWA for AI usage across multiple machines and provider
 quota status. Local and remote usage reporting requires the external `ccusage`
-command-line tool. Remote snapshots are transported through MQTT.
+command-line tool. Remote agents send their usage to the dashboard over HTTP(S).
 
 ## Run
 
@@ -60,7 +60,7 @@ dashboard and remote-agent Node.js archives. Manual tag pushes are intended for 
 normal releases should be produced by merging to `main`.
 
 Extract `quota-dashboard-node-vX.Y.Z.tar.gz` on a Node.js 22+ host and run
-`node server.js` from the extracted directory. To install only a remote publisher,
+`node server.js` from the extracted directory. To install only a remote agent,
 extract `quota-dashboard-remote-agent-vX.Y.Z.tar.gz` and run its bundled installer:
 
 ```sh
@@ -70,8 +70,8 @@ tar -xzf quota-dashboard-remote-agent-vX.Y.Z.tar.gz --strip-components=1 -C "${R
 "${REMOTE_AGENT_DIR}/setup.sh"
 ```
 
-The remote-agent archive includes its production dependencies, so installation does
-not need npm or network access. Install Node.js 22+ and `ccusage` separately first.
+The remote agent uses only Node.js built-ins, so installation does not need npm or
+network access. Install Node.js 22+ and `ccusage` separately first.
 Keep `${HOME}/.local/share/quota-dashboard/remote-agent` in place after installation;
 `setup.sh` records the absolute path to its `index.js`. Host upgrades remain manual:
 replace that directory with a newer archive, then rerun its `setup.sh`:
@@ -164,11 +164,10 @@ No machine-specific absolute paths or identifiers are stored in the application.
 - `CCUSAGE_COLD_INTERVAL_MS` (local cold scheduler interval; defaults to 86400000)
 - `CCUSAGE_COLD_MODE` (`offline` or `online`, defaults to `offline`)
 - `LOCAL_HOST_ID` (defaults to the sanitized system hostname)
-- `MQTT_URL` or `MQTT_BROKER_URL` (enables remote usage, for example `mqtt://homeassistant.local:1883`)
-- `MQTT_USERNAME` and `MQTT_PASSWORD`
-- `MQTT_PREFIX` (defaults to `quota-dashboard/v1`)
-- `MQTT_STALE_AFTER_SECONDS` (defaults to `900`)
-- `MQTT_MAX_PAYLOAD_BYTES` (defaults to 32 MiB)
+- `REMOTE_API_TOKEN` (enables remote usage; agents send it as a bearer token. Without it the remote endpoints return 404)
+- `REMOTE_STALE_AFTER_SECONDS` (a remote host shows as offline once it has not checked in for this long; defaults to `1500`)
+- `REMOTE_MAX_BODY_BYTES` (largest accepted ingest request; defaults to and is capped at 32 MiB)
+- `REMOTE_LOCAL_TRIGGER_PORT` (the loopback port the PWA calls to wake an agent on the same device; defaults to `4174`)
 - `OPENROUTER_API_KEY`
 - `OPENROUTER_KEY_<number>_LABEL` and `OPENROUTER_KEY_<number>` (multiple labeled OpenRouter keys)
 - `OPENROUTER_MANAGEMENT_API_KEY`, `OPENROUTER_USAGE_KEYS`, `OPENROUTER_QUOTA_KEYS`, `OPENROUTER_INACTIVE_KEYS` (OpenRouter model and token usage; see below)
@@ -526,7 +525,7 @@ curl -X POST -H 'Content-Type: text/csv' --data-binary @personal-unified-usage.c
   override re-prices past imports. If ccusage is missing or fails, tokens still show,
   the rows are marked unpriced, and the usage status reports the error.
 - `hostId` is optional, defaults to the dashboard host, and must be a known machine:
-  one with ccusage data, a connected publisher, or earlier Cursor imports.
+  one with ccusage data, a connected remote agent, or earlier Cursor imports.
   The export has no machine column, so the host is whatever you pick.
 - Rows are keyed by `Billing Item ID` across all machines. Importing the same or an
   overlapping file again never double counts, even if a row's time moves to another
@@ -548,59 +547,118 @@ Settings → Sources.
 
 ## Remote usage
 
-Each remote publisher runs a hot collection for today and yesterday at startup and every
+Each remote agent runs a hot collection for today and yesterday at startup and every
 10 minutes. Cold history is collected one date at a time, starting with the newest stale
 date, once per day or when requested by the dashboard. Hot jobs use a 10-minute timeout;
-cold jobs use a 30-minute timeout and default to `--offline`. The original parsed ccusage
-document remains unchanged under the envelope's `data` field:
+cold jobs use a 30-minute timeout and default to `--offline`.
+
+Agents talk to the dashboard over plain HTTP(S) requests. There is no broker and no
+connection held open between requests, so an agent works on the LAN and away from home
+behind a reverse proxy or Cloudflare Tunnel. Every request carries
+`Authorization: Bearer <REMOTE_API_TOKEN>`.
+
+### Endpoints
+
+`POST /api/v1/remote/ingest` takes the agent's state and, optionally, one run of usage.
+A hot run goes up as one request holding both its dates. A cold run goes up in chunks of
+31 dates, newest first. Each date's parsed ccusage document is passed through unchanged
+under `data`:
 
 ```json
 {
-  "schemaVersion": 2,
-  "publisherId": "1bb29fb4-f8c6-4fb8-a656-18ab4e06e7ac",
-  "connectionId": "b954f2a3-86d8-4dd7-a152-f2ce3f83b06f",
-  "sequence": 42,
+  "schemaVersion": 3,
   "hostId": "macbook",
-  "generatedAt": "2026-09-13T15:30:00.000Z",
-  "ccusageVersion": "ccusage 20.0.20",
+  "publisherId": "1bb29fb4-f8c6-4fb8-a656-18ab4e06e7ac",
+  "sequence": 42,
+  "sentAt": "2026-09-13T15:30:00.000Z",
   "timezone": "Asia/Singapore",
-  "date": "2026-09-13",
-  "category": "hot",
-  "runId": "run-42",
-  "range": { "from": "2026-09-12", "to": "2026-09-13" },
-  "data": { "daily": [], "totals": {} }
+  "ccusageVersion": "ccusage 20.0.20",
+  "status": "ok",
+  "error": null,
+  "triggerUrl": null,
+  "completed": ["5d0f6c1e-0d1f-4b55-9a39-0c7f8f1f2a10"],
+  "run": {
+    "category": "hot",
+    "runId": "run-42",
+    "generatedAt": "2026-09-13T15:30:00.000Z",
+    "range": { "from": "2026-09-12", "to": "2026-09-13" },
+    "days": [
+      { "date": "2026-09-12", "data": { "daily": [] } },
+      { "date": "2026-09-13", "data": { "daily": [] } }
+    ]
+  }
 }
 ```
 
-The default MQTT topics are:
+The response is `{ "ok": true, "commands": [...] }`. The dashboard answers only after the
+run's dates are stored, so a 500 tells the agent the upload failed. `status` is one of
+`online`, `ok`, `error`, or `offline`; a check-in without `run` or `status` only records
+that the host is alive and picks up commands.
 
-```text
-quota-dashboard/v1/hosts/<host-id>/usage/<YYYY-MM-DD>
-quota-dashboard/v1/hosts/<host-id>/status
-quota-dashboard/v1/hosts/<host-id>/error
-quota-dashboard/v1/hosts/<host-id>/command
-```
+`GET /api/v1/remote/commands?hostId=<host-id>` returns `200 { "commands": [...] }`, or
+`204` when nothing is queued.
 
-Usage, status, and error messages use QoS 1; usage/status/error messages are retained,
-while commands are non-retained. Each usage message contains exactly one date. A failed
-ccusage query does not replace the last successful date snapshot. The publisher reports
-the error separately, and the dashboard continues to include stored data while marking
-the host as unhealthy. Older or duplicate deliveries are ignored. Each day of a hot run
-carries the run's `runId` and its `range`, and the dashboard reports the run as fresh only
-once every date in that range is stored. A hot message without `range`, from an older
-publisher, counts as a run of its own date. A completed run replaces the recorded one only
-when it ends on a later date, or on the same date with a newer timestamp, so retained
-messages from older runs don't move a host's freshness back after a restart. A run whose
-range starts after the day it ran, or after the server's current date, is never recorded. A host has no hot-run timestamp until its
-first complete run. Cold requests use a
-command containing `requestId`, `category`, `from`, `to`, and `mode`; the remote agent
-splits a range into one-day jobs.
+A failed ccusage query does not replace the last successful date snapshot. The agent
+reports the error as its status, and the dashboard keeps including stored data while
+marking the host as unhealthy. The dashboard reports a hot run as fresh only once every
+date in its `range` is stored. A completed run replaces the recorded one only when it
+ends on a later date, or on the same date with a newer timestamp. A run whose range
+starts after the day it ran, or after the server's current date, is never recorded. A
+host has no hot-run timestamp until its first complete run.
 
-The server's `USAGE_TIMEZONE` is authoritative. Remote messages must carry the same
-IANA timezone or they are rejected. Each machine also owns distinct persisted usage
-files. Publishing synchronized copies of the same coding-agent data will duplicate usage.
+### Commands
 
-### Install a publisher
+On-demand refreshes and cold backfills are queued per host on the dashboard, in
+`remote-hosts/<host-id>.json` next to the usage data directory. The queue is written to
+disk before `POST /api/v1/usage/refresh` or `/usage/cold` returns 202. Commands go out in
+ingest responses and from `GET /api/v1/remote/commands`. Each command holds `requestId`,
+`category`, `from`, `to`, and `mode`.
+
+Delivery is at least once. A delivered command is held back for a lease, then offered
+again until the agent reports its `requestId` in `completed`. A command that keeps failing
+is dropped after five deliveries.
+
+| Category | Waits for its host | Lease |
+| --- | --- | --- |
+| hot | 15 minutes | 15 minutes |
+| cold | 7 days | 45 minutes |
+
+The same file keeps each host's last check-in, status, error, and trigger URL, so a
+restarted dashboard still knows every host. A host shows as offline after a graceful
+shutdown, or once it has not checked in for `REMOTE_STALE_AFTER_SECONDS`.
+
+### Instant commands
+
+Without help, a laptop picks up a command at its next hot run, up to 10 minutes later.
+Three opt-in ways deliver it sooner. None keeps a connection open:
+
+- **A laptop that runs the dashboard in a browser.** Set `REMOTE_TRIGGER_BIND` (for
+  example `127.0.0.1:4174`) on the agent, and in the dashboard turn on Settings → Usage →
+  *This device runs a remote agent* on that laptop only. After the dashboard accepts a
+  refresh, the page sends `POST http://127.0.0.1:4174/trigger`, and the agent fetches its
+  commands at once. Chrome asks once for permission to reach local network devices. The
+  toggle is stored per device and is off by default, so other devices never see that
+  prompt.
+- **An always-on server on the LAN.** Set `REMOTE_TRIGGER_BIND=0.0.0.0:4174` and
+  `REMOTE_TRIGGER_URL=http://<server-address>:4174/trigger`. The agent advertises the URL
+  when it checks in. Whenever the dashboard queues a command for that host, it calls the
+  URL with the bearer token. That call has a 3-second timeout and never follows redirects.
+- **A server the dashboard cannot reach.** Set `REMOTE_COMMAND_POLL_INTERVAL_MS`, for
+  example to `15000`, and the agent polls `GET /api/v1/remote/commands` at that interval.
+
+A trigger carries no instructions. It only makes the agent fetch its queued commands,
+at most once every 5 seconds. Loopback callers need either an `Origin` allowed for the
+dashboard (the origin of `QUOTA_DASHBOARD_URL`, plus `REMOTE_TRIGGER_ALLOWED_ORIGINS`) or
+the bearer token, so `curl -X POST -H "Authorization: Bearer $TOKEN"
+http://127.0.0.1:4174/trigger` works for testing. Every other caller needs the bearer
+token. The listener answers browser preflights with `Access-Control-Allow-Origin`,
+`Access-Control-Allow-Private-Network: true`, and `Vary: Origin`.
+
+The server's `USAGE_TIMEZONE` is authoritative. A run in another IANA timezone is rejected
+with 422 and shown as the host's error. Each machine also owns distinct persisted usage
+files. Sending synchronized copies of the same coding-agent data will duplicate usage.
+
+### Install an agent
 
 The setup script supports per-user services on Debian with systemd and on macOS with
 launchd. Install Node.js 22+ and ccusage first. Keep the extracted release or repository
@@ -621,35 +679,74 @@ From an extracted remote-agent release archive installed at the durable path abo
 "${HOME}/.local/share/quota-dashboard/remote-agent/setup.sh"
 ```
 
-The script asks for the MQTT broker, credentials, host ID, and canonical timezone. It
-writes `~/.config/quota-dashboard/remote.env` with mode `0600`, then installs and starts
+The script asks for:
+
+- the dashboard URL and the remote API token;
+- any custom headers;
+- the host ID and the canonical timezone;
+- whether to listen for triggers.
+
+It writes `~/.config/quota-dashboard/remote.env` with mode `0600`, then installs and starts
 `quota-dashboard-remote.service` on Debian or `local.quota-dashboard.remote` on macOS.
-On Debian, enable user lingering separately if the publisher must run while the user is
-logged out:
+Rerunning it offers the current answers as defaults. On a host set up for MQTT, it keeps
+the host ID and timezone, so stored usage stays under the same host, and drops the MQTT
+settings. On Debian, enable user lingering separately if the agent must run while the
+user is logged out:
 
 ```sh
 loginctl enable-linger "$USER"
 ```
 
-The remote publisher accepts these environment variables when run without the setup
-script: `MQTT_URL`, `MQTT_USERNAME`, `MQTT_PASSWORD`, `MQTT_PREFIX`, `MQTT_HOST_ID`,
-`MQTT_RECONNECT_TIMEOUT_MS`, `CCUSAGE_TIMEZONE`, `CCUSAGE_DAYS`, `MQTT_INTERVAL_MS`, `CCUSAGE_HOT_TIMEOUT_MS`,
-`CCUSAGE_COLD_TIMEOUT_MS`, `CCUSAGE_COLD_INTERVAL_MS`, `CCUSAGE_COLD_MODE`,
-`CCUSAGE_BIN`, `CCUSAGE_MAX_BUFFER`, optional `CCUSAGE_VERSION`, and optional
-`QUOTA_LOG_DIR`. Set `QUOTA_LOG_DIR` when running setup to preserve an override in
-`remote.env`; setup does not require it or prompt for it. Rerunning setup preserves
-an existing override. Set `QUOTA_LOG_DIR` to an empty string during setup to remove it.
+The agent reads these environment variables:
 
-The remote publisher exits with code 1 if MQTT stays disconnected for 90 seconds,
-including at startup. Set `MQTT_RECONNECT_TIMEOUT_MS` to a positive duration in
-milliseconds to change this limit. A successful connection resets the watchdog.
-The installed launchd and systemd services restart the process automatically.
-On connection, the publisher finishes the initial hot collection before scheduling
-cold history collection.
+| Variable | Meaning |
+| --- | --- |
+| `QUOTA_DASHBOARD_URL` | Required. The dashboard's base URL, such as `https://quota.example.com`. |
+| `REMOTE_API_TOKEN` | Required. Must match the dashboard's `REMOTE_API_TOKEN`. |
+| `REMOTE_HEADER_KEY_<n>`, `REMOTE_HEADER_VALUE_<n>` | Extra headers sent on every request, as numbered name/value pairs. |
+| `HOST_ID` | Defaults to the sanitized hostname. |
+| `CCUSAGE_TIMEZONE` | Must match the dashboard's `USAGE_TIMEZONE`. |
+| `REMOTE_HOT_INTERVAL_MS` | Hot collection interval; defaults to 600000. |
+| `REMOTE_COMMAND_POLL_INTERVAL_MS` | Command polling interval; defaults to 0 (off). |
+| `REMOTE_REQUEST_TIMEOUT_MS` | Per-request timeout; defaults to 60000. |
+| `REMOTE_TRIGGER_BIND` | Opt-in `/trigger` listener address, as a port or `host:port`. |
+| `REMOTE_TRIGGER_URL` | URL the dashboard calls to wake this agent. Needs `REMOTE_TRIGGER_BIND`. |
+| `REMOTE_TRIGGER_ALLOWED_ORIGINS` | Comma-separated extra origins allowed to trigger from loopback. |
+| `CCUSAGE_DAYS`, `CCUSAGE_HOT_TIMEOUT_MS`, `CCUSAGE_COLD_TIMEOUT_MS`, `CCUSAGE_COLD_INTERVAL_MS`, `CCUSAGE_COLD_MODE`, `CCUSAGE_BIN`, `CCUSAGE_MAX_BUFFER`, `CCUSAGE_VERSION` | ccusage settings, as before. |
+| `QUOTA_LOG_DIR` | Optional daily-log directory. |
+
+Set `QUOTA_LOG_DIR` when running setup to keep an override in `remote.env`; setup doesn't
+prompt for it. Rerunning setup keeps an existing override, and setting it to an empty
+string during setup removes it.
+
+For a dashboard behind Cloudflare Access, create a service token and add it as two
+headers:
+
+```sh
+REMOTE_HEADER_KEY_1='CF-Access-Client-Id'
+REMOTE_HEADER_VALUE_1='<client id>.access'
+REMOTE_HEADER_KEY_2='CF-Access-Client-Secret'
+REMOTE_HEADER_VALUE_2='<client secret>'
+```
+
+Header names are sent exactly as written. The agent refuses to start if a pair is
+missing a half, a name is invalid or repeated, or a value contains a line break. A custom
+`Authorization` header replaces the bearer token, and the agent logs a warning at startup.
+
+The agent never follows redirects. Cloudflare Access answers an expired or wrong service
+token with a 302 to its login page. That 302, a 401, or a 403 is logged as an
+auth/gateway error with the status and the redirect's host, and is not retried.
+
+When the dashboard can't be reached, the agent keeps running and logs the loss once and
+the recovery once. A failed hot upload is dropped, because the next run replaces it. A
+failed cold chunk is retried three times with backoff (network errors and 5xx only). After
+that the job fails without acknowledging its command, so the dashboard offers it again
+once the lease runs out. On a graceful shutdown the agent checks in as `offline`. The
+installed launchd and systemd services restart the process if it exits.
 
 ## Logging
 
-The server and remote publisher write separate daily files named
+The server and remote agent write separate daily files named
 `server-info-YYYY-MM-DD.log` and `remote-info-YYYY-MM-DD.log`. The default directory is
 `~/Library/Logs/quota-dashboard` on macOS and
 `~/.local/state/quota-dashboard/logs` on Linux. Both accept `QUOTA_LOG_DIR` and create
@@ -663,7 +760,7 @@ daily files. Future-dated files are preserved if the host clock moves backwards.
 Queued entries delayed beyond the retention window go into the current file with their
 original timestamp. Existing macOS stdout/stderr files and Linux journal logging are unchanged.
 
-Daily files trace on-demand and scheduled jobs, MQTT application traffic, and HTTP
+Daily files trace on-demand and scheduled jobs, remote agent traffic, and HTTP
 request arrival and completion. HTTP completion records also go to stdout. Correlation
 IDs connect requests and jobs where the existing protocol provides them. Skipped or
 deduplicated jobs are logged without changing scheduling behavior. Accepted background
@@ -673,7 +770,8 @@ Routine scheduled job progress and success stay out of main logs. Errors and the
 first successful hot or cold run after a failure remain visible there. Recovery is
 tracked separately for hot and cold jobs and resets when the process restarts.
 
-Logs omit credentials, HTTP query strings, raw MQTT payloads, and usage contents.
+Logs omit credentials, HTTP query strings, request bodies, and usage contents. The agent
+also redacts its bearer token and every custom header value from its log lines.
 File logging is asynchronous and does not stop usage collection or HTTP handling if
 the disk fails. A queue of at most 1,000 pending entries drops new info entries under
 overload; stderr reports failures and dropped-entry counts. File logging retries and announces
@@ -683,13 +781,16 @@ Shutdown allows up to two seconds to flush pending entries.
 
 ## Remote transport security
 
-The first version intentionally uses ordinary MQTT username/password authentication.
-Credentials and usage metadata are unencrypted with an `mqtt://` URL. Keep the broker
-on a trusted private network and do not expose it to the internet. The MQTT library can
-connect to an `mqtts://` broker that uses a certificate trusted by the operating system,
-but custom CA configuration is not currently exposed. Configure broker ACLs so each
-publisher account can write only to its own `quota-dashboard/v1/hosts/<host-id>/#`
-topics and the dashboard account can read the shared host prefix.
+The remote endpoints exist only when `REMOTE_API_TOKEN` is set. The dashboard checks the
+token in constant time. All agents share one token, so any token holder can write usage
+for any host ID: treat it like a password and rotate it if a machine is lost.
+
+Use an `https://` dashboard URL whenever requests leave the LAN. The token and usage
+travel unencrypted over plain `http://`. A reverse proxy such as Cloudflare Tunnel can
+terminate TLS. With Cloudflare Access in front, use a service token (see above).
+
+The dashboard sends the same token to an agent's advertised trigger URL. Advertise one
+only on a network you trust.
 
 ## Future clients
 
@@ -704,6 +805,9 @@ The normalized, versioned API is designed for native clients and widgets:
 - `POST /api/v1/quotas/:id/refresh`
 - `GET /api/v1/widget-summary`
 - `PUT /api/v1/providers/:id/enabled`
+
+Remote agents use `POST /api/v1/remote/ingest` and `GET /api/v1/remote/commands`, which
+need `REMOTE_API_TOKEN` (see Remote usage).
 
 `GET /api/v1/usage` and the dashboard expose `usage.status`, `severity`, `error`,
 `sources`, `sourceLabels`, `analyticsRefreshing`, and normalized records. Analytics failures can make usage

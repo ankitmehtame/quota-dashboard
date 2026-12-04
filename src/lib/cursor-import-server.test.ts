@@ -80,7 +80,7 @@ test("imports Cursor rows from an xAI usage CSV, prices them with ccusage and me
     const child = spawn(process.execPath, [fileURLToPath(new URL("../server.js", import.meta.url))], {
       env: { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("OPENROUTER_") && name !== "CLAUDE_CONFIG_DIR")), HOME: join(root, "home"), HOST: "127.0.0.1", PORT: String(port),
         CONFIG_PATH: configPath, USAGE_DATA_DIR: join(root, "data", "usage"), QUOTA_LOG_DIR: join(root, "logs"), USAGE_TIMEZONE: timezone, LOCAL_HOST_ID: localHostId,
-        MQTT_ENABLED: "false", MQTT_URL: "", MQTT_BROKER_URL: "", CCUSAGE_BIN: ccusageBin, TEST_CCUSAGE_CALLS: calls, OPENCODE_AUTH_PATH: join(root, "missing-auth.json") },
+        CCUSAGE_BIN: ccusageBin, TEST_CCUSAGE_CALLS: calls, OPENCODE_AUTH_PATH: join(root, "missing-auth.json") },
       stdio: ["ignore", "pipe", "pipe"],
     });
     children.push(child);

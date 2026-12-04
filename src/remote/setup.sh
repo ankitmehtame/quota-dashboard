@@ -27,31 +27,37 @@ REMOTE_ENTRY="${SCRIPT_DIR}/index.js"
 if [ ! -f "${REMOTE_ENTRY}" ]; then
   PACKAGE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
   if [ ! -f "${PACKAGE_DIR}/package.json" ]; then
-    printf 'Built remote publisher not found at %s.\n' "${REMOTE_ENTRY}" >&2
+    printf 'Built remote agent not found at %s.\n' "${REMOTE_ENTRY}" >&2
     exit 1
   fi
-  printf 'Building quota-dashboard remote publisher...\n'
+  printf 'Building quota-dashboard remote agent...\n'
   npm install --prefix "${PACKAGE_DIR}"
   npm run build --prefix "${PACKAGE_DIR}"
   REMOTE_ENTRY="${PACKAGE_DIR}/dist/remote/index.js"
 fi
 
-DEFAULT_HOST_ID="$(node -e 'const os=require("node:os"); console.log(os.hostname().trim().replace(/[^A-Za-z0-9._~-]+/g,"-").replace(/^[.-]+|[.-]+$/g,"") || "host")')"
-DEFAULT_TIMEZONE="$(node -e 'console.log(Intl.DateTimeFormat().resolvedOptions().timeZone)')"
+# Read one value from an existing remote.env without executing it. Values were written single-quoted by this script.
+existing_value() {
+  [ -f "${ENV_FILE}" ] || return 0
+  node -e '
+    const fs = require("node:fs");
+    const [file, key] = process.argv.slice(1);
+    for (const line of fs.readFileSync(file, "utf8").split(/\r?\n/)) {
+      const match = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line);
+      if (!match || match[1] !== key) continue;
+      const raw = match[2];
+      const value = raw.startsWith("\x27") && raw.endsWith("\x27") && raw.length >= 2 ? raw.slice(1, -1).split("\x27\\\x27\x27").join("\x27") : raw;
+      process.stdout.write(value);
+      break;
+    }
+  ' "${ENV_FILE}" "$1"
+}
 
-printf 'MQTT broker URL [mqtt://homeassistant.local:1883]: '
-read -r MQTT_URL
-MQTT_URL="${MQTT_URL:-mqtt://homeassistant.local:1883}"
-printf 'MQTT username: '
-read -r MQTT_USERNAME
-printf 'MQTT password: '
-read -rs MQTT_PASSWORD
-printf '\nHost ID [%s]: ' "${DEFAULT_HOST_ID}"
-read -r MQTT_HOST_ID
-MQTT_HOST_ID="${MQTT_HOST_ID:-${DEFAULT_HOST_ID}}"
-printf 'Canonical timezone [%s]: ' "${DEFAULT_TIMEZONE}"
-read -r CCUSAGE_TIMEZONE
-CCUSAGE_TIMEZONE="${CCUSAGE_TIMEZONE:-${DEFAULT_TIMEZONE}}"
+# Print the numbers of existing REMOTE_HEADER_KEY_<n> lines, one per line.
+existing_header_numbers() {
+  [ -f "${ENV_FILE}" ] || return 0
+  sed -n 's/^REMOTE_HEADER_KEY_\([1-9][0-9]*\)=.*/\1/p' "${ENV_FILE}"
+}
 
 quote_env() {
   local value="${1//\'/\'\\\'\'}"
@@ -62,9 +68,116 @@ xml_escape() {
   node -e 'process.stdout.write(process.argv[1].replace(/[&<>"\x27]/g, character => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","\x27":"&apos;"})[character]))' "$1"
 }
 
+yes_no() {
+  local prompt="$1" default="$2" answer
+  printf '%s ' "${prompt}"
+  read -r answer || answer=""
+  answer="${answer:-${default}}"
+  case "${answer}" in [Yy]*) return 0 ;; *) return 1 ;; esac
+}
+
+DEFAULT_HOST_ID="$(existing_value HOST_ID)"
+# Hosts set up for MQTT keep their identity, so their stored usage stays under the same host ID.
+[ -n "${DEFAULT_HOST_ID}" ] || DEFAULT_HOST_ID="$(existing_value MQTT_HOST_ID)"
+[ -n "${DEFAULT_HOST_ID}" ] || DEFAULT_HOST_ID="$(node -e 'const os=require("node:os"); console.log(os.hostname().trim().replace(/[^A-Za-z0-9._~-]+/g,"-").replace(/^[.-]+|[.-]+$/g,"") || "host")')"
+DEFAULT_TIMEZONE="$(existing_value CCUSAGE_TIMEZONE)"
+[ -n "${DEFAULT_TIMEZONE}" ] || DEFAULT_TIMEZONE="$(node -e 'console.log(Intl.DateTimeFormat().resolvedOptions().timeZone)')"
+EXISTING_URL="$(existing_value QUOTA_DASHBOARD_URL)"
+EXISTING_TOKEN="$(existing_value REMOTE_API_TOKEN)"
+
+QUOTA_DASHBOARD_URL=""
+while [ -z "${QUOTA_DASHBOARD_URL}" ]; do
+  if [ -n "${EXISTING_URL}" ]; then
+    printf 'Dashboard URL [%s]: ' "${EXISTING_URL}"
+  else
+    printf 'Dashboard URL (for example https://quota.example.com): '
+  fi
+  read -r QUOTA_DASHBOARD_URL || QUOTA_DASHBOARD_URL=""
+  QUOTA_DASHBOARD_URL="${QUOTA_DASHBOARD_URL:-${EXISTING_URL}}"
+  if [ -z "${QUOTA_DASHBOARD_URL}" ] && [ ! -t 0 ]; then
+    printf '\nA dashboard URL is required.\n' >&2
+    exit 1
+  fi
+done
+
+REMOTE_API_TOKEN=""
+while [ -z "${REMOTE_API_TOKEN}" ]; do
+  if [ -n "${EXISTING_TOKEN}" ]; then
+    printf 'Remote API token (leave empty to keep the current one): '
+  else
+    printf 'Remote API token (REMOTE_API_TOKEN on the dashboard): '
+  fi
+  read -rs REMOTE_API_TOKEN || REMOTE_API_TOKEN=""
+  printf '\n'
+  REMOTE_API_TOKEN="${REMOTE_API_TOKEN:-${EXISTING_TOKEN}}"
+  if [ -z "${REMOTE_API_TOKEN}" ] && [ ! -t 0 ]; then
+    printf 'A remote API token is required.\n' >&2
+    exit 1
+  fi
+done
+
+# Custom headers, such as a Cloudflare Access service token: CF-Access-Client-Id and CF-Access-Client-Secret.
+HEADER_NAMES=()
+HEADER_VALUES=()
+EXISTING_HEADERS="$(existing_header_numbers)"
+if [ -n "${EXISTING_HEADERS}" ]; then
+  HEADER_COUNT="$(printf '%s\n' "${EXISTING_HEADERS}" | wc -l | tr -d ' ')"
+  if yes_no "Keep the ${HEADER_COUNT} existing custom header(s)? [Y/n]" "y"; then
+    while IFS= read -r number; do
+      HEADER_NAMES+=("$(existing_value "REMOTE_HEADER_KEY_${number}")")
+      HEADER_VALUES+=("$(existing_value "REMOTE_HEADER_VALUE_${number}")")
+    done <<< "${EXISTING_HEADERS}"
+  fi
+fi
+while yes_no "Add a custom header? [y/N]" "n"; do
+  printf 'Header name: '
+  read -r HEADER_NAME || HEADER_NAME=""
+  printf 'Header value: '
+  read -rs HEADER_VALUE || HEADER_VALUE=""
+  printf '\n'
+  if [ -z "${HEADER_NAME}" ] || [ -z "${HEADER_VALUE}" ]; then
+    printf 'Skipped: a header needs a name and a value.\n' >&2
+    continue
+  fi
+  HEADER_NAMES+=("${HEADER_NAME}")
+  HEADER_VALUES+=("${HEADER_VALUE}")
+done
+
+printf 'Host ID [%s]: ' "${DEFAULT_HOST_ID}"
+read -r HOST_ID || HOST_ID=""
+HOST_ID="${HOST_ID:-${DEFAULT_HOST_ID}}"
+printf 'Canonical timezone [%s]: ' "${DEFAULT_TIMEZONE}"
+read -r CCUSAGE_TIMEZONE || CCUSAGE_TIMEZONE=""
+CCUSAGE_TIMEZONE="${CCUSAGE_TIMEZONE:-${DEFAULT_TIMEZONE}}"
+
+# The trigger listener is opt-in. On a laptop it lets a refresh in the dashboard on the same machine reach the agent at
+# once. On an always-on server, with a trigger URL, the dashboard calls it whenever it queues a command.
+EXISTING_BIND="$(existing_value REMOTE_TRIGGER_BIND)"
+EXISTING_TRIGGER_URL="$(existing_value REMOTE_TRIGGER_URL)"
+REMOTE_TRIGGER_BIND=""
+REMOTE_TRIGGER_URL=""
+TRIGGER_DEFAULT="n"
+TRIGGER_PROMPT="[y/N]"
+if [ -n "${EXISTING_BIND}" ]; then TRIGGER_DEFAULT="y"; TRIGGER_PROMPT="[Y/n]"; fi
+if yes_no "Listen for instant refresh triggers? ${TRIGGER_PROMPT}" "${TRIGGER_DEFAULT}"; then
+  DEFAULT_BIND="${EXISTING_BIND:-127.0.0.1:4174}"
+  printf 'Trigger listener address [%s]: ' "${DEFAULT_BIND}"
+  read -r REMOTE_TRIGGER_BIND || REMOTE_TRIGGER_BIND=""
+  REMOTE_TRIGGER_BIND="${REMOTE_TRIGGER_BIND:-${DEFAULT_BIND}}"
+  if [ -n "${EXISTING_TRIGGER_URL}" ]; then
+    printf 'Trigger URL the dashboard can call [%s] (enter - to clear): ' "${EXISTING_TRIGGER_URL}"
+  else
+    printf 'Trigger URL the dashboard can call (leave empty on a laptop): '
+  fi
+  read -r REMOTE_TRIGGER_URL || REMOTE_TRIGGER_URL=""
+  REMOTE_TRIGGER_URL="${REMOTE_TRIGGER_URL:-${EXISTING_TRIGGER_URL}}"
+  [ "${REMOTE_TRIGGER_URL}" != "-" ] || REMOTE_TRIGGER_URL=""
+fi
+
 mkdir -p "${CONFIG_DIR}" "${BIN_DIR}"
 umask 077
 LOG_DIR_SETTING=""
+POLL_SETTING=""
 if [ "${QUOTA_LOG_DIR+x}" = x ]; then
   if [ -n "${QUOTA_LOG_DIR}" ]; then
     LOG_DIR_SETTING="QUOTA_LOG_DIR=$(quote_env "${QUOTA_LOG_DIR}")"
@@ -75,26 +188,45 @@ elif [ -f "${ENV_FILE}" ]; then
     case "${line}" in QUOTA_LOG_DIR=*) LOG_DIR_SETTING="${line}" ;; esac
   done < "${ENV_FILE}"
 fi
+if [ -f "${ENV_FILE}" ]; then
+  while IFS= read -r line; do
+    case "${line}" in REMOTE_COMMAND_POLL_INTERVAL_MS=*) POLL_SETTING="${line}" ;; esac
+  done < "${ENV_FILE}"
+fi
+TEMP_ENV="$(mktemp "${CONFIG_DIR}/remote.env.XXXXXX")"
 {
-  printf 'MQTT_URL=%s\n' "$(quote_env "${MQTT_URL}")"
-  printf 'MQTT_USERNAME=%s\n' "$(quote_env "${MQTT_USERNAME}")"
-  printf 'MQTT_PASSWORD=%s\n' "$(quote_env "${MQTT_PASSWORD}")"
-  printf 'MQTT_HOST_ID=%s\n' "$(quote_env "${MQTT_HOST_ID}")"
-  printf 'MQTT_PREFIX=%s\n' "$(quote_env "quota-dashboard/v1")"
+  printf 'QUOTA_DASHBOARD_URL=%s\n' "$(quote_env "${QUOTA_DASHBOARD_URL}")"
+  printf 'REMOTE_API_TOKEN=%s\n' "$(quote_env "${REMOTE_API_TOKEN}")"
+  for index in "${!HEADER_NAMES[@]}"; do
+    number=$((index + 1))
+    printf 'REMOTE_HEADER_KEY_%s=%s\n' "${number}" "$(quote_env "${HEADER_NAMES[${index}]}")"
+    printf 'REMOTE_HEADER_VALUE_%s=%s\n' "${number}" "$(quote_env "${HEADER_VALUES[${index}]}")"
+  done
+  printf 'HOST_ID=%s\n' "$(quote_env "${HOST_ID}")"
   printf 'CCUSAGE_TIMEZONE=%s\n' "$(quote_env "${CCUSAGE_TIMEZONE}")"
   printf 'CCUSAGE_DAYS=%s\n' "$(quote_env "370")"
-  printf 'MQTT_INTERVAL_MS=%s\n' "$(quote_env "600000")"
+  printf 'REMOTE_HOT_INTERVAL_MS=%s\n' "$(quote_env "600000")"
   printf 'CCUSAGE_HOT_TIMEOUT_MS=%s\n' "$(quote_env "600000")"
   printf 'CCUSAGE_COLD_TIMEOUT_MS=%s\n' "$(quote_env "1800000")"
   printf 'CCUSAGE_COLD_INTERVAL_MS=%s\n' "$(quote_env "86400000")"
   printf 'CCUSAGE_COLD_MODE=%s\n' "$(quote_env "offline")"
   printf 'CCUSAGE_BIN=%s\n' "$(quote_env "$(command -v ccusage)")"
   printf 'CCUSAGE_VERSION=%s\n' "$(quote_env "$(ccusage --version 2>/dev/null || true)")"
+  if [ -n "${REMOTE_TRIGGER_BIND}" ]; then
+    printf 'REMOTE_TRIGGER_BIND=%s\n' "$(quote_env "${REMOTE_TRIGGER_BIND}")"
+  fi
+  if [ -n "${REMOTE_TRIGGER_URL}" ]; then
+    printf 'REMOTE_TRIGGER_URL=%s\n' "$(quote_env "${REMOTE_TRIGGER_URL}")"
+  fi
+  if [ -n "${POLL_SETTING}" ]; then
+    printf '%s\n' "${POLL_SETTING}"
+  fi
   if [ -n "${LOG_DIR_SETTING}" ]; then
     printf '%s\n' "${LOG_DIR_SETTING}"
   fi
-} > "${ENV_FILE}"
-chmod 600 "${ENV_FILE}"
+} > "${TEMP_ENV}"
+chmod 600 "${TEMP_ENV}"
+mv "${TEMP_ENV}" "${ENV_FILE}"
 
 NODE_BIN="$(command -v node)"
 {
@@ -117,7 +249,7 @@ case "$(uname -s)" in
     mkdir -p "${UNIT_DIR}"
     cat > "${UNIT_FILE}" <<EOF
 [Unit]
-Description=Quota Dashboard remote usage publisher
+Description=Quota Dashboard remote usage agent
 After=network-online.target
 Wants=network-online.target
 

@@ -1,590 +1,306 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
 
-import { readRemotePublisherConfig, RemoteMqttPublisher, sanitizeMqttUrl, type RemotePublisherConfig } from "./publisher.js";
+import { readRemotePublisherConfig, RemoteHttpPublisher, type PublisherDependencies, type RemotePublisherConfig } from "./publisher.js";
+import type { IngestRequest, RemoteCommand } from "./protocol.js";
 
 const config: RemotePublisherConfig = {
-  mqttUrl: "mqtt://broker",
-  mqttPrefix: "quota-dashboard/v1",
+  controllerUrl: "https://quota.example",
+  token: "secret-token-value",
+  headers: [{ name: "CF-Access-Client-Secret", value: "cf-secret-value" }],
   hostId: "workstation",
   timezone: "UTC",
   ccusageBinary: "ccusage",
   rollingDays: 370,
-  publishIntervalMs: 60_000,
+  publishIntervalMs: 60 * 60 * 1000,
   hotTimeoutMs: 10 * 60 * 1000,
   coldTimeoutMs: 30 * 60 * 1000,
+  coldIntervalMs: 24 * 60 * 60 * 1000,
   ccusageMaxBuffer: 1024,
+  coldRetryDelaysMs: [1, 1, 1],
 };
 
-class FakeClient extends EventEmitter {
-  publications: Array<{ topic: string; payload: string; options: { qos: number; retain: boolean } }> = [];
-  subscriptions: string[] = [];
-  publishErrors = new Map<string, Error>();
-  options: Record<string, any> = {};
+type Sent = { method: string; path: string; query: URLSearchParams; headers: Record<string, string>; body: IngestRequest | null; redirect?: RequestInit["redirect"] };
 
-  subscribe(topics: string | string[], _options: unknown, callback: (error?: Error | null) => void): void {
-    this.subscriptions = typeof topics === "string" ? [topics] : topics;
-    callback(null);
+/** A fake controller: records every request and answers from a script, defaulting to an empty command list. */
+class FakeController {
+  sent: Sent[] = [];
+  queue: Array<(request: Sent) => Response | Promise<Response>> = [];
+  commandsFor: (request: Sent) => RemoteCommand[] = () => [];
+
+  fetch = (async (input: string | URL | Request, init: RequestInit = {}) => {
+    const url = new URL(String(input));
+    const headers = Object.fromEntries(Object.entries((init.headers ?? {}) as Record<string, string>).map(([name, value]) => [name.toLowerCase(), value]));
+    const request: Sent = { method: init.method ?? "GET", path: url.pathname, query: url.searchParams, headers, body: init.body ? JSON.parse(String(init.body)) as IngestRequest : null, redirect: init.redirect };
+    this.sent.push(request);
+    const scripted = this.queue.shift();
+    if (scripted) return scripted(request);
+    const commands = this.commandsFor(request);
+    if (request.method === "GET" && commands.length === 0) return new Response(null, { status: 204 });
+    return Response.json({ ok: true, commands });
+  }) as typeof fetch;
+
+  ingests(): IngestRequest[] {
+    return this.sent.filter((request) => request.path === "/api/v1/remote/ingest").map((request) => request.body!);
   }
 
-  publish(topic: string, payload: string, options: { qos: number; retain: boolean }, callback: (error?: Error | null) => void): void {
-    this.publications.push({ topic, payload, options });
-    callback(this.publishErrors.get(topic) || null);
-  }
-
-  end(_force: boolean, _options: unknown, callback: (error?: Error | null) => void): void {
-    callback(null);
+  runs(category?: string) {
+    return this.ingests().map((body) => body.run).filter((run) => run && (!category || run.category === category));
   }
 }
 
-async function flush(): Promise<void> {
-  await new Promise((resolve) => setImmediate(resolve));
-  await new Promise((resolve) => setImmediate(resolve));
+async function flush(times = 6): Promise<void> {
+  for (let index = 0; index < times; index += 1) await new Promise((resolve) => setImmediate(resolve));
 }
 
-function startPublisher(dependencies: Record<string, unknown> = {}, overrides: Partial<RemotePublisherConfig> = {}): { publisher: RemoteMqttPublisher; client: FakeClient } {
-  const client = new FakeClient();
-  const publisher = new RemoteMqttPublisher({ ...config, ...overrides }, {
-    connect: ((_url: string, options: Record<string, any>) => {
-      client.options = options;
-      return client;
-    }) as never,
+function makePublisher(dependencies: PublisherDependencies = {}, overrides: Partial<RemotePublisherConfig> = {}) {
+  const controller = new FakeController();
+  const logs: string[] = [];
+  const infoLogs: string[] = [];
+  const ccusageCalls: Array<{ from: string; to: string; timeoutMs?: number; offline?: boolean }> = [];
+  const publisher = new RemoteHttpPublisher({ ...config, ...overrides }, {
+    fetch: controller.fetch,
     now: () => new Date("2026-09-13T12:00:00.000Z"),
-    runCcusage: (async () => ({ document: { daily: [] }, stdout: "{}", stderr: "" })) as never,
-    log: () => {},
-    infoLog: () => {},
-    ...(dependencies as any),
+    runCcusage: (async ({ range, timeoutMs, offline }: { range: { from: string; to: string }; timeoutMs?: number; offline?: boolean }) => {
+      ccusageCalls.push({ from: range.from, to: range.to, timeoutMs, offline });
+      return { document: { daily: [{ date: "2026-09-12", totalCost: 2 }, { date: "2026-09-13", totalCost: 3 }] }, stdout: "{}", stderr: "" };
+    }) as never,
+    log: (message) => logs.push(message),
+    infoLog: (message) => infoLogs.push(message),
+    sleep: async () => undefined,
+    ...dependencies,
   });
-  return { publisher, client };
+  return { publisher, controller, logs, infoLogs, ccusageCalls };
 }
 
-test("publishes retained date-level hot usage with the hot timeout", async () => {
-  const calls: Array<{ from: string; to: string; timeoutMs?: number; offline?: boolean }> = [];
-  const { publisher, client } = startPublisher({
-    runCcusage: (async ({ range, timeoutMs, offline }: any) => {
-      calls.push({ from: range.from, to: range.to, timeoutMs, offline });
-      return { document: { daily: [{ date: "2026-09-12", cost: 2 }, { date: "2026-09-13", cost: 3 }] }, stdout: "{}", stderr: "" };
-    }) as never,
-  });
-  const starting = publisher.start();
-  client.emit("connect");
-  await starting;
-  await flush();
-
-  const usage = client.publications.filter((publication) => publication.topic.includes("/usage/") && JSON.parse(publication.payload).category === "hot");
-  assert.deepEqual(usage.map((publication) => publication.topic), [
-    "quota-dashboard/v1/hosts/workstation/usage/2026-09-12",
-    "quota-dashboard/v1/hosts/workstation/usage/2026-09-13",
+test("a hot run goes up as one request with both dates, auth headers and no redirects", async () => {
+  const { publisher, controller, ccusageCalls } = makePublisher();
+  assert.equal(await publisher.publishHot(true), true);
+  assert.deepEqual(ccusageCalls, [{ from: "2026-09-12", to: "2026-09-13", timeoutMs: 10 * 60 * 1000, offline: false }]);
+  assert.equal(controller.sent.length, 1);
+  const [request] = controller.sent;
+  assert.equal(request.method, "POST");
+  assert.equal(request.path, "/api/v1/remote/ingest");
+  assert.equal(request.redirect, "manual");
+  assert.equal(request.headers.authorization, "Bearer secret-token-value");
+  assert.equal(request.headers["cf-access-client-secret"], "cf-secret-value");
+  const body = request.body!;
+  assert.equal(body.schemaVersion, 3);
+  assert.equal(body.hostId, "workstation");
+  assert.equal(body.status, "ok");
+  assert.equal(body.error, null);
+  assert.equal(body.triggerUrl, null);
+  assert.equal(body.run?.category, "hot");
+  assert.deepEqual(body.run?.range, { from: "2026-09-12", to: "2026-09-13" });
+  assert.deepEqual(body.run?.days, [
+    { date: "2026-09-12", data: { daily: [{ date: "2026-09-12", totalCost: 2 }] } },
+    { date: "2026-09-13", data: { daily: [{ date: "2026-09-13", totalCost: 3 }] } },
   ]);
-  assert.deepEqual(calls.filter((call) => !call.offline), [
-    { from: "2026-09-12", to: "2026-09-13", timeoutMs: 600_000, offline: false },
-  ]);
-  assert.ok(usage.every((publication) => publication.options.retain && publication.options.qos === 1));
-  assert.equal(JSON.parse(usage[0].payload).date, "2026-09-12");
-  // Each day names the run's full range and shares its id, so the server can tell when the whole run is stored.
-  const days = usage.map((publication) => JSON.parse(publication.payload));
-  assert.ok(days.every((day) => day.range?.from === "2026-09-12" && day.range?.to === "2026-09-13"));
-  assert.equal(new Set(days.map((day) => day.runId)).size, 1);
-  assert.ok(client.subscriptions.includes("quota-dashboard/v1/hosts/workstation/command"));
-  await publisher.stop();
 });
 
-test("uses offline cold jobs and the cold timeout", async () => {
-  const calls: Array<{ timeoutMs?: number; offline?: boolean }> = [];
-  const { publisher, client } = startPublisher({
-    runCcusage: (async ({ timeoutMs, offline }: any) => {
-      calls.push({ timeoutMs, offline });
-      return { document: { daily: [] }, stdout: "{}", stderr: "" };
-    }) as never,
-  });
-  publisher.start();
-  client.emit("connect");
-  await flush();
-  calls.length = 0;
-  assert.equal(publisher.requestCold("2026-09-01", "2026-09-02"), true);
-  await flush();
-  assert.deepEqual(calls, [{ timeoutMs: 1_800_000, offline: true }]);
-  await publisher.stop();
+test("a failed hot collection reports the error instead of a run", async () => {
+  const { publisher, controller } = makePublisher({ runCcusage: (async () => { throw new Error("ccusage exploded"); }) as never });
+  assert.equal(await publisher.publishHot(true), false);
+  const [body] = controller.ingests();
+  assert.equal(body.status, "error");
+  assert.match(body.error ?? "", /ccusage exploded/);
+  assert.equal(body.run, undefined);
 });
 
-test("publishes a successful cold range newest-first with an empty day snapshot", async () => {
-  const { publisher, client } = startPublisher({
-    runCcusage: (async () => ({
-      document: { daily: [{ date: "2026-09-01", cost: 1 }, { date: "2026-09-03", cost: 3 }] },
-      stdout: "{}",
-      stderr: "",
-    })) as never,
-  });
-  publisher.start();
-  client.emit("connect");
-  await flush();
-  client.publications.length = 0;
-
-  assert.equal(publisher.requestCold("2026-09-01", "2026-09-03"), true);
-  await flush();
-
-  const usage = client.publications.filter((publication) => publication.topic.includes("/usage/") && JSON.parse(publication.payload).category === "cold");
-  assert.deepEqual(usage.map((publication) => publication.topic), [
-    "quota-dashboard/v1/hosts/workstation/usage/2026-09-03",
-    "quota-dashboard/v1/hosts/workstation/usage/2026-09-02",
-    "quota-dashboard/v1/hosts/workstation/usage/2026-09-01",
-  ]);
-  assert.deepEqual(usage.map((publication) => JSON.parse(publication.payload).data), [
-    { daily: [{ date: "2026-09-03", cost: 3 }] },
-    { daily: [] },
-    { daily: [{ date: "2026-09-01", cost: 1 }] },
-  ]);
-  // Only hot runs carry a range: the server checks it to record a whole hot run.
-  assert.ok(usage.every((publication) => !("range" in JSON.parse(publication.payload))));
-  await publisher.stop();
+test("cold runs use offline mode and the cold timeout, and go up newest-first in 31-day chunks", async () => {
+  const { publisher, controller, ccusageCalls } = makePublisher();
+  assert.equal(publisher.requestCold("2026-08-01", "2026-09-09"), true);
+  await flush(20);
+  assert.deepEqual(ccusageCalls, [{ from: "2026-08-01", to: "2026-09-09", timeoutMs: 30 * 60 * 1000, offline: true }]);
+  const runs = controller.runs("cold");
+  assert.deepEqual(runs.map((run) => run!.days.length), [31, 9]);
+  assert.equal(runs[0]!.days[0].date, "2026-09-09");
+  assert.equal(runs[0]!.days.at(-1)!.date, "2026-08-10");
+  assert.equal(runs[1]!.days.at(-1)!.date, "2026-08-01");
+  assert.equal(runs[0]!.range, undefined);
+  // A day with no usage still goes up, so the server knows it was collected.
+  assert.deepEqual(runs[1]!.days.at(-1)!.data, { daily: [] });
 });
 
-test("counts MQTT publication failures as day failures and keeps publishing the range", async () => {
-  const logs: string[] = [];
-  const { publisher, client } = startPublisher({
-    log: (message: string) => logs.push(message),
-    runCcusage: (async () => ({ document: { daily: [] }, stdout: "{}", stderr: "" })) as never,
-  });
-  publisher.start();
-  client.emit("connect");
-  await flush();
-  client.publications.length = 0;
-  logs.length = 0;
-  client.publishErrors.set(
-    "quota-dashboard/v1/hosts/workstation/usage/2026-09-02",
-    new Error("socket closed"),
+test("a cold chunk is retried after network or server failures, then the job carries on", async () => {
+  const sleeps: number[] = [];
+  const { publisher, controller } = makePublisher({ sleep: async (milliseconds) => { sleeps.push(milliseconds); } }, { coldRetryDelaysMs: [5, 10, 20] });
+  controller.queue.push(
+    () => { throw new TypeError("fetch failed"); },
+    () => Response.json({ error: "Usage could not be stored" }, { status: 500 }),
   );
-
-  assert.equal(publisher.requestCold("2026-09-01", "2026-09-03"), true);
-  await flush();
-
-  const usage = client.publications.filter((publication) => publication.topic.includes("/usage/") && JSON.parse(publication.payload).category === "cold");
-  assert.deepEqual(usage.map((publication) => publication.topic), [
-    "quota-dashboard/v1/hosts/workstation/usage/2026-09-03",
-    "quota-dashboard/v1/hosts/workstation/usage/2026-09-02",
-    "quota-dashboard/v1/hosts/workstation/usage/2026-09-01",
-  ]);
-  assert.ok(logs.some((line) => line.includes("day 2026-09-02 failure") && line.includes("error=socket closed")));
-  assert.ok(logs.some((line) => line.includes("summary succeeded=2 failed=1")));
-  assert.equal(logs.some((line) => line.includes("ccusage was not found")), false);
-  await publisher.stop();
+  publisher.requestCold("2026-09-01", "2026-09-02");
+  await flush(20);
+  assert.deepEqual(sleeps, [5, 10]);
+  assert.equal(controller.runs("cold").length, 3);
 });
 
-test("runs a cold range once and publishes no days when collection fails", async () => {
-  const calls: Array<{ from: string; to: string }> = [];
-  const logs: string[] = [];
-  const { publisher, client } = startPublisher({
-    log: (message: string) => logs.push(message),
-    runCcusage: (async ({ range }: any) => {
-      calls.push({ from: range.from, to: range.to });
-      throw new Error("range failed");
-    }) as never,
+test("a cold chunk is not retried after a redirect, and its command is not acknowledged", async () => {
+  const { publisher, controller, logs } = makePublisher();
+  controller.queue.push(() => new Response(null, { status: 302, headers: { Location: "https://team.cloudflareaccess.com/cdn-cgi/access/login?x=1" } }));
+  publisher.processCommand({ requestId: "cold-1", category: "cold", from: "2026-09-01", to: "2026-09-02", mode: "offline" });
+  await flush(20);
+  assert.equal(controller.runs("cold").length, 1);
+  assert.ok(controller.ingests().every((body) => !body.completed?.includes("cold-1")));
+  assert.ok(logs.some((line) => /auth\/gateway error at https:\/\/quota\.example: .*HTTP 302 to team\.cloudflareaccess\.com/.test(line)), logs.join("\n"));
+});
+
+test("commands returned by the controller run, and are acknowledged once done", async () => {
+  const { publisher, controller } = makePublisher();
+  const command: RemoteCommand = { requestId: "refresh-1", category: "hot", from: "2026-09-12", to: "2026-09-13", mode: "online" };
+  let delivered = false;
+  controller.commandsFor = (request) => {
+    if (request.method === "POST" && !delivered) { delivered = true; return [command]; }
+    return [];
+  };
+  assert.equal(await publisher.checkIn("online"), true);
+  await flush(20);
+  const hotRuns = controller.runs("hot");
+  assert.equal(hotRuns.length, 1);
+  assert.match(hotRuns[0]!.runId, /^refresh-1:/);
+  const acks = controller.ingests().filter((body) => body.completed?.includes("refresh-1"));
+  assert.equal(acks.length, 1);
+  // Delivered again (a lost acknowledgement): acknowledged again with the next request, without another run.
+  publisher.processCommands([command]);
+  await flush(20);
+  assert.equal(controller.ingests().filter((body) => body.completed?.includes("refresh-1")).length, 1);
+  await publisher.checkIn();
+  assert.equal(controller.runs("hot").length, 1);
+  assert.equal(controller.ingests().filter((body) => body.completed?.includes("refresh-1")).length, 2);
+});
+
+test("a failed command is not acknowledged, so the controller offers it again", async () => {
+  const { publisher, controller } = makePublisher({ runCcusage: (async () => { throw new Error("no ccusage"); }) as never });
+  publisher.processCommand({ requestId: "refresh-2", category: "hot", from: "2026-09-12", to: "2026-09-13", mode: "online" });
+  await flush(20);
+  assert.ok(controller.ingests().every((body) => !body.completed?.includes("refresh-2")));
+  // It is no longer active, so a redelivery runs it again.
+  assert.equal(publisher.processCommand({ requestId: "refresh-2", category: "hot", from: "2026-09-12", to: "2026-09-13", mode: "online" }), true);
+});
+
+test("a command still running is not started twice", async () => {
+  let release!: () => void;
+  const { publisher } = makePublisher({ runCcusage: (() => new Promise((resolve) => { release = () => resolve({ document: { daily: [] }, stdout: "", stderr: "" }); })) as never });
+  const command: RemoteCommand = { requestId: "cold-9", category: "cold", from: "2026-09-01", to: "2026-09-01", mode: "offline" };
+  assert.equal(publisher.processCommand(command), true);
+  assert.equal(publisher.processCommand(command), false);
+  await flush();
+  release();
+  await flush(20);
+});
+
+test("polling fetches commands with the host ID and treats 204 as none", async () => {
+  const seen: RemoteCommand[] = [];
+  const { publisher, controller } = makePublisher({ onCommand: (command) => seen.push(command) });
+  await publisher.pollCommands("poll");
+  assert.equal(controller.sent[0].method, "GET");
+  assert.equal(controller.sent[0].path, "/api/v1/remote/commands");
+  assert.equal(controller.sent[0].query.get("hostId"), "workstation");
+  assert.equal(seen.length, 0);
+  let offered = false;
+  controller.commandsFor = (request) => {
+    if (offered || request.method !== "GET") return [];
+    offered = true;
+    return [{ requestId: "cold-2", category: "cold", from: "2026-09-01", to: "2026-09-01", mode: "offline" }];
+  };
+  await publisher.pollCommands("trigger");
+  assert.deepEqual(seen.map((command) => command.requestId), ["cold-2"]);
+  await flush(20);
+});
+
+test("losing the controller is logged once, and its return once", async () => {
+  const { publisher, controller, logs } = makePublisher();
+  controller.queue.push(
+    () => { throw new TypeError("fetch failed"); },
+    () => { throw new TypeError("fetch failed"); },
+    () => { throw new TypeError("fetch failed"); },
+  );
+  assert.equal(await publisher.checkIn(), false);
+  assert.equal(await publisher.checkIn(), false);
+  assert.equal(await publisher.publishHot(), false);
+  assert.equal(await publisher.checkIn(), true);
+  assert.equal(logs.filter((line) => line.includes("controller unreachable")).length, 1, logs.join("\n"));
+  assert.equal(logs.filter((line) => line.includes("controller reachable again")).length, 1, logs.join("\n"));
+});
+
+test("logs never contain the token or custom header values", async () => {
+  const { publisher, controller, logs, infoLogs } = makePublisher({
+    runCcusage: (async () => { throw new Error("failed with secret-token-value and cf-secret-value"); }) as never,
   });
-  publisher.start();
-  client.emit("connect");
-  await flush();
-  calls.length = 0;
-  logs.length = 0;
-
-  const command = JSON.stringify({ schemaVersion: 2, requestId: "cold-request-1", category: "cold", from: "2026-09-01", to: "2026-09-03", mode: "offline" });
-  assert.equal(publisher.processCommand("quota-dashboard/v1/hosts/workstation/command", command), true);
-  await flush();
-
-  assert.deepEqual(calls, [{ from: "2026-09-01", to: "2026-09-03" }]);
-  assert.ok(logs.some((line) => line.includes("[cold] [cold-request-1] receipt range=2026-09-01..2026-09-03 mode=offline")));
-  assert.ok(logs.some((line) => line.includes("[cold] [cold-request-1] start days=3 reverse=true")));
-  assert.ok(logs.some((line) => line.match(/\[cold\] \[cold-request-1\] range failure elapsed=\d+\.\d{3}s error=range failed/)));
-  assert.ok(logs.some((line) => line.includes("[cold] [cold-request-1] summary succeeded=0 failed=3")));
-  assert.equal(client.publications.some((publication) => JSON.parse(publication.payload).status === "error" && JSON.parse(publication.payload).category === "cold"), false);
-  const usage = client.publications
-    .filter((publication) => publication.topic.includes("/usage/") && JSON.parse(publication.payload).category === "cold" && JSON.parse(publication.payload).runId === "cold-request-1")
-    .map((publication) => JSON.parse(publication.payload));
-  assert.deepEqual(usage, []);
-  await publisher.stop();
+  controller.queue.push(() => Response.json({ error: "echo secret-token-value" }, { status: 400 }));
+  await publisher.publishHot(true);
+  await publisher.checkIn();
+  const all = [...logs, ...infoLogs].join("\n");
+  assert.ok(all.length > 0);
+  assert.doesNotMatch(all, /secret-token-value|cf-secret-value/);
 });
 
-test("keeps cold jobs FIFO while publishing each range newest-first", async () => {
-  const calls: string[] = [];
-  let releaseFirst!: () => void;
-  const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
-  const { publisher, client } = startPublisher({
-    runCcusage: (async ({ range }: any) => {
-      calls.push(`${range.from}..${range.to}`);
-      if (range.from === "2026-09-01") await firstGate;
-      return { document: { daily: [] }, stdout: "{}", stderr: "" };
-    }) as never,
-  });
-  publisher.start();
-  client.emit("connect");
-  await flush();
-  calls.length = 0;
-  assert.equal(publisher.requestCold("2026-09-01", "2026-09-03"), true);
-  assert.equal(publisher.requestCold("2026-09-04", "2026-09-05"), true);
-  await flush();
-  assert.deepEqual(calls, ["2026-09-01..2026-09-03"]);
-  releaseFirst();
-  await flush();
-  assert.deepEqual(calls, ["2026-09-01..2026-09-03", "2026-09-04..2026-09-05"]);
-  await publisher.stop();
-});
-
-test("deduplicates validated commands and does not block the MQTT callback", async () => {
-  const commands: string[] = [];
-  const logs: string[] = [];
-  const { publisher, client } = startPublisher({ log: (message: string) => logs.push(message), onCommand: (command: any) => commands.push(command.requestId) });
-  publisher.start();
-  const topic = "quota-dashboard/v1/hosts/workstation/command";
-  const command = JSON.stringify({ schemaVersion: 2, requestId: "request-1", category: "cold", from: "2026-09-01", to: "2026-09-01", mode: "offline" });
-  assert.equal(publisher.processCommand(topic, command), true);
-  assert.equal(publisher.processCommand(topic, command), false);
-  assert.equal(publisher.processCommand("quota-dashboard/v1/hosts/workstation/status", command), false);
-  assert.deepEqual(commands, ["request-1"]);
-  assert.equal(logs.filter((line) => line.includes("[cold] [request-1] receipt")).length, 1);
-  assert.ok(logs.some((line) => line.includes("command ignored request=request-1") && line.includes("duplicate request")));
-  assert.ok(logs.findIndex((line) => line.includes("[cold] [request-1] receipt")) < logs.findIndex((line) => line.includes("[cold] [request-1] start")));
-  await flush();
-  assert.equal(publisher.processCommand(topic, command), true);
-  await publisher.stop();
-  assert.equal(client.listenerCount("message"), 0);
-});
-
-test("scheduled hot successes stay quiet, while failures and the first recovery are logged", async (t) => {
-  const logs: string[] = [];
-  let shouldFail = false;
-  const { publisher, client } = startPublisher({
-    log: (message: string) => logs.push(message),
-    runCcusage: (async () => {
-      if (shouldFail) throw new Error("temporary failure");
-      return { document: { daily: [] }, stdout: "{}", stderr: "" };
-    }) as never,
-  });
-  t.after(() => publisher.stop());
-  publisher.start();
-  client.emit("connect");
-  await flush();
-  logs.length = 0;
-  await publisher.publishHot(false);
-  assert.equal(logs.length, 0);
-
-  shouldFail = true;
-  await publisher.publishHot(false);
-  assert.ok(logs.some((line) => line.includes("hot job failure")));
-  const afterFailure = logs.length;
-  await publisher.publishHot(false);
-  assert.equal(logs.slice(afterFailure).some((line) => line.includes("hot job failure")), true);
-
-  shouldFail = false;
-  await publisher.publishHot(false);
-  assert.ok(logs.some((line) => line.includes("hot job recovered")));
-  const afterRecovery = logs.length;
-  await publisher.publishHot(false);
-  assert.equal(logs.length, afterRecovery);
-  await publisher.stop();
-});
-
-test("daily logs trace scheduled jobs and publications, and cold recovery stays independent", async (t) => {
-  const main: string[] = [];
-  const info: string[] = [];
-  let hotFails = false;
-  let coldFails = false;
-  const { publisher } = startPublisher({
-    log: (line: string) => main.push(line),
-    infoLog: (line: string) => info.push(line),
-    runCcusage: (async ({ offline }: { offline?: boolean }) => {
-      if (offline ? coldFails : hotFails) throw new Error("temporary failure");
-      return { document: { daily: [] }, stdout: "{}", stderr: "" };
-    }) as never,
-  });
-  t.after(() => publisher.stop());
+test("start checks in online, runs hot then queues the newest stale cold date; stop checks in offline", async () => {
+  const { publisher, controller, ccusageCalls } = makePublisher();
   await publisher.start();
-  publisher.scheduleColdHistory();
-  await flush();
-  await publisher.publishHot(false);
-  assert.equal(main.length, 0);
-  assert.ok(info.some((line) => line.includes("[cold]") && line.includes("source=scheduled")));
-  assert.ok(info.some((line) => line.includes("[hot]") && line.includes("completion duration=")));
-  assert.ok(info.some((line) => line.includes("mqtt response sent kind=usage") && line.includes("duration=")));
-  assert.ok(info.some((line) => line.includes("mqtt response sent kind=status")));
-  assert.ok(info.some((line) => line.includes("mqtt response sent kind=error")));
-
-  hotFails = true;
-  await publisher.publishHot(false);
-  coldFails = true;
-  publisher.scheduleColdHistory();
-  await flush();
-  coldFails = false;
-  publisher.scheduleColdHistory();
-  await flush();
-  assert.equal(main.filter((line) => line.includes("cold job recovered")).length, 1);
-  assert.equal(main.filter((line) => line.includes("hot job recovered")).length, 0);
-  hotFails = false;
-  await publisher.publishHot(false);
-  assert.equal(main.filter((line) => line.includes("hot job recovered")).length, 1);
-  const count = main.length;
-  publisher.scheduleColdHistory();
-  await flush();
-  await publisher.publishHot(false);
-  assert.equal(main.length, count);
-});
-
-test("on-demand hot commands log their lifecycle to both destinations", async (t) => {
-  const main: string[] = [];
-  const info: string[] = [];
-  let closed = false;
-  const { publisher } = startPublisher({ log: (line: string) => main.push(line), infoLog: (line: string) => info.push(line), closeLog: async () => { closed = true; } });
-  t.after(() => publisher.stop());
-  await publisher.start();
-  assert.equal(publisher.processCommand("quota-dashboard/v1/hosts/workstation/command", JSON.stringify({ schemaVersion: 2, requestId: "hot-123", category: "hot", from: "2026-09-12", to: "2026-09-13", mode: "online" })), true);
-  await flush();
-  for (const records of [main, info]) {
-    for (const event of ["receipt", "start", "completion duration="]) assert.ok(records.some((line) => line.includes("[hot] [hot-123]") && line.includes(event)));
-  }
+  await flush(30);
+  const bodies = controller.ingests();
+  assert.equal(bodies[0].status, "online");
+  assert.equal(bodies[0].run, undefined);
+  assert.equal(bodies[1].run?.category, "hot");
+  assert.deepEqual(ccusageCalls.map((call) => `${call.from}..${call.to}`), ["2026-09-12..2026-09-13", "2026-09-11..2026-09-11"]);
   await publisher.stop();
-  assert.equal(closed, true);
-});
-
-test("a hot command delivered again after its job finished sends a new run id", async (t) => {
-  const { publisher, client } = startPublisher({
-    runCcusage: (async () => ({ document: { daily: [] }, stdout: "{}", stderr: "" })) as never,
-  });
-  t.after(() => publisher.stop());
-  publisher.start();
-  client.emit("connect");
-  await flush();
-  client.publications.length = 0;
-  const command = JSON.stringify({ schemaVersion: 2, requestId: "hot-123", category: "hot", from: "2026-09-12", to: "2026-09-13", mode: "online" });
-  const topic = "quota-dashboard/v1/hosts/workstation/command";
-  assert.equal(publisher.processCommand(topic, command), true);
-  await flush();
-  assert.equal(publisher.processCommand(topic, command), true);
-  await flush();
-  const runIds = client.publications
-    .filter((publication) => publication.topic.includes("/usage/"))
-    .map((publication) => JSON.parse(publication.payload).runId as string);
-  assert.equal(runIds.length, 4);
-  // Each execution shares one id across its dates, and the two executions differ.
-  assert.equal(runIds[0], runIds[1]);
-  assert.equal(runIds[2], runIds[3]);
-  assert.notEqual(runIds[0], runIds[2]);
-  assert.ok(runIds.every((runId) => runId.startsWith("hot-123:")));
-});
-
-test("daily logs omit ccusage parse payloads while MQTT error payloads stay unchanged", async () => {
-  const logs: string[] = [];
-  const payload = '{"daily":[{"apiKey":"sensitive-value"}]}';
-  const error = new SyntaxError(`Unexpected token in ccusage output ${payload}`);
-  const { publisher, client } = startPublisher({
-    log: (message: string) => logs.push(message),
-    runCcusage: (async () => { throw error; }) as never,
-  });
-  publisher.start();
-  client.emit("connect");
-  await flush();
-  logs.length = 0;
-
-  const topic = "quota-dashboard/v1/hosts/workstation/command";
-  const coldCommand = JSON.stringify({ schemaVersion: 2, requestId: "parse-error-cold", category: "cold", from: "2026-09-13", to: "2026-09-13", mode: "offline" });
-  assert.equal(publisher.processCommand(topic, coldCommand), true);
-  await flush();
-
-  assert.ok(logs.some((line) => line.includes("invalid ccusage output (SyntaxError)")));
-  assert.equal(logs.some((line) => line.includes("sensitive-value")), false);
-  const hotCommand = JSON.stringify({ schemaVersion: 2, requestId: "parse-error-hot", category: "hot", from: "2026-09-13", to: "2026-09-13", mode: "online" });
-  assert.equal(publisher.processCommand(topic, hotCommand), true);
-  await flush();
-  assert.equal(logs.some((line) => line.includes("sensitive-value")), false);
-  assert.ok(client.publications.some((publication) => publication.topic.endsWith("/error") && publication.payload.includes("sensitive-value")));
-  await publisher.stop();
-});
-
-test("allows one hot and one cold ccusage job concurrently", async () => {
-  let resolveHot: (() => void) | undefined;
-  let resolveCold: (() => void) | undefined;
-  const hotGate = new Promise<void>((resolve) => { resolveHot = resolve; });
-  const coldGate = new Promise<void>((resolve) => { resolveCold = resolve; });
-  const calls: string[] = [];
-  const { publisher, client } = startPublisher({
-    runCcusage: (async ({ offline, range }: any) => {
-      calls.push(`${offline ? "cold" : "hot"}:${range.from}..${range.to}`);
-      if (offline) await coldGate;
-      else await hotGate;
-      return { document: { daily: [] }, stdout: "{}", stderr: "" };
-    }) as never,
-  });
-  publisher.start();
-  client.emit("connect");
-  await flush();
-  assert.equal(publisher.requestCold("2026-09-01"), true);
-  await flush();
-  assert.equal(calls.length, 2);
-  assert.ok(calls.some((call) => call.startsWith("hot:")));
-  assert.ok(calls.some((call) => call.startsWith("cold:")));
-  resolveHot?.();
-  resolveCold?.();
-  await publisher.stop();
-});
-
-test("reads timeout defaults and keeps URL logging redacted", () => {
-  const result = readRemotePublisherConfig({ MQTT_URL: "mqtt://broker" });
-  assert.equal(result.publishIntervalMs, 600_000);
-  assert.equal(result.hotTimeoutMs, 600_000);
-  assert.equal(result.coldTimeoutMs, 1_800_000);
-  assert.equal(result.coldMode, "offline");
-  assert.equal(result.reconnectTimeoutMs, 90_000);
-  assert.equal(readRemotePublisherConfig({ MQTT_RECONNECT_TIMEOUT_MS: "60000" }).reconnectTimeoutMs, 60_000);
-  for (const value of ["", "0", "-1", "NaN", "Infinity"]) {
-    assert.equal(readRemotePublisherConfig({ MQTT_RECONNECT_TIMEOUT_MS: value }).reconnectTimeoutMs, 90_000);
-  }
-  assert.equal(sanitizeMqttUrl("mqtt://user:pass@broker.local:1883/path?token=secret"), "mqtt://broker.local:1883");
+  assert.equal(controller.ingests().at(-1)!.status, "offline");
 });
 
 test("scheduled cold collection runs only the newest stale date and deduplicates while active", async () => {
-  let release: (() => void) | undefined;
-  const gate = new Promise<void>((resolve) => { release = resolve; });
-  const calls: string[] = [];
-  const { publisher } = startPublisher({
-    runCcusage: (async ({ range, offline }: any) => {
-      calls.push(`${range.from}:${range.to}:${offline}`);
-      await gate;
-      return { document: { daily: [] }, stdout: "{}", stderr: "" };
-    }) as never,
-  });
-  publisher.start();
+  let release!: () => void;
+  const { publisher, ccusageCalls } = makePublisher({ runCcusage: ((options: { range: { from: string; to: string } }) => {
+    ccusageCalls.push({ from: options.range.from, to: options.range.to });
+    return new Promise((resolve) => { release = () => resolve({ document: { daily: [] }, stdout: "", stderr: "" }); });
+  }) as never });
   assert.equal(publisher.scheduleColdHistory(), true);
   assert.equal(publisher.scheduleColdHistory(), false);
   await flush();
-  assert.deepEqual(calls, ["2026-09-11:2026-09-11:true"]);
-  release?.();
-  await flush();
-  await publisher.stop();
+  assert.deepEqual(ccusageCalls, [{ from: "2026-09-11", to: "2026-09-11" }]);
+  release();
+  await flush(20);
 });
 
-test("rejects impossible calendar dates for cold jobs", async () => {
-  const { publisher } = startPublisher();
-  publisher.start();
-  assert.equal(publisher.requestCold("2026-02-31"), false);
-  await publisher.stop();
+test("rejects impossible calendar dates for cold jobs", () => {
+  const { publisher } = makePublisher();
+  assert.equal(publisher.requestCold("2026-02-30", "2026-03-01"), false);
+  assert.equal(publisher.requestCold("2026-03-02", "2026-03-01"), false);
 });
 
-test("reconnect schedules the newest stale date after hot collection", async () => {
-  const calls: string[] = [];
-  const { publisher, client } = startPublisher({
-    runCcusage: (async ({ range, offline }: any) => {
-      calls.push(`${offline ? "cold" : "hot"}:${range.from}..${range.to}`);
-      return { document: { daily: [] }, stdout: "{}", stderr: "" };
-    }) as never,
-  });
-  publisher.start();
-  client.emit("connect");
-  await flush();
-  calls.length = 0;
-  client.emit("reconnect");
-  client.emit("connect");
-  await flush();
-  assert.deepEqual(calls, ["hot:2026-09-12..2026-09-13", "cold:2026-09-11..2026-09-11"]);
-  await publisher.stop();
-});
-
-for (const hotFails of [false, true]) {
-  test(`startup waits for hot collection before cold collection, hotFails=${hotFails}`, async (t) => {
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => { release = resolve; });
-    const calls: string[] = [];
-    const { publisher, client } = startPublisher({
-      runCcusage: async ({ offline }: { offline?: boolean }) => {
-        calls.push(offline ? "cold" : "hot");
-        if (!offline) {
-          await gate;
-          if (hotFails) throw new Error("hot failed");
-        }
-        return { document: { daily: [] }, stdout: "{}", stderr: "" };
-      },
-    });
-    t.after(async () => { release(); await publisher.stop(); });
-    await publisher.start();
-    client.emit("connect");
-    await flush();
-    assert.deepEqual(calls, ["hot"]);
-    release();
-    await flush();
-    assert.deepEqual(calls, ["hot", "cold"]);
-  });
-}
-
-test("watchdog exits on sustained startup failure without resetting on retries", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  const exits: number[] = [];
-  const logs: string[] = [];
-  const { publisher, client } = startPublisher({ exit: (code: number) => exits.push(code), log: (line: string) => logs.push(line) }, { reconnectTimeoutMs: 60_000 });
-  t.after(() => publisher.stop());
+test("the trigger listener wakes the agent to fetch its commands", async () => {
+  const { publisher, controller } = makePublisher({}, { triggerBind: { host: "127.0.0.1", port: 0 } });
   await publisher.start();
-  for (let attempt = 0; attempt < 11; attempt += 1) {
-    t.mock.timers.tick(5_000);
-    client.emit("error", new Error("connect EHOSTUNREACH"));
-    client.emit("reconnect");
-    client.emit("close");
-    client.emit("offline");
-  }
-  assert.deepEqual(exits, []);
-  t.mock.timers.tick(5_000);
-  assert.deepEqual(exits, [1]);
-  assert.ok(logs.some((line) => line.includes("FATAL") && line.includes("60000ms")));
-  t.mock.timers.tick(60_000);
-  assert.deepEqual(exits, [1]);
-});
-
-for (const event of ["offline", "close"]) {
-  test(`watchdog resets on successful connection and rearms on ${event}`, async (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout"] });
-    const exits: number[] = [];
-    const { publisher, client } = startPublisher({ exit: (code: number) => exits.push(code) });
-    t.after(() => publisher.stop());
-    await publisher.start();
-    t.mock.timers.tick(80_000);
-    client.emit("connect");
-    await flush();
-    client.emit("error", new Error("nonfatal MQTT error"));
-    t.mock.timers.tick(100_000);
-    assert.deepEqual(exits, []);
-    client.emit(event);
-    t.mock.timers.tick(80_000);
-    client.emit("connect");
-    await flush();
-    t.mock.timers.tick(100_000);
-    assert.deepEqual(exits, []);
-    client.emit(event);
-    t.mock.timers.tick(89_999);
-    assert.deepEqual(exits, []);
-    t.mock.timers.tick(1);
-    assert.deepEqual(exits, [1]);
-  });
-}
-
-test("stop cancels the watchdog", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  const exits: number[] = [];
-  const { publisher, client } = startPublisher({ exit: (code: number) => exits.push(code) });
-  await publisher.start();
+  await flush(30);
+  const address = publisher.triggerAddress;
+  assert.ok(address);
+  const before = controller.sent.filter((request) => request.method === "GET").length;
+  const response = await fetch(`http://127.0.0.1:${address.port}/trigger`, { method: "POST", headers: { Origin: "https://quota.example" } });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("access-control-allow-origin"), "https://quota.example");
+  await flush(20);
+  assert.equal(controller.sent.filter((request) => request.method === "GET").length, before + 1);
   await publisher.stop();
-  t.mock.timers.tick(180_000);
-  assert.deepEqual(exits, []);
-  assert.equal(client.listenerCount("close"), 0);
 });
 
-test("watchdog exits even while a job is stuck waiting for an MQTT acknowledgement", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  const exits: number[] = [];
-  const { publisher, client } = startPublisher({ exit: (code: number) => exits.push(code) });
-  let acknowledge!: () => void;
-  client.publish = (_topic, _payload, _options, callback) => { acknowledge = () => callback(null); };
-  t.after(async () => { acknowledge?.(); await publisher.stop(); });
-  await publisher.start();
-  const job = publisher.publishHot();
-  await flush();
-  client.emit("offline");
-  t.mock.timers.tick(90_000);
-  assert.deepEqual(exits, [1]);
-  acknowledge();
-  await job;
+test("reads the agent's settings and refuses incomplete ones", () => {
+  const base = { QUOTA_DASHBOARD_URL: "https://quota.example", REMOTE_API_TOKEN: "t", HOST_ID: "Mac Book", CCUSAGE_TIMEZONE: "UTC" };
+  const read = readRemotePublisherConfig(base);
+  assert.equal(read.hostId, "Mac-Book");
+  assert.equal(read.publishIntervalMs, 10 * 60 * 1000);
+  assert.equal(read.commandPollIntervalMs, 0);
+  assert.equal(read.hotTimeoutMs, 10 * 60 * 1000);
+  assert.equal(read.coldTimeoutMs, 30 * 60 * 1000);
+  assert.equal(read.triggerBind, null);
+  assert.deepEqual(read.headers, []);
+  assert.equal(readRemotePublisherConfig({ ...base, REMOTE_COMMAND_POLL_INTERVAL_MS: "15000", REMOTE_HOT_INTERVAL_MS: "300000" }).commandPollIntervalMs, 15_000);
+  assert.deepEqual(readRemotePublisherConfig({ ...base, REMOTE_TRIGGER_BIND: "4174" }).triggerBind, { host: "127.0.0.1", port: 4174 });
+  assert.deepEqual(readRemotePublisherConfig({ ...base, REMOTE_TRIGGER_BIND: "0.0.0.0:4180", REMOTE_TRIGGER_URL: "http://192.168.1.5:4180/trigger" }).triggerBind, { host: "0.0.0.0", port: 4180 });
+  assert.deepEqual(readRemotePublisherConfig({ ...base, REMOTE_TRIGGER_ALLOWED_ORIGINS: "http://192.168.1.2:4173, https://quota.lan/" }).triggerAllowedOrigins, ["http://192.168.1.2:4173", "https://quota.lan"]);
+  assert.throws(() => readRemotePublisherConfig({ ...base, QUOTA_DASHBOARD_URL: "" }), /QUOTA_DASHBOARD_URL/);
+  assert.throws(() => readRemotePublisherConfig({ ...base, REMOTE_API_TOKEN: " " }), /REMOTE_API_TOKEN/);
+  assert.throws(() => readRemotePublisherConfig({ ...base, REMOTE_TRIGGER_URL: "http://192.168.1.5:4174/trigger" }), /REMOTE_TRIGGER_BIND/);
+  assert.throws(() => readRemotePublisherConfig({ ...base, REMOTE_TRIGGER_BIND: "4174", REMOTE_TRIGGER_URL: "ftp://x/trigger" }), /REMOTE_TRIGGER_URL/);
+  assert.throws(() => readRemotePublisherConfig({ ...base, REMOTE_TRIGGER_BIND: "host:99999" }), /REMOTE_TRIGGER_BIND/);
+  assert.throws(() => readRemotePublisherConfig({ ...base, REMOTE_HEADER_KEY_1: "X-A" }), /REMOTE_HEADER_VALUE_1/);
 });

@@ -1,0 +1,124 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { COMMAND_LEASE_MS, COMMAND_TTL_MS, MAX_COMMAND_DELIVERIES, RemoteHostStore } from "./remote-host-store.js";
+import { REMOTE_SCHEMA_VERSION, type IngestRequest, type RemoteCommand } from "../remote/protocol.js";
+
+async function withStore(run: (store: RemoteHostStore, context: { directory: string; advance: (milliseconds: number) => void; reopen: () => Promise<RemoteHostStore> }) => Promise<void>, maxHosts?: number): Promise<void> {
+  const directory = await mkdtemp(join(tmpdir(), "quota-remote-hosts-"));
+  let now = Date.parse("2026-09-13T12:00:00.000Z");
+  const options = { directory, now: () => now, maxHosts };
+  try {
+    await run(new RemoteHostStore(options), {
+      directory,
+      advance: (milliseconds) => { now += milliseconds; },
+      reopen: async () => { const store = new RemoteHostStore(options); await store.load(); return store; },
+    });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+function checkIn(overrides: Partial<IngestRequest> = {}): IngestRequest {
+  return { schemaVersion: REMOTE_SCHEMA_VERSION, hostId: "laptop", publisherId: "p1", sequence: 1, sentAt: "2026-09-13T12:00:00.000Z", timezone: "UTC", ...overrides };
+}
+
+const hot: RemoteCommand = { requestId: "hot-1", category: "hot", from: "2026-09-12", to: "2026-09-13", mode: "online" };
+const cold: RemoteCommand = { requestId: "cold-1", category: "cold", from: "2026-08-01", to: "2026-08-31", mode: "offline" };
+
+test("a check-in records presence, status and trigger URL, and survives a restart", async () => {
+  await withStore(async (store, { reopen }) => {
+    assert.equal(await store.recordContact(checkIn({ status: "error", error: "ccusage failed", triggerUrl: "http://192.168.1.5:4174/trigger" }), null), true);
+    const reopened = await reopen();
+    const host = reopened.get("laptop")!;
+    assert.equal(host.lastSeen, "2026-09-13T12:00:00.000Z");
+    assert.equal(host.status, "error");
+    assert.equal(host.error, "ccusage failed");
+    assert.equal(host.triggerUrl, "http://192.168.1.5:4174/trigger");
+    assert.equal(host.timezone, "UTC");
+  });
+});
+
+test("status only moves forward within one agent process, but a new process always wins", async () => {
+  await withStore(async (store) => {
+    await store.recordContact(checkIn({ sequence: 5, status: "ok" }), null);
+    await store.recordContact(checkIn({ sequence: 4, status: "error", error: "old" }), null);
+    assert.equal(store.get("laptop")!.status, "ok");
+    await store.recordContact(checkIn({ publisherId: "p2", sequence: 1, status: "online" }), null);
+    assert.equal(store.get("laptop")!.status, "online");
+    // A check-in without a status keeps the last one.
+    await store.recordContact(checkIn({ publisherId: "p2", sequence: 2 }), null);
+    assert.equal(store.get("laptop")!.status, "online");
+  });
+});
+
+test("queued commands are on disk before enqueue resolves, and survive a restart", async () => {
+  await withStore(async (store, { directory, reopen }) => {
+    await store.recordContact(checkIn(), null);
+    assert.equal(await store.enqueue("laptop", hot), "queued");
+    assert.equal(await store.enqueue("laptop", hot), "duplicate");
+    const saved = JSON.parse(await readFile(join(directory, "laptop.json"), "utf8")) as { commands: Array<{ requestId: string }> };
+    assert.deepEqual(saved.commands.map((command) => command.requestId), ["hot-1"]);
+    const reopened = await reopen();
+    assert.deepEqual((await reopened.lease("laptop")).map((command) => command.requestId), ["hot-1"]);
+  });
+});
+
+test("a leased command is held back until its lease ends, and an acknowledgement removes it", async () => {
+  await withStore(async (store, { advance }) => {
+    await store.recordContact(checkIn(), null);
+    await store.enqueue("laptop", cold);
+    assert.deepEqual(await store.lease("laptop"), [cold]);
+    assert.deepEqual(await store.lease("laptop"), []);
+    advance(COMMAND_LEASE_MS.cold - 1);
+    assert.deepEqual(await store.lease("laptop"), []);
+    advance(1);
+    assert.deepEqual(await store.lease("laptop"), [cold]);
+    await store.recordContact(checkIn({ sequence: 2, completed: ["cold-1"] }), null);
+    advance(COMMAND_LEASE_MS.cold);
+    assert.deepEqual(await store.lease("laptop"), []);
+    assert.equal(store.get("laptop")!.commands.length, 0);
+  });
+});
+
+test("commands expire by category, and one that keeps failing is dropped after its last delivery", async () => {
+  await withStore(async (store, { advance }) => {
+    await store.recordContact(checkIn(), null);
+    await store.enqueue("laptop", hot);
+    await store.enqueue("laptop", cold);
+    advance(COMMAND_TTL_MS.hot);
+    assert.deepEqual((await store.lease("laptop")).map((command) => command.requestId), ["cold-1"]);
+    for (let delivery = 1; delivery < MAX_COMMAND_DELIVERIES; delivery += 1) {
+      advance(COMMAND_LEASE_MS.cold);
+      assert.deepEqual((await store.lease("laptop")).map((command) => command.requestId), ["cold-1"], `delivery ${delivery + 1}`);
+    }
+    advance(COMMAND_LEASE_MS.cold);
+    assert.deepEqual(await store.lease("laptop"), []);
+    assert.equal(store.get("laptop")!.commands.length, 0);
+  });
+});
+
+test("only known hosts get commands, and new hosts stop at the limit", async () => {
+  await withStore(async (store) => {
+    assert.equal(await store.enqueue("ghost", hot), "full");
+    assert.equal(await store.recordContact(checkIn({ hostId: "one" }), null), true);
+    assert.equal(await store.touch("two"), true);
+    assert.equal(store.full, true);
+    assert.equal(await store.recordContact(checkIn({ hostId: "three" }), null), false);
+    assert.deepEqual(store.hostIds().sort(), ["one", "two"]);
+  }, 2);
+});
+
+test("unreadable or misnamed host files are skipped on load", async () => {
+  await withStore(async (_store, { directory, reopen }) => {
+    await writeFile(join(directory, "broken.json"), "{");
+    await writeFile(join(directory, "other.json"), JSON.stringify({ hostId: "laptop", commands: [] }));
+    await writeFile(join(directory, "good.json"), JSON.stringify({ hostId: "good", lastSeen: "2026-09-13T11:00:00.000Z", commands: [{ requestId: "x", category: "warm" }] }));
+    const store = await reopen();
+    assert.deepEqual(store.hostIds(), ["good"]);
+    assert.deepEqual(store.get("good")!.commands, []);
+  });
+});

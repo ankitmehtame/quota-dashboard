@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { aggregateUsageSeverity, offlineUsageWarning } from "./usage-health.js";
 
 const offline = {
-  local: false, brokerConnected: true, publisherStatus: "offline", error: null,
+  local: false, publisherStatus: "offline", error: null,
   included: true, generatedAt: "2025-01-01T00:00:00Z", today: "2026-01-02",
   now: Date.parse("2026-01-02T12:00:00Z"),
   missingDates: ["2025-12-30", "2025-12-31", "2026-01-01", "2026-01-02"],
@@ -31,7 +31,7 @@ test("historical and interior gaps are not offline warnings", () => {
 
 test("offline evidence and valid timestamps are required, real errors win", () => {
   for (const override of [
-    { local: true }, { brokerConnected: false }, { publisherStatus: "online" },
+    { local: true }, { publisherStatus: "online" },
     { publisherStatus: undefined }, { error: "Collection failed" }, { included: false },
     { generatedAt: "invalid" }, { generatedAt: "2026-01-02T12:02:00Z" },
   ]) assert.equal(offlineUsageWarning({ ...offline, ...override }), false);

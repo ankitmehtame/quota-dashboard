@@ -112,9 +112,9 @@ printf '{"daily":[]}\\n'
       CCUSAGE_HOT_INTERVAL_MS: "600000",
       CCUSAGE_COLD_INTERVAL_MS: "600000",
       CCUSAGE_COLD_MODE: "offline",
-      MQTT_STALE_AFTER_SECONDS: "900",
+      REMOTE_STALE_AFTER_SECONDS: "900",
       HOT_COUNTER: counter,
-      MQTT_ENABLED: "false",
+     
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
