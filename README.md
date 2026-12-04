@@ -829,7 +829,8 @@ Its 202 response means queued, not completed; `localAccepted: false` reports a f
 local queue for an all-host request, while a targeted local request returns 429. A
 request for one remote host returns 202 only once the command is in that host's queue:
 404 if the host has never checked in, 429 if its queue is full, and 500 if the queue could
-not be written.
+not be written. A refresh or all-host backfill returns 500 with `failedHosts` when a
+remote host's queue could not be written.
 Analytics queries share pacing across hot and cold work and retry 429s with bounded
 backoff. Long ranges may take many minutes; failed dates remain eligible for retry.
 

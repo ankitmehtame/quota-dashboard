@@ -248,6 +248,15 @@ test("stopping during a cold retry delay ends the wait at once and checks in off
   assert.ok(logs.some((line) => /abandoned reason=stopping/.test(line)));
 });
 
+test("a 200 without ok: true is not taken as accepted, so acknowledgements are kept for the next request", async () => {
+  const { publisher, controller } = makePublisher();
+  (publisher as unknown as { pendingAcks: Set<string> }).pendingAcks.add("done-1");
+  controller.queue.push(() => Response.json({ ok: false }));
+  assert.equal(await publisher.checkIn(), false);
+  assert.equal(await publisher.checkIn(), true);
+  assert.deepEqual(controller.ingests().map((body) => body.completed), [["done-1"], ["done-1"]]);
+});
+
 test("logs never contain the token or custom header values", async () => {
   const { publisher, controller, logs, infoLogs } = makePublisher({
     runCcusage: (async () => { throw new Error("failed with secret-token-value and cf-secret-value"); }) as never,

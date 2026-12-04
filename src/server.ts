@@ -895,7 +895,7 @@ async function importCursorUsage(request: import("node:http").IncomingMessage, r
  */
 type RemoteDispatchResult = Awaited<ReturnType<typeof remoteHosts.enqueue>> | "failed";
 
-async function dispatchRemoteCommand(command: RemoteCommand, httpId: string | undefined, hostId?: string): Promise<RemoteDispatchResult[]> {
+async function dispatchRemoteCommand(command: RemoteCommand, httpId: string | undefined, hostId?: string): Promise<Array<{ target: string; result: RemoteDispatchResult }>> {
   const { requestId, category, from, to, mode } = command;
   // A broadcast skips hosts gone longer than a cold command would wait for them: a retired host gathers no queue.
   const now = Date.now();
@@ -904,7 +904,7 @@ async function dispatchRemoteCommand(command: RemoteCommand, httpId: string | un
     return Number.isFinite(lastSeen) && now - lastSeen < COMMAND_TTL_MS.cold;
   };
   const targets = (hostId ? [hostId] : remoteHosts.hostIds().filter(recent)).filter((target) => target !== localHostId);
-  return Promise.all(targets.map(async (target): Promise<RemoteDispatchResult> => {
+  return Promise.all(targets.map(async (target) => {
     if (category === "cold") logColdLocal(requestId, `remote dispatch${httpId ? ` httpId=${httpId}` : ""} target=${target} range=${from}..${to} mode=${mode}`);
     let result: RemoteDispatchResult;
     try {
@@ -915,8 +915,14 @@ async function dispatchRemoteCommand(command: RemoteCommand, httpId: string | un
     const reason = result === "duplicate" ? " duplicate=true" : result === "full" ? " reason=queue-full" : result === "unknown" ? " reason=unknown-host" : result === "failed" ? " reason=write-failure" : "";
     dailyLogger.log(`[${category}] [remote] [${requestId}] command ${result === "queued" || result === "duplicate" ? "queued" : "failed"}${reason}${httpId ? ` httpId=${httpId}` : ""} target=${target} range=${from}..${to} mode=${mode}`);
     if (result === "queued") void wakeRemoteHost(target, requestId, category);
-    return result;
+    return { target, result };
   }));
+}
+
+/** A 500 naming the remote hosts whose queue could not be written, or null when every write that was tried landed. */
+function remoteWriteFailure(results: Array<{ target: string; result: RemoteDispatchResult }>): { error: string; failedHosts: string[] } | null {
+  const failedHosts = results.filter(({ result }) => result === "failed").map(({ target }) => target);
+  return failedHosts.length ? { error: `Command could not be queued for ${failedHosts.join(", ")}`, failedHosts } : null;
 }
 
 /** Ask an always-on agent to fetch its commands now. Best effort: the command waits in the queue either way. */
@@ -1068,7 +1074,9 @@ async function handleApi(request: import("node:http").IncomingMessage, response:
     const requestId = randomUUID();
     logHotLocal(requestId, `API receipt httpId=${httpId} requestId=${requestId} range=${range.from}..${range.to}`);
     queueLocalHot(false, { httpId, requestId });
-    await dispatchRemoteCommand({ requestId, category: "hot", from: range.from, to: range.to, mode: "online" }, httpId);
+    // A 202 means every remote host has the refresh on disk. The local refresh runs either way.
+    const failure = remoteWriteFailure(await dispatchRemoteCommand({ requestId, category: "hot", from: range.from, to: range.to, mode: "online" }, httpId));
+    if (failure) return json(response, 500, failure);
     return json(response, 202, { accepted: true, category: "hot", from: range.from, to: range.to });
   }
   if (request.method === "POST" && url.pathname === "/api/v1/usage/cold") {
@@ -1100,11 +1108,13 @@ async function handleApi(request: import("node:http").IncomingMessage, response:
       if (!hostId && (queueResult === "accepted" || queueResult === "duplicate")) localAccepted = true;
     }
     if (!hostId || hostId !== localHostId) {
-      const [result] = await dispatchRemoteCommand({ requestId, category: "cold", from, to, mode }, httpId, hostId);
-      // A backfill for one remote host is accepted only once it is in that host's queue.
+      const results = await dispatchRemoteCommand({ requestId, category: "cold", from, to, mode }, httpId, hostId);
+      // A backfill is accepted only once it is in the queue of the host asked for, or of every host for an all-host request.
+      const result = results[0]?.result;
       if (hostId && result === "unknown") return json(response, 404, { error: `Host ${hostId} has not checked in with this dashboard` });
       if (hostId && result === "full") return json(response, 429, { error: `Command queue for ${hostId} is full` });
-      if (hostId && result === "failed") return json(response, 500, { error: "Command could not be queued" });
+      const failure = remoteWriteFailure(results);
+      if (failure) return json(response, 500, { ...failure, requestId });
     }
     return json(response, 202, { accepted: true, requestId, ...(localAccepted === undefined ? {} : { localAccepted }), category: "cold", from, to, mode, hostId: target });
   }

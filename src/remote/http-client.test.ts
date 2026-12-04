@@ -122,3 +122,14 @@ test("a 200 whose body is cut off is a retryable network failure, not an empty s
   const client = new RemoteHttpClient({ baseUrl: "https://quota.example", token: "t0ken", fetch: fakeFetch(() => new Response(body, { status: 200 })).fetch });
   await assert.rejects(client.post("/api/v1/remote/ingest", {}), (error: unknown) => error instanceof RemoteHttpError && error.kind === "network" && error.retryable && /response body/.test(error.message));
 });
+
+test("a custom header replaces a default of the same name in any case, but the body stays JSON", async () => {
+  const { fetch, calls } = fakeFetch(() => Response.json({ ok: true }));
+  const client = new RemoteHttpClient({ baseUrl: "https://quota.example", token: "t0ken", fetch, headers: [{ name: "accept", value: "application/vnd.custom+json" }, { name: "content-type", value: "text/plain" }] });
+  await client.post("/api/v1/remote/ingest", {});
+  const raw = calls[0].init.headers as Record<string, string>;
+  assert.deepEqual(Object.keys(raw).filter((name) => name.toLowerCase() === "accept"), ["accept"]);
+  assert.equal(headersOf(calls[0]).accept, "application/vnd.custom+json");
+  assert.deepEqual(Object.keys(raw).filter((name) => name.toLowerCase() === "content-type"), ["Content-Type"]);
+  assert.equal(headersOf(calls[0])["content-type"], "application/json");
+});

@@ -151,6 +151,15 @@ test("remote agents push usage, receive queued commands and acknowledge them ove
     assert.deepEqual(saved.commands, []);
     assert.equal(saved.triggerUrl, triggerUrl);
 
+    // A refresh that cannot be written to a host's queue is not accepted.
+    const hostFile = join(root, "data", "usage", ".remote-hosts", "laptop.json");
+    await rm(hostFile);
+    await mkdir(hostFile);
+    const unwritable = await fetch(`${base}/api/v1/usage/refresh`, { method: "POST" });
+    assert.equal(unwritable.status, 500);
+    assert.deepEqual(((await unwritable.json()) as { failedHosts: string[] }).failedHosts, ["laptop"]);
+    await rm(hostFile, { recursive: true });
+
     // A cold backfill for one host is queued for that host only.
     const cold = await fetch(`${base}/api/v1/usage/cold`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ hostId: "laptop", from: yesterday, to: today, requestId: "cold-req-1" }) });
     assert.equal(cold.status, 202);
