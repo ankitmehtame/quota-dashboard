@@ -107,6 +107,17 @@ test("refresh waits for every host to report a newer hot run", () => {
   assert.equal(status.textContent, "Usage refresh complete");
 });
 
+test("refresh completes when a host's hot run is stamped earlier after a clock correction", () => {
+  const { api, status } = setup();
+  const host = { hostId: "remote", category: "hot", generatedAt: "2026-10-21T17:00:00Z", status: "ok" };
+  api.beginRefresh("refresh-button");
+  api.startHotUsagePolling(new Map([["remote", { generatedAt: Date.parse(host.generatedAt), error: null }]]), { hosts: [host] }, Date.now(), new Set(["remote"]));
+  api.endRefresh();
+  assert.equal(api.evaluate({ hosts: [host] }), false);
+  assert.equal(api.evaluate({ hosts: [{ ...host, generatedAt: "2026-10-21T12:00:00Z" }] }), true);
+  assert.equal(status.textContent, "Usage refresh complete");
+});
+
 test("manual refresh waits for analytics and reports its failure", () => {
   const { api, status } = setup();
   const host = { hostId: "local", category: "hot", generatedAt: "2026-10-21T12:00:00Z", status: "online" };
