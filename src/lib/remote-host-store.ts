@@ -272,8 +272,9 @@ export class RemoteHostStore {
    * Store a hot run unless a newer one is already stored. Requests can arrive out of order, even across an agent restart,
    * and an older run must not replace newer usage. Within one agent process the sequence decides; across processes,
    * generatedAt does, unless the stored run claims a time ahead of the dashboard's clock (a host whose clock was ahead
-   * must not be locked out once it is corrected). The run is stored while the host is locked, and recorded as the newest
-   * only after it is stored, so a failed store leaves a retry free to store it.
+   * must not be locked out once it is corrected). While the host is locked, the run is first saved as the newest, then
+   * its usage is stored: the marker is on disk before any usage it protects, so it survives a restart, and a failed
+   * marker write stores nothing. A replay of the same run is allowed, so a retry after a failed store lands.
    */
   async storeHotRun(hostId: string, run: { publisherId: string; sequence: number; generatedAt: string }, store: () => Promise<void>): Promise<"stored" | "superseded" | "unknown"> {
     const previous = this.locks.get(hostId) ?? Promise.resolve();
@@ -282,18 +283,16 @@ export class RemoteHostStore {
       if (!existing) return "unknown";
       const storedAt = Date.parse(existing.hotGeneratedAt ?? "");
       const superseded = existing.hotPublisherId === run.publisherId
-        ? run.sequence <= existing.hotSequence
+        ? run.sequence < existing.hotSequence
         : Number.isFinite(storedAt) && Date.parse(run.generatedAt) < storedAt && storedAt <= this.now() + HOT_CLOCK_SKEW_MS;
       if (superseded) return "superseded";
-      await store();
       const draft = copyRecord(existing);
       draft.hotPublisherId = run.publisherId;
       draft.hotSequence = run.sequence;
       draft.hotGeneratedAt = run.generatedAt;
-      // The usage is stored now, so the dashboard holds this run as the newest even if the record cannot be written:
-      // otherwise an older run could replace it. The next write of the record saves it.
-      this.hosts.set(hostId, draft);
       await this.write(draft);
+      this.hosts.set(hostId, draft);
+      await store();
       return "stored";
     });
     this.locks.set(hostId, next);
