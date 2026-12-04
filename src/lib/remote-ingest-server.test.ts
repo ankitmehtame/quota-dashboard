@@ -160,6 +160,16 @@ test("remote agents push usage, receive queued commands and acknowledge them ove
     assert.deepEqual(((await unwritable.json()) as { failedHosts: string[] }).failedHosts, ["laptop"]);
     await rm(hostFile, { recursive: true });
 
+    // A second refresh before the first is delivered merges into it, and still wakes the agent.
+    const wakesBefore = triggers.length;
+    assert.equal((await fetch(`${base}/api/v1/usage/refresh`, { method: "POST" })).status, 202);
+    assert.equal((await fetch(`${base}/api/v1/usage/refresh`, { method: "POST" })).status, 202);
+    const wakeDeadline = Date.now() + 5_000;
+    while (triggers.length < wakesBefore + 2 && Date.now() < wakeDeadline) await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(triggers.length, wakesBefore + 2);
+    const merged = await fetch(`${base}/api/v1/remote/commands?hostId=laptop`, { headers: { Authorization: `Bearer ${TOKEN}` } });
+    assert.equal(((await merged.json()) as { commands: unknown[] }).commands.length, 1);
+
     // A cold backfill for one host is queued for that host only.
     const cold = await fetch(`${base}/api/v1/usage/cold`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ hostId: "laptop", from: yesterday, to: today, requestId: "cold-req-1" }) });
     assert.equal(cold.status, 202);

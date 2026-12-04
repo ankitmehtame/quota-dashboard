@@ -912,9 +912,10 @@ async function dispatchRemoteCommand(command: RemoteCommand, httpId: string | un
     } catch {
       result = "failed";
     }
-    const reason = result === "duplicate" ? " duplicate=true" : result === "full" ? " reason=queue-full" : result === "unknown" ? " reason=unknown-host" : result === "failed" ? " reason=write-failure" : "";
-    dailyLogger.log(`[${category}] [remote] [${requestId}] command ${result === "queued" || result === "duplicate" ? "queued" : "failed"}${reason}${httpId ? ` httpId=${httpId}` : ""} target=${target} range=${from}..${to} mode=${mode}`);
-    if (result === "queued") void wakeRemoteHost(target, requestId, category);
+    const reason = result === "duplicate" ? " duplicate=true" : result === "coalesced" ? " coalesced=true" : result === "full" ? " reason=queue-full" : result === "unknown" ? " reason=unknown-host" : result === "failed" ? " reason=write-failure" : "";
+    dailyLogger.log(`[${category}] [remote] [${requestId}] command ${result === "queued" || result === "coalesced" || result === "duplicate" ? "queued" : "failed"}${reason}${httpId ? ` httpId=${httpId}` : ""} target=${target} range=${from}..${to} mode=${mode}`);
+    // Undelivered work merged with this request is woken again too: the wake for it may have been missed.
+    if (result === "queued" || result === "coalesced") void wakeRemoteHost(target, requestId, category);
     return { target, result };
   }));
 }
