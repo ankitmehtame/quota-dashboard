@@ -1011,7 +1011,7 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
   const contact = await remoteHosts.recordContact(ingest, timezoneError);
   if (contact === "full") return json(response, 429, { error: "Too many remote hosts" });
   dashboardCache.clear();
-  dailyLogger.log(`remote ingest received httpId=${httpId} host=${hostId}${ingest.status ? ` status=${ingest.status}` : ""}${ingest.run ? ` category=${ingest.run.category} runId=${ingest.run.runId} days=${ingest.run.days.length}` : ""}${ingest.completed?.length ? ` completed=${ingest.completed.length}` : ""}`);
+  dailyLogger.log(`remote ingest received httpId=${httpId} host=${hostId}${contact === "superseded" ? " contact=superseded" : ""}${ingest.status ? ` status=${ingest.status}` : ""}${ingest.run ? ` category=${ingest.run.category} runId=${ingest.run.runId} days=${ingest.run.days.length}` : ""}${ingest.completed?.length ? ` completed=${ingest.completed.length}` : ""}`);
   if (ingest.run && timezoneError) {
     dailyLogger.log(`remote ingest rejected httpId=${httpId} host=${hostId} reason=timezone`);
     return json(response, 422, { error: timezoneError });
@@ -1025,7 +1025,8 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
     const storeRun = async () => {
       const generatedAt = Date.parse(ingest.run!.generatedAt);
       for (const snapshot of usageSnapshots(ingest)) {
-        const existingAt = await usageStore.newestStoredAt(hostId, snapshot.date, Date.now() + 60_000).catch(() => null);
+        // A read error fails the upload (500) rather than letting it overwrite usage it could not check.
+        const existingAt = await usageStore.newestStoredAt(hostId, snapshot.date, Date.now() + 60_000);
         if (existingAt !== null && existingAt > generatedAt) {
           dailyLogger.log(`remote ingest skipped httpId=${httpId} host=${hostId} date=${snapshot.date} runId=${ingest.run!.runId} reason=newer-usage-stored`);
           continue;

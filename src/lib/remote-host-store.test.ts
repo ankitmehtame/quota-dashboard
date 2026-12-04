@@ -345,3 +345,12 @@ test("a lease for an agent process that has since been replaced hands out nothin
     assert.deepEqual((await store.lease("laptop", "p2")).map((command) => command.requestId), ["cold-1"]);
   });
 });
+
+test("after a clean offline check-in, a restarted agent is accepted even with its clock set back", async () => {
+  await withStore(async (store) => {
+    await store.recordContact(checkIn({ publisherId: "p1", sequence: 3, sentAt: "2026-09-13T12:00:00.000Z", status: "offline" }), null);
+    assert.equal(await store.recordContact(checkIn({ publisherId: "p2", sequence: 1, sentAt: "2026-09-13T11:55:00.000Z", status: "online" }), null), "recorded");
+    assert.equal(store.get("laptop")!.status, "online");
+    assert.equal(store.get("laptop")!.publisherId, "p2");
+  });
+});
