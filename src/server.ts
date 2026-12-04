@@ -1018,30 +1018,28 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
   }
   if (ingest.run) {
     // One request holds a whole hot run, or one chunk of a cold run. Dates are stored in order, through the same
-    // per-host queue as every other request from this host, and the agent hears about a failure.
-    const storeRun = async () => { for (const snapshot of usageSnapshots(ingest)) await remoteUsagePersistence.store(snapshot); };
+    // per-host queue as every other request from this host, and the agent hears about a failure. HTTP requests can
+    // arrive out of order, so a date whose stored usage is newer than this run (of either category) is left alone.
+    // Snapshots stamped ahead of the dashboard's clock are left out of that comparison, so they neither block this
+    // run nor hide a corrected snapshot written after them. Callers hold the host's lock.
+    const storeRun = async () => {
+      const generatedAt = Date.parse(ingest.run!.generatedAt);
+      for (const snapshot of usageSnapshots(ingest)) {
+        const existingAt = await usageStore.newestStoredAt(hostId, snapshot.date, Date.now() + 60_000).catch(() => null);
+        if (existingAt !== null && existingAt > generatedAt) {
+          dailyLogger.log(`remote ingest skipped httpId=${httpId} host=${hostId} date=${snapshot.date} runId=${ingest.run!.runId} reason=newer-usage-stored`);
+          continue;
+        }
+        await remoteUsagePersistence.store(snapshot);
+      }
+    };
     try {
-      // HTTP requests can arrive out of order: a hot upload whose request timed out on the agent, or one sent just
-      // before the agent restarted, may land after a newer run. Such a run is answered but not stored.
       if (ingest.run.category === "hot") {
+        // A hot upload that timed out on the agent, or was sent just before it restarted, may land after a newer run.
         const outcome = await remoteHosts.storeHotRun(hostId, { publisherId: ingest.publisherId, sequence: ingest.sequence, generatedAt: ingest.run.generatedAt }, storeRun);
         if (outcome === "superseded") dailyLogger.log(`remote ingest skipped httpId=${httpId} host=${hostId} runId=${ingest.run.runId} reason=superseded sequence=${ingest.sequence}`);
       } else {
-        // A cold chunk generated before a date's newest stored usage (a hot run that overtook a late chunk) must not
-        // replace it. Checked and stored while the host is locked, so a hot run cannot slip in between.
-        await remoteHosts.withHost(hostId, async () => {
-          const generatedAt = Date.parse(ingest.run!.generatedAt);
-          for (const snapshot of usageSnapshots(ingest)) {
-            // Snapshots stamped ahead of the dashboard's clock are left out, so they neither block this chunk nor hide a
-            // corrected snapshot written after them.
-            const existingAt = await usageStore.newestStoredAt(hostId, snapshot.date, Date.now() + 60_000).catch(() => null);
-            if (existingAt !== null && existingAt > generatedAt) {
-              dailyLogger.log(`remote ingest skipped httpId=${httpId} host=${hostId} date=${snapshot.date} runId=${ingest.run!.runId} reason=newer-usage-stored`);
-              continue;
-            }
-            await remoteUsagePersistence.store(snapshot);
-          }
-        });
+        await remoteHosts.withHost(hostId, storeRun);
       }
     } catch {
       dashboardCache.clear();
@@ -1050,7 +1048,8 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
     dashboardCache.clear();
   }
   // A replaced agent process gets no commands: leasing them to it would hide them from the live one.
-  const commands = ingest.status === "offline" || contact === "superseded" ? [] : await remoteHosts.lease(hostId);
+  // The agent is checked again when leasing: its replacement may have checked in while this request was being stored.
+  const commands = ingest.status === "offline" || contact === "superseded" ? [] : await remoteHosts.lease(hostId, ingest.publisherId);
   if (commands.length) dailyLogger.log(`remote commands delivered httpId=${httpId} host=${hostId} count=${commands.length}`);
   return json(response, 200, { ok: true, commands });
 }

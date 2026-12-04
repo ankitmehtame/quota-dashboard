@@ -335,3 +335,13 @@ test("a late request from a replaced agent process leaves the host's ingest erro
     assert.equal(store.get("laptop")!.status, "ok");
   });
 });
+
+test("a lease for an agent process that has since been replaced hands out nothing", async () => {
+  await withStore(async (store) => {
+    await store.recordContact(checkIn({ publisherId: "p1", sentAt: "2026-09-13T11:59:00.000Z" }), null);
+    await store.enqueue("laptop", cold);
+    await store.recordContact(checkIn({ publisherId: "p2", sentAt: "2026-09-13T12:00:00.000Z" }), null);
+    assert.deepEqual(await store.lease("laptop", "p1"), []);
+    assert.deepEqual((await store.lease("laptop", "p2")).map((command) => command.requestId), ["cold-1"]);
+  });
+});
