@@ -1678,7 +1678,9 @@ function evaluateHotUsagePoll(poller: NonNullable<typeof hotUsagePoller>, usage:
       if (host.category !== "hot" || !host.generatedAt) return false;
       const generatedAt = Date.parse(host.generatedAt);
       const previous = poller.baseline.get(host.hostId);
-      return Number.isFinite(generatedAt) && (!previous || !Number.isFinite(previous.generatedAt) || generatedAt > previous.generatedAt);
+      // The server changes a host's hot-run timestamp only when a whole run is stored, so any change is a new run.
+      // A run from a corrected clock can be stamped earlier than the one before it.
+      return Number.isFinite(generatedAt) && (!previous || !Number.isFinite(previous.generatedAt) || generatedAt !== previous.generatedAt);
     });
     if (freshHotUsage && !usage?.analyticsRefreshing) {
       stopHotUsagePolling();
