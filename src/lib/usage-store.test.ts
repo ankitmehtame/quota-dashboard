@@ -331,8 +331,12 @@ test("readLatestSnapshot skips dates after the given day", async () => {
   await withStore(async (store) => {
     await store.ingest(container({ daily: [] }, { date: "2026-09-18", category: "hot", generatedAt: "2026-09-18T11:00:00.000Z" }));
     await store.ingest(container({ daily: [] }, { date: "2026-09-19", category: "cold", generatedAt: "2026-09-18T11:30:00.000Z" }));
-    assert.equal((await store.readLatestSnapshot("my-laptop", "2026-09-18"))?.category, "hot");
-    assert.equal((await store.readLatestSnapshot("my-laptop", "2026-09-19"))?.category, "cold");
+    assert.equal((await store.readLatestSnapshot("my-laptop", "2026-09-18"))?.lastGeneratedAt, "2026-09-18T11:00:00.000Z");
+    // Up to 2026-09-19 the newest date has only a cold run, so the hot run before it decides freshness.
+    const upTo19 = await store.readLatestSnapshot("my-laptop", "2026-09-19");
+    assert.equal(upTo19?.date, "2026-09-18");
+    assert.equal(upTo19?.category, "hot");
+    assert.equal(upTo19?.lastGeneratedAt, "2026-09-18T11:30:00.000Z");
     await assert.rejects(store.readLatestSnapshot("my-laptop", "not-a-date"), /Invalid usage date/);
   });
 });
@@ -399,6 +403,31 @@ test("the hot snapshot file is neither a tool nor a raw archive", async () => {
     assert.equal(names.filter((name) => /^raw\.\d{4}-/.test(name)).length, 3);
     assert.deepEqual(await store.listToolIds(), ["claude", "codex"]);
     assert.equal((await store.readSnapshot("my-laptop", "2026-09-18"))?.generatedAt, "2026-09-18T11:04:00.000Z");
+  });
+});
+
+test("readLatestSnapshot uses the newest date's hot run even when the date before has a newer one", async () => {
+  await withStore(async (store) => {
+    // A hot run ingests yesterday, then today. Between the two, yesterday's marker is newer than today's.
+    await store.ingest(container({ daily: [] }, { date: "2026-09-18", category: "hot", generatedAt: "2026-09-18T11:00:00.000Z" }));
+    await store.ingest(container({ daily: [] }, { date: "2026-09-17", category: "hot", generatedAt: "2026-09-18T11:10:00.000Z" }));
+    const snapshot = await store.readLatestSnapshot("my-laptop", "2026-09-18");
+    assert.equal(snapshot?.date, "2026-09-18");
+    assert.equal(snapshot?.generatedAt, "2026-09-18T11:00:00.000Z");
+    assert.equal(snapshot?.lastGeneratedAt, "2026-09-18T11:10:00.000Z");
+  });
+});
+
+test("ingest writes the hot snapshot after the usage files", async (t) => {
+  await withStore(async (store) => {
+    await store.ingest(container({ daily: [row("codex", 1), row("claude", 2)] }, { category: "hot" }));
+    const renames = t.mock.method(fs, "rename");
+    syncBuiltinESMExports();
+    t.after(() => { renames.mock.restore(); syncBuiltinESMExports(); });
+    await store.ingest(container({ daily: [row("codex", 3)] }, { category: "hot", runId: "run-2", generatedAt: "2026-09-18T12:30:00.000Z" }));
+    const targets = renames.mock.calls.map((call) => String(call.arguments[1]).split("/").at(-1));
+    assert.equal(targets.at(-1), "raw.hot.json");
+    assert.ok(targets.includes("codex.json") && targets.includes("claude.json") && targets.includes("raw.json"));
   });
 });
 

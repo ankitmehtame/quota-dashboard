@@ -643,13 +643,14 @@ function startLocalColdScheduler(): void {
 async function buildUsage(url: URL, config: AppConfig) {
   const range = localDateRange(Number(url.searchParams.get("days") || 30), usageTimezone, url.searchParams.get("range") || "relative");
   const usageSources = Object.keys(config.usageSources).filter((id) => config.usageSources[id].enabled);
-  const normalizedFiles = usageSources.length ? await usageStore.readNormalizedAll(range.from, range.to) : [];
   const today = localDateRange(1, usageTimezone).to;
-  if (usageSources.length && await localHotNeedsRun(today)) queueLocalHot();
   const persistedHostIds = usageSources.length ? await usageStore.listHostIds() : [];
-  // Freshness comes from the newest run a host published, including runs that found no usage.
+  // Freshness comes from the newest run a host published, including runs that found no usage. Read it before the
+  // usage records: ingest writes the hot marker last, so records read afterwards are at least as new as that run.
   const latestByHost = new Map<string, Awaited<ReturnType<typeof usageStore.readLatestSnapshot>>>();
   await Promise.all(persistedHostIds.map(async (hostId) => { latestByHost.set(hostId, await usageStore.readLatestSnapshot(hostId, today)); }));
+  const normalizedFiles = usageSources.length ? await usageStore.readNormalizedAll(range.from, range.to) : [];
+  if (usageSources.length && await localHotNeedsRun(today)) queueLocalHot();
   const remoteState = remoteUsageStore.getSnapshot();
   const configuredStaleSeconds = Number(process.env.MQTT_STALE_AFTER_SECONDS || 900);
   const staleAfterMs = (Number.isFinite(configuredStaleSeconds) && configuredStaleSeconds > 0 ? configuredStaleSeconds : 900) * 1000;
