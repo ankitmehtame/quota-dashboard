@@ -695,6 +695,26 @@ test("a store clock stepping back across midnight doesn't let an older run repla
   }
 });
 
+test("a record from a store clock days ahead yields once the clock is corrected", async () => {
+  const root = await mkdtemp(join(tmpdir(), "quota-dashboard-store-"));
+  try {
+    // The server's own clock read the 21st while the real date was the 18th, so its local hot run covers the 20th and 21st.
+    let now = new Date("2026-09-21T12:00:00.000Z");
+    const store = new FilesystemUsageStore({ dataRoot: root, now: () => now, log: () => undefined });
+    const ahead = { from: "2026-09-20", to: "2026-09-21" };
+    await store.ingest(hotDay("2026-09-20", "run-1", "2026-09-21T12:00:00.000Z", ahead));
+    await store.ingest(hotDay("2026-09-21", "run-1", "2026-09-21T12:00:01.000Z", ahead));
+    assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-1");
+    // The clock is corrected. The next run ends before the record's first date, but replaces it.
+    now = new Date("2026-09-18T12:05:00.000Z");
+    await store.ingest(hotDay("2026-09-17", "run-2", "2026-09-18T12:05:00.000Z"));
+    await store.ingest(hotDay("2026-09-18", "run-2", "2026-09-18T12:05:01.000Z"));
+    assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-2");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("an I/O error reading the hot run record fails the ingest", async (t) => {
   await withStore(async (store) => {
     await store.ingest(hotDay("2026-09-17", "run-2", "2026-09-18T11:00:00.000Z"));
