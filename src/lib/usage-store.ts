@@ -407,10 +407,13 @@ export class FilesystemUsageStore {
       if (!isObject(snapshot) || snapshot.runId !== container.runId) return false;
       if (typeof snapshot.generatedAt === "string" && Date.parse(snapshot.generatedAt) > Date.parse(generatedAt)) generatedAt = snapshot.generatedAt;
     }
-    // A hot run's range ends on the day it ran, or the next day when the server's command crossed midnight before
-    // the publisher's clock did. A later end (a command for future dates) is not a real hot run.
-    if (range.to > nextDate(localDate(new Date(generatedAt), container.timezone))) {
-      this.log(`Not recording hot run ${container.runId} for ${hostId}: range ends ${range.to}, after the day it ran`);
+    // A hot run's range includes the day it ran and ends on it, or the next day when the server's command crossed
+    // midnight before the publisher's clock did. Any other range (a command for future dates) is not a real hot run.
+    // So a recorded run that ends after the store's today also covers today, and has overwritten it: a retained run
+    // ending today can't complete, and can't replace it (see `replacesHotRun`).
+    const ranOn = localDate(new Date(generatedAt), container.timezone);
+    if (range.from > ranOn || range.to > nextDate(ranOn)) {
+      this.log(`Not recording hot run ${container.runId} for ${hostId}: range ${range.from}..${range.to} does not include ${ranOn}, the day it ran`);
       return false;
     }
     const run: StoredHotRun = { hostId, timezone: container.timezone, runId: container.runId, generatedAt, range };

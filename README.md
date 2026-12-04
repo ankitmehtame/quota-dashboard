@@ -591,7 +591,7 @@ once every date in that range is stored. A hot message without `range`, from an 
 publisher, counts as a run of its own date. A completed run replaces the recorded one only
 when it ends on a later date, or on the same date with a newer timestamp, so retained
 messages from older runs don't move a host's freshness back after a restart. A run whose
-range ends more than a day after the day it ran is never recorded. A host has no hot-run timestamp until its
+range doesn't include the day it ran, or ends more than a day after it, is never recorded. A host has no hot-run timestamp until its
 first complete run. Cold requests use a
 command containing `requestId`, `category`, `from`, `to`, and `mode`; the remote agent
 splits a range into one-day jobs.

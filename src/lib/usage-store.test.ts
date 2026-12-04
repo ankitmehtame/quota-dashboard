@@ -587,6 +587,9 @@ test("a hot run whose range ends after the day it ran is never recorded", async 
     await store.ingest(hotDay("2026-09-23", "run-2", "2026-09-18T11:00:00.000Z", future));
     assert.equal((await store.ingest(hotDay("2026-09-24", "run-2", "2026-09-18T11:00:01.000Z", future))).hotRunRecorded, undefined);
     assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-1");
+    // A range of tomorrow alone doesn't include the day it ran.
+    await store.ingest(hotDay("2026-09-19", "run-5", "2026-09-18T11:15:00.000Z", { from: "2026-09-19", to: "2026-09-19" }));
+    assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-1");
     // The server's command crossed midnight before the publisher's clock did: the range ends the day after it ran.
     const early = { from: "2026-09-18", to: "2026-09-19" };
     await store.ingest(hotDay("2026-09-18", "run-4", "2026-09-18T11:30:00.000Z", early));
@@ -615,6 +618,23 @@ test("a host minutes ahead across midnight can't be rolled back by a retained ol
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("a retained run ending today can't replace a record that ends tomorrow", async () => {
+  await withStore(async (store) => {
+    // The store's clock reads 12:00Z on the 18th. A run recorded at 11:00 covers the 17th and 18th.
+    await store.ingest(hotDay("2026-09-17", "run-1", "2026-09-18T11:00:00.000Z"));
+    await store.ingest(hotDay("2026-09-18", "run-1", "2026-09-18T11:00:01.000Z"));
+    // A command for the 19th alone is not recorded, so it can't leave run-1 complete behind a record ending tomorrow.
+    await store.ingest(hotDay("2026-09-19", "run-2", "2026-09-18T11:30:00.000Z", { from: "2026-09-19", to: "2026-09-19" }));
+    assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-1");
+    // A run that ends tomorrow and covers today overwrites today, so replaying run-1 can't complete it again.
+    const early = { from: "2026-09-18", to: "2026-09-19" };
+    await store.ingest(hotDay("2026-09-18", "run-3", "2026-09-18T11:45:00.000Z", early));
+    await store.ingest(hotDay("2026-09-19", "run-3", "2026-09-18T11:45:01.000Z", early));
+    await store.ingest(hotDay("2026-09-17", "run-1", "2026-09-18T11:00:00.000Z"));
+    assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-3");
+  });
 });
 
 test("an I/O error reading the hot run record fails the ingest", async (t) => {
