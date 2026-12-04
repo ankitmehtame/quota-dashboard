@@ -69,7 +69,7 @@ export type StoredHotRun = {
 
 export type UsageStoreOptions = {
   dataRoot: string;
-  /** Used for archive names and to spot a hot run recorded from a clock a day or more ahead. Injecting it keeps tests deterministic. */
+  /** Used for archive names and to judge hot runs from a clock that ran ahead. Injecting it keeps tests deterministic. */
   now?: () => Date;
   log?: (message: string) => void;
 };
@@ -407,13 +407,13 @@ export class FilesystemUsageStore {
       if (!isObject(snapshot) || snapshot.runId !== container.runId) return false;
       if (typeof snapshot.generatedAt === "string" && Date.parse(snapshot.generatedAt) > Date.parse(generatedAt)) generatedAt = snapshot.generatedAt;
     }
-    // A hot run's range includes the day it ran and ends on it, or the next day when the server's command crossed
-    // midnight before the publisher's clock did. Any other range (a command for future dates) is not a real hot run.
-    // So a recorded run that ends after the store's today also covers today, and has overwritten it: a retained run
-    // ending today can't complete, and can't replace it (see `replacesHotRun`).
-    const ranOn = localDate(new Date(generatedAt), container.timezone);
-    if (range.from > ranOn || range.to > nextDate(ranOn)) {
-      this.log(`Not recording hot run ${container.runId} for ${hostId}: range ${range.from}..${range.to} does not include ${ranOn}, the day it ran`);
+    // A run that ends after the store's today must also cover today. Then it has overwritten today, so a retained run
+    // ending today can't complete again and replace it (see `replacesHotRun`). This uses the store's clock: the
+    // publisher's can be ahead. A run that doesn't cover today (a command for future dates, or a publisher a day or
+    // more ahead) is not recorded.
+    const today = localDate(this.now(), container.timezone);
+    if (range.to > today && range.from > today) {
+      this.log(`Not recording hot run ${container.runId} for ${hostId}: range ${range.from}..${range.to} is after today, ${today}`);
       return false;
     }
     const run: StoredHotRun = { hostId, timezone: container.timezone, runId: container.runId, generatedAt, range };
@@ -659,8 +659,8 @@ export class FilesystemUsageStore {
  * Whether a completed run replaces the recorded one: it ends on a later date, or on the same date with a newer
  * timestamp. Ordering by end date keeps an older publisher's run (one date per message) from moving the record back
  * to yesterday once today is recorded, as `main` did. Records from a clock that ran ahead can't block later runs:
- * - one that ends after the store's today (a clock ahead across midnight, or a day or more ahead) is replaced by any
- *   run that ends today or later, so a retained run that ended before today can't replace it;
+ * - one that ends after the store's today (a clock ahead across midnight) is replaced by any run that ends today or
+ *   later. It covers today (see `commitHotRun`), so a retained run that ends today or earlier can't complete again;
  * - one stamped ahead of the store's clock is replaced by any run that ends on the same date, so a same-day clock
  *   correction takes effect at once. An older run for that date can't complete, because the newer run overwrote it.
  * A run that ends earlier never replaces a record that ends today, however far ahead its clock was.
