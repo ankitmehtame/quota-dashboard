@@ -135,6 +135,8 @@ test("publishes a successful cold range newest-first with an empty day snapshot"
     { daily: [] },
     { daily: [{ date: "2026-09-01", cost: 1 }] },
   ]);
+  // Only hot runs carry a range: the server checks it to record a whole hot run.
+  assert.ok(usage.every((publication) => !("range" in JSON.parse(publication.payload))));
   await publisher.stop();
 });
 

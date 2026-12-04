@@ -588,7 +588,10 @@ the error separately, and the dashboard continues to include stored data while m
 the host as unhealthy. Older or duplicate deliveries are ignored. Each day of a hot run
 carries the run's `runId` and its `range`, and the dashboard reports the run as fresh only
 once every date in that range is stored. A hot message without `range`, from an older
-publisher, counts as a run of its own date. Cold requests use a
+publisher, counts as a run of its own date. A completed run replaces the recorded one only
+when it ends on a later date, or on the same date with a newer timestamp, so retained
+messages from older runs don't move a host's freshness back after a restart. A host has no
+hot-run timestamp until its first complete run. Cold requests use a
 command containing `requestId`, `category`, `from`, `to`, and `mode`; the remote agent
 splits a range into one-day jobs.
 
