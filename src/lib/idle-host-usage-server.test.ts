@@ -44,7 +44,7 @@ async function hotRuns(counter: string): Promise<number> {
 
 type UsageHostResponse = { hostId: string; category: string | null; generatedAt: string | null; stale: boolean };
 
-test("hosts whose latest run found no usage count as fresh", { timeout: 20_000 }, async () => {
+test("hosts whose latest run found no usage count as fresh", { timeout: 60_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), "quota-idle-host-test-"));
   const data = join(root, "usage");
   const logs = join(root, "logs");
@@ -63,6 +63,10 @@ printf '{"daily":[]}\\n'
   await chmod(binary, 0o700);
 
   // An idle remote host: older usage from a cold run, then a newer hot run that found nothing.
+  // The fixtures and the server must agree on today's date. The test takes a few seconds, so start after UTC midnight
+  // rather than in the last 30 seconds before it.
+  const untilMidnight = 86_400_000 - (Date.now() % 86_400_000);
+  if (untilMidnight < 30_000) await new Promise((resolve) => setTimeout(resolve, untilMidnight + 1_000));
   const now = new Date();
   const today = now.toISOString().slice(0, 10);
   const older = new Date(now.getTime() - 3 * 86_400_000).toISOString().slice(0, 10);
