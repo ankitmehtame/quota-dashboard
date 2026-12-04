@@ -661,6 +661,40 @@ test("a retained run ending today can't replace a record that ends tomorrow", as
   });
 });
 
+test("a run for future dates replayed after midnight is still not recorded", async () => {
+  const root = await mkdtemp(join(tmpdir(), "quota-dashboard-store-"));
+  try {
+    // The store's clock reads 00:01Z on the 19th. The snapshot came from a command for the 19th that ran at noon on the 18th.
+    const store = new FilesystemUsageStore({ dataRoot: root, now: () => new Date("2026-09-19T00:01:00.000Z"), log: () => undefined });
+    await store.ingest(hotDay("2026-09-17", "run-1", "2026-09-18T23:00:00.000Z"));
+    await store.ingest(hotDay("2026-09-18", "run-1", "2026-09-18T23:00:01.000Z"));
+    const future = { from: "2026-09-19", to: "2026-09-19" };
+    assert.equal((await store.ingest(hotDay("2026-09-19", "run-0", "2026-09-18T12:00:00.000Z", future))).hotRunRecorded, undefined);
+    assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-1");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a store clock stepping back across midnight doesn't let an older run replace the record", async () => {
+  const root = await mkdtemp(join(tmpdir(), "quota-dashboard-store-"));
+  try {
+    let now = new Date("2026-09-19T00:03:00.000Z");
+    const store = new FilesystemUsageStore({ dataRoot: root, now: () => now, log: () => undefined });
+    await store.ingest(hotDay("2026-09-17", "run-1", "2026-09-18T12:00:00.000Z"));
+    await store.ingest(hotDay("2026-09-18", "run-1", "2026-09-18T12:00:01.000Z"));
+    // An older publisher's run for the 19th alone, recorded just after midnight.
+    await store.ingest(hotDay("2026-09-19", "run-2", "2026-09-19T00:03:00.000Z", null));
+    assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-2");
+    // The store's clock steps back to the 18th; the record now ends after its today. run-1 is replayed and is complete.
+    now = new Date("2026-09-18T23:58:00.000Z");
+    await store.ingest(hotDay("2026-09-17", "run-1", "2026-09-18T12:00:00.000Z"));
+    assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-2");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("an I/O error reading the hot run record fails the ingest", async (t) => {
   await withStore(async (store) => {
     await store.ingest(hotDay("2026-09-17", "run-2", "2026-09-18T11:00:00.000Z"));
