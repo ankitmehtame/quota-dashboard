@@ -49,6 +49,8 @@ export type StoredRunSnapshot = {
   category: string;
   generatedAt: string;
   range?: { from: string; to: string };
+  /** When the host last ran anything for this date. A cold run can be newer than the hot run described above. */
+  lastGeneratedAt: string;
 };
 
 export type UsageStoreOptions = {
@@ -270,7 +272,11 @@ async function archiveRaw(rawPath: string, directory: string, now: Date, log: (m
   }
 }
 
-function snapshotFrom(hostId: string, date: string, value: unknown): StoredRunSnapshot | null {
+function newestSnapshot<T extends { generatedAt: string }>(snapshots: Array<T | null>): T | null {
+  return snapshots.reduce<T | null>((newest, snapshot) => snapshot && (!newest || Date.parse(snapshot.generatedAt) > Date.parse(newest.generatedAt)) ? snapshot : newest, null);
+}
+
+function snapshotFrom(hostId: string, date: string, value: unknown): Omit<StoredRunSnapshot, "lastGeneratedAt"> | null {
   if (!isObject(value) || typeof value.generatedAt !== "string" || !Number.isFinite(Date.parse(value.generatedAt))
     || typeof value.category !== "string" || !value.category || typeof value.timezone !== "string" || !value.timezone) return null;
   const range = isObject(value.range) && typeof value.range.from === "string" && typeof value.range.to === "string" ? { from: value.range.from, to: value.range.to } : undefined;
@@ -410,17 +416,14 @@ export class FilesystemUsageStore {
     const safeHostId = sanitizeHostId(hostId);
     if (!isCalendarDate(date)) throw new Error("Invalid usage date");
     const directory = datePath(this.dataRoot, safeHostId, date);
-    for (const name of [HOT_SNAPSHOT_FILE, "raw.json"]) {
-      const snapshot = await this.readSnapshotFile(safeHostId, date, join(directory, name));
-      if (snapshot) return snapshot;
-    }
-    const files = await this.readNormalized(safeHostId, date, date);
-    if (files.length === 0) return null;
-    const newest = files.reduce((latest, file) => Date.parse(file.generatedAt) > Date.parse(latest.generatedAt) ? file : latest);
-    return snapshotFrom(safeHostId, date, newest);
+    const hot = await this.readSnapshotFile(safeHostId, date, join(directory, HOT_SNAPSHOT_FILE));
+    const raw = await this.readSnapshotFile(safeHostId, date, join(directory, "raw.json"));
+    const primary = hot ?? raw ?? newestSnapshot((await this.readNormalized(safeHostId, date, date)).map((file) => snapshotFrom(safeHostId, date, file)));
+    if (!primary) return null;
+    return { ...primary, lastGeneratedAt: newestSnapshot([primary, hot, raw])!.generatedAt };
   }
 
-  private async readSnapshotFile(hostId: string, date: string, path: string): Promise<StoredRunSnapshot | null> {
+  private async readSnapshotFile(hostId: string, date: string, path: string): Promise<Omit<StoredRunSnapshot, "lastGeneratedAt"> | null> {
     let raw: unknown;
     try {
       raw = await readJson(path);

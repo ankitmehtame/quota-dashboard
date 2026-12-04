@@ -312,7 +312,7 @@ test("readLatestSnapshot reports a run that found no usage", async () => {
     assert.deepEqual(await store.readRecords("my-laptop", "2026-09-18", "2026-09-18"), []);
     assert.deepEqual(await store.readLatestSnapshot("my-laptop", "2026-09-18"), {
       hostId: "my-laptop", date: "2026-09-18", timezone: "UTC", category: "hot", generatedAt: "2026-09-18T11:59:00.000Z",
-      range: { from: "2026-09-17", to: "2026-09-18" },
+      range: { from: "2026-09-17", to: "2026-09-18" }, lastGeneratedAt: "2026-09-18T11:59:00.000Z",
     });
   });
 });
@@ -360,6 +360,7 @@ test("readSnapshot keeps a date's hot run when a later cold run replaces raw.jso
     const snapshot = await store.readSnapshot("my-laptop", "2026-09-18");
     assert.equal(snapshot?.category, "hot");
     assert.equal(snapshot?.generatedAt, "2026-09-18T11:00:00.000Z");
+    assert.equal(snapshot?.lastGeneratedAt, "2026-09-18T11:30:00.000Z");
     assert.equal((await store.readLatestSnapshot("my-laptop", "2026-09-18"))?.category, "hot");
   });
 });
@@ -371,6 +372,18 @@ test("readSnapshot falls back to per-tool files when raw.json is unreadable", as
     const snapshot = await store.readSnapshot("my-laptop", "2026-09-18");
     assert.equal(snapshot?.category, "cold");
     assert.equal(snapshot?.generatedAt, "2026-09-18T11:00:00.000Z");
+  });
+});
+
+test("the per-tool fallback skips a file with an invalid timestamp", async () => {
+  await withStore(async (store, root) => {
+    await store.ingest(container({ daily: [row("claude", 1), row("codex", 2)] }, { category: "cold", generatedAt: "2026-09-18T11:00:00.000Z" }));
+    const directory = join(root, "my-laptop", "2026", "09", "18");
+    await writeFile(join(directory, "raw.json"), "not json");
+    const first = (await readdir(directory)).filter((name) => name.endsWith(".json") && !name.startsWith("raw")).sort()[0];
+    const file = JSON.parse(await readFile(join(directory, first), "utf8"));
+    await writeFile(join(directory, first), JSON.stringify({ ...file, generatedAt: "invalid" }));
+    assert.equal((await store.readSnapshot("my-laptop", "2026-09-18"))?.generatedAt, "2026-09-18T11:00:00.000Z");
   });
 });
 
