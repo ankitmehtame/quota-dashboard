@@ -248,3 +248,15 @@ test("two new hosts racing for the last place: only one is recorded", async () =
     assert.equal(store.hostIds().length, 1);
   }, 1);
 });
+
+test("only a hot run newer than the last one from the same agent process may be stored", async () => {
+  await withStore(async (store, { reopen }) => {
+    await store.recordContact(checkIn(), null);
+    assert.equal(await store.claimHotRun("laptop", "p1", 5), true);
+    assert.equal(await store.claimHotRun("laptop", "p1", 4), false);
+    assert.equal(await store.claimHotRun("laptop", "p1", 5), false);
+    assert.equal(await (await reopen()).claimHotRun("laptop", "p1", 3), false, "survives a restart");
+    assert.equal(await store.claimHotRun("laptop", "p2", 1), true, "a new agent process always wins");
+    assert.equal(await store.claimHotRun("ghost", "p1", 9), false);
+  });
+});
