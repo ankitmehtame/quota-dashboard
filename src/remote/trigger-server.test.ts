@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 
 import { TriggerServer, isLoopbackAddress, parseTriggerBind } from "./trigger-server.js";
 
-async function withServer(run: (base: string, triggers: () => number, advance: (milliseconds: number) => void) => Promise<void>): Promise<void> {
+async function withServer(run: (base: string, triggers: () => number, advance: (milliseconds: number) => void) => Promise<void>, minIntervalMs?: number): Promise<void> {
   let count = 0;
   let now = 1_000_000;
   const server = new TriggerServer({
@@ -12,6 +12,7 @@ async function withServer(run: (base: string, triggers: () => number, advance: (
     allowedOrigins: ["https://quota.example"],
     onTrigger: () => { count += 1; },
     now: () => now,
+    minIntervalMs,
   });
   await server.start();
   try {
@@ -89,4 +90,17 @@ test("parses bind settings and recognizes loopback peers", () => {
   assert.equal(isLoopbackAddress("::1"), true);
   assert.equal(isLoopbackAddress("192.168.1.20"), false);
   assert.equal(isLoopbackAddress(undefined), false);
+});
+
+test("a trigger inside the rate limit wakes the agent once more when the limit allows", async () => {
+  await withServer(async (base, triggers) => {
+    for (let index = 0; index < 3; index += 1) {
+      await fetch(`${base}/trigger`, { method: "POST", headers: { Origin: "https://quota.example" } });
+    }
+    assert.equal(triggers(), 1);
+    const deadline = Date.now() + 2_000;
+    while (triggers() < 2 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(triggers(), 2, "the coalesced triggers become one trailing wake");
+  }, 50);
 });

@@ -106,4 +106,9 @@ test("trigger URLs must be http(s) without credentials", () => {
   assert.equal(isValidTriggerUrl("file:///etc/passwd"), false);
   assert.equal(isValidTriggerUrl("http://user:secret@agent/trigger"), false);
   assert.equal(isValidTriggerUrl("not a url"), false);
+  // The controller sends its token here, so only an agent's trigger endpoint is accepted.
+  assert.equal(isValidTriggerUrl("https://proxy.example/laptop/trigger"), true);
+  assert.equal(isValidTriggerUrl("http://10.0.0.5:8080/admin"), false);
+  assert.equal(isValidTriggerUrl("http://10.0.0.5/trigger?x=1"), false);
+  assert.equal(isValidTriggerUrl("http://10.0.0.5/trigger#x"), false);
 });

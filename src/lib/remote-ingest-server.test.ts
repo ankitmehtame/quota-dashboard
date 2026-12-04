@@ -153,6 +153,9 @@ test("remote agents push usage, receive queued commands and acknowledge them ove
     // A cold backfill for one host is queued for that host only.
     const cold = await fetch(`${base}/api/v1/usage/cold`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ hostId: "laptop", from: yesterday, to: today, requestId: "cold-req-1" }) });
     assert.equal(cold.status, 202);
+    // A backfill for a host that never checked in is refused, not reported as queued.
+    const ghost = await fetch(`${base}/api/v1/usage/cold`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ hostId: "ghost", from: yesterday, to: today }) });
+    assert.equal(ghost.status, 404);
     const coldDelivery = await post(base, ingestBody({ sequence: 3 }));
     assert.deepEqual(((await coldDelivery.json()) as { commands: Array<{ requestId: string }> }).commands.map((command) => command.requestId), ["cold-req-1"]);
 

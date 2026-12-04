@@ -57,6 +57,8 @@ function tokenMatches(header: string | undefined, token: string): boolean {
 export class TriggerServer {
   private server: Server | null = null;
   private lastTriggerAt = -Infinity;
+  /** A trigger inside the rate limit is not dropped: one more wake runs when the limit allows. */
+  private trailing: NodeJS.Timeout | null = null;
   private readonly allowedOrigins: Set<string>;
   private readonly minIntervalMs: number;
   private readonly now: () => number;
@@ -90,6 +92,8 @@ export class TriggerServer {
   async stop(): Promise<void> {
     const server = this.server;
     this.server = null;
+    if (this.trailing) clearTimeout(this.trailing);
+    this.trailing = null;
     if (!server) return;
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -138,15 +142,26 @@ export class TriggerServer {
     request.on("end", () => {
       const now = this.now();
       if (now - this.lastTriggerAt >= this.minIntervalMs) {
-        this.lastTriggerAt = now;
         this.log(`trigger accepted source=${loopback ? (originAllowed ? "loopback-origin" : "loopback-token") : "token"}`);
-        try { this.options.onTrigger(); } catch { /* The trigger only wakes the agent. */ }
+        this.fire();
+      } else if (!this.trailing) {
+        // The command that prompted this trigger may have been queued after the last wake's fetch: fetch once more.
+        this.log("trigger coalesced reason=rate-limit");
+        this.trailing = setTimeout(() => { this.trailing = null; if (this.server) this.fire(); }, this.minIntervalMs - (now - this.lastTriggerAt));
+        this.trailing.unref?.();
       } else {
         this.log("trigger coalesced reason=rate-limit");
       }
       this.reply(response, 200, { ok: true }, corsHeaders);
     });
     request.on("error", () => undefined);
+  }
+
+  private fire(): void {
+    if (this.trailing) clearTimeout(this.trailing);
+    this.trailing = null;
+    this.lastTriggerAt = this.now();
+    try { this.options.onTrigger(); } catch { /* The trigger only wakes the agent. */ }
   }
 
   private reply(response: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -52,6 +52,12 @@ test("status only moves forward within one agent process, but a new process alwa
     // A check-in without a status keeps the last one.
     await store.recordContact(checkIn({ publisherId: "p2", sequence: 2 }), null);
     assert.equal(store.get("laptop")!.status, "online");
+    // A status-less acknowledgement that overtakes a status report does not make that report look stale.
+    await store.recordContact(checkIn({ publisherId: "p2", sequence: 4, status: "error", error: "boom" }), null);
+    await store.recordContact(checkIn({ publisherId: "p2", sequence: 6, completed: ["x"] }), null);
+    await store.recordContact(checkIn({ publisherId: "p2", sequence: 5, status: "ok" }), null);
+    assert.equal(store.get("laptop")!.status, "ok");
+    assert.equal(store.get("laptop")!.error, null);
   });
 });
 
@@ -103,7 +109,7 @@ test("commands expire by category, and one that keeps failing is dropped after i
 
 test("only known hosts get commands, and new hosts stop at the limit", async () => {
   await withStore(async (store) => {
-    assert.equal(await store.enqueue("ghost", hot), "full");
+    assert.equal(await store.enqueue("ghost", hot), "unknown");
     assert.equal(await store.recordContact(checkIn({ hostId: "one" }), null), true);
     assert.equal(await store.touch("two"), true);
     assert.equal(store.full, true);
@@ -120,5 +126,45 @@ test("unreadable or misnamed host files are skipped on load", async () => {
     const store = await reopen();
     assert.deepEqual(store.hostIds(), ["good"]);
     assert.deepEqual(store.get("good")!.commands, []);
+  });
+});
+
+test("a command whose write fails is taken back out, so a retry queues it", async () => {
+  await withStore(async (store, { directory }) => {
+    await store.recordContact(checkIn(), null);
+    // A directory where the host file goes makes the atomic rename fail.
+    await rm(join(directory, "laptop.json"));
+    await mkdir(join(directory, "laptop.json"));
+    await assert.rejects(store.enqueue("laptop", hot));
+    assert.equal(store.get("laptop")!.commands.length, 0);
+    await rm(join(directory, "laptop.json"), { recursive: true });
+    assert.equal(await store.enqueue("laptop", hot), "queued");
+  });
+});
+
+test("the same work waiting for its first delivery is not queued twice", async () => {
+  await withStore(async (store) => {
+    await store.recordContact(checkIn(), null);
+    assert.equal(await store.enqueue("laptop", cold), "queued");
+    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), "duplicate");
+    await store.lease("laptop");
+    // Once the first is out, a new request for the same range is real new work.
+    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-3" }), "queued");
+  });
+});
+
+test("polls refresh lastSeen in memory every time, but write it at most once a minute", async () => {
+  await withStore(async (store, { directory, advance }) => {
+    await store.recordContact(checkIn(), null);
+    const file = join(directory, "laptop.json");
+    const written = (await stat(file)).mtimeMs;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    advance(15_000);
+    await store.touch("laptop");
+    assert.equal(store.get("laptop")!.lastSeen, "2026-09-13T12:00:15.000Z");
+    assert.equal((await stat(file)).mtimeMs, written);
+    advance(60_000);
+    await store.touch("laptop");
+    assert.equal((JSON.parse(await readFile(file, "utf8")) as { lastSeen: string }).lastSeen, "2026-09-13T12:01:15.000Z");
   });
 });

@@ -37,7 +37,8 @@ async function wakeLocalAgent(): Promise<void> {
   try {
     if (remoteTriggerPort === null) remoteTriggerPort = ((await (await fetch("/api/v1/providers")).json()) as ProvidersResponse).remoteTriggerPort ?? null;
     if (!remoteTriggerPort) return;
-    await fetch(`http://127.0.0.1:${remoteTriggerPort}/trigger`, { method: "POST", mode: "cors", credentials: "omit", cache: "no-store", signal: AbortSignal.timeout(2_000) });
+    // Long enough for the first request to outlast Chrome's local network permission prompt. Nothing waits on it.
+    await fetch(`http://127.0.0.1:${remoteTriggerPort}/trigger`, { method: "POST", mode: "cors", credentials: "omit", cache: "no-store", signal: AbortSignal.timeout(60_000) });
   } catch {
     // No agent on this device, or the browser blocked the request.
   }

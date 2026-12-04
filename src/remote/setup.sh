@@ -177,7 +177,8 @@ fi
 mkdir -p "${CONFIG_DIR}" "${BIN_DIR}"
 umask 077
 LOG_DIR_SETTING=""
-POLL_SETTING=""
+# Optional settings setup does not ask about. A rerun keeps them as they are.
+KEPT_SETTINGS=()
 if [ "${QUOTA_LOG_DIR+x}" = x ]; then
   if [ -n "${QUOTA_LOG_DIR}" ]; then
     LOG_DIR_SETTING="QUOTA_LOG_DIR=$(quote_env "${QUOTA_LOG_DIR}")"
@@ -190,7 +191,9 @@ elif [ -f "${ENV_FILE}" ]; then
 fi
 if [ -f "${ENV_FILE}" ]; then
   while IFS= read -r line; do
-    case "${line}" in REMOTE_COMMAND_POLL_INTERVAL_MS=*) POLL_SETTING="${line}" ;; esac
+    case "${line}" in
+      REMOTE_COMMAND_POLL_INTERVAL_MS=*|REMOTE_TRIGGER_ALLOWED_ORIGINS=*|REMOTE_REQUEST_TIMEOUT_MS=*) KEPT_SETTINGS+=("${line}") ;;
+    esac
   done < "${ENV_FILE}"
 fi
 TEMP_ENV="$(mktemp "${CONFIG_DIR}/remote.env.XXXXXX")"
@@ -218,9 +221,10 @@ TEMP_ENV="$(mktemp "${CONFIG_DIR}/remote.env.XXXXXX")"
   if [ -n "${REMOTE_TRIGGER_URL}" ]; then
     printf 'REMOTE_TRIGGER_URL=%s\n' "$(quote_env "${REMOTE_TRIGGER_URL}")"
   fi
-  if [ -n "${POLL_SETTING}" ]; then
-    printf '%s\n' "${POLL_SETTING}"
-  fi
+  # Bash 3.2 (macOS) treats an empty "${array[@]}" as unset under set -u; the index form is safe.
+  for index in "${!KEPT_SETTINGS[@]}"; do
+    printf '%s\n' "${KEPT_SETTINGS[${index}]}"
+  done
   if [ -n "${LOG_DIR_SETTING}" ]; then
     printf '%s\n' "${LOG_DIR_SETTING}"
   fi
