@@ -568,11 +568,19 @@ function isCalendarDate(value: unknown): value is string {
   return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
 
-/** Uses today's raw snapshot, so a run that found no usage still counts as fresh. */
-function localHotIsStale(snapshot: { category: string; generatedAt: string } | null): boolean {
-  if (!snapshot || snapshot.category !== "hot") return true;
-  const generatedAt = Date.parse(snapshot.generatedAt);
-  return !Number.isFinite(generatedAt) || Date.now() - generatedAt > 10 * 60 * 1000;
+/** True unless one of the runs is a hot run from the last 10 minutes. */
+function localHotIsStale(runs: Array<{ category: string; generatedAt: string }>): boolean {
+  return !runs.some((run) => run.category === "hot" && Date.now() - Date.parse(run.generatedAt) <= 10 * 60 * 1000);
+}
+
+/**
+ * Today's raw snapshot counts a hot run that found no usage. A later cold run for today replaces that snapshot
+ * but keeps the hot per-tool files, so those are checked before queuing another run.
+ */
+async function localHotNeedsRun(today: string): Promise<boolean> {
+  const snapshot = await usageStore.readSnapshot(localHostId, today);
+  if (!localHotIsStale(snapshot ? [snapshot] : [])) return false;
+  return localHotIsStale(await usageStore.readNormalized(localHostId, today, today));
 }
 
 function previousDate(value: string): string {
@@ -646,11 +654,11 @@ async function buildUsage(url: URL, config: AppConfig) {
   const usageSources = Object.keys(config.usageSources).filter((id) => config.usageSources[id].enabled);
   const normalizedFiles = usageSources.length ? await usageStore.readNormalizedAll(range.from, range.to) : [];
   const today = localDateRange(1, usageTimezone).to;
-  if (usageSources.length && localHotIsStale(await usageStore.readSnapshot(localHostId, today))) queueLocalHot();
+  if (usageSources.length && await localHotNeedsRun(today)) queueLocalHot();
   const persistedHostIds = usageSources.length ? await usageStore.listHostIds() : [];
   // Freshness comes from the newest run a host published, including runs that found no usage.
   const latestByHost = new Map<string, Awaited<ReturnType<typeof usageStore.readLatestSnapshot>>>();
-  await Promise.all(persistedHostIds.map(async (hostId) => { latestByHost.set(hostId, await usageStore.readLatestSnapshot(hostId)); }));
+  await Promise.all(persistedHostIds.map(async (hostId) => { latestByHost.set(hostId, await usageStore.readLatestSnapshot(hostId, today)); }));
   const remoteState = remoteUsageStore.getSnapshot();
   const configuredStaleSeconds = Number(process.env.MQTT_STALE_AFTER_SECONDS || 900);
   const staleAfterMs = (Number.isFinite(configuredStaleSeconds) && configuredStaleSeconds > 0 ? configuredStaleSeconds : 900) * 1000;

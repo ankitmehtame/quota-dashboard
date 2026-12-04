@@ -300,18 +300,19 @@ test("readLatestSnapshot checks newest date directories first and skips dates wi
     await mkdir(join(root, "my-laptop", "2026", "09", "18"), { recursive: true });
     await mkdir(join(root, "my-laptop", "2026", "09", "17"), { recursive: true });
     await writeFile(join(root, "my-laptop", "2026", "09", "17", "raw.json"), "not json");
-    assert.equal((await store.readLatestSnapshot("my-laptop"))?.date, "2026-09-16");
-    assert.equal(await store.readLatestSnapshot("other-host"), null);
+    assert.equal((await store.readLatestSnapshot("my-laptop", "2026-09-18"))?.date, "2026-09-16");
+    assert.equal(await store.readLatestSnapshot("other-host", "2026-09-18"), null);
   });
 });
 
 test("readLatestSnapshot reports a run that found no usage", async () => {
   await withStore(async (store) => {
     await store.ingest(container({ daily: [{ ...row("codex", 1), date: "2026-09-16" }] }, { date: "2026-09-16", category: "cold", generatedAt: "2026-09-17T00:00:00.000Z" }));
-    await store.ingest(container({ daily: [] }, { date: "2026-09-18", category: "hot", runId: "run-hot", generatedAt: "2026-09-18T11:59:00.000Z" }));
+    await store.ingest(container({ daily: [] }, { date: "2026-09-18", category: "hot", runId: "run-hot", generatedAt: "2026-09-18T11:59:00.000Z", range: { from: "2026-09-17", to: "2026-09-18" } }));
     assert.deepEqual(await store.readRecords("my-laptop", "2026-09-18", "2026-09-18"), []);
-    assert.deepEqual(await store.readLatestSnapshot("my-laptop"), {
+    assert.deepEqual(await store.readLatestSnapshot("my-laptop", "2026-09-18"), {
       hostId: "my-laptop", date: "2026-09-18", timezone: "UTC", category: "hot", generatedAt: "2026-09-18T11:59:00.000Z",
+      range: { from: "2026-09-17", to: "2026-09-18" },
     });
   });
 });
@@ -320,9 +321,33 @@ test("readLatestSnapshot keeps the newest date when an older date is backfilled 
   await withStore(async (store) => {
     await store.ingest(container({ daily: [] }, { date: "2026-09-18", category: "hot", generatedAt: "2026-09-18T11:00:00.000Z" }));
     await store.ingest(container({ daily: [{ ...row("codex", 1), date: "2026-09-16" }] }, { date: "2026-09-16", category: "cold", generatedAt: "2026-09-18T11:30:00.000Z" }));
-    const snapshot = await store.readLatestSnapshot("my-laptop");
+    const snapshot = await store.readLatestSnapshot("my-laptop", "2026-09-18");
     assert.equal(snapshot?.category, "hot");
     assert.equal(snapshot?.generatedAt, "2026-09-18T11:00:00.000Z");
+  });
+});
+
+test("readLatestSnapshot skips dates after the given day", async () => {
+  await withStore(async (store) => {
+    await store.ingest(container({ daily: [] }, { date: "2026-09-18", category: "hot", generatedAt: "2026-09-18T11:00:00.000Z" }));
+    await store.ingest(container({ daily: [] }, { date: "2026-09-19", category: "cold", generatedAt: "2026-09-18T11:30:00.000Z" }));
+    assert.equal((await store.readLatestSnapshot("my-laptop", "2026-09-18"))?.category, "hot");
+    assert.equal((await store.readLatestSnapshot("my-laptop", "2026-09-19"))?.category, "cold");
+    await assert.rejects(store.readLatestSnapshot("my-laptop", "not-a-date"), /Invalid usage date/);
+  });
+});
+
+test("readLatestSnapshot falls back past a snapshot with invalid metadata", async () => {
+  await withStore(async (store, root) => {
+    await store.ingest(container({ daily: [] }, { date: "2026-09-17", category: "hot", generatedAt: "2026-09-17T12:00:00.000Z" }));
+    const directory = join(root, "my-laptop", "2026", "09", "18");
+    await mkdir(directory, { recursive: true });
+    const valid = { schemaVersion: 2, hostId: "my-laptop", date: "2026-09-18", timezone: "UTC", category: "hot", runId: "run", generatedAt: "2026-09-18T12:00:00.000Z", data: { daily: [] } };
+    for (const invalid of [{ generatedAt: "invalid" }, { generatedAt: "" }, { category: "" }, { timezone: "" }]) {
+      await writeFile(join(directory, "raw.json"), JSON.stringify({ ...valid, ...invalid }));
+      assert.equal(await store.readSnapshot("my-laptop", "2026-09-18"), null, JSON.stringify(invalid));
+      assert.equal((await store.readLatestSnapshot("my-laptop", "2026-09-18"))?.date, "2026-09-17", JSON.stringify(invalid));
+    }
   });
 });
 

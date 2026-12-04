@@ -74,6 +74,9 @@ printf '{"daily":[]}\\n'
     data: { daily: [{ date: older, agent: "codex", modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: 2, cost: 1 }] }] },
   });
   await store.ingest({ schemaVersion: 2, hostId: "idle-mac", date: today, timezone: "UTC", category: "hot", runId: "hot-run", generatedAt: remoteHotAt, data: { daily: [] } });
+  // A backfill that reached into tomorrow found nothing. It must not hide today's hot run.
+  const tomorrow = new Date(now.getTime() + 86_400_000).toISOString().slice(0, 10);
+  await store.ingest({ schemaVersion: 2, hostId: "idle-mac", date: tomorrow, timezone: "UTC", category: "cold", runId: "future-cold", generatedAt: new Date(now.getTime() - 30_000).toISOString(), data: { daily: [] } });
 
   const port = await freePort();
   const child = spawn(process.execPath, [serverPath], {
@@ -90,6 +93,7 @@ printf '{"daily":[]}\\n'
       CCUSAGE_BIN: binary,
       CCUSAGE_HOT_INTERVAL_MS: "600000",
       CCUSAGE_COLD_INTERVAL_MS: "600000",
+      CCUSAGE_COLD_MODE: "offline",
       HOT_COUNTER: counter,
       MQTT_ENABLED: "false",
     },
@@ -122,6 +126,26 @@ printf '{"daily":[]}\\n'
     await new Promise((resolve) => setTimeout(resolve, 500));
     assert.equal(await hotRuns(counter), runsAfterStartup, "usage requests must not queue more hot runs");
     assert.doesNotMatch(await readLogs(logs), /job accepted source=on-demand/);
+
+    // A same-day cold run that found nothing replaces today's raw snapshot but keeps hot per-tool files.
+    // Those still count, so no hot run is queued.
+    const local = (date: string, category: string, generatedAt: string, daily: unknown[]) => store.ingest({
+      schemaVersion: 2, hostId: "local-box", date, timezone: "UTC", category, runId: `${category}-${generatedAt}`, generatedAt, data: { daily },
+    });
+    const usageRow = { date: today, agent: "codex", modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: 2, cost: 1 }] };
+    await local(today, "hot", new Date().toISOString(), [usageRow]);
+    await local(today, "cold", new Date().toISOString(), []);
+    await usage();
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.equal(await hotRuns(counter), runsAfterStartup, "retained hot per-tool files keep the local host fresh");
+
+    // Once the hot per-tool files are older than 10 minutes, a usage request queues a hot run.
+    const old = new Date(Date.now() - 11 * 60_000).toISOString();
+    await local(today, "hot", old, [usageRow]);
+    await local(today, "cold", new Date().toISOString(), []);
+    await usage();
+    await waitFor(async () => await hotRuns(counter) === runsAfterStartup + 1, 5_000, "a hot run queued by a usage request");
+    assert.match(await readLogs(logs), /job accepted source=on-demand/);
   } finally {
     if (child.exitCode === null && child.signalCode === null) {
       child.kill("SIGTERM");

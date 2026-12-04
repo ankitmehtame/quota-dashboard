@@ -403,7 +403,8 @@ export class FilesystemUsageStore {
       this.log(`Skipping unreadable usage snapshot ${path}: ${error instanceof Error ? error.message : String(error)}`);
       return null;
     }
-    if (!isObject(raw) || typeof raw.generatedAt !== "string" || typeof raw.category !== "string" || typeof raw.timezone !== "string") {
+    if (!isObject(raw) || typeof raw.generatedAt !== "string" || !Number.isFinite(Date.parse(raw.generatedAt))
+      || typeof raw.category !== "string" || !raw.category || typeof raw.timezone !== "string" || !raw.timezone) {
       this.log(`Skipping invalid usage snapshot ${path}`);
       return null;
     }
@@ -411,9 +412,13 @@ export class FilesystemUsageStore {
     return { hostId: safeHostId, date, timezone: raw.timezone, category: raw.category, generatedAt: raw.generatedAt, ...(range ? { range } : {}) };
   }
 
-  /** Read the snapshot for a host's newest stored date, independent of a query range. */
-  async readLatestSnapshot(hostId: string): Promise<UsageSnapshot | null> {
+  /**
+   * Read the snapshot for a host's newest stored date, independent of a query range.
+   * Dates after `notAfter` are skipped: a backfill for a future date finds no usage and must not hide today's run.
+   */
+  async readLatestSnapshot(hostId: string, notAfter: string): Promise<UsageSnapshot | null> {
     const safeHostId = sanitizeHostId(hostId);
+    if (!isCalendarDate(notAfter)) throw new Error("Invalid usage date");
     const hostRoot = join(this.dataRoot, safeHostId);
     const children = async (path: string, pattern: RegExp): Promise<string[]> => {
       try {
@@ -430,7 +435,7 @@ export class FilesystemUsageStore {
       for (const month of await children(join(hostRoot, year), /^\d{2}$/)) {
         for (const day of await children(join(hostRoot, year, month), /^\d{2}$/)) {
           const date = `${year}-${month}-${day}`;
-          if (!isCalendarDate(date)) continue;
+          if (!isCalendarDate(date) || date > notAfter) continue;
           const snapshot = await this.readSnapshot(safeHostId, date);
           if (snapshot) return snapshot;
         }
