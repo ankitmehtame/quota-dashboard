@@ -144,6 +144,16 @@ test("remote agents push usage, receive queued commands and acknowledge them ove
     assert.equal((await post(base, ingestBody({ sequence: 1, run: lateCold }))).status, 200);
     const yesterdayRaw = await readFile(join(root, "data", "usage", "laptop", yesterday.slice(0, 4), yesterday.slice(5, 7), yesterday.slice(8, 10), "raw.json"), "utf8");
     assert.doesNotMatch(yesterdayRaw, /999999/);
+
+    // Likewise a hot run older than a newer cold chunk leaves that date alone, and still stores the dates it is newest for.
+    const newerCold = { category: "cold", runId: "cold-newer", generatedAt: new Date(now + 30_000).toISOString(), days: [
+      { date: yesterday, data: { daily: [{ date: yesterday, agent: "codex", modelBreakdowns: [{ modelName: "model-a", inputTokens: 777_777, outputTokens: 1, cost: 7 }] }] } },
+    ] };
+    assert.equal((await post(base, ingestBody({ sequence: 1, run: newerCold }))).status, 200);
+    const olderHot = { ...run, runId: "hot-older", generatedAt: new Date(now + 10_000).toISOString() };
+    assert.equal((await post(base, ingestBody({ publisherId: "agent-2", sequence: 1, run: olderHot }))).status, 200);
+    const keptRaw = await readFile(join(root, "data", "usage", "laptop", yesterday.slice(0, 4), yesterday.slice(5, 7), yesterday.slice(8, 10), "raw.json"), "utf8");
+    assert.match(keptRaw, /777777/);
     assert.deepEqual(hosts.map((host) => host.hostId).filter((id) => id.includes("remote-hosts")), [], "the queue directory is not a host");
 
     // A refresh is queued before the 202, so a fetch right after it finds the command; the agent is woken.

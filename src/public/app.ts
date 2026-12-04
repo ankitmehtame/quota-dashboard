@@ -2017,10 +2017,13 @@ function renderColdUsageSettings(usage: Usage | undefined): void {
     if (submit) submit.disabled = true;
     try {
       const response = await fetch("/api/v1/usage/cold", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...(hostId ? { hostId } : {}), from, to, mode }) });
-      const result = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(result.error || "Cold backfill could not be started");
+      const result = await response.json().catch(() => ({})) as { error?: string; failedHosts?: string[]; fullHosts?: string[] };
+      // For all machines, a 429 or 500 that names the hosts it skipped still queued the backfill everywhere else, this
+      // device included. For one machine it means nothing was queued.
+      const skipped = hostId ? [] : [...(result.failedHosts ?? []), ...(result.fullHosts ?? [])];
+      if (!response.ok && !skipped.length) throw new Error(result.error || "Cold backfill could not be started");
       void wakeLocalAgent();
-      showToast("Loading older usage. This can take up to 30 minutes.");
+      showToast(skipped.length ? `Loading older usage, but not for ${skipped.join(", ")}` : "Loading older usage. This can take up to 30 minutes.");
     } catch (error) {
       showToast(error instanceof Error ? error.message : "Cold backfill could not be started");
     } finally {

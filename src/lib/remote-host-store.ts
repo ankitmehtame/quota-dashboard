@@ -370,8 +370,11 @@ export class RemoteHostStore {
    * Hand out the commands not already out on a lease, and lease them. The lease is on disk before the commands are
    * returned; if it cannot be written the error is thrown and the commands stay due for the next poll.
    */
-  async lease(hostId: string): Promise<RemoteCommand[]> {
+  async lease(hostId: string, publisherId?: string): Promise<RemoteCommand[]> {
     const leased = await this.transact(hostId, false, (record) => {
+      // Commands go only to the agent process the record now follows: one replaced since its request was recorded
+      // gets none, so it cannot take them from the live process.
+      if (publisherId !== undefined && record.publisherId !== publisherId) return { result: [] as RemoteCommand[], write: false };
       const now = this.now();
       const pruned = this.prune(record);
       const due = record.commands.filter((command) => !command.leasedUntil || Date.parse(command.leasedUntil) <= now);
