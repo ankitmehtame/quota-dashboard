@@ -276,6 +276,27 @@ test("a hot run whose store failed can be stored by a retry", async () => {
   });
 });
 
+test("a hot run stored when the record could not be written still blocks older runs", async () => {
+  await withStore(async (store, { directory }) => {
+    await store.recordContact(checkIn(), null);
+    await rm(join(directory, "laptop.json"));
+    await mkdir(join(directory, "laptop.json"));
+    const stored: number[] = [];
+    await assert.rejects(store.storeHotRun("laptop", { publisherId: "p1", sequence: 2, generatedAt: "2026-09-13T11:59:00.000Z" }, async () => { stored.push(2); }));
+    assert.equal(await store.storeHotRun("laptop", { publisherId: "p1", sequence: 1, generatedAt: "2026-09-13T11:58:00.000Z" }, async () => { stored.push(1); }), "superseded");
+    assert.deepEqual(stored, [2]);
+  });
+});
+
+test("a stored hot run more than a minute ahead of the dashboard's clock does not block corrected runs", async () => {
+  await withStore(async (store) => {
+    await store.recordContact(checkIn(), null);
+    // Three minutes ahead of the store's 12:00Z: the usage store and the freshness check already treat this as ahead.
+    assert.equal(await store.storeHotRun("laptop", { publisherId: "p1", sequence: 1, generatedAt: "2026-09-13T12:03:00.000Z" }, async () => undefined), "stored");
+    assert.equal(await store.storeHotRun("laptop", { publisherId: "p2", sequence: 1, generatedAt: "2026-09-13T11:59:30.000Z" }, async () => undefined), "stored");
+  });
+});
+
 test("a stored hot run dated ahead of the dashboard's clock does not lock out corrected runs", async () => {
   await withStore(async (store) => {
     await store.recordContact(checkIn(), null);
