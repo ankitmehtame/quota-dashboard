@@ -548,6 +548,11 @@ test("a hot run recorded from a clock a day ahead is replaced by the next run", 
     await store.ingest(hotDay("2026-09-17", "run-2", "2026-09-18T11:00:00.000Z"));
     await store.ingest(hotDay("2026-09-18", "run-2", "2026-09-18T11:00:01.000Z"));
     assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-2");
+    // Two days ahead, the host's run no longer covers the store's today, so it is not recorded.
+    const further = { from: "2026-09-19", to: "2026-09-20" };
+    await store.ingest(hotDay("2026-09-19", "run-3", "2026-09-20T10:00:00.000Z", further));
+    await store.ingest(hotDay("2026-09-20", "run-3", "2026-09-20T10:00:01.000Z", further));
+    assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-2");
   });
 });
 
@@ -578,7 +583,7 @@ test("a same-day clock correction replaces a record stamped ahead", async () => 
   });
 });
 
-test("a hot run whose range ends after the day it ran is never recorded", async () => {
+test("a hot run whose range is after the store's today is never recorded", async () => {
   await withStore(async (store) => {
     await store.ingest(hotDay("2026-09-17", "run-1", "2026-09-18T10:00:00.000Z"));
     await store.ingest(hotDay("2026-09-18", "run-1", "2026-09-18T10:00:01.000Z"));
@@ -587,10 +592,10 @@ test("a hot run whose range ends after the day it ran is never recorded", async 
     await store.ingest(hotDay("2026-09-23", "run-2", "2026-09-18T11:00:00.000Z", future));
     assert.equal((await store.ingest(hotDay("2026-09-24", "run-2", "2026-09-18T11:00:01.000Z", future))).hotRunRecorded, undefined);
     assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-1");
-    // A range of tomorrow alone doesn't include the day it ran.
+    // A range of tomorrow alone doesn't cover today.
     await store.ingest(hotDay("2026-09-19", "run-5", "2026-09-18T11:15:00.000Z", { from: "2026-09-19", to: "2026-09-19" }));
     assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-1");
-    // The server's command crossed midnight before the publisher's clock did: the range ends the day after it ran.
+    // The server's command crossed midnight before the publisher's clock did: the range ends tomorrow but covers today.
     const early = { from: "2026-09-18", to: "2026-09-19" };
     await store.ingest(hotDay("2026-09-18", "run-4", "2026-09-18T11:30:00.000Z", early));
     assert.equal((await store.ingest(hotDay("2026-09-19", "run-4", "2026-09-18T11:30:01.000Z", early))).hotRunRecorded, true);
@@ -615,6 +620,25 @@ test("a host minutes ahead across midnight can't be rolled back by a retained ol
     await store.ingest(hotDay("2026-09-09", "run-1", "2026-09-10T12:00:00.000Z", old));
     await store.ingest(hotDay("2026-09-10", "run-1", "2026-09-10T12:00:01.000Z", old));
     assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-2");
+    // Nor can one that ended today: run-2 covers the 18th and overwrote it, so run-0 can't complete again.
+    await store.ingest(hotDay("2026-09-17", "run-0", "2026-09-18T12:00:00.000Z"));
+    assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-2");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a command for tomorrow alone from a publisher ahead across midnight is not recorded", async () => {
+  const root = await mkdtemp(join(tmpdir(), "quota-dashboard-store-"));
+  try {
+    // The store's clock reads 23:58Z on the 18th; the publisher's reads 00:03Z on the 19th.
+    const store = new FilesystemUsageStore({ dataRoot: root, now: () => new Date("2026-09-18T23:58:00.000Z"), log: () => undefined });
+    await store.ingest(hotDay("2026-09-17", "run-1", "2026-09-18T12:00:00.000Z"));
+    await store.ingest(hotDay("2026-09-18", "run-1", "2026-09-18T12:00:01.000Z"));
+    const tomorrow = { from: "2026-09-19", to: "2026-09-19" };
+    assert.equal((await store.ingest(hotDay("2026-09-19", "run-2", "2026-09-19T00:03:00.000Z", tomorrow))).hotRunRecorded, undefined);
+    // Recording it would leave run-1 complete behind it, and a retained replay of run-1 would roll the record back.
+    assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-1");
   } finally {
     await rm(root, { recursive: true, force: true });
   }
