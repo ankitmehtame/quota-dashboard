@@ -125,6 +125,7 @@ test("remote agents push usage, receive queued commands and acknowledge them ove
     assert.equal(laptop.active, true);
     assert.equal(laptop.generatedAt, run.generatedAt, "the hot run is recorded once both dates are stored");
     assert.equal(usage.mqtt, undefined);
+    assert.deepEqual(hosts.map((host) => host.hostId).filter((id) => id.includes("remote-hosts")), [], "the queue directory is not a host");
 
     // A refresh is queued before the 202, so a fetch right after it finds the command; the agent is woken.
     const refresh = await fetch(`${base}/api/v1/usage/refresh`, { method: "POST" });
@@ -146,7 +147,7 @@ test("remote agents push usage, receive queued commands and acknowledge them ove
     // Acknowledged: removed from the saved queue.
     const ack = await post(base, ingestBody({ sequence: 2, completed: [commands[0].requestId] }));
     assert.equal(ack.status, 200);
-    const saved = JSON.parse(await readFile(join(root, "data", "remote-hosts", "laptop.json"), "utf8")) as { commands: unknown[]; triggerUrl: string };
+    const saved = JSON.parse(await readFile(join(root, "data", "usage", ".remote-hosts", "laptop.json"), "utf8")) as { commands: unknown[]; triggerUrl: string };
     assert.deepEqual(saved.commands, []);
     assert.equal(saved.triggerUrl, triggerUrl);
 

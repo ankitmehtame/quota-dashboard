@@ -609,7 +609,7 @@ host has no hot-run timestamp until its first complete run.
 ### Commands
 
 On-demand refreshes and cold backfills are queued per host on the dashboard, in
-`remote-hosts/<host-id>.json` next to the usage data directory. The queue is written to
+`.remote-hosts/<host-id>.json` inside the usage data directory. The queue is written to
 disk before `POST /api/v1/usage/refresh` or `/usage/cold` returns 202. Commands go out in
 ingest responses and from `GET /api/v1/remote/commands`. Each command holds `requestId`,
 `category`, `from`, `to`, and `mode`.
