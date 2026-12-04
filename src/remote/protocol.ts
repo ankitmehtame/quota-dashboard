@@ -115,7 +115,10 @@ export function isValidTriggerUrl(value: unknown): value is string {
   if (typeof value !== "string" || value.length === 0 || value.length > MAX_TRIGGER_URL_LENGTH) return false;
   try {
     const url = new URL(value);
-    return (url.protocol === "http:" || url.protocol === "https:") && !url.username && !url.password && Boolean(url.hostname);
+    // The controller sends its bearer token to this URL, so it must name an agent's trigger endpoint: no credentials,
+    // query or fragment, and a path ending in /trigger (a reverse proxy may add a prefix).
+    return (url.protocol === "http:" || url.protocol === "https:") && !url.username && !url.password && Boolean(url.hostname)
+      && !url.search && !url.hash && url.pathname.endsWith(REMOTE_TRIGGER_PATH);
   } catch {
     return false;
   }
@@ -179,7 +182,7 @@ export function parseIngestRequest(value: unknown): { ok: true; request: IngestR
   if (value.ccusageVersion !== undefined && !isBoundedString(value.ccusageVersion)) return fail("ccusageVersion is invalid");
   if (value.status !== undefined && !["online", "ok", "error", "offline"].includes(value.status as string)) return fail("status is invalid");
   if (value.error !== undefined && value.error !== null && !isBoundedString(value.error, MAX_ERROR_LENGTH)) return fail("error is invalid");
-  if (value.triggerUrl !== undefined && value.triggerUrl !== null && !isValidTriggerUrl(value.triggerUrl)) return fail("triggerUrl must be an http(s) URL without credentials");
+  if (value.triggerUrl !== undefined && value.triggerUrl !== null && !isValidTriggerUrl(value.triggerUrl)) return fail("triggerUrl must be an http(s) URL ending in /trigger, without credentials or a query");
   if (value.completed !== undefined && (!Array.isArray(value.completed) || value.completed.length > MAX_COMPLETED || !value.completed.every(isValidRequestId))) return fail("completed is invalid");
   if (value.run !== undefined) {
     const run = value.run;

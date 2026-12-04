@@ -1,4 +1,4 @@
-import { chmod, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -92,7 +92,8 @@ try {
   assert.equal((await readFile(launcher, "utf8")).includes(`${extractDir}/index.js`), true);
   assert.match(await readFile(unit, "utf8"), /quota-dashboard-remote/);
 
-  // Rerunning setup keeps every answer by default, and can add a trigger listener.
+  // Rerunning setup keeps every answer by default, keeps settings it does not ask about, and can add a trigger listener.
+  await appendFile(envFile, "REMOTE_TRIGGER_ALLOWED_ORIGINS='https://quota.example,https://other.example'\nREMOTE_REQUEST_TIMEOUT_MS='30000'\nREMOTE_COMMAND_POLL_INTERVAL_MS='15000'\n");
   await runSetup(setup, linuxEnv(), "\n\n\n\n\n\ny\n\nhttp://192.168.1.20:4174/trigger\n");
   envContents = await readFile(envFile, "utf8");
   assert.match(envContents, /^QUOTA_DASHBOARD_URL='https:\/\/quota\.example'$/m);
@@ -101,6 +102,9 @@ try {
   assert.match(envContents, /^HOST_ID='smoke-host'$/m);
   assert.match(envContents, /^REMOTE_TRIGGER_BIND='127\.0\.0\.1:4174'$/m);
   assert.match(envContents, /^REMOTE_TRIGGER_URL='http:\/\/192\.168\.1\.20:4174\/trigger'$/m);
+  assert.match(envContents, /^REMOTE_TRIGGER_ALLOWED_ORIGINS='https:\/\/quota\.example,https:\/\/other\.example'$/m);
+  assert.match(envContents, /^REMOTE_REQUEST_TIMEOUT_MS='30000'$/m);
+  assert.match(envContents, /^REMOTE_COMMAND_POLL_INTERVAL_MS='15000'$/m);
   assert.ok(envContents.includes(`QUOTA_LOG_DIR='${path.join(homeDir, "custom logs")}'`));
   const systemctlContents = await readFile(systemctlLog, "utf8");
   assert.match(systemctlContents, /enable quota-dashboard-remote\.service/);

@@ -223,6 +223,31 @@ test("losing the controller is logged once, and its return once", async () => {
   assert.equal(logs.filter((line) => line.includes("controller reachable again")).length, 1, logs.join("\n"));
 });
 
+test("an error report sent to the controller has the agent's secrets taken out", async () => {
+  const { publisher, controller } = makePublisher({ runCcusage: (async () => { throw new Error("failed with secret-token-value and cf-secret-value"); }) as never });
+  await publisher.publishHot(true);
+  const [body] = controller.ingests();
+  assert.equal(body.status, "error");
+  assert.doesNotMatch(body.error ?? "", /secret-token-value|cf-secret-value/);
+  assert.match(body.error ?? "", /\[redacted\]/);
+});
+
+test("stopping during a cold retry delay ends the wait at once and checks in offline", async () => {
+  let sleeping: (() => void) | null = null;
+  const { publisher, controller, logs } = makePublisher({ sleep: () => new Promise<void>((resolve) => { sleeping = resolve; }) }, { coldRetryDelaysMs: [120_000] });
+  await publisher.start();
+  await flush(30);
+  controller.queue.push(() => { throw new TypeError("fetch failed"); });
+  publisher.requestCold("2026-08-01", "2026-08-02");
+  await flush(30);
+  assert.ok(sleeping, "the chunk is waiting to retry");
+  const coldSends = controller.runs("cold").length;
+  await publisher.stop();
+  assert.equal(controller.runs("cold").length, coldSends, "the chunk is not sent again after stopping");
+  assert.equal(controller.ingests().at(-1)!.status, "offline");
+  assert.ok(logs.some((line) => /abandoned reason=stopping/.test(line)));
+});
+
 test("logs never contain the token or custom header values", async () => {
   const { publisher, controller, logs, infoLogs } = makePublisher({
     runCcusage: (async () => { throw new Error("failed with secret-token-value and cf-secret-value"); }) as never,

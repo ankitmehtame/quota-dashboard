@@ -28,7 +28,7 @@ import { createHttpRequestLog } from "./lib/http-request-log.js";
 import { ccusageErrorMessage, DEFAULT_CCUSAGE_MAX_BUFFER, DEFAULT_COLD_CCUSAGE_TIMEOUT_MS, DEFAULT_HOT_CCUSAGE_TIMEOUT_MS, DEFAULT_ROLLING_DAYS, rollingDateRange, runCcusage, sliceCcusageDocument } from "./remote/ccusage.js";
 import { DEFAULT_COLD_INTERVAL_MS, DEFAULT_PUBLISH_INTERVAL_MS } from "./remote/publisher.js";
 import { REMOTE_COMMANDS_PATH, REMOTE_INGEST_PATH, isValidHostId, isValidRequestId, parseIngestRequest, sanitizeHostId, usageSnapshots, type RemoteCommand, type UsageSnapshot } from "./remote/protocol.js";
-import { RemoteHostStore } from "./lib/remote-host-store.js";
+import { COMMAND_TTL_MS, RemoteHostStore } from "./lib/remote-host-store.js";
 
 function loadEnvironmentFile(path: string): void {
   try {
@@ -891,19 +891,29 @@ async function importCursorUsage(request: import("node:http").IncomingMessage, r
  * Queue a command for remote hosts: the given one, or every known remote host. Resolves once each queue is on disk, so a
  * trigger sent after the caller's 202 finds the command. Hosts that advertised a trigger URL are then woken.
  */
-async function dispatchRemoteCommand(command: RemoteCommand, httpId: string | undefined, hostId?: string): Promise<void> {
+type RemoteDispatchResult = Awaited<ReturnType<typeof remoteHosts.enqueue>> | "failed";
+
+async function dispatchRemoteCommand(command: RemoteCommand, httpId: string | undefined, hostId?: string): Promise<RemoteDispatchResult[]> {
   const { requestId, category, from, to, mode } = command;
-  const targets = (hostId ? [hostId] : remoteHosts.hostIds()).filter((target) => target !== localHostId);
-  await Promise.all(targets.map(async (target) => {
+  // A broadcast skips hosts gone longer than a cold command would wait for them: a retired host gathers no queue.
+  const now = Date.now();
+  const recent = (target: string) => {
+    const lastSeen = Date.parse(remoteHosts.get(target)?.lastSeen ?? "");
+    return Number.isFinite(lastSeen) && now - lastSeen < COMMAND_TTL_MS.cold;
+  };
+  const targets = (hostId ? [hostId] : remoteHosts.hostIds().filter(recent)).filter((target) => target !== localHostId);
+  return Promise.all(targets.map(async (target): Promise<RemoteDispatchResult> => {
     if (category === "cold") logColdLocal(requestId, `remote dispatch${httpId ? ` httpId=${httpId}` : ""} target=${target} range=${from}..${to} mode=${mode}`);
-    let result: Awaited<ReturnType<typeof remoteHosts.enqueue>> | "failed";
+    let result: RemoteDispatchResult;
     try {
-      result = remoteHosts.has(target) ? await remoteHosts.enqueue(target, command) : "failed";
+      result = await remoteHosts.enqueue(target, command);
     } catch {
       result = "failed";
     }
-    dailyLogger.log(`[${category}] [remote] [${requestId}] command ${result === "queued" || result === "duplicate" ? "queued" : "failed"}${result === "duplicate" ? " duplicate=true" : result === "full" ? " reason=queue-full" : result === "failed" ? " reason=unknown-host-or-write-failure" : ""}${httpId ? ` httpId=${httpId}` : ""} target=${target} range=${from}..${to} mode=${mode}`);
+    const reason = result === "duplicate" ? " duplicate=true" : result === "full" ? " reason=queue-full" : result === "unknown" ? " reason=unknown-host" : result === "failed" ? " reason=write-failure" : "";
+    dailyLogger.log(`[${category}] [remote] [${requestId}] command ${result === "queued" || result === "duplicate" ? "queued" : "failed"}${reason}${httpId ? ` httpId=${httpId}` : ""} target=${target} range=${from}..${to} mode=${mode}`);
     if (result === "queued") void wakeRemoteHost(target, requestId, category);
+    return result;
   }));
 }
 
@@ -949,8 +959,11 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
     const hostId = url.searchParams.get("hostId");
     if (!isValidHostId(hostId)) return json(response, 400, { error: "hostId is invalid" });
     if (hostId === localHostId) return json(response, 409, { error: "hostId is the dashboard's own host" });
+    const previous = remoteHosts.get(hostId);
     if (!await remoteHosts.touch(hostId)) return json(response, 429, { error: "Too many remote hosts" });
-    dashboardCache.clear();
+    // A poll changes what the dashboard shows only when it brings a host back from stale or unknown.
+    const lastSeen = Date.parse(previous?.lastSeen ?? "");
+    if (!previous || !Number.isFinite(lastSeen) || Date.now() - lastSeen > remoteStaleAfterSeconds * 1000) dashboardCache.clear();
     const commands = await remoteHosts.lease(hostId);
     dailyLogger.log(`remote commands fetched httpId=${httpId} host=${hostId} count=${commands.length}`);
     if (!commands.length) { response.writeHead(204, { "Cache-Control": "no-store" }); return void response.end(); }
@@ -1084,7 +1097,13 @@ async function handleApi(request: import("node:http").IncomingMessage, response:
       }
       if (!hostId && (queueResult === "accepted" || queueResult === "duplicate")) localAccepted = true;
     }
-    if (!hostId || hostId !== localHostId) await dispatchRemoteCommand({ requestId, category: "cold", from, to, mode }, httpId, hostId);
+    if (!hostId || hostId !== localHostId) {
+      const [result] = await dispatchRemoteCommand({ requestId, category: "cold", from, to, mode }, httpId, hostId);
+      // A backfill for one remote host is accepted only once it is in that host's queue.
+      if (hostId && result === "unknown") return json(response, 404, { error: `Host ${hostId} has not checked in with this dashboard` });
+      if (hostId && result === "full") return json(response, 429, { error: `Command queue for ${hostId} is full` });
+      if (hostId && result === "failed") return json(response, 500, { error: "Command could not be queued" });
+    }
     return json(response, 202, { accepted: true, requestId, ...(localAccepted === undefined ? {} : { localAccepted }), category: "cold", from, to, mode, hostId: target });
   }
   if (request.method === "POST" && url.pathname === "/api/v1/usage/import") return importCursorUsage(request, response, url, httpId);

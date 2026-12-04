@@ -616,7 +616,9 @@ ingest responses and from `GET /api/v1/remote/commands`. Each command holds `req
 
 Delivery is at least once. A delivered command is held back for a lease, then offered
 again until the agent reports its `requestId` in `completed`. A command that keeps failing
-is dropped after five deliveries.
+is dropped after five deliveries. A request for the same range as a command that has not
+gone out yet is treated as a duplicate. A refresh or backfill for all hosts skips hosts
+that have not checked in for 7 days.
 
 | Category | Waits for its host | Lease |
 | --- | --- | --- |
@@ -641,13 +643,15 @@ Three opt-in ways deliver it sooner. None keeps a connection open:
   prompt.
 - **An always-on server on the LAN.** Set `REMOTE_TRIGGER_BIND=0.0.0.0:4174` and
   `REMOTE_TRIGGER_URL=http://<server-address>:4174/trigger`. The agent advertises the URL
-  when it checks in. Whenever the dashboard queues a command for that host, it calls the
+  when it checks in. The URL's path must end in `/trigger` (a reverse proxy may add a
+  prefix), with no credentials, query or fragment. Whenever the dashboard queues a command for that host, it calls the
   URL with the bearer token. That call has a 3-second timeout and never follows redirects.
 - **A server the dashboard cannot reach.** Set `REMOTE_COMMAND_POLL_INTERVAL_MS`, for
   example to `15000`, and the agent polls `GET /api/v1/remote/commands` at that interval.
 
 A trigger carries no instructions. It only makes the agent fetch its queued commands,
-at most once every 5 seconds. Loopback callers need either an `Origin` allowed for the
+at most once every 5 seconds; triggers in between lead to one more fetch when that time
+is up. Loopback callers need either an `Origin` allowed for the
 dashboard (the origin of `QUOTA_DASHBOARD_URL`, plus `REMOTE_TRIGGER_ALLOWED_ORIGINS`) or
 the bearer token, so `curl -X POST -H "Authorization: Bearer $TOKEN"
 http://127.0.0.1:4174/trigger` works for testing. Every other caller needs the bearer
@@ -822,7 +826,10 @@ upstream failure is still HTTP 200 with `quota.status` set to `error`. `POST
 /api/v1/usage/cold` accepts JSON `from` and `to` (inclusive YYYY-MM-DD, at most
 370 days), `mode` (`offline` or `online`), and optional `hostId` and `requestId`.
 Its 202 response means queued, not completed; `localAccepted: false` reports a full
-local queue for an all-host request, while a targeted local request returns 429.
+local queue for an all-host request, while a targeted local request returns 429. A
+request for one remote host returns 202 only once the command is in that host's queue:
+404 if the host has never checked in, 429 if its queue is full, and 500 if the queue could
+not be written.
 Analytics queries share pacing across hot and cold work and retry 429s with bounded
 backoff. Long ranges may take many minutes; failed dates remain eligible for retry.
 

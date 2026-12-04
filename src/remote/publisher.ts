@@ -129,7 +129,7 @@ export function readRemotePublisherConfig(env: NodeJS.ProcessEnv = process.env):
   const legacyTimeout = positiveNumber(env.CCUSAGE_TIMEOUT_MS, DEFAULT_HOT_CCUSAGE_TIMEOUT_MS);
   const triggerBind = env.REMOTE_TRIGGER_BIND?.trim() ? parseTriggerBind(env.REMOTE_TRIGGER_BIND) : null;
   const triggerUrl = env.REMOTE_TRIGGER_URL?.trim() || null;
-  if (triggerUrl && !isValidTriggerUrl(triggerUrl)) throw new Error("REMOTE_TRIGGER_URL must be an http(s) URL without credentials");
+  if (triggerUrl && !isValidTriggerUrl(triggerUrl)) throw new Error("REMOTE_TRIGGER_URL must be an http(s) URL ending in /trigger, without credentials or a query");
   if (triggerUrl && !triggerBind) throw new Error("REMOTE_TRIGGER_URL needs REMOTE_TRIGGER_BIND, so something listens at it");
   const triggerAllowedOrigins = (env.REMOTE_TRIGGER_ALLOWED_ORIGINS ?? "").split(",").map((value) => value.trim()).filter(Boolean).map(parseOrigin);
 
@@ -198,6 +198,9 @@ export class RemoteHttpPublisher {
   private sequence = 0;
   private started = false;
   private stopped = false;
+  /** Settles when stopping begins, to cut short a cold retry delay. */
+  private stopSignal: Promise<void> = new Promise(() => undefined);
+  private signalStop: () => void = () => undefined;
   private stopPromise: Promise<void> | null = null;
   private timer: NodeJS.Timeout | null = null;
   private coldTimer: NodeJS.Timeout | null = null;
@@ -270,6 +273,7 @@ export class RemoteHttpPublisher {
     if (this.started) return;
     this.started = true;
     this.stopped = false;
+    this.stopSignal = new Promise((resolve) => { this.signalStop = resolve; });
     if (this.config.headers?.some((header) => header.name.toLowerCase() === "authorization")) {
       this.log("custom Authorization header replaces the bearer token from REMOTE_API_TOKEN");
     }
@@ -572,7 +576,8 @@ export class RemoteHttpPublisher {
       documents = new Map(dates.map((date) => [date, sliceCcusageDocument(result.document, date)]));
     } catch (error) {
       if (this.stopped) return;
-      const message = ccusageErrorMessage(error, this.config.ccusageBinary).slice(0, 16_384);
+      // The controller stores this and shows it in the usage API, so the agent's own secrets are taken out first.
+      const message = this.client.redact(ccusageErrorMessage(error, this.config.ccusageBinary)).slice(0, 16_384);
       this.log(`hot job failure run=${job.runId} duration=${Date.now() - startedAt}ms error=${safeError(error)}`);
       try {
         await this.send({ status: "error", error: message });
@@ -656,7 +661,12 @@ export class RemoteHttpPublisher {
           throw error;
         }
         this.logCold(job.runId, `chunk ${label} retry in ${delays[attempt]}ms error=${safeError(error)}`, true);
-        await this.dependencies.sleep(delays[attempt]);
+        // Stopping ends the wait at once, so a shutdown is not held up by a retry delay.
+        await Promise.race([this.dependencies.sleep(delays[attempt]), this.stopSignal]);
+        if (this.stopped) {
+          this.logCold(job.runId, `chunk ${label} abandoned reason=stopping`);
+          throw error;
+        }
       }
     }
   }
@@ -664,6 +674,7 @@ export class RemoteHttpPublisher {
   private async stopNow(): Promise<void> {
     const wasStarted = this.started;
     this.stopped = true;
+    this.signalStop();
     for (const timer of [this.timer, this.coldTimer, this.pollTimer]) if (timer) clearInterval(timer);
     this.timer = null;
     this.coldTimer = null;

@@ -82,6 +82,8 @@ test("classifies redirects, auth failures, server errors and non-JSON bodies", a
     [Response.json({ error: "Usage could not be stored" }, { status: 500 }), "server", true, /HTTP 500: Usage could not be stored/],
     [Response.json({ error: "hostId is invalid" }, { status: 400 }), "client", false, /HTTP 400: hostId is invalid/],
     [new Response("<html>login</html>", { status: 200 }), "invalid-response", false, /not JSON/],
+    // A relative Location is reported against the host that was asked.
+    [new Response(null, { status: 302, headers: { Location: "/login?next=secret" } }), "gateway", false, /redirected \(HTTP 302 to quota\.example\)/],
   ];
   for (const [response, kind, retryable, message] of cases) {
     const client = new RemoteHttpClient({ baseUrl: "https://quota.example", token: "t0ken", fetch: fakeFetch(() => response).fetch });
@@ -108,4 +110,15 @@ test("redacts configured secrets and credential-looking text", () => {
   const text = redactSecrets("token-123 sent with cid-secret; Authorization: Bearer other password=hunter2", ["token-123", "cid-secret", "ab"]);
   assert.doesNotMatch(text, /token-123|cid-secret|other|hunter2/);
   assert.match(text, /\[redacted\]/);
+});
+
+test("a 200 whose body is cut off is a retryable network failure, not an empty success", async () => {
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('{"ok":true,"comm'));
+      controller.error(Object.assign(new TypeError("terminated"), { cause: { code: "ECONNRESET" } }));
+    },
+  });
+  const client = new RemoteHttpClient({ baseUrl: "https://quota.example", token: "t0ken", fetch: fakeFetch(() => new Response(body, { status: 200 })).fetch });
+  await assert.rejects(client.post("/api/v1/remote/ingest", {}), (error: unknown) => error instanceof RemoteHttpError && error.kind === "network" && error.retryable && /response body/.test(error.message));
 });

@@ -142,13 +142,20 @@ export class RemoteHttpClient {
     const status = response.status;
     if (status >= 300 && status < 400 || status === 0) {
       await response.body?.cancel().catch(() => undefined);
-      throw new RemoteHttpError("gateway", `${method} ${url.pathname} was redirected (HTTP ${status}${redirectHost(response)}); check the bearer token and any access gateway headers`, status);
+      throw new RemoteHttpError("gateway", `${method} ${url.pathname} was redirected (HTTP ${status}${redirectHost(response, url)}); check the bearer token and any access gateway headers`, status);
     }
     if (status === 401 || status === 403) {
       await response.body?.cancel().catch(() => undefined);
       throw new RemoteHttpError("auth", `${method} ${url.pathname} was refused (HTTP ${status}); check REMOTE_API_TOKEN and any access gateway headers`, status);
     }
-    const text = await response.text().catch(() => "");
+    let text: string;
+    try {
+      text = await response.text();
+    } catch (error) {
+      // The connection dropped or timed out mid-body. Reporting success would lose the commands in that body.
+      const reason = error instanceof Error && error.name === "TimeoutError" ? "timed out" : `failed (${networkReason(error)})`;
+      throw new RemoteHttpError("network", `${method} ${url.pathname} response body ${reason}`, status);
+    }
     if (status >= 500) throw new RemoteHttpError("server", `${method} ${url.pathname} failed with HTTP ${status}${errorDetail(text)}`, status);
     if (status >= 400) throw new RemoteHttpError("client", `${method} ${url.pathname} was rejected with HTTP ${status}${errorDetail(text)}`, status);
     if (status === 204 || !text) return { status, body: null };
@@ -160,11 +167,12 @@ export class RemoteHttpClient {
   }
 }
 
-function redirectHost(response: Response): string {
+function redirectHost(response: Response, requestUrl: URL): string {
   const location = response.headers.get("location");
   if (!location) return "";
   try {
-    return ` to ${new URL(location, "http://unknown.invalid").host}`;
+    // A relative Location stays on the host that was asked.
+    return ` to ${new URL(location, requestUrl).host}`;
   } catch {
     return "";
   }

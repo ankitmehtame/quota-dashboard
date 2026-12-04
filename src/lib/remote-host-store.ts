@@ -27,6 +27,8 @@ export const MAX_COMMAND_DELIVERIES = 5;
 export const MAX_REMOTE_HOSTS = 64;
 const MAX_COMMANDS_PER_HOST = 64;
 const STATUS_VALUES: readonly PublisherStatus[] = ["online", "ok", "error", "offline"];
+/** A poll only refreshes lastSeen, so it is written to disk at most this often. A restart loses less than this. */
+const LAST_SEEN_PERSIST_MS = 60_000;
 
 export type QueuedCommand = RemoteCommand & {
   queuedAt: string;
@@ -45,12 +47,14 @@ export type RemoteHostRecord = {
   triggerUrl: string | null;
   publisherId: string | null;
   sequence: number;
+  /** The sequence of the request that set status, so a later request without a status cannot shadow it. */
+  statusSequence: number;
   /** Why the controller could not take this host's usage, such as a timezone mismatch. */
   ingestError: string | null;
   commands: QueuedCommand[];
 };
 
-export type EnqueueResult = "queued" | "duplicate" | "full";
+export type EnqueueResult = "queued" | "duplicate" | "full" | "unknown";
 
 export type RemoteHostStoreOptions = {
   directory: string;
@@ -60,7 +64,7 @@ export type RemoteHostStoreOptions = {
 };
 
 function emptyRecord(hostId: string): RemoteHostRecord {
-  return { hostId, lastSeen: null, status: null, statusAt: null, error: null, timezone: null, triggerUrl: null, publisherId: null, sequence: -1, ingestError: null, commands: [] };
+  return { hostId, lastSeen: null, status: null, statusAt: null, error: null, timezone: null, triggerUrl: null, publisherId: null, sequence: -1, statusSequence: -1, ingestError: null, commands: [] };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -100,6 +104,7 @@ function parseHostRecord(value: unknown): RemoteHostRecord | null {
     triggerUrl: isValidTriggerUrl(value.triggerUrl) ? value.triggerUrl : null,
     publisherId: optionalString(value.publisherId),
     sequence: Number.isSafeInteger(value.sequence) ? value.sequence as number : -1,
+    statusSequence: Number.isSafeInteger(value.statusSequence) ? value.statusSequence as number : Number.isSafeInteger(value.sequence) ? value.sequence as number : -1,
     ingestError: optionalString(value.ingestError),
     commands: Array.isArray(value.commands) ? value.commands.map(parseQueuedCommand).filter((command): command is QueuedCommand => command !== null) : [],
   };
@@ -112,6 +117,8 @@ function copyRecord(record: RemoteHostRecord): RemoteHostRecord {
 export class RemoteHostStore {
   private readonly hosts = new Map<string, RemoteHostRecord>();
   private readonly writes = new Map<string, Promise<void>>();
+  /** When each host's record was last written, so polls do not rewrite it every few seconds. */
+  private readonly persistedAt = new Map<string, number>();
   private readonly now: () => number;
   private readonly maxHosts: number;
 
@@ -187,17 +194,22 @@ export class RemoteHostStore {
     if (!record) return false;
     const now = new Date(this.now()).toISOString();
     record.lastSeen = now;
-    const newer = record.publisherId !== request.publisherId || request.sequence > record.sequence;
-    if (newer) {
+    const newProcess = record.publisherId !== request.publisherId;
+    // Status is compared with the request that set it, not with the newest request: a status-less acknowledgement
+    // that overtakes an older status report must not make that report look stale.
+    if (request.status !== undefined && (newProcess || request.sequence > record.statusSequence)) {
+      record.status = request.status;
+      record.statusAt = request.sentAt;
+      record.error = request.status === "error" ? request.error ?? null : null;
+      record.statusSequence = request.sequence;
+    } else if (newProcess) {
+      record.statusSequence = -1;
+    }
+    if (newProcess || request.sequence > record.sequence) {
       record.publisherId = request.publisherId;
       record.sequence = request.sequence;
       record.timezone = request.timezone;
       if (request.triggerUrl !== undefined) record.triggerUrl = request.triggerUrl;
-      if (request.status !== undefined) {
-        record.status = request.status;
-        record.statusAt = request.sentAt;
-        record.error = request.status === "error" ? request.error ?? null : null;
-      }
     }
     record.ingestError = ingestError;
     if (request.completed?.length) {
@@ -208,12 +220,13 @@ export class RemoteHostStore {
     return true;
   }
 
-  /** Record that a host polled for commands. */
+  /** Record that a host polled for commands. lastSeen is written to disk at most once a minute. */
   async touch(hostId: string): Promise<boolean> {
     const record = this.record(hostId);
     if (!record) return false;
-    record.lastSeen = new Date(this.now()).toISOString();
-    await this.persist(record);
+    const now = this.now();
+    record.lastSeen = new Date(now).toISOString();
+    if (now - (this.persistedAt.get(hostId) ?? -Infinity) >= LAST_SEEN_PERSIST_MS) await this.persist(record);
     return true;
   }
 
@@ -224,16 +237,28 @@ export class RemoteHostStore {
     await this.persist(record);
   }
 
-  /** Queue a command for a known host. Resolves once the queue is on disk, so a trigger sent next finds it. */
+  /**
+   * Queue a command for a known host. Resolves once the queue is on disk, so a trigger sent next finds it. If the write
+   * fails the command is taken back out and the error is thrown, so a retry is not mistaken for a duplicate.
+   */
   async enqueue(hostId: string, command: RemoteCommand): Promise<EnqueueResult> {
     const record = this.hosts.get(hostId);
-    if (!record) return "full";
+    if (!record) return "unknown";
     this.prune(record);
     if (record.commands.some((queued) => queued.requestId === command.requestId)) return "duplicate";
+    // The same work still waiting for its first delivery covers this request too.
+    if (record.commands.some((queued) => queued.deliveries === 0 && queued.category === command.category && queued.from === command.from
+      && queued.to === command.to && queued.mode === command.mode)) return "duplicate";
     if (record.commands.length >= MAX_COMMANDS_PER_HOST) return "full";
     const now = this.now();
-    record.commands.push({ ...command, queuedAt: new Date(now).toISOString(), expiresAt: new Date(now + COMMAND_TTL_MS[command.category]).toISOString(), leasedUntil: null, deliveries: 0 });
-    await this.persist(record);
+    const queued: QueuedCommand = { ...command, queuedAt: new Date(now).toISOString(), expiresAt: new Date(now + COMMAND_TTL_MS[command.category]).toISOString(), leasedUntil: null, deliveries: 0 };
+    record.commands.push(queued);
+    try {
+      await this.persist(record);
+    } catch (error) {
+      record.commands = record.commands.filter((entry) => entry !== queued);
+      throw error;
+    }
     return "queued";
   }
 
@@ -269,6 +294,7 @@ export class RemoteHostStore {
   private persist(record: RemoteHostRecord): Promise<void> {
     const hostId = record.hostId;
     const contents = `${JSON.stringify(record, null, 2)}\n`;
+    this.persistedAt.set(hostId, this.now());
     const previous = this.writes.get(hostId) ?? Promise.resolve();
     const next = previous.catch(() => undefined).then(async () => {
       await mkdir(this.options.directory, { recursive: true, mode: 0o700 });
