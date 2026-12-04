@@ -239,9 +239,10 @@ export class RemoteHostStore {
       const newProcess = record.publisherId !== request.publisherId;
       // A request from another agent process counts only if it was sent after the newest one accepted: a late
       // request from the process this one replaced (such as its offline check-in) must not take over. A stored
-      // time ahead of the dashboard's clock does not block, so a corrected clock is not locked out.
+      // time ahead of the dashboard's clock does not block, so a corrected clock is not locked out; nor does a
+      // process that checked out offline, which has shut down, so a restart with a clock set back is accepted.
       const lastSentAt = Date.parse(record.sentAt ?? "");
-      if (newProcess && Number.isFinite(lastSentAt) && Date.parse(request.sentAt) < lastSentAt && lastSentAt <= this.now() + HOT_CLOCK_SKEW_MS) {
+      if (newProcess && record.status !== "offline" && Number.isFinite(lastSentAt) && Date.parse(request.sentAt) < lastSentAt && lastSentAt <= this.now() + HOT_CLOCK_SKEW_MS) {
         // Its acknowledgements still count, but its timezone problem is not the current process's, so the host's
         // ingest error is left as it is.
         this.applyCompleted(record, request);

@@ -834,3 +834,15 @@ test("newestStoredAt leaves out snapshots stamped ahead, so they cannot hide a c
     assert.equal(await store.newestStoredAt("my-laptop", "2026-09-18", Date.parse("2026-09-18T12:05:00.000Z")), Date.parse("2026-09-18T12:03:00.000Z"));
   });
 });
+
+test("newestStoredAt fails closed on a read error, but treats a missing or unparsable file as no usage", async () => {
+  await withStore(async (store, root) => {
+    const directory = join(root, "my-laptop", "2026", "09", "18");
+    await mkdir(directory, { recursive: true });
+    await writeFile(join(directory, "raw.json"), "{ not json");
+    assert.equal(await store.newestStoredAt("my-laptop", "2026-09-18", Date.parse("2026-09-18T12:01:00.000Z")), null);
+    // A directory where the snapshot should be makes the read fail with EISDIR.
+    await mkdir(join(directory, "raw.hot.json"));
+    await assert.rejects(store.newestStoredAt("my-laptop", "2026-09-18", Date.parse("2026-09-18T12:01:00.000Z")), /EISDIR/);
+  });
+});

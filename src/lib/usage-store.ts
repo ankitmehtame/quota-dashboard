@@ -527,15 +527,30 @@ export class FilesystemUsageStore {
 
   /**
    * The newest generatedAt among a date's stored hot and raw snapshots, ignoring any stamped after `notAfter` (a clock
-   * that ran ahead), or null when none qualifies. Used to keep a late, older upload from replacing newer usage.
+   * that ran ahead), or null when none qualifies. Used to keep a late, older upload from replacing newer usage, so it
+   * fails closed: a missing file counts as no usage, and a file that is not valid JSON as no usage it can protect (the
+   * upload repairs it), but any other read error is thrown rather than read as "nothing newer is stored".
    */
   async newestStoredAt(hostId: string, date: string, notAfter: number): Promise<number | null> {
     const safeHostId = sanitizeHostId(hostId);
     if (!isCalendarDate(date)) throw new Error("Invalid usage date");
     const directory = datePath(this.dataRoot, safeHostId, date);
-    const times = (await Promise.all([HOT_SNAPSHOT_FILE, "raw.json"].map((name) => this.readSnapshotFile(safeHostId, date, join(directory, name)))))
-      .map((snapshot) => Date.parse(snapshot?.generatedAt ?? ""))
-      .filter((time) => Number.isFinite(time) && time <= notAfter);
+    const read = async (name: string): Promise<number> => {
+      let text: string;
+      try {
+        text = await readFile(join(directory, name), "utf8");
+      } catch (error) {
+        if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return NaN;
+        throw error;
+      }
+      try {
+        const value = JSON.parse(text) as unknown;
+        return isObject(value) && typeof value.generatedAt === "string" ? Date.parse(value.generatedAt) : NaN;
+      } catch {
+        return NaN;
+      }
+    };
+    const times = (await Promise.all([HOT_SNAPSHOT_FILE, "raw.json"].map(read))).filter((time) => Number.isFinite(time) && time <= notAfter);
     return times.length ? Math.max(...times) : null;
   }
 
