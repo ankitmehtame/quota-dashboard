@@ -31,7 +31,7 @@ const cold: RemoteCommand = { requestId: "cold-1", category: "cold", from: "2026
 
 test("a check-in records presence, status and trigger URL, and survives a restart", async () => {
   await withStore(async (store, { reopen }) => {
-    assert.equal(await store.recordContact(checkIn({ status: "error", error: "ccusage failed", triggerUrl: "http://192.168.1.5:4174/trigger" }), null), true);
+    assert.equal(await store.recordContact(checkIn({ status: "error", error: "ccusage failed", triggerUrl: "http://192.168.1.5:4174/trigger" }), null), "recorded");
     const reopened = await reopen();
     const host = reopened.get("laptop")!;
     assert.equal(host.lastSeen, "2026-09-13T12:00:00.000Z");
@@ -110,10 +110,10 @@ test("commands expire by category, and one that keeps failing is dropped after i
 test("only known hosts get commands, and new hosts stop at the limit", async () => {
   await withStore(async (store) => {
     assert.equal(await store.enqueue("ghost", hot), "unknown");
-    assert.equal(await store.recordContact(checkIn({ hostId: "one" }), null), true);
+    assert.equal(await store.recordContact(checkIn({ hostId: "one" }), null), "recorded");
     assert.equal(await store.touch("two"), true);
     assert.equal(store.full, true);
-    assert.equal(await store.recordContact(checkIn({ hostId: "three" }), null), false);
+    assert.equal(await store.recordContact(checkIn({ hostId: "three" }), null), "full");
     assert.deepEqual(store.hostIds().sort(), ["one", "two"]);
   }, 2);
 });
@@ -244,7 +244,7 @@ test("merging never stops, and merged work lives as long as the newest request a
 test("two new hosts racing for the last place: only one is recorded", async () => {
   await withStore(async (store) => {
     const [first, second] = await Promise.all([store.recordContact(checkIn({ hostId: "one" }), null), store.recordContact(checkIn({ hostId: "two" }), null)]);
-    assert.deepEqual([first, second].sort(), [false, true]);
+    assert.deepEqual([first, second].sort(), ["full", "recorded"]);
     assert.equal(store.hostIds().length, 1);
   }, 1);
 });
@@ -316,6 +316,7 @@ test("a late request from the agent process that was replaced does not take over
   await withStore(async (store, { advance }) => {
     await store.recordContact(checkIn({ publisherId: "p2", sequence: 1, sentAt: "2026-09-13T12:00:00.000Z", status: "online" }), null);
     // The previous process's offline check-in, sent before p2 started, arrives late.
+    assert.equal(await store.recordContact(checkIn({ publisherId: "p1", sequence: 39, sentAt: "2026-09-13T11:59:57.000Z" }), null), "superseded");
     await store.recordContact(checkIn({ publisherId: "p1", sequence: 40, sentAt: "2026-09-13T11:59:58.000Z", status: "offline" }), null);
     assert.equal(store.get("laptop")!.status, "online");
     assert.equal(store.get("laptop")!.publisherId, "p2");

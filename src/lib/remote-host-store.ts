@@ -230,8 +230,10 @@ export class RemoteHostStore {
   /**
    * Record a check-in: presence, reported status, trigger URL and acknowledged commands. Status only moves forward:
    * a request from the same agent process with an older sequence (two requests racing) does not replace a newer one.
+   * Returns "recorded", "superseded" for a late request from a replaced agent process (only its acknowledgements
+   * count, and it must not be handed commands), or "full" when a new host would pass the host limit.
    */
-  async recordContact(request: IngestRequest, ingestError: string | null): Promise<boolean> {
+  async recordContact(request: IngestRequest, ingestError: string | null): Promise<"recorded" | "superseded" | "full"> {
     const recorded = await this.transact(request.hostId, true, (record) => {
       record.lastSeen = new Date(this.now()).toISOString();
       const newProcess = record.publisherId !== request.publisherId;
@@ -243,7 +245,7 @@ export class RemoteHostStore {
         // Its acknowledgements still count, but its timezone problem is not the current process's, so the host's
         // ingest error is left as it is.
         this.applyCompleted(record, request);
-        return { result: true, write: true };
+        return { result: "superseded" as const, write: true };
       }
       // Status is compared with the request that set it, not with the newest request: a status-less acknowledgement
       // that overtakes an older status report must not make that report look stale.
@@ -264,9 +266,9 @@ export class RemoteHostStore {
       }
       record.ingestError = ingestError;
       this.applyCompleted(record, request);
-      return { result: true, write: true };
+      return { result: "recorded" as const, write: true };
     });
-    return recorded === true;
+    return recorded ?? "full";
   }
 
   private applyCompleted(record: RemoteHostRecord, request: IngestRequest): void {
