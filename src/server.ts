@@ -568,13 +568,11 @@ function isCalendarDate(value: unknown): value is string {
   return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
 
-function localHotIsStale(files: Array<{ hostId: string; category: string; generatedAt: string }>): boolean {
-  const latest = files
-    .filter((file) => file.hostId === localHostId && file.category === "hot")
-    .map((file) => Date.parse(file.generatedAt))
-    .filter(Number.isFinite)
-    .sort((a, b) => b - a)[0];
-  return latest === undefined || Date.now() - latest > 10 * 60 * 1000;
+/** Uses today's raw snapshot, so a run that found no usage still counts as fresh. */
+function localHotIsStale(snapshot: { category: string; generatedAt: string } | null): boolean {
+  if (!snapshot || snapshot.category !== "hot") return true;
+  const generatedAt = Date.parse(snapshot.generatedAt);
+  return !Number.isFinite(generatedAt) || Date.now() - generatedAt > 10 * 60 * 1000;
 }
 
 function previousDate(value: string): string {
@@ -648,11 +646,11 @@ async function buildUsage(url: URL, config: AppConfig) {
   const usageSources = Object.keys(config.usageSources).filter((id) => config.usageSources[id].enabled);
   const normalizedFiles = usageSources.length ? await usageStore.readNormalizedAll(range.from, range.to) : [];
   const today = localDateRange(1, usageTimezone).to;
-  const localHotFiles = usageSources.length ? await usageStore.readNormalized(localHostId, today, today) : [];
-  if (usageSources.length && localHotIsStale(localHotFiles)) queueLocalHot();
+  if (usageSources.length && localHotIsStale(await usageStore.readSnapshot(localHostId, today))) queueLocalHot();
   const persistedHostIds = usageSources.length ? await usageStore.listHostIds() : [];
-  const latestByHost = new Map<string, Awaited<ReturnType<typeof usageStore.readLatest>>>();
-  await Promise.all(persistedHostIds.map(async (hostId) => { latestByHost.set(hostId, await usageStore.readLatest(hostId)); }));
+  // Freshness comes from the newest run a host published, including runs that found no usage.
+  const latestByHost = new Map<string, Awaited<ReturnType<typeof usageStore.readLatestSnapshot>>>();
+  await Promise.all(persistedHostIds.map(async (hostId) => { latestByHost.set(hostId, await usageStore.readLatestSnapshot(hostId)); }));
   const remoteState = remoteUsageStore.getSnapshot();
   const configuredStaleSeconds = Number(process.env.MQTT_STALE_AFTER_SECONDS || 900);
   const staleAfterMs = (Number.isFinite(configuredStaleSeconds) && configuredStaleSeconds > 0 ? configuredStaleSeconds : 900) * 1000;
