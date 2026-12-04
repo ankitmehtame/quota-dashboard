@@ -55,6 +55,8 @@ export type RemoteHostRecord = {
   triggerUrl: string | null;
   publisherId: string | null;
   sequence: number;
+  /** When the newest accepted request was sent, so a late request from an earlier agent process cannot take over. */
+  sentAt: string | null;
   /** The sequence of the request that set status, so a later request without a status cannot shadow it. */
   statusSequence: number;
   /** The agent process, sequence and generatedAt of the newest hot run stored, so a late, older upload cannot replace it. */
@@ -77,7 +79,7 @@ export type RemoteHostStoreOptions = {
 };
 
 function emptyRecord(hostId: string): RemoteHostRecord {
-  return { hostId, lastSeen: null, status: null, statusAt: null, error: null, timezone: null, triggerUrl: null, publisherId: null, sequence: -1, statusSequence: -1, hotPublisherId: null, hotSequence: -1, hotGeneratedAt: null, ingestError: null, commands: [] };
+  return { hostId, lastSeen: null, status: null, statusAt: null, error: null, timezone: null, triggerUrl: null, publisherId: null, sequence: -1, sentAt: null, statusSequence: -1, hotPublisherId: null, hotSequence: -1, hotGeneratedAt: null, ingestError: null, commands: [] };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -118,6 +120,7 @@ function parseHostRecord(value: unknown): RemoteHostRecord | null {
     triggerUrl: isValidTriggerUrl(value.triggerUrl) ? value.triggerUrl : null,
     publisherId: optionalString(value.publisherId),
     sequence: Number.isSafeInteger(value.sequence) ? value.sequence as number : -1,
+    sentAt: optionalString(value.sentAt),
     statusSequence: Number.isSafeInteger(value.statusSequence) ? value.statusSequence as number : Number.isSafeInteger(value.sequence) ? value.sequence as number : -1,
     hotPublisherId: optionalString(value.hotPublisherId),
     hotSequence: Number.isSafeInteger(value.hotSequence) ? value.hotSequence as number : -1,
@@ -232,6 +235,15 @@ export class RemoteHostStore {
     const recorded = await this.transact(request.hostId, true, (record) => {
       record.lastSeen = new Date(this.now()).toISOString();
       const newProcess = record.publisherId !== request.publisherId;
+      // A request from another agent process counts only if it was sent after the newest one accepted: a late
+      // request from the process this one replaced (such as its offline check-in) must not take over. A stored
+      // time ahead of the dashboard's clock does not block, so a corrected clock is not locked out.
+      const lastSentAt = Date.parse(record.sentAt ?? "");
+      if (newProcess && Number.isFinite(lastSentAt) && Date.parse(request.sentAt) < lastSentAt && lastSentAt <= this.now() + HOT_CLOCK_SKEW_MS) {
+        record.ingestError = ingestError;
+        this.applyCompleted(record, request);
+        return { result: true, write: true };
+      }
       // Status is compared with the request that set it, not with the newest request: a status-less acknowledgement
       // that overtakes an older status report must not make that report look stale.
       if (request.status !== undefined && (newProcess || request.sequence > record.statusSequence)) {
@@ -245,17 +257,31 @@ export class RemoteHostStore {
       if (newProcess || request.sequence > record.sequence) {
         record.publisherId = request.publisherId;
         record.sequence = request.sequence;
+        record.sentAt = request.sentAt;
         record.timezone = request.timezone;
         if (request.triggerUrl !== undefined) record.triggerUrl = request.triggerUrl;
       }
       record.ingestError = ingestError;
-      if (request.completed?.length) {
-        const completed = new Set(request.completed);
-        record.commands = record.commands.filter((command) => !completed.has(command.requestId));
-      }
+      this.applyCompleted(record, request);
       return { result: true, write: true };
     });
     return recorded === true;
+  }
+
+  private applyCompleted(record: RemoteHostRecord, request: IngestRequest): void {
+    if (!request.completed?.length) return;
+    const completed = new Set(request.completed);
+    record.commands = record.commands.filter((command) => !completed.has(command.requestId));
+  }
+
+  /** Run `work` while the host is locked, so it is ordered with every other change to the host, hot runs included. */
+  withHost<T>(hostId: string, work: () => Promise<T>): Promise<T> {
+    const previous = this.locks.get(hostId) ?? Promise.resolve();
+    const next = previous.catch(() => undefined).then(work);
+    this.locks.set(hostId, next);
+    const forget = () => { if (this.locks.get(hostId) === next) this.locks.delete(hostId); };
+    void next.then(forget, forget);
+    return next;
   }
 
   /** Record that a host polled for commands. lastSeen is written to disk at most once a minute. */

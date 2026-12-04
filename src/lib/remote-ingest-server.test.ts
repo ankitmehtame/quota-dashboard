@@ -136,6 +136,14 @@ test("remote agents push usage, receive queued commands and acknowledge them ove
     assert.equal(previousProcess.status, 200);
     ({ hosts } = await usageHosts(base));
     assert.equal(hosts.find((host) => host.hostId === "laptop")?.generatedAt, run.generatedAt, "a restart does not let an older run in");
+
+    // A cold chunk generated before the hot run, arriving after it, leaves the hot run's usage for that date alone.
+    const lateCold = { category: "cold", runId: "cold-late", generatedAt: new Date(now - 60_000).toISOString(), days: [
+      { date: yesterday, data: { daily: [{ date: yesterday, agent: "codex", modelBreakdowns: [{ modelName: "model-a", inputTokens: 999_999, outputTokens: 1, cost: 9 }] }] } },
+    ] };
+    assert.equal((await post(base, ingestBody({ sequence: 1, run: lateCold }))).status, 200);
+    const yesterdayRaw = await readFile(join(root, "data", "usage", "laptop", yesterday.slice(0, 4), yesterday.slice(5, 7), yesterday.slice(8, 10), "raw.json"), "utf8");
+    assert.doesNotMatch(yesterdayRaw, /999999/);
     assert.deepEqual(hosts.map((host) => host.hostId).filter((id) => id.includes("remote-hosts")), [], "the queue directory is not a host");
 
     // A refresh is queued before the 202, so a fetch right after it finds the command; the agent is woken.
