@@ -39,6 +39,16 @@ export type NormalizedToolUsage = {
   records: UsageRecord[];
 };
 
+/** Metadata of a persisted run, without its usage data. */
+export type UsageSnapshot = {
+  hostId: string;
+  date: string;
+  timezone: string;
+  category: string;
+  generatedAt: string;
+  range?: { from: string; to: string };
+};
+
 export type UsageStoreOptions = {
   dataRoot: string;
   /** Used for archive names. Injecting it keeps archive tests deterministic. */
@@ -377,54 +387,52 @@ export class FilesystemUsageStore {
     return result;
   }
 
-  /** Read the newest normalized record for a host, independent of a query range. */
-  async readLatest(hostId: string): Promise<NormalizedToolUsage | null> {
+  /**
+   * Read the metadata of one persisted run, including runs that found no usage.
+   * Host freshness comes from here: an idle host still writes a raw.json with an empty `daily` list.
+   */
+  async readSnapshot(hostId: string, date: string): Promise<UsageSnapshot | null> {
     const safeHostId = sanitizeHostId(hostId);
-    const hostRoot = join(this.dataRoot, safeHostId);
-    let years;
+    if (!isCalendarDate(date)) throw new Error("Invalid usage date");
+    const path = join(datePath(this.dataRoot, safeHostId, date), "raw.json");
+    let raw: unknown;
     try {
-      years = await readdir(hostRoot, { withFileTypes: true });
+      raw = await readJson(path);
     } catch (error) {
       if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return null;
-      throw error;
+      this.log(`Skipping unreadable usage snapshot ${path}: ${error instanceof Error ? error.message : String(error)}`);
+      return null;
     }
+    if (!isObject(raw) || typeof raw.generatedAt !== "string" || typeof raw.category !== "string" || typeof raw.timezone !== "string") {
+      this.log(`Skipping invalid usage snapshot ${path}`);
+      return null;
+    }
+    const range = isObject(raw.range) && typeof raw.range.from === "string" && typeof raw.range.to === "string" ? { from: raw.range.from, to: raw.range.to } : undefined;
+    return { hostId: safeHostId, date, timezone: raw.timezone, category: raw.category, generatedAt: raw.generatedAt, ...(range ? { range } : {}) };
+  }
 
-    const yearNames = years
-      .filter((entry) => entry.isDirectory() && /^\d{4}$/.test(entry.name))
-      .map((entry) => entry.name)
-      .sort((a, b) => b.localeCompare(a));
-    for (const year of yearNames) {
-      let months;
+  /** Read the snapshot for a host's newest stored date, independent of a query range. */
+  async readLatestSnapshot(hostId: string): Promise<UsageSnapshot | null> {
+    const safeHostId = sanitizeHostId(hostId);
+    const hostRoot = join(this.dataRoot, safeHostId);
+    const children = async (path: string, pattern: RegExp): Promise<string[]> => {
       try {
-        months = await readdir(join(hostRoot, year), { withFileTypes: true });
-      } catch (error) {
-        if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") continue;
-        throw error;
-      }
-      const monthNames = months
-        .filter((entry) => entry.isDirectory() && /^\d{2}$/.test(entry.name))
-        .map((entry) => entry.name)
-        .sort((a, b) => b.localeCompare(a));
-      for (const month of monthNames) {
-        let days;
-        try {
-          days = await readdir(join(hostRoot, year, month), { withFileTypes: true });
-        } catch (error) {
-          if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") continue;
-          throw error;
-        }
-        const dayNames = days
-          .filter((entry) => entry.isDirectory() && /^\d{2}$/.test(entry.name))
+        return (await readdir(path, { withFileTypes: true }))
+          .filter((entry) => entry.isDirectory() && pattern.test(entry.name))
           .map((entry) => entry.name)
           .sort((a, b) => b.localeCompare(a));
-        for (const day of dayNames) {
+      } catch (error) {
+        if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return [];
+        throw error;
+      }
+    };
+    for (const year of await children(hostRoot, /^\d{4}$/)) {
+      for (const month of await children(join(hostRoot, year), /^\d{2}$/)) {
+        for (const day of await children(join(hostRoot, year, month), /^\d{2}$/)) {
           const date = `${year}-${month}-${day}`;
           if (!isCalendarDate(date)) continue;
-          const values = await this.readNormalized(safeHostId, date, date);
-          if (values.length === 0) continue;
-          let latest = values[0];
-          for (const value of values.slice(1)) if (Date.parse(value.generatedAt) > Date.parse(latest.generatedAt)) latest = value;
-          return latest;
+          const snapshot = await this.readSnapshot(safeHostId, date);
+          if (snapshot) return snapshot;
         }
       }
     }

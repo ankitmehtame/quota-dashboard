@@ -294,12 +294,45 @@ test("reads only normalized files across an inclusive date range", async () => {
   });
 });
 
-test("readLatest checks newest date directories first and skips empty dates", async () => {
+test("readLatestSnapshot checks newest date directories first and skips dates without a snapshot", async () => {
   await withStore(async (store, root) => {
     await store.ingest(container({ daily: [{ ...row("codex", 1), date: "2026-09-16" }] }, { date: "2026-09-16", generatedAt: "2026-09-16T12:00:00.000Z" }));
-    const emptyDate = join(root, "my-laptop", "2026", "09", "18");
-    await mkdir(emptyDate, { recursive: true });
-    assert.equal((await store.readLatest("my-laptop"))?.date, "2026-09-16");
+    await mkdir(join(root, "my-laptop", "2026", "09", "18"), { recursive: true });
+    await mkdir(join(root, "my-laptop", "2026", "09", "17"), { recursive: true });
+    await writeFile(join(root, "my-laptop", "2026", "09", "17", "raw.json"), "not json");
+    assert.equal((await store.readLatestSnapshot("my-laptop"))?.date, "2026-09-16");
+    assert.equal(await store.readLatestSnapshot("other-host"), null);
+  });
+});
+
+test("readLatestSnapshot reports a run that found no usage", async () => {
+  await withStore(async (store) => {
+    await store.ingest(container({ daily: [{ ...row("codex", 1), date: "2026-09-16" }] }, { date: "2026-09-16", category: "cold", generatedAt: "2026-09-17T00:00:00.000Z" }));
+    await store.ingest(container({ daily: [] }, { date: "2026-09-18", category: "hot", runId: "run-hot", generatedAt: "2026-09-18T11:59:00.000Z" }));
+    assert.deepEqual(await store.readRecords("my-laptop", "2026-09-18", "2026-09-18"), []);
+    assert.deepEqual(await store.readLatestSnapshot("my-laptop"), {
+      hostId: "my-laptop", date: "2026-09-18", timezone: "UTC", category: "hot", generatedAt: "2026-09-18T11:59:00.000Z",
+    });
+  });
+});
+
+test("readLatestSnapshot keeps the newest date when an older date is backfilled later", async () => {
+  await withStore(async (store) => {
+    await store.ingest(container({ daily: [] }, { date: "2026-09-18", category: "hot", generatedAt: "2026-09-18T11:00:00.000Z" }));
+    await store.ingest(container({ daily: [{ ...row("codex", 1), date: "2026-09-16" }] }, { date: "2026-09-16", category: "cold", generatedAt: "2026-09-18T11:30:00.000Z" }));
+    const snapshot = await store.readLatestSnapshot("my-laptop");
+    assert.equal(snapshot?.category, "hot");
+    assert.equal(snapshot?.generatedAt, "2026-09-18T11:00:00.000Z");
+  });
+});
+
+test("readSnapshot returns null for a missing or invalid snapshot", async () => {
+  await withStore(async (store, root) => {
+    assert.equal(await store.readSnapshot("my-laptop", "2026-09-18"), null);
+    await mkdir(join(root, "my-laptop", "2026", "09", "18"), { recursive: true });
+    await writeFile(join(root, "my-laptop", "2026", "09", "18", "raw.json"), JSON.stringify({ date: "2026-09-18" }));
+    assert.equal(await store.readSnapshot("my-laptop", "2026-09-18"), null);
+    await assert.rejects(store.readSnapshot("my-laptop", "2026-02-30"), /Invalid usage date/);
   });
 });
 

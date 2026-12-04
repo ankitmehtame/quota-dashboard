@@ -93,6 +93,20 @@ test("starting another refresh cancels the previous completion timer", () => {
   assert.ok(![...timers.values()].some((timer) => timer.delay === 3_000));
 });
 
+test("refresh waits for every host to report a newer hot run", () => {
+  const { api, status } = setup();
+  const local = { hostId: "local", category: "hot", generatedAt: "2026-10-21T12:00:00Z", status: "online" };
+  const idle = { hostId: "idle-mac", category: "cold", generatedAt: "2026-10-21T11:00:00Z", status: "ok" };
+  const baseline = new Map([local, idle].map((host) => [host.hostId, { generatedAt: Date.parse(host.generatedAt), error: null }]));
+  api.beginRefresh("refresh-button");
+  api.startHotUsagePolling(baseline, { hosts: [local, idle] }, Date.now(), new Set(["local", "idle-mac"]));
+  api.endRefresh();
+  const freshLocal = { ...local, generatedAt: "2026-10-21T12:01:00Z" };
+  assert.equal(api.evaluate({ hosts: [freshLocal, idle] }), false);
+  assert.equal(api.evaluate({ hosts: [freshLocal, { ...idle, category: "hot", generatedAt: "2026-10-21T12:01:00Z" }] }), true);
+  assert.equal(status.textContent, "Usage refresh complete");
+});
+
 test("manual refresh waits for analytics and reports its failure", () => {
   const { api, status } = setup();
   const host = { hostId: "local", category: "hot", generatedAt: "2026-10-21T12:00:00Z", status: "online" };
