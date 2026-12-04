@@ -125,6 +125,12 @@ test("remote agents push usage, receive queued commands and acknowledge them ove
     assert.equal(laptop.active, true);
     assert.equal(laptop.generatedAt, run.generatedAt, "the hot run is recorded once both dates are stored");
     assert.equal(usage.mqtt, undefined);
+
+    // A late upload from the same agent process, older than the run already stored, is answered but not stored.
+    const late = await post(base, ingestBody({ sequence: 0, run: { ...run, runId: "hot-run-0", generatedAt: new Date(now - 60_000).toISOString() } }));
+    assert.equal(late.status, 200);
+    ({ hosts } = await usageHosts(base));
+    assert.equal(hosts.find((host) => host.hostId === "laptop")?.generatedAt, run.generatedAt, "the newer run stays");
     assert.deepEqual(hosts.map((host) => host.hostId).filter((id) => id.includes("remote-hosts")), [], "the queue directory is not a host");
 
     // A refresh is queued before the 202, so a fetch right after it finds the command; the agent is woken.
@@ -210,10 +216,16 @@ test("remote agents push usage, receive queued commands and acknowledge them ove
   }
 });
 
-test("without REMOTE_API_TOKEN the remote endpoints do not exist", { timeout: 30_000 }, async () => {
+test("without REMOTE_API_TOKEN the remote endpoints do not exist, and saved queues take no part", { timeout: 30_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), "quota-remote-disabled-"));
+  // A host saved while remote transport was on, with a full queue it can no longer drain.
+  const hostsDir = join(root, "data", "usage", ".remote-hosts");
+  await mkdir(hostsDir, { recursive: true });
+  const queued = Array.from({ length: 64 }, (_, index) => ({ requestId: `old-${index}`, category: "cold", from: "2025-01-01", to: "2025-01-01", mode: "offline", queuedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 86_400_000).toISOString(), leasedUntil: null, deliveries: 0 }));
+  await writeFile(join(hostsDir, "laptop.json"), JSON.stringify({ hostId: "laptop", lastSeen: new Date().toISOString(), commands: queued }));
   const { base, child } = await startServer(root, { REMOTE_API_TOKEN: "" });
   try {
+    assert.equal((await fetch(`${base}/api/v1/usage/refresh`, { method: "POST" })).status, 202);
     assert.equal((await post(base, ingestBody(), "anything")).status, 404);
     assert.equal((await fetch(`${base}/api/v1/remote/commands?hostId=laptop`, { headers: { Authorization: "Bearer anything" } })).status, 404);
   } finally {

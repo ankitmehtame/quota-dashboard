@@ -52,6 +52,9 @@ export type RemoteHostRecord = {
   sequence: number;
   /** The sequence of the request that set status, so a later request without a status cannot shadow it. */
   statusSequence: number;
+  /** The agent process and sequence of the newest hot run stored, so a late, older upload cannot replace it. */
+  hotPublisherId: string | null;
+  hotSequence: number;
   /** Why the controller could not take this host's usage, such as a timezone mismatch. */
   ingestError: string | null;
   commands: QueuedCommand[];
@@ -68,7 +71,7 @@ export type RemoteHostStoreOptions = {
 };
 
 function emptyRecord(hostId: string): RemoteHostRecord {
-  return { hostId, lastSeen: null, status: null, statusAt: null, error: null, timezone: null, triggerUrl: null, publisherId: null, sequence: -1, statusSequence: -1, ingestError: null, commands: [] };
+  return { hostId, lastSeen: null, status: null, statusAt: null, error: null, timezone: null, triggerUrl: null, publisherId: null, sequence: -1, statusSequence: -1, hotPublisherId: null, hotSequence: -1, ingestError: null, commands: [] };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -110,6 +113,8 @@ function parseHostRecord(value: unknown): RemoteHostRecord | null {
     publisherId: optionalString(value.publisherId),
     sequence: Number.isSafeInteger(value.sequence) ? value.sequence as number : -1,
     statusSequence: Number.isSafeInteger(value.statusSequence) ? value.statusSequence as number : Number.isSafeInteger(value.sequence) ? value.sequence as number : -1,
+    hotPublisherId: optionalString(value.hotPublisherId),
+    hotSequence: Number.isSafeInteger(value.hotSequence) ? value.hotSequence as number : -1,
     ingestError: optionalString(value.ingestError),
     commands: Array.isArray(value.commands) ? value.commands.map(parseQueuedCommand).filter((command): command is QueuedCommand => command !== null) : [],
   };
@@ -254,6 +259,20 @@ export class RemoteHostStore {
       return { result: true, write: now - (this.persistedAt.get(hostId) ?? -Infinity) >= LAST_SEEN_PERSIST_MS };
     });
     return touched === true;
+  }
+
+  /**
+   * Claim the right to store a hot run. False when the same agent process already sent a newer one: requests can
+   * arrive out of order, and an older run must not replace newer usage. A new agent process always wins.
+   */
+  async claimHotRun(hostId: string, publisherId: string, sequence: number): Promise<boolean> {
+    const claimed = await this.transact(hostId, false, (record) => {
+      if (record.hotPublisherId === publisherId && sequence <= record.hotSequence) return { result: false, write: false };
+      record.hotPublisherId = publisherId;
+      record.hotSequence = sequence;
+      return { result: true, write: true };
+    });
+    return claimed === true;
   }
 
   async setIngestError(hostId: string, error: string | null): Promise<void> {

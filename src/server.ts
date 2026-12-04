@@ -897,6 +897,8 @@ type RemoteDispatchResult = Awaited<ReturnType<typeof remoteHosts.enqueue>> | "f
 
 async function dispatchRemoteCommand(command: RemoteCommand, httpId: string | undefined, hostId?: string): Promise<Array<{ target: string; result: RemoteDispatchResult }>> {
   const { requestId, category, from, to, mode } = command;
+  // With the remote endpoints off no agent can fetch a command, so saved queues take no part.
+  if (!remoteApiToken) return hostId ? [{ target: hostId, result: "unknown" }] : [];
   // A broadcast skips hosts gone longer than a cold command would wait for them: a retired host gathers no queue.
   const now = Date.now();
   const recent = (target: string) => {
@@ -1013,7 +1015,11 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
     dailyLogger.log(`remote ingest rejected httpId=${httpId} host=${hostId} reason=timezone`);
     return json(response, 422, { error: timezoneError });
   }
-  if (ingest.run) {
+  // HTTP requests can arrive out of order: a hot upload whose request timed out on the agent may land after a newer
+  // one. A hot run older than the newest this agent process already sent is answered but not stored.
+  if (ingest.run?.category === "hot" && !await remoteHosts.claimHotRun(hostId, ingest.publisherId, ingest.sequence)) {
+    dailyLogger.log(`remote ingest skipped httpId=${httpId} host=${hostId} runId=${ingest.run.runId} reason=superseded sequence=${ingest.sequence}`);
+  } else if (ingest.run) {
     // One request holds a whole hot run, or one chunk of a cold run. Dates are stored in order, through the same
     // per-host queue as every other request from this host, and the agent hears about a failure.
     try {
