@@ -319,6 +319,10 @@ export class RemoteHttpPublisher {
     let response: Awaited<ReturnType<RemoteHttpClient["post"]>>;
     try {
       response = await this.client.post(REMOTE_INGEST_PATH, body, options.timeoutMs);
+      // Only the controller's own acceptance counts: anything else in front of it could answer 200 too.
+      if (!response.body || typeof response.body !== "object" || (response.body as { ok?: unknown }).ok !== true) {
+        throw new RemoteHttpError("invalid-response", `POST ${REMOTE_INGEST_PATH} returned HTTP ${response.status} without "ok": true; check that QUOTA_DASHBOARD_URL points at the dashboard`, response.status);
+      }
     } catch (error) {
       this.log(`http ingest failed ${context} duration=${Date.now() - startedAt}ms error=${safeError(error)}`, true);
       this.markUnreachable(error);

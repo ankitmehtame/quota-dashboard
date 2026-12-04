@@ -198,3 +198,29 @@ test("polls refresh lastSeen in memory every time, but write it at most once a m
     assert.equal((JSON.parse(await readFile(file, "utf8")) as { lastSeen: string }).lastSeen, "2026-09-13T12:01:15.000Z");
   });
 });
+
+test("a lease that cannot be written hands nothing out, and leaves the command due for the next poll", async () => {
+  await withStore(async (store, { directory }) => {
+    await store.recordContact(checkIn(), null);
+    assert.equal(await store.enqueue("laptop", hot), "queued");
+    await rm(join(directory, "laptop.json"));
+    await mkdir(join(directory, "laptop.json"));
+    await assert.rejects(store.lease("laptop"));
+    assert.equal(store.get("laptop")!.commands[0].deliveries, 0);
+    await rm(join(directory, "laptop.json"), { recursive: true });
+    assert.deepEqual((await store.lease("laptop")).map((command) => command.requestId), ["hot-1"]);
+  });
+});
+
+test("a lease running alongside a failed enqueue never hands out the rejected command", async () => {
+  await withStore(async (store, { directory }) => {
+    await store.recordContact(checkIn(), null);
+    await rm(join(directory, "laptop.json"));
+    await mkdir(join(directory, "laptop.json"));
+    const enqueued = store.enqueue("laptop", hot);
+    const leased = store.lease("laptop");
+    await assert.rejects(enqueued);
+    assert.deepEqual(await leased, []);
+    assert.equal(store.get("laptop")!.commands.length, 0);
+  });
+});

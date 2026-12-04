@@ -122,6 +122,21 @@ export class RemoteHttpClient {
     return this.request("GET", path, undefined, query);
   }
 
+  /**
+   * Headers for one request. A custom header replaces a default of the same name in any letter case. Content-Type is
+   * the exception: the body is always JSON.
+   */
+  private requestHeaders(hasBody: boolean): Record<string, string> {
+    const headers: Record<string, string> = { Accept: "application/json" };
+    for (const [name, value] of Object.entries(this.headers)) {
+      if (name.toLowerCase() === "content-type") continue;
+      for (const existing of Object.keys(headers)) if (existing.toLowerCase() === name.toLowerCase()) delete headers[existing];
+      headers[name] = value;
+    }
+    if (hasBody) headers["Content-Type"] = "application/json";
+    return headers;
+  }
+
   private async request(method: string, path: string, body: string | undefined, query: Record<string, string> = {}, timeoutMs = this.timeoutMs): Promise<RemoteResponse> {
     const url = new URL(path.replace(/^\//, ""), this.baseUrl);
     for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value);
@@ -129,7 +144,7 @@ export class RemoteHttpClient {
     try {
       response = await this.fetchImpl(url, {
         method,
-        headers: { ...this.headers, Accept: "application/json", ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+        headers: this.requestHeaders(body !== undefined),
         body,
         // An expired Cloudflare Access token gets a 302 to a login page. Following it would end in an HTML parse error.
         redirect: "manual",

@@ -115,16 +115,17 @@ function parseHostRecord(value: unknown): RemoteHostRecord | null {
 }
 
 function copyRecord(record: RemoteHostRecord): RemoteHostRecord {
-  return { ...record, commands: record.commands.map((command) => ({ ...command })) };
+  return { ...record, commands: record.commands.map((command) => ({ ...command, ...(command.aliases ? { aliases: [...command.aliases] } : {}) })) };
 }
 
 export class RemoteHostStore {
   private readonly hosts = new Map<string, RemoteHostRecord>();
-  private readonly writes = new Map<string, Promise<void>>();
+  /** Each host's transaction chain: changes to one host run one at a time. */
+  private readonly locks = new Map<string, Promise<unknown>>();
+  /** New hosts whose first transaction is running, so concurrent newcomers cannot pass the host limit. */
+  private readonly creating = new Set<string>();
   /** When each host's record was last written, so polls do not rewrite it every few seconds. */
   private readonly persistedAt = new Map<string, number>();
-  /** Enqueues for a host run one at a time, so one never sees another's command before it is on disk. */
-  private readonly enqueues = new Map<string, Promise<unknown>>();
   private readonly now: () => number;
   private readonly maxHosts: number;
 
@@ -182,13 +183,32 @@ export class RemoteHostStore {
     return result;
   }
 
-  private record(hostId: string): RemoteHostRecord | null {
-    const existing = this.hosts.get(hostId);
-    if (existing) return existing;
-    if (this.hosts.size >= this.maxHosts) return null;
-    const created = emptyRecord(hostId);
-    this.hosts.set(hostId, created);
-    return created;
+  /**
+   * Change one host's record as a transaction. Changes for a host run one at a time, each on a copy of the record. The
+   * copy is written to disk and only then becomes the record everyone else sees, so a failed write changes nothing and
+   * no reader ever sees a command, lease or acknowledgement that is not on disk. Returns null for an unknown host when
+   * `create` is false, or when a new host would pass the host limit.
+   */
+  private transact<T>(hostId: string, create: boolean, change: (draft: RemoteHostRecord) => { result: T; write: boolean }): Promise<T | null> {
+    const previous = this.locks.get(hostId) ?? Promise.resolve();
+    const next = previous.catch(() => undefined).then(async (): Promise<T | null> => {
+      const existing = this.hosts.get(hostId);
+      if (!existing && (!create || this.hosts.size + this.creating.size >= this.maxHosts)) return null;
+      if (!existing) this.creating.add(hostId);
+      try {
+        const draft = existing ? copyRecord(existing) : emptyRecord(hostId);
+        const { result, write } = change(draft);
+        if (write) await this.write(draft);
+        this.hosts.set(hostId, draft);
+        return result;
+      } finally {
+        this.creating.delete(hostId);
+      }
+    });
+    this.locks.set(hostId, next);
+    const forget = () => { if (this.locks.get(hostId) === next) this.locks.delete(hostId); };
+    void next.then(forget, forget);
+    return next;
   }
 
   /**
@@ -196,112 +216,93 @@ export class RemoteHostStore {
    * a request from the same agent process with an older sequence (two requests racing) does not replace a newer one.
    */
   async recordContact(request: IngestRequest, ingestError: string | null): Promise<boolean> {
-    const record = this.record(request.hostId);
-    if (!record) return false;
-    const now = new Date(this.now()).toISOString();
-    record.lastSeen = now;
-    const newProcess = record.publisherId !== request.publisherId;
-    // Status is compared with the request that set it, not with the newest request: a status-less acknowledgement
-    // that overtakes an older status report must not make that report look stale.
-    if (request.status !== undefined && (newProcess || request.sequence > record.statusSequence)) {
-      record.status = request.status;
-      record.statusAt = request.sentAt;
-      record.error = request.status === "error" ? request.error ?? null : null;
-      record.statusSequence = request.sequence;
-    } else if (newProcess) {
-      record.statusSequence = -1;
-    }
-    if (newProcess || request.sequence > record.sequence) {
-      record.publisherId = request.publisherId;
-      record.sequence = request.sequence;
-      record.timezone = request.timezone;
-      if (request.triggerUrl !== undefined) record.triggerUrl = request.triggerUrl;
-    }
-    record.ingestError = ingestError;
-    if (request.completed?.length) {
-      const completed = new Set(request.completed);
-      record.commands = record.commands.filter((command) => !completed.has(command.requestId));
-    }
-    await this.persist(record);
-    return true;
+    const recorded = await this.transact(request.hostId, true, (record) => {
+      record.lastSeen = new Date(this.now()).toISOString();
+      const newProcess = record.publisherId !== request.publisherId;
+      // Status is compared with the request that set it, not with the newest request: a status-less acknowledgement
+      // that overtakes an older status report must not make that report look stale.
+      if (request.status !== undefined && (newProcess || request.sequence > record.statusSequence)) {
+        record.status = request.status;
+        record.statusAt = request.sentAt;
+        record.error = request.status === "error" ? request.error ?? null : null;
+        record.statusSequence = request.sequence;
+      } else if (newProcess) {
+        record.statusSequence = -1;
+      }
+      if (newProcess || request.sequence > record.sequence) {
+        record.publisherId = request.publisherId;
+        record.sequence = request.sequence;
+        record.timezone = request.timezone;
+        if (request.triggerUrl !== undefined) record.triggerUrl = request.triggerUrl;
+      }
+      record.ingestError = ingestError;
+      if (request.completed?.length) {
+        const completed = new Set(request.completed);
+        record.commands = record.commands.filter((command) => !completed.has(command.requestId));
+      }
+      return { result: true, write: true };
+    });
+    return recorded === true;
   }
 
   /** Record that a host polled for commands. lastSeen is written to disk at most once a minute. */
   async touch(hostId: string): Promise<boolean> {
-    const record = this.record(hostId);
-    if (!record) return false;
-    const now = this.now();
-    record.lastSeen = new Date(now).toISOString();
-    if (now - (this.persistedAt.get(hostId) ?? -Infinity) >= LAST_SEEN_PERSIST_MS) await this.persist(record);
-    return true;
+    const touched = await this.transact(hostId, true, (record) => {
+      const now = this.now();
+      record.lastSeen = new Date(now).toISOString();
+      return { result: true, write: now - (this.persistedAt.get(hostId) ?? -Infinity) >= LAST_SEEN_PERSIST_MS };
+    });
+    return touched === true;
   }
 
   async setIngestError(hostId: string, error: string | null): Promise<void> {
-    const record = this.hosts.get(hostId);
-    if (!record || record.ingestError === error) return;
-    record.ingestError = error;
-    await this.persist(record);
+    await this.transact(hostId, false, (record) => {
+      const write = record.ingestError !== error;
+      record.ingestError = error;
+      return { result: undefined, write };
+    });
   }
 
   /**
    * Queue a command for a known host. Resolves once the queue is on disk, so a trigger sent next finds it. If the write
-   * fails the command is taken back out and the error is thrown, so a retry is not mistaken for a duplicate.
+   * fails nothing changes and the error is thrown, so a retry is not mistaken for a duplicate.
    */
-  enqueue(hostId: string, command: RemoteCommand): Promise<EnqueueResult> {
-    const previous = this.enqueues.get(hostId) ?? Promise.resolve();
-    const next = previous.catch(() => undefined).then(() => this.enqueueNow(hostId, command));
-    this.enqueues.set(hostId, next);
-    const forget = () => { if (this.enqueues.get(hostId) === next) this.enqueues.delete(hostId); };
-    void next.then(forget, forget);
-    return next;
-  }
-
-  private async enqueueNow(hostId: string, command: RemoteCommand): Promise<EnqueueResult> {
-    const record = this.hosts.get(hostId);
-    if (!record) return "unknown";
-    this.prune(record);
-    if (record.commands.some((queued) => queued.requestId === command.requestId || queued.aliases?.includes(command.requestId))) return "duplicate";
-    // The same work still waiting for its first delivery covers this request too. Its ID is kept, so a retry of it is
-    // still a duplicate after the work goes out.
-    const same = record.commands.find((queued) => queued.deliveries === 0 && queued.category === command.category && queued.from === command.from
-      && queued.to === command.to && queued.mode === command.mode);
-    if (same && (same.aliases?.length ?? 0) < MAX_ALIASES) {
-      const before = same.aliases;
-      same.aliases = [...(before ?? []), command.requestId];
-      try {
-        await this.persist(record);
-      } catch (error) {
-        if (before) same.aliases = before; else delete same.aliases;
-        throw error;
+  async enqueue(hostId: string, command: RemoteCommand): Promise<EnqueueResult> {
+    const result = await this.transact(hostId, false, (record): { result: EnqueueResult; write: boolean } => {
+      const pruned = this.prune(record);
+      if (record.commands.some((queued) => queued.requestId === command.requestId || queued.aliases?.includes(command.requestId))) return { result: "duplicate", write: pruned };
+      // The same work still waiting for its first delivery covers this request too. Its ID is kept, so a retry of it is
+      // still a duplicate after the work goes out.
+      const same = record.commands.find((queued) => queued.deliveries === 0 && queued.category === command.category && queued.from === command.from
+        && queued.to === command.to && queued.mode === command.mode);
+      if (same && (same.aliases?.length ?? 0) < MAX_ALIASES) {
+        same.aliases = [...(same.aliases ?? []), command.requestId];
+        return { result: "duplicate", write: true };
       }
-      return "duplicate";
-    }
-    if (record.commands.length >= MAX_COMMANDS_PER_HOST) return "full";
-    const now = this.now();
-    const queued: QueuedCommand = { ...command, queuedAt: new Date(now).toISOString(), expiresAt: new Date(now + COMMAND_TTL_MS[command.category]).toISOString(), leasedUntil: null, deliveries: 0 };
-    record.commands.push(queued);
-    try {
-      await this.persist(record);
-    } catch (error) {
-      record.commands = record.commands.filter((entry) => entry !== queued);
-      throw error;
-    }
-    return "queued";
+      if (record.commands.length >= MAX_COMMANDS_PER_HOST) return { result: "full", write: pruned };
+      const now = this.now();
+      record.commands.push({ ...command, queuedAt: new Date(now).toISOString(), expiresAt: new Date(now + COMMAND_TTL_MS[command.category]).toISOString(), leasedUntil: null, deliveries: 0 });
+      return { result: "queued", write: true };
+    });
+    return result ?? "unknown";
   }
 
-  /** Hand out the commands not already out on a lease, and lease them. */
+  /**
+   * Hand out the commands not already out on a lease, and lease them. The lease is on disk before the commands are
+   * returned; if it cannot be written the error is thrown and the commands stay due for the next poll.
+   */
   async lease(hostId: string): Promise<RemoteCommand[]> {
-    const record = this.hosts.get(hostId);
-    if (!record) return [];
-    const now = this.now();
-    const pruned = this.prune(record);
-    const due = record.commands.filter((command) => !command.leasedUntil || Date.parse(command.leasedUntil) <= now);
-    for (const command of due) {
-      command.leasedUntil = new Date(now + COMMAND_LEASE_MS[command.category]).toISOString();
-      command.deliveries += 1;
-    }
-    if (due.length || pruned) await this.persist(record);
-    return due.map(({ requestId, category, from, to, mode }) => ({ requestId, category, from, to, mode }));
+    const leased = await this.transact(hostId, false, (record) => {
+      const now = this.now();
+      const pruned = this.prune(record);
+      const due = record.commands.filter((command) => !command.leasedUntil || Date.parse(command.leasedUntil) <= now);
+      for (const command of due) {
+        command.leasedUntil = new Date(now + COMMAND_LEASE_MS[command.category]).toISOString();
+        command.deliveries += 1;
+      }
+      return { result: due.map(({ requestId, category, from, to, mode }): RemoteCommand => ({ requestId, category, from, to, mode })), write: due.length > 0 || pruned };
+    });
+    return leased ?? [];
   }
 
   /** Drop expired commands, and ones whose last allowed delivery ran out its lease. Returns whether any were dropped. */
@@ -317,29 +318,21 @@ export class RemoteHostStore {
     return record.commands.length !== before;
   }
 
-  /** Write one host's record. Writes for a host run in order, and each replaces the file atomically. */
-  private persist(record: RemoteHostRecord): Promise<void> {
-    const hostId = record.hostId;
+  /** Write one host's record, replacing the file atomically. Callers hold the host's transaction. */
+  private async write(record: RemoteHostRecord): Promise<void> {
     const contents = `${JSON.stringify(record, null, 2)}\n`;
     const writtenAt = this.now();
-    const previous = this.writes.get(hostId) ?? Promise.resolve();
-    const next = previous.catch(() => undefined).then(async () => {
-      await mkdir(this.options.directory, { recursive: true, mode: 0o700 });
-      const target = join(this.options.directory, `${hostId}.json`);
-      const temp = `${target}.${randomUUID()}.tmp`;
-      try {
-        await writeFile(temp, contents, { mode: 0o600 });
-        await rename(temp, target);
-        // Only a write that landed starts the poll throttle.
-        this.persistedAt.set(hostId, writtenAt);
-      } catch (error) {
-        await rm(temp, { force: true }).catch(() => undefined);
-        throw error;
-      }
-    });
-    this.writes.set(hostId, next);
-    const forget = () => { if (this.writes.get(hostId) === next) this.writes.delete(hostId); };
-    void next.then(forget, forget);
-    return next;
+    await mkdir(this.options.directory, { recursive: true, mode: 0o700 });
+    const target = join(this.options.directory, `${record.hostId}.json`);
+    const temp = `${target}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(temp, contents, { mode: 0o600 });
+      await rename(temp, target);
+    } catch (error) {
+      await rm(temp, { force: true }).catch(() => undefined);
+      throw error;
+    }
+    // Only a write that landed starts the poll throttle.
+    this.persistedAt.set(record.hostId, writtenAt);
   }
 }
