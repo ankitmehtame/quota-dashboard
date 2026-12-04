@@ -69,7 +69,7 @@ export type StoredHotRun = {
 
 export type UsageStoreOptions = {
   dataRoot: string;
-  /** Used for archive names and to spot a hot run recorded from a clock that ran ahead. Injecting it keeps tests deterministic. */
+  /** Used for archive names and to spot a hot run recorded from a clock a day or more ahead. Injecting it keeps tests deterministic. */
   now?: () => Date;
   log?: (message: string) => void;
 };
@@ -407,6 +407,12 @@ export class FilesystemUsageStore {
       if (!isObject(snapshot) || snapshot.runId !== container.runId) return false;
       if (typeof snapshot.generatedAt === "string" && Date.parse(snapshot.generatedAt) > Date.parse(generatedAt)) generatedAt = snapshot.generatedAt;
     }
+    // A hot run computes its range before it generates its messages, so its range never ends after the day it ran.
+    // One that does (a command for future dates) would otherwise hold the record until those dates arrive.
+    if (range.to > localDate(new Date(generatedAt), container.timezone)) {
+      this.log(`Not recording hot run ${container.runId} for ${hostId}: range ends ${range.to}, after the day it ran`);
+      return false;
+    }
     const run: StoredHotRun = { hostId, timezone: container.timezone, runId: container.runId, generatedAt, range };
     const target = join(this.dataRoot, hostId, HOT_RUN_FILE);
     const existing = await this.readHotRunFile(target);
@@ -646,13 +652,21 @@ export class FilesystemUsageStore {
 /**
  * Whether a completed run replaces the recorded one: it ends on a later date, or on the same date with a newer
  * timestamp. Ordering by end date keeps an older publisher's run (one date per message) from moving the record back
- * to yesterday once today is recorded, as `main` did. A record from a clock that ran ahead is always replaced, or it
- * would block every later run.
+ * to yesterday once today is recorded, as `main` did. A record that ends after the store's today came from a clock a
+ * day or more ahead; any run replaces it, or it would block every later run until that date. A host whose clock is
+ * only minutes ahead keeps the ordering, so replayed older runs can't move its record back.
  */
 function replacesHotRun(existing: StoredHotRun, run: StoredHotRun, now: Date): boolean {
-  if (Date.parse(existing.generatedAt) > now.getTime() + 60_000) return true;
+  let today: string;
+  try { today = localDate(now, existing.timezone); } catch { return true; }
+  if (existing.range.to > today) return true;
   if (run.range.to !== existing.range.to) return run.range.to > existing.range.to;
   return Date.parse(run.generatedAt) > Date.parse(existing.generatedAt);
+}
+
+/** The calendar date of `time` in `timeZone`, as YYYY-MM-DD. */
+function localDate(time: Date, timeZone: string): string {
+  return new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).format(time);
 }
 
 /** A hot run's range when it is short and contains the container's date, else null. */
