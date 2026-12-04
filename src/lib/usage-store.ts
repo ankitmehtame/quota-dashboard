@@ -13,7 +13,7 @@ const MAX_RAW_ARCHIVES = 3;
 const HOT_SNAPSHOT_FILE = "raw.hot.json";
 /** Per host: the newest hot run whose dates are all stored. Freshness comes from this file, not from one date. */
 const HOT_RUN_FILE = "hot-run.json";
-/** A hot run covers yesterday and today. Longer ranges are malformed and count as single-date runs. */
+/** A hot run covers yesterday and today. A longer range is malformed, and such a run is never recorded. */
 const MAX_HOT_RUN_DAYS = 31;
 
 export type RawUsageContainer = {
@@ -407,15 +407,17 @@ export class FilesystemUsageStore {
       if (!isObject(snapshot) || snapshot.runId !== container.runId) return false;
       if (typeof snapshot.generatedAt === "string" && Date.parse(snapshot.generatedAt) > Date.parse(generatedAt)) generatedAt = snapshot.generatedAt;
     }
-    // A hot run computes its range before it generates its messages, so its range never ends after the day it ran.
-    // One that does (a command for future dates) would otherwise hold the record until those dates arrive.
-    if (range.to > localDate(new Date(generatedAt), container.timezone)) {
+    // A hot run's range ends on the day it ran, or the next day when the server's command crossed midnight before
+    // the publisher's clock did. A later end (a command for future dates) is not a real hot run.
+    if (range.to > nextDate(localDate(new Date(generatedAt), container.timezone))) {
       this.log(`Not recording hot run ${container.runId} for ${hostId}: range ends ${range.to}, after the day it ran`);
       return false;
     }
     const run: StoredHotRun = { hostId, timezone: container.timezone, runId: container.runId, generatedAt, range };
     const target = join(this.dataRoot, hostId, HOT_RUN_FILE);
-    const existing = await this.readHotRunFile(target);
+    // Only a missing or unreadable record counts as none. An I/O error must fail the ingest: treating it as no record
+    // would let an older run replace the newest one.
+    const existing = await this.readHotRunFile(target, true);
     if (existing && !replacesHotRun(existing, run, this.now())) return false;
     const temp = await writeTempFile(join(this.dataRoot, hostId), `${JSON.stringify(run)}\n`);
     try {
@@ -432,12 +434,13 @@ export class FilesystemUsageStore {
     return this.readHotRunFile(join(this.dataRoot, safeHostId, HOT_RUN_FILE));
   }
 
-  private async readHotRunFile(path: string): Promise<StoredHotRun | null> {
+  private async readHotRunFile(path: string, rethrowIoErrors = false): Promise<StoredHotRun | null> {
     let value: unknown;
     try {
       value = await readJson(path);
     } catch (error) {
       if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return null;
+      if (rethrowIoErrors && !(error instanceof SyntaxError)) throw error;
       this.log(`Skipping unreadable hot run ${path}: ${error instanceof Error ? error.message : String(error)}`);
       return null;
     }
@@ -653,7 +656,8 @@ export class FilesystemUsageStore {
  * Whether a completed run replaces the recorded one: it ends on a later date, or on the same date with a newer
  * timestamp. Ordering by end date keeps an older publisher's run (one date per message) from moving the record back
  * to yesterday once today is recorded, as `main` did. Records from a clock that ran ahead can't block later runs:
- * - one that ends after the store's today (a clock a day or more ahead) is replaced by any run;
+ * - one that ends after the store's today (a clock ahead across midnight, or a day or more ahead) is replaced by any
+ *   run that ends today or later, so a retained run that ended before today can't replace it;
  * - one stamped ahead of the store's clock is replaced by any run that ends on the same date, so a same-day clock
  *   correction takes effect at once. An older run for that date can't complete, because the newer run overwrote it.
  * A run that ends earlier never replaces a record that ends today, however far ahead its clock was.
@@ -661,7 +665,7 @@ export class FilesystemUsageStore {
 function replacesHotRun(existing: StoredHotRun, run: StoredHotRun, now: Date): boolean {
   let today: string;
   try { today = localDate(now, existing.timezone); } catch { return true; }
-  if (existing.range.to > today) return true;
+  if (existing.range.to > today) return run.range.to >= today;
   if (run.range.to !== existing.range.to) return run.range.to > existing.range.to;
   return Date.parse(run.generatedAt) > Date.parse(existing.generatedAt) || Date.parse(existing.generatedAt) > now.getTime() + 60_000;
 }

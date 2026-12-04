@@ -101,6 +101,15 @@ test("a host's hot run counts as fresh only once all its dates are stored", { ti
       if (!hosts) await new Promise((resolve) => setTimeout(resolve, 100));
     }
     assert.ok(hosts, `server did not answer; output=${output}`);
+    // The startup hot run of the local host stores both dates under one runId, so it is recorded.
+    const localDeadline = Date.now() + 10_000;
+    let localGeneratedAt: string | null = null;
+    while (!localGeneratedAt && Date.now() < localDeadline) {
+      const response = await fetch(`http://127.0.0.1:${port}/api/v1/usage`);
+      localGeneratedAt = ((await response.json()) as { usage: { hosts: UsageHostResponse[] } }).usage.hosts.find((entry) => entry.hostId === "local-box")?.generatedAt ?? null;
+      if (!localGeneratedAt) await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.ok(localGeneratedAt, `the local host's hot run was never recorded; output=${output}`);
     const host = (hostId: string) => hosts!.find((entry) => entry.hostId === hostId);
 
     assert.equal(host("yesterday-first")?.generatedAt, at(5), "a run with only yesterday stored is not reported yet");
