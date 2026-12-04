@@ -276,6 +276,13 @@ function newestSnapshot<T extends { generatedAt: string }>(snapshots: Array<T | 
   return snapshots.reduce<T | null>((newest, snapshot) => snapshot && (!newest || Date.parse(snapshot.generatedAt) > Date.parse(newest.generatedAt)) ? snapshot : newest, null);
 }
 
+/** Pick from the newest two dates, newest first: the first hot run, else the newest date. */
+function latestOf(snapshots: StoredRunSnapshot[]): StoredRunSnapshot {
+  const chosen = snapshots.find((snapshot) => snapshot.category === "hot") ?? snapshots[0];
+  const lastGeneratedAt = snapshots.map((snapshot) => snapshot.lastGeneratedAt).reduce((newest, value) => Date.parse(value) > Date.parse(newest) ? value : newest);
+  return { ...chosen, lastGeneratedAt };
+}
+
 function snapshotFrom(hostId: string, date: string, value: unknown): Omit<StoredRunSnapshot, "lastGeneratedAt"> | null {
   if (!isObject(value) || typeof value.generatedAt !== "string" || !Number.isFinite(Date.parse(value.generatedAt))
     || typeof value.category !== "string" || !value.category || typeof value.timezone !== "string" || !value.timezone) return null;
@@ -328,10 +335,6 @@ export class FilesystemUsageStore {
     const tempFiles: Array<{ temp: string; target: string }> = [];
     try {
       tempFiles.push({ temp: await writeTempFile(directory, rawContents), target: rawPath });
-      if (container.category === "hot") {
-        const { data: _data, ...metadata } = container;
-        tempFiles.push({ temp: await writeTempFile(directory, `${JSON.stringify(metadata)}\n`), target: join(directory, HOT_SNAPSHOT_FILE) });
-      }
       for (const toolId of toolIds) {
         const normalized = containerForFile(container, toolId, grouped.get(toolId) || []);
         tempFiles.push({ temp: await writeTempFile(directory, `${JSON.stringify(normalized)}\n`), target: join(directory, `${toolId}.json`) });
@@ -350,6 +353,11 @@ export class FilesystemUsageStore {
             target,
           });
         }
+      }
+      // The hot marker goes last: once a reader sees the new hot run, this date's usage files are already in place.
+      if (container.category === "hot") {
+        const { data: _data, ...metadata } = container;
+        tempFiles.push({ temp: await writeTempFile(directory, `${JSON.stringify(metadata)}\n`), target: join(directory, HOT_SNAPSHOT_FILE) });
       }
       for (const file of tempFiles) await renameTempFile(file.temp, file.target);
       this.toolDiscoveryRevision++;
@@ -440,6 +448,8 @@ export class FilesystemUsageStore {
   /**
    * Read the snapshot for a host's newest stored date, independent of a query range.
    * Dates after `notAfter` are skipped: a backfill for a future date finds no usage and must not hide today's run.
+   * If the newest date has no hot run but the date before it does, that hot run is returned. This covers a hot run that
+   * finished just after midnight, when a cold run already stored the new date. `lastGeneratedAt` covers both dates.
    */
   async readLatestSnapshot(hostId: string, notAfter: string): Promise<StoredRunSnapshot | null> {
     const safeHostId = sanitizeHostId(hostId);
@@ -456,17 +466,19 @@ export class FilesystemUsageStore {
         throw error;
       }
     };
+    const snapshots: StoredRunSnapshot[] = [];
     for (const year of await children(hostRoot, /^\d{4}$/)) {
       for (const month of await children(join(hostRoot, year), /^\d{2}$/)) {
         for (const day of await children(join(hostRoot, year, month), /^\d{2}$/)) {
           const date = `${year}-${month}-${day}`;
           if (!isCalendarDate(date) || date > notAfter) continue;
           const snapshot = await this.readSnapshot(safeHostId, date);
-          if (snapshot) return snapshot;
+          if (snapshot) snapshots.push(snapshot);
+          if (snapshots.length === 2) return latestOf(snapshots);
         }
       }
     }
-    return null;
+    return snapshots.length ? latestOf(snapshots) : null;
   }
 
   async listHostIds(): Promise<string[]> {
