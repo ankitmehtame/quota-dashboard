@@ -70,19 +70,27 @@ printf '{"daily":[]}\\n'
   const now = new Date();
   const today = now.toISOString().slice(0, 10);
   const older = new Date(now.getTime() - 3 * 86_400_000).toISOString().slice(0, 10);
+  const yesterday = new Date(now.getTime() - 86_400_000).toISOString().slice(0, 10);
   const remoteHotAt = new Date(now.getTime() - 60_000).toISOString();
   const store = new FilesystemUsageStore({ dataRoot: data, log: () => undefined });
+  // Hot runs cover yesterday and today under one runId, as a publisher sends them. A run for today alone stamped
+  // before midnight would not be recorded, because its range would start after the day it ran.
+  const hotRun = async (hostId: string, runId: string, generatedAt: string) => {
+    for (const date of [yesterday, today]) {
+      await store.ingest({ schemaVersion: 2, hostId, date, timezone: "UTC", category: "hot", runId, generatedAt, range: { from: yesterday, to: today }, data: { daily: [] } });
+    }
+  };
   await store.ingest({
     schemaVersion: 2, hostId: "idle-mac", date: older, timezone: "UTC", category: "cold", runId: "cold-run",
     generatedAt: new Date(now.getTime() - 3_600_000).toISOString(),
     data: { daily: [{ date: older, agent: "codex", modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: 2, cost: 1 }] }] },
   });
-  await store.ingest({ schemaVersion: 2, hostId: "idle-mac", date: today, timezone: "UTC", category: "hot", runId: "hot-run", generatedAt: remoteHotAt, data: { daily: [] } });
+  await hotRun("idle-mac", "hot-run", remoteHotAt);
   // A cold run for today that found nothing finished after the hot run. The hot run still decides freshness.
   await store.ingest({ schemaVersion: 2, hostId: "idle-mac", date: today, timezone: "UTC", category: "cold", runId: "same-day-cold", generatedAt: new Date(now.getTime() - 20_000).toISOString(), data: { daily: [] } });
   // Another host's hot run is 30 minutes old, but it ran a cold backfill for today a minute ago. It is not stale.
   const oldHotAt = new Date(now.getTime() - 30 * 60_000).toISOString();
-  await store.ingest({ schemaVersion: 2, hostId: "backfill-mac", date: today, timezone: "UTC", category: "hot", runId: "old-hot", generatedAt: oldHotAt, data: { daily: [] } });
+  await hotRun("backfill-mac", "old-hot", oldHotAt);
   await store.ingest({ schemaVersion: 2, hostId: "backfill-mac", date: today, timezone: "UTC", category: "cold", runId: "new-cold", generatedAt: remoteHotAt, data: { daily: [] } });
   // A backfill that reached into a future date found nothing. It must not hide today's hot run.
   const future = new Date(now.getTime() + 2 * 86_400_000).toISOString().slice(0, 10);

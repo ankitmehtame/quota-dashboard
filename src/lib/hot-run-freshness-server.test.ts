@@ -64,7 +64,8 @@ test("a host's hot run counts as fresh only once all its dates are stored", { ti
   // A host's first hot run, with only yesterday stored so far.
   await hotDay("first-run", yesterday, "run-1", at(1), range);
   // Data stored before hosts had a recorded hot run has no record until its next complete run.
-  await hotDay("legacy", today, "run-1", at(3));
+  // Stamped now, so its date is today even just after midnight, when a timestamp minutes old falls on yesterday.
+  await hotDay("legacy", today, "run-1", at(0));
   await rm(join(data, "legacy", "hot-run.json"));
 
   const port = await freePort();
