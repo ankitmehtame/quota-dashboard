@@ -32,7 +32,7 @@ globalThis.fetch = async (url, init) => {
   const port = address.port;
   await new Promise<void>((resolve) => socket.close(() => resolve()));
   const child = spawn(process.execPath, ["--import", preload, fileURLToPath(new URL("../server.js", import.meta.url))], {
-    env: { ...process.env, HOME: home, HOST: "127.0.0.1", PORT: String(port), CONFIG_PATH: config, USAGE_DATA_DIR: join(root, "usage"), QUOTA_LOG_DIR: join(root, "logs"), MQTT_ENABLED: "false", CCUSAGE_BIN: join(root, "missing-ccusage") },
+    env: { ...process.env, HOME: home, HOST: "127.0.0.1", PORT: String(port), CONFIG_PATH: config, USAGE_DATA_DIR: join(root, "usage"), QUOTA_LOG_DIR: join(root, "logs"), CCUSAGE_BIN: join(root, "missing-ccusage") },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let output = "";

@@ -36,7 +36,7 @@ test("server persists tool colors with merge, reset, and whole-request validatio
   const start = async () => {
     const child = spawn(process.execPath, [fileURLToPath(new URL("../server.js", import.meta.url))], {
       env: { ...process.env, HOME: home, HOST: "127.0.0.1", PORT: String(port), CONFIG_PATH: configPath,
-        USAGE_DATA_DIR: join(root, "usage"), QUOTA_LOG_DIR: join(root, "logs"), MQTT_ENABLED: "false", MQTT_URL: "", MQTT_BROKER_URL: "",
+        USAGE_DATA_DIR: join(root, "usage"), QUOTA_LOG_DIR: join(root, "logs"),
         USAGE_TIMEZONE: "UTC", LOCAL_HOST_ID: "local-test", CCUSAGE_BIN: join(root, "missing-ccusage") },
       stdio: ["ignore", "pipe", "pipe"],
     });

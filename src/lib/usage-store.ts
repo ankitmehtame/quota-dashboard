@@ -383,7 +383,7 @@ export class FilesystemUsageStore {
    * Record a hot run once every date it covers holds this run's hot snapshot. Each ingest writes its own date before
    * checking the others, so whichever date lands last sees the whole run, in any order. A run without a range (older
    * publishers) covers only its own date. A run with an unusable range is never recorded.
-   * The record only moves forward: see `replacesHotRun`. Retained MQTT messages replay old runs after a restart.
+   * The record only moves forward: see `replacesHotRun`. A late or repeated upload can carry an older run.
    */
   private async commitHotRun(container: RawUsageContainer): Promise<boolean> {
     const hostId = container.hostId;

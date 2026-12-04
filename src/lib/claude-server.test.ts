@@ -65,7 +65,7 @@ globalThis.fetch = async (url, init) => {
     env: { ...process.env, HOME: home, HOST: "127.0.0.1", PORT: String(port), CONFIG_PATH: configPath,
       CLAUDE_OAUTH_TOKEN: "", CLAUDE_AUTH_PATH: credentialsPath, CLAUDE_USER_AGENT: "claude-code/test", CLAUDE_RESET_USER_AGENT: "claude-cli/test (external, cli)",
       CODEX_AUTH_PATH: join(root, "missing-codex.json"), OPENCODE_AUTH_PATH: join(root, "missing-opencode.json"),
-      USAGE_DATA_DIR: join(root, "usage"), QUOTA_LOG_DIR: logs, MQTT_ENABLED: "false", USAGE_TIMEZONE: "UTC",
+      USAGE_DATA_DIR: join(root, "usage"), QUOTA_LOG_DIR: logs, USAGE_TIMEZONE: "UTC",
       TEST_CONTROL_PATH: controlPath, TEST_CALLS_PATH: callsPath },
     stdio: ["ignore", "pipe", "pipe"],
   });

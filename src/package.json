@@ -17,7 +17,6 @@
     "typescript": "^5.9.0"
   },
   "dependencies": {
-    "mqtt": "^5.14.0",
     "saxes": "^6.0.0"
   },
   "engines": {

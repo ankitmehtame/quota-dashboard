@@ -90,7 +90,7 @@ printf '{"daily":[]}\n'
       HOT_COUNTER: join(root, "hot-counter"),
       COLD_GATE: join(root, "cold-gate"),
       CCUSAGE_TEST_SECRET: "TEST_CCUSAGE_SECRET_DO_NOT_LOG",
-      MQTT_ENABLED: "false",
+     
     },
     stdio: ["ignore", "pipe", "pipe"],
   });

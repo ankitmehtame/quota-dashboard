@@ -1,11 +1,11 @@
 export type UsageSeverity = "warning" | "error" | null;
 
 export function offlineUsageWarning(input: {
-  local: boolean; brokerConnected: boolean; publisherStatus?: string;
+  local: boolean; publisherStatus?: string;
   error: string | null; included: boolean; generatedAt: string | null;
   missingDates: string[]; today: string; now?: number;
 }): boolean {
-  if (input.local || !input.brokerConnected || input.publisherStatus !== "offline" || input.error || !input.included) return false;
+  if (input.local || input.publisherStatus !== "offline" || input.error || !input.included) return false;
   if (input.generatedAt !== null) {
     const timestamp = Date.parse(input.generatedAt);
     if (!Number.isFinite(timestamp) || timestamp > (input.now ?? Date.now()) + 60_000) return false;

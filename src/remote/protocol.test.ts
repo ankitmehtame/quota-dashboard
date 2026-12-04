@@ -1,78 +1,109 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Buffer } from "node:buffer";
 
 import {
-  MQTT_SCHEMA_VERSION,
-  makeCommandMessage,
-  makeMqttTopics,
-  makeStatusMessage,
-  makeUsageSnapshot,
-  makeUsageTopic,
-  parseMqttCommand,
+  REMOTE_SCHEMA_VERSION,
   isValidRequestId,
+  isValidTriggerUrl,
+  parseCommandsResponse,
+  parseIngestRequest,
   sanitizeHostId,
+  usageSnapshots,
+  type IngestRequest,
 } from "./protocol.js";
 
-const metadata = {
-  publisherId: "publisher-1",
-  connectionId: "connection-1",
-  sequence: 1,
-  hostId: "workstation",
-  generatedAt: "2026-09-13T00:00:00.000Z",
-  timezone: "Asia/Singapore",
-  date: "2026-09-13",
-  category: "hot" as const,
+function request(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    schemaVersion: REMOTE_SCHEMA_VERSION,
+    hostId: "laptop",
+    publisherId: "publisher-1",
+    sequence: 3,
+    sentAt: "2026-09-13T12:00:00.000Z",
+    timezone: "UTC",
+    ...overrides,
+  };
+}
+
+const hotRun = {
+  category: "hot",
   runId: "run-1",
+  generatedAt: "2026-09-13T12:00:00.000Z",
+  range: { from: "2026-09-12", to: "2026-09-13" },
+  days: [
+    { date: "2026-09-12", data: { daily: [{ date: "2026-09-12", totalCost: 1 }] } },
+    { date: "2026-09-13", data: { daily: [] } },
+  ],
 };
 
-test("keeps the parsed ccusage document under data without changing it", () => {
-  const data = { daily: [{ date: "2026-09-13", extra: [null, false, "x"] }], unknownField: { value: 7 } };
-  const snapshot = makeUsageSnapshot(metadata, data);
-  assert.strictEqual(snapshot.data, data);
-  assert.deepEqual(JSON.parse(JSON.stringify(snapshot)).data, data);
-  assert.equal(snapshot.schemaVersion, MQTT_SCHEMA_VERSION);
+test("accepts a check-in and a hot run, and splits the run into per-date snapshots", () => {
+  assert.equal(parseIngestRequest(request({ status: "online", triggerUrl: null })).ok, true);
+  const parsed = parseIngestRequest(request({ status: "ok", error: null, completed: ["req-1"], run: hotRun, ccusageVersion: "17.0.0" }));
+  assert.equal(parsed.ok, true);
+  const snapshots = usageSnapshots((parsed as { request: IngestRequest }).request);
+  assert.deepEqual(snapshots.map((snapshot) => snapshot.date), ["2026-09-12", "2026-09-13"]);
+  for (const snapshot of snapshots) {
+    assert.equal(snapshot.runId, "run-1");
+    assert.equal(snapshot.category, "hot");
+    assert.equal(snapshot.hostId, "laptop");
+    assert.equal(snapshot.generatedAt, hotRun.generatedAt);
+    assert.equal(snapshot.ccusageVersion, "17.0.0");
+    assert.deepEqual(snapshot.range, hotRun.range);
+  }
+  // The parsed ccusage document is passed through untouched.
+  assert.equal(snapshots[0].data, (parsed as { request: IngestRequest }).request.run!.days[0].data);
 });
 
-test("builds date-level usage and command topics", () => {
-  assert.deepEqual(makeMqttTopics(undefined, "bad/host+#"), {
-    usage: "quota-dashboard/v1/hosts/bad-host/usage",
-    status: "quota-dashboard/v1/hosts/bad-host/status",
-    error: "quota-dashboard/v1/hosts/bad-host/error",
-    command: "quota-dashboard/v1/hosts/bad-host/command",
-  });
-  assert.equal(makeUsageTopic(undefined, "workstation", "2026-09-13"), "quota-dashboard/v1/hosts/workstation/usage/2026-09-13");
-  assert.throws(() => makeUsageTopic(undefined, "workstation", "2026-02-31"), /Invalid date/);
+test("rejects malformed ingest requests with a reason", () => {
+  const cases: Array<[Record<string, unknown>, RegExp]> = [
+    [request({ schemaVersion: 2 }), /schemaVersion/],
+    [request({ hostId: "../etc" }), /hostId/],
+    [request({ timezone: "Not/AZone" }), /timezone/],
+    [request({ status: "sleeping" }), /status/],
+    [request({ triggerUrl: "ftp://agent.local/trigger" }), /triggerUrl/],
+    [request({ triggerUrl: "http://user:pass@agent.local/trigger" }), /triggerUrl/],
+    [request({ completed: ["ok", "bad\nid"] }), /completed/],
+    [request({ run: { ...hotRun, days: [] } }), /run.days/],
+    [request({ run: { ...hotRun, days: [hotRun.days[0], hotRun.days[0]] } }), /repeated/],
+    [request({ run: { ...hotRun, days: [{ date: "2026-02-30", data: {} }] } }), /invalid/],
+    // A day's document may only hold that day's rows.
+    [request({ run: { ...hotRun, days: [{ date: "2026-09-12", data: { daily: [{ date: "2026-09-13" }] } }] } }), /data is invalid/],
+    [request({ run: { ...hotRun, range: { from: "2026-01-01", to: "2026-09-13" } } }), /range/],
+    [request({ run: { ...hotRun, days: Array.from({ length: 32 }, (_, index) => ({ date: `2026-08-${String(index + 1).padStart(2, "0")}`, data: {} })) } }), /run.days/],
+  ];
+  for (const [body, reason] of cases) {
+    const parsed = parseIngestRequest(body);
+    assert.equal(parsed.ok, false, JSON.stringify(body).slice(0, 120));
+    assert.match((parsed as { reason: string }).reason, reason);
+  }
+});
+
+test("drops invalid commands from a response", () => {
+  assert.deepEqual(parseCommandsResponse({ commands: [
+    { requestId: "a", category: "hot", from: "2026-09-12", to: "2026-09-13", mode: "online" },
+    { requestId: "b", category: "warm", from: "2026-09-12", to: "2026-09-13", mode: "online" },
+    { requestId: "c", category: "cold", from: "2026-09-13", to: "2026-09-12", mode: "offline" },
+  ] }), [{ requestId: "a", category: "hot", from: "2026-09-12", to: "2026-09-13", mode: "online" }]);
+  assert.deepEqual(parseCommandsResponse(null), []);
+  assert.deepEqual(parseCommandsResponse({ commands: "nope" }), []);
 });
 
 test("sanitizes empty and traversal-like host IDs", () => {
-  assert.equal(sanitizeHostId("../+/"), "host");
-  assert.equal(sanitizeHostId("my machine"), "my-machine");
+  assert.equal(sanitizeHostId(""), "host");
+  assert.equal(sanitizeHostId("../../etc"), "etc");
+  assert.equal(sanitizeHostId("Mac Book Pro"), "Mac-Book-Pro");
 });
 
-test("accepts compatible request IDs while rejecting log-control characters", () => {
-  assert.equal(isValidRequestId("request id/with punctuation_日本語"), true);
-  assert.equal(isValidRequestId("request\nsecond"), false);
-  assert.equal(isValidRequestId("request\u2028second"), false);
+test("accepts request IDs while rejecting log-control characters", () => {
+  assert.equal(isValidRequestId("refresh:2026-09-13"), true);
+  assert.equal(isValidRequestId("x".repeat(129)), false);
+  assert.equal(isValidRequestId("bad id"), false);
   assert.equal(isValidRequestId(""), false);
 });
 
-test("status, usage, and commands use the new schema metadata", () => {
-  assert.equal(makeStatusMessage(metadata, "ok").schemaVersion, MQTT_SCHEMA_VERSION);
-  assert.equal(makeStatusMessage(metadata, "ok").status, "ok");
-  assert.equal(makeCommandMessage({ requestId: "request-1", category: "cold", from: "2026-09-01", to: "2026-09-03", mode: "offline" }).schemaVersion, MQTT_SCHEMA_VERSION);
-});
-
-test("checks command payload byte length before decoding", () => {
-  const topic = "quota-dashboard/v1/hosts/workstation/command";
-  const command = JSON.stringify({ schemaVersion: 2, requestId: "request-1", category: "cold", from: "2026-09-01", to: "2026-09-03", mode: "offline" });
-  assert.equal(parseMqttCommand(topic, command, undefined, Buffer.byteLength(command, "utf8") - 1), null);
-  assert.equal(parseMqttCommand(topic, Buffer.from(command), undefined, Buffer.byteLength(command, "utf8") - 1), null);
-  assert.deepEqual(parseMqttCommand(topic, Buffer.from(command), undefined, Buffer.byteLength(command, "utf8"))?.requestId, "request-1");
-});
-
-test("returns null when binary command decoding throws", () => {
-  const topic = "quota-dashboard/v1/hosts/workstation/command";
-  const invalidPayload = { byteLength: 0 } as unknown as Uint8Array;
-  assert.equal(parseMqttCommand(topic, invalidPayload), null);
+test("trigger URLs must be http(s) without credentials", () => {
+  assert.equal(isValidTriggerUrl("http://192.168.1.20:4174/trigger"), true);
+  assert.equal(isValidTriggerUrl("https://agent.example/trigger"), true);
+  assert.equal(isValidTriggerUrl("file:///etc/passwd"), false);
+  assert.equal(isValidTriggerUrl("http://user:secret@agent/trigger"), false);
+  assert.equal(isValidTriggerUrl("not a url"), false);
 });

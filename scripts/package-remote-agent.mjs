@@ -16,7 +16,7 @@ if (!version || !/^[A-Za-z0-9][A-Za-z0-9._+-]*$/.test(version)) {
 const archivePath = path.join(rootDir, `quota-dashboard-remote-agent-${version}.tar.gz`);
 const stageDir = await mkdtemp(path.join(os.tmpdir(), "quota-dashboard-remote-agent-"));
 const remoteDir = path.join(stageDir, "remote");
-const runtimeFiles = ["index.js", "publisher.js", "ccusage.js", "protocol.js"];
+const runtimeFiles = ["index.js", "publisher.js", "ccusage.js", "protocol.js", "http-client.js", "trigger-server.js"];
 
 try {
   await mkdir(remoteDir, { recursive: true });
@@ -32,7 +32,7 @@ try {
   await cp(path.join(rootDir, "src", "remote", "package.json"), path.join(remoteDir, "package.json"));
   await cp(path.join(rootDir, "src", "remote", "package-lock.json"), path.join(remoteDir, "package-lock.json"));
 
-  await execFileAsync("npm", ["ci", "--omit=dev", "--ignore-scripts"], { cwd: remoteDir });
+  // The agent uses only Node.js built-ins, so there is nothing to install.
   await rm(archivePath, { force: true });
   await execFileAsync("tar", ["-czf", archivePath, "-C", stageDir, "remote"]);
 } finally {

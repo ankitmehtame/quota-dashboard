@@ -1,0 +1,190 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createServer as createTcpServer } from "node:net";
+import { createServer as createHttpServer, type IncomingMessage } from "node:http";
+import { spawn, type ChildProcess } from "node:child_process";
+import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const serverPath = fileURLToPath(new URL("../server.js", import.meta.url));
+const TOKEN = "remote-test-token";
+
+async function freePort(): Promise<number> {
+  const server = createTcpServer();
+  await new Promise<void>((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const port = address.port;
+  await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  return port;
+}
+
+async function startServer(root: string, env: Record<string, string>): Promise<{ base: string; child: ChildProcess; output: () => string }> {
+  const port = await freePort();
+  const binary = join(root, "ccusage-stub.sh");
+  await mkdir(join(root, "home"), { recursive: true });
+  await writeFile(join(root, "config.json"), JSON.stringify({ usageSources: { codex: { enabled: true } } }));
+  await writeFile(binary, "#!/bin/sh\nprintf '{\"daily\":[]}\\n'\n");
+  await chmod(binary, 0o700);
+  const child = spawn(process.execPath, [serverPath], {
+    env: {
+      ...process.env,
+      HOME: join(root, "home"),
+      HOST: "127.0.0.1",
+      PORT: String(port),
+      CONFIG_PATH: join(root, "config.json"),
+      USAGE_DATA_DIR: join(root, "data", "usage"),
+      USAGE_TIMEZONE: "UTC",
+      LOCAL_HOST_ID: "local-box",
+      QUOTA_LOG_DIR: join(root, "logs"),
+      CCUSAGE_BIN: binary,
+      CCUSAGE_HOT_INTERVAL_MS: "600000",
+      CCUSAGE_COLD_INTERVAL_MS: "600000",
+      ...env,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let output = "";
+  child.stdout!.on("data", (chunk: Buffer) => { output += chunk.toString(); });
+  child.stderr!.on("data", (chunk: Buffer) => { output += chunk.toString(); });
+  const base = `http://127.0.0.1:${port}`;
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    try {
+      if ((await fetch(`${base}/api/v1/providers`)).ok) return { base, child, output: () => output };
+    } catch { /* not listening yet */ }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error(`server did not start: ${output}`);
+}
+
+async function stopServer(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  child.kill("SIGTERM");
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(() => { child.kill("SIGKILL"); resolve(); }, 5000);
+    child.once("exit", () => { clearTimeout(timer); resolve(); });
+  });
+}
+
+function ingestBody(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return { schemaVersion: 3, hostId: "laptop", publisherId: "agent-1", sequence: 1, sentAt: new Date().toISOString(), timezone: "UTC", ...overrides };
+}
+
+async function post(base: string, body: unknown, token = TOKEN): Promise<Response> {
+  return fetch(`${base}/api/v1/remote/ingest`, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+}
+
+type UsageHost = { hostId: string; status: string; generatedAt: string | null; active: boolean; error: string | null };
+
+async function usageHosts(base: string): Promise<{ hosts: UsageHost[]; usage: Record<string, unknown> }> {
+  const usage = ((await (await fetch(`${base}/api/v1/usage`)).json()) as { usage: Record<string, unknown> & { hosts: UsageHost[] } }).usage;
+  return { hosts: usage.hosts, usage };
+}
+
+test("remote agents push usage, receive queued commands and acknowledge them over HTTP", { timeout: 60_000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), "quota-remote-ingest-"));
+  const triggers: Array<{ authorization: string | undefined; body: string }> = [];
+  const triggerServer = createHttpServer((request: IncomingMessage, response) => {
+    let body = "";
+    request.on("data", (chunk: Buffer) => { body += chunk; });
+    request.on("end", () => { triggers.push({ authorization: request.headers.authorization, body }); response.writeHead(200, { "Content-Type": "application/json" }); response.end("{\"ok\":true}"); });
+  });
+  await new Promise<void>((resolve) => triggerServer.listen(0, "127.0.0.1", resolve));
+  const triggerAddress = triggerServer.address();
+  assert.ok(triggerAddress && typeof triggerAddress !== "string");
+  const { base, child, output } = await startServer(root, { REMOTE_API_TOKEN: TOKEN });
+  try {
+    // Every remote call needs the token.
+    assert.equal((await fetch(`${base}/api/v1/remote/commands?hostId=laptop`)).status, 401);
+    assert.equal((await post(base, ingestBody(), "wrong-token")).status, 401);
+    assert.equal((await post(base, { schemaVersion: 2 })).status, 400);
+    assert.equal((await post(base, ingestBody({ hostId: "local-box" }))).status, 409);
+
+    // One request carries a whole hot run.
+    const now = Date.now();
+    const today = new Date(now).toISOString().slice(0, 10);
+    const yesterday = new Date(now - 86_400_000).toISOString().slice(0, 10);
+    const run = {
+      category: "hot", runId: "hot-run-1", generatedAt: new Date(now).toISOString(), range: { from: yesterday, to: today },
+      days: [
+        { date: yesterday, data: { daily: [{ date: yesterday, agent: "codex", modelBreakdowns: [{ modelName: "model-a", inputTokens: 10, outputTokens: 20, cost: 1.5 }] }] } },
+        { date: today, data: { daily: [] } },
+      ],
+    };
+    const triggerUrl = `http://127.0.0.1:${triggerAddress.port}/trigger`;
+    const first = await post(base, ingestBody({ status: "ok", error: null, triggerUrl, run }));
+    assert.equal(first.status, 200, output());
+    assert.deepEqual(await first.json(), { ok: true, commands: [] });
+    let { hosts, usage } = await usageHosts(base);
+    const laptop = hosts.find((host) => host.hostId === "laptop");
+    assert.ok(laptop, JSON.stringify(hosts));
+    assert.equal(laptop.status, "ok");
+    assert.equal(laptop.active, true);
+    assert.equal(laptop.generatedAt, run.generatedAt, "the hot run is recorded once both dates are stored");
+    assert.equal(usage.mqtt, undefined);
+
+    // A refresh is queued before the 202, so a fetch right after it finds the command; the agent is woken.
+    const refresh = await fetch(`${base}/api/v1/usage/refresh`, { method: "POST" });
+    assert.equal(refresh.status, 202);
+    const leased = await fetch(`${base}/api/v1/remote/commands?hostId=laptop`, { headers: { Authorization: `Bearer ${TOKEN}` } });
+    assert.equal(leased.status, 200);
+    const { commands } = await leased.json() as { commands: Array<{ requestId: string; category: string; from: string; to: string; mode: string }> };
+    assert.equal(commands.length, 1);
+    assert.equal(commands[0].category, "hot");
+    assert.deepEqual([commands[0].from, commands[0].to], [yesterday, today]);
+    // Leased: not handed out again on the next check-in.
+    assert.equal((await fetch(`${base}/api/v1/remote/commands?hostId=laptop`, { headers: { Authorization: `Bearer ${TOKEN}` } })).status, 204);
+    const triggerDeadline = Date.now() + 5_000;
+    while (!triggers.length && Date.now() < triggerDeadline) await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(triggers.length, 1);
+    assert.equal(triggers[0].authorization, `Bearer ${TOKEN}`);
+    assert.deepEqual(JSON.parse(triggers[0].body), { hostId: "laptop" });
+
+    // Acknowledged: removed from the saved queue.
+    const ack = await post(base, ingestBody({ sequence: 2, completed: [commands[0].requestId] }));
+    assert.equal(ack.status, 200);
+    const saved = JSON.parse(await readFile(join(root, "data", "remote-hosts", "laptop.json"), "utf8")) as { commands: unknown[]; triggerUrl: string };
+    assert.deepEqual(saved.commands, []);
+    assert.equal(saved.triggerUrl, triggerUrl);
+
+    // A cold backfill for one host is queued for that host only.
+    const cold = await fetch(`${base}/api/v1/usage/cold`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ hostId: "laptop", from: yesterday, to: today, requestId: "cold-req-1" }) });
+    assert.equal(cold.status, 202);
+    const coldDelivery = await post(base, ingestBody({ sequence: 3 }));
+    assert.deepEqual(((await coldDelivery.json()) as { commands: Array<{ requestId: string }> }).commands.map((command) => command.requestId), ["cold-req-1"]);
+
+    // A run in another timezone is refused and shown as the host's error.
+    const wrongZone = await post(base, ingestBody({ sequence: 4, timezone: "Asia/Tokyo", run: { ...run, runId: "hot-run-2" } }));
+    assert.equal(wrongZone.status, 422);
+    ({ hosts } = await usageHosts(base));
+    assert.match(hosts.find((host) => host.hostId === "laptop")?.error ?? "", /Timezone Asia\/Tokyo/);
+
+    // A graceful shutdown marks the host offline at once.
+    assert.equal((await post(base, ingestBody({ sequence: 5, status: "offline" }))).status, 200);
+    ({ hosts } = await usageHosts(base));
+    assert.equal(hosts.find((host) => host.hostId === "laptop")?.status, "offline");
+
+    // The PWA learns the loopback trigger port from the controller.
+    const providers = await (await fetch(`${base}/api/v1/providers`)).json() as { remoteTriggerPort: number };
+    assert.equal(providers.remoteTriggerPort, 4174);
+  } finally {
+    await stopServer(child);
+    await new Promise<void>((resolve) => triggerServer.close(() => resolve()));
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("without REMOTE_API_TOKEN the remote endpoints do not exist", { timeout: 30_000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), "quota-remote-disabled-"));
+  const { base, child } = await startServer(root, { REMOTE_API_TOKEN: "" });
+  try {
+    assert.equal((await post(base, ingestBody(), "anything")).status, 404);
+    assert.equal((await fetch(`${base}/api/v1/remote/commands?hostId=laptop`, { headers: { Authorization: "Bearer anything" } })).status, 404);
+  } finally {
+    await stopServer(child);
+    await rm(root, { recursive: true, force: true });
+  }
+});

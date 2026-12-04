@@ -11,14 +11,37 @@ type ConcreteRepresentation = Exclude<ChartRepresentation, "auto">;
 type UsageBucket = UsageDay & { from: string; to: string; days: UsageDay[] };
 type UsageRecord = PricingStatus & { hostId?: string; date: string; provider: string; model: string; inputTokens: number; cachedInputTokens: number; cacheCreationTokens: number; outputTokens: number; reasoningTokens: number; costUsd: number };
 type UsageHost = { hostId: string; generatedAt?: string | null; category?: string | null; status: string; severity?: "warning" | "error" | null; error?: string | null; stale?: boolean; local?: boolean; active?: boolean; included?: boolean; complete?: boolean; missingDates?: string[]; usable?: boolean; disabledReason?: string | null };
-type Usage = PricingStatus & { totalCostUsd: number; totalTokens?: number; from?: string; to?: string; providers?: string[]; sourceLabels?: Record<string, string>; analyticsRefreshing?: boolean; daily?: UsageDay[]; byModel?: UsageModel[]; byProvider?: Array<PricingStatus & { provider: string; costUsd: number; totalTokens: number }>; records?: UsageRecord[]; error?: string | null; hosts?: UsageHost[]; mqtt?: { configured: boolean; connection: string } };
+type Usage = PricingStatus & { totalCostUsd: number; totalTokens?: number; from?: string; to?: string; providers?: string[]; sourceLabels?: Record<string, string>; analyticsRefreshing?: boolean; daily?: UsageDay[]; byModel?: UsageModel[]; byProvider?: Array<PricingStatus & { provider: string; costUsd: number; totalTokens: number }>; records?: UsageRecord[]; error?: string | null; hosts?: UsageHost[] };
 type Dashboard = { version: string; providerOrder: string[]; providers: Record<string, Provider>; quotas: Record<string, { windows?: QuotaWindow[]; openrouterKeys?: OpenRouterKeyResult[]; accountBalanceUsd?: number; sharedMonthlyUsd?: number; sharedKeys?: number; sharedFetchedAt?: string; byokWindows?: QuotaWindow[]; effectiveBudget?: OpenRouterKeyResult["effectiveBudget"]; spendingLimit?: OpenRouterKeyResult["spendingLimit"]; creditBalance?: { includedUsd: number; purchasedUsd: number | null }; planType?: string; subscriptionActiveUntil?: string | null; resetCredits?: Array<{ id: string; title: string; description?: string | null; expiresAt?: string | null }>; fetchedAt?: string; error?: string | null; status?: string; errorKind?: string; cooldownUntil?: number; stale?: boolean; cached?: boolean }>; usage: Usage; serverNow: string; cache?: { fetchedAt?: string } };
 type UsageResponse = { version: string; apiVersion: number; serverNow: string; timezone: string; from: string; to: string; usage: Usage };
-type ProvidersResponse = { providerOrder: string[]; providers: Record<string, Provider>; usageSources: Record<string, UsageSourceConfig>; usageSourceLabels?: Record<string, string> };
+type ProvidersResponse = { providerOrder: string[]; providers: Record<string, Provider>; usageSources: Record<string, UsageSourceConfig>; usageSourceLabels?: Record<string, string>; remoteTriggerPort?: number };
 type AppState = { days: number; range: string; modelsRange: "today" | "selected"; representation: ChartRepresentation; dashboard: Dashboard | null; hostSelections: Map<string, boolean>; sourceSelections: Map<string, boolean>; chartScrollLeft: number; serverClock?: { time: number; monotonic: number }; quotaRefreshing: Set<string>; quotaRefreshed: Set<string>; quotaGridRefreshing: boolean; quotaExpanded?: string | null };
 const timeFormatStorageKey = "quota-dashboard.time-format";
 const storedTimeFormat = localStorage.getItem(timeFormatStorageKey);
 const quotaExpandedStorageKey = "quota-dashboard.expanded-quota-row";
+// Set on the one device that also runs a remote agent, so a refresh here wakes it at once. Off by default: Chrome asks
+// for local network access the first time a page calls 127.0.0.1, and other devices should never see that prompt.
+const localAgentStorageKey = "quota-dashboard.local-agent";
+let remoteTriggerPort: number | null = null;
+
+function localAgentEnabled(): boolean {
+  try { return localStorage.getItem(localAgentStorageKey) === "1"; } catch { return false; }
+}
+
+/**
+ * Best effort: tell this device's remote agent to fetch its commands now. Called only after the dashboard accepted the
+ * refresh, so the command is already queued. The agent answers only { ok }, and any failure is ignored.
+ */
+async function wakeLocalAgent(): Promise<void> {
+  if (!localAgentEnabled()) return;
+  try {
+    if (remoteTriggerPort === null) remoteTriggerPort = ((await (await fetch("/api/v1/providers")).json()) as ProvidersResponse).remoteTriggerPort ?? null;
+    if (!remoteTriggerPort) return;
+    await fetch(`http://127.0.0.1:${remoteTriggerPort}/trigger`, { method: "POST", mode: "cors", credentials: "omit", cache: "no-store", signal: AbortSignal.timeout(2_000) });
+  } catch {
+    // No agent on this device, or the browser blocked the request.
+  }
+}
 function storedQuotaExpanded(): string | null {
   try { return localStorage.getItem(quotaExpandedStorageKey); } catch { return null; }
 }
@@ -1574,8 +1597,7 @@ function renderStatus(data: Dashboard): void {
   const hosts = data.usage.hosts || [];
   const hostProblems = hosts.filter((host) => !hostHealthy(host) && host.severity !== "warning");
   const warnings = hosts.filter((host) => host.severity === "warning").length;
-  const mqttProblem = data.usage.mqtt?.configured && data.usage.mqtt.connection !== "connected";
-  const problems = errors.length + hostProblems.length + (mqttProblem ? 1 : 0) + (data.usage.error && !hostProblems.some((host) => host.error === data.usage.error) ? 1 : 0);
+  const problems = errors.length + hostProblems.length + (data.usage.error && !hostProblems.some((host) => host.error === data.usage.error) ? 1 : 0);
   $("#status-copy").textContent = problems
     ? `${problems} source${problems === 1 ? "" : "s"} need attention · ${hosts.length} usage host${hosts.length === 1 ? "" : "s"}`
     : `${enabled.length} quota source${enabled.length === 1 ? "" : "s"} active · ${hosts.length} usage host${hosts.length === 1 ? "" : "s"} combined`;
@@ -1609,6 +1631,7 @@ function setUsageLoading(loading: boolean): void {
 async function startUsageRefresh(): Promise<void> {
   const response = await fetch("/api/v1/usage/refresh", { method: "POST" });
   if (!response.ok) throw new Error("Usage refresh could not be started");
+  void wakeLocalAgent();
 }
 
 function usageHotBaseline(usage: Usage | undefined): HotUsageBaseline {
@@ -1933,6 +1956,21 @@ function renderCursorImportSettings(usage: Usage | undefined): void {
   });
 }
 
+function renderDeviceSettings(): void {
+  const container = document.querySelector<HTMLElement>("#usage-device-settings");
+  if (!container) return;
+  const port = remoteTriggerPort ?? 4174;
+  container.innerHTML = `<label class="setting-row"><div class="setting-copy"><div class="provider-name">This device runs a remote agent</div><div class="provider-sub">Refreshing here wakes the agent on 127.0.0.1:${port} at once instead of at its next check-in. Your browser may ask once for local network access. Saved on this device.</div></div><input class="switch" type="checkbox" data-kind="local-agent" ${localAgentEnabled() ? "checked" : ""} aria-label="This device runs a remote agent" /></label>`;
+  container.querySelector<HTMLInputElement>("[data-kind='local-agent']")?.addEventListener("change", (event) => {
+    const enabled = (event.target as HTMLInputElement).checked;
+    try {
+      if (enabled) localStorage.setItem(localAgentStorageKey, "1");
+      else localStorage.removeItem(localAgentStorageKey);
+    } catch { /* Storage unavailable: the toggle lasts only for this page. */ }
+    showToast(enabled ? "Refreshes on this device will wake its remote agent" : "Refreshes on this device no longer wake a local agent");
+  });
+}
+
 function renderColdUsageSettings(usage: Usage | undefined): void {
   const end = usage?.to && validDateInput(usage.to) ? usage.to : new Date().toISOString().slice(0, 10);
   const start = shiftDate(end, -6);
@@ -1969,6 +2007,7 @@ function renderColdUsageSettings(usage: Usage | undefined): void {
       const response = await fetch("/api/v1/usage/cold", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...(hostId ? { hostId } : {}), from, to, mode }) });
       const result = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(result.error || "Cold backfill could not be started");
+      void wakeLocalAgent();
       showToast("Loading older usage. This can take up to 30 minutes.");
     } catch (error) {
       showToast(error instanceof Error ? error.message : "Cold backfill could not be started");
@@ -1983,6 +2022,7 @@ async function loadSettings(): Promise<void> {
   const data = await response.json() as ProvidersResponse;
   await fetchLabelIcons();
   settingsUsageSourceLabels = data.usageSourceLabels || {};
+  remoteTriggerPort = data.remoteTriggerPort ?? null;
   providerOrder = data.providerOrder;
   const quotaSettings = providerOrder.map((id, index) => { const provider = data.providers[id]; return `<div class="setting-row" data-provider-row="${id}"><div class="setting-copy"><div class="provider-name">${sourceIcon(id)}${provider.name}</div><div class="provider-sub">${provider.description}${provider.configured ? " · configured" : " · credentials not detected"}</div></div><div class="order-actions"><button class="order-button" type="button" data-order-direction="up" data-provider="${id}" aria-label="Move ${provider.name} up" ${index === 0 ? "disabled" : ""}>↑</button><button class="order-button" type="button" data-order-direction="down" data-provider="${id}" aria-label="Move ${provider.name} down" ${index === providerOrder.length - 1 ? "disabled" : ""}>↓</button><input class="switch" type="checkbox" data-kind="provider" data-provider="${id}" ${provider.enabled ? "checked" : ""} aria-label="Enable ${provider.name}" /></div></div>`; }).join("");
   const usageNames = usageSourceName;
@@ -1998,6 +2038,7 @@ async function loadSettings(): Promise<void> {
   renderAppearanceSettings(data, usageIds);
   renderCursorImportSettings(state.dashboard?.usage);
   renderColdUsageSettings(state.dashboard?.usage);
+  renderDeviceSettings();
   document.querySelectorAll<HTMLButtonElement>(".order-button").forEach((button) => button.addEventListener("click", async () => { const id = button.dataset.provider || ""; const index = providerOrder.indexOf(id); const nextIndex = index + (button.dataset.orderDirection === "up" ? -1 : 1); if (index < 0 || nextIndex < 0 || nextIndex >= providerOrder.length) return; const nextOrder = [...providerOrder]; [nextOrder[index], nextOrder[nextIndex]] = [nextOrder[nextIndex], nextOrder[index]]; document.querySelectorAll<HTMLButtonElement>(".order-button").forEach((item) => { item.disabled = true; }); try { const save = await fetch("/api/v1/providers/order", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ order: nextOrder }) }); if (!save.ok) throw new Error("Provider order could not be saved"); providerOrder = nextOrder; if (state.dashboard) renderQuotas(state.dashboard); await loadSettings(); showToast("Provider order saved"); } catch (error) { showToast(error instanceof Error ? error.message : "Provider order could not be saved"); await loadSettings(); } }));
   document.querySelectorAll<HTMLInputElement>("#provider-settings .switch").forEach((input) => input.addEventListener("change", async (event) => { const target = event.target as HTMLInputElement; const id = target.dataset.provider || ""; const kind = target.dataset.kind || ""; const path = kind === "usage" ? `/api/v1/usage-sources/${encodeURIComponent(id)}/enabled` : `/api/v1/providers/${encodeURIComponent(id)}/enabled`; await fetch(path, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled: target.checked }) }); showToast(`${kind === "usage" ? usageNames(id) + " usage" : data.providers[id].name} ${target.checked ? "enabled" : "disabled"}`); await loadDashboard(true); }));
 }

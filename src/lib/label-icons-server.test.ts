@@ -38,7 +38,7 @@ test("server shares icons by exact configured label, persists edits without fetc
   const start = async (extra: NodeJS.ProcessEnv = {}) => {
     const child = spawn(process.execPath, [fileURLToPath(new URL("../server.js", import.meta.url))], {
       env: { ...process.env, HOME: home, HOST: "127.0.0.1", PORT: String(port), CONFIG_PATH: configPath,
-        USAGE_DATA_DIR: join(root, "usage"), QUOTA_LOG_DIR: join(root, "logs"), MQTT_ENABLED: "false", MQTT_URL: "", MQTT_BROKER_URL: "",
+        USAGE_DATA_DIR: join(root, "usage"), QUOTA_LOG_DIR: join(root, "logs"),
         USAGE_TIMEZONE: "UTC", LOCAL_HOST_ID: "local-test", CCUSAGE_BIN: join(root, "missing-ccusage"), OPENCODE_AUTH_PATH: join(root, "missing-auth"),
         OPENROUTER_API_KEY: "", OPENROUTER_MANAGEMENT_API_KEY: "", OPENROUTER_USAGE_KEYS: "", OPENROUTER_INACTIVE_KEYS: "",
         OPENROUTER_KEY_1: "ONE_SECRET", OPENROUTER_KEY_1_LABEL: " Home ", OPENROUTER_KEY_2: "TWO_SECRET", OPENROUTER_KEY_2_LABEL: "Home", ...extra },

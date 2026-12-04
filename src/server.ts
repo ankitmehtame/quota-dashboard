@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
@@ -27,8 +27,8 @@ import { createDailyLogger, formatLocalTimestamp } from "./lib/daily-logger.js";
 import { createHttpRequestLog } from "./lib/http-request-log.js";
 import { ccusageErrorMessage, DEFAULT_CCUSAGE_MAX_BUFFER, DEFAULT_COLD_CCUSAGE_TIMEOUT_MS, DEFAULT_HOT_CCUSAGE_TIMEOUT_MS, DEFAULT_ROLLING_DAYS, rollingDateRange, runCcusage, sliceCcusageDocument } from "./remote/ccusage.js";
 import { DEFAULT_COLD_INTERVAL_MS, DEFAULT_PUBLISH_INTERVAL_MS } from "./remote/publisher.js";
-import { isValidRequestId, sanitizeHostId, type UsageSnapshot } from "./remote/protocol.js";
-import { RemoteMqttStore, readRemoteMqttSubscriberConfig } from "./remote/subscriber.js";
+import { REMOTE_COMMANDS_PATH, REMOTE_INGEST_PATH, isValidHostId, isValidRequestId, parseIngestRequest, sanitizeHostId, usageSnapshots, type RemoteCommand, type UsageSnapshot } from "./remote/protocol.js";
+import { RemoteHostStore } from "./lib/remote-host-store.js";
 
 function loadEnvironmentFile(path: string): void {
   try {
@@ -140,10 +140,10 @@ const remoteUsagePersistence = createRemoteUsagePersistence<UsageSnapshot>({
   ingest: (message) => usageStore.ingest(message),
   onStored: (message, result) => {
     dashboardCache.clear();
-    dailyLogger.log(`mqtt persistence success host=${message.hostId} date=${message.date} category=${message.category} runId=${message.runId}${result.hotRunRecorded ? " hotRun=recorded" : ""}`);
+    dailyLogger.log(`remote persistence success host=${message.hostId} date=${message.date} category=${message.category} runId=${message.runId}${result.hotRunRecorded ? " hotRun=recorded" : ""}`);
   },
   onFailed: (message) => {
-    dailyLogger.log(`mqtt persistence failure host=${message.hostId} date=${message.date} category=${message.category} runId=${message.runId} error=persistence-failure`);
+    dailyLogger.log(`remote persistence failure host=${message.hostId} date=${message.date} category=${message.category} runId=${message.runId} error=persistence-failure`);
   },
 });
 let localHotPromise: Promise<void> | null = null;
@@ -159,16 +159,17 @@ const localColdQueued = new Set<string>();
 const localColdQueuedJobIds = new Map<string, string>();
 const localDateChains = new Map<string, Promise<void>>();
 const MAX_LOCAL_COLD_QUEUE = 10;
-const remoteUsageStore = new RemoteMqttStore({
-  ...readRemoteMqttSubscriberConfig(),
-  usageTimezone,
-  // One queue per host, so a run's dates are stored in the order the publisher sent them.
-  onUsage: (message) => remoteUsagePersistence.store(message),
-  onUsageError: () => dashboardCache.clear(),
-  infoLog: (message) => dailyLogger.log(`mqtt ${message}`),
-});
-remoteUsageStore.addChangeListener(() => dashboardCache.clear());
-void remoteUsageStore.start().catch(() => { dailyLogger.log("mqtt subscriber start failed error=connection-failure"); console.error("Remote MQTT subscriber failed: connection-failure"); });
+// Remote agents push usage over HTTP. Without a token the remote endpoints do not exist.
+const remoteApiToken = process.env.REMOTE_API_TOKEN?.trim() || null;
+const remoteMaxBodyBytes = Math.min(positiveNumber(process.env.REMOTE_MAX_BODY_BYTES, 32 * 1024 * 1024), 32 * 1024 * 1024);
+const remoteStaleAfterSeconds = positiveNumber(process.env.REMOTE_STALE_AFTER_SECONDS, 1500);
+const remoteLocalTriggerPort = (() => {
+  const port = Number(process.env.REMOTE_LOCAL_TRIGGER_PORT?.trim() || 4174);
+  return Number.isInteger(port) && port >= 1 && port <= 65_535 ? port : 4174;
+})();
+const REMOTE_TRIGGER_TIMEOUT_MS = 3_000;
+const remoteHosts = new RemoteHostStore({ directory: join(dirname(usageDataRoot), "remote-hosts"), log: (message) => dailyLogger.log(message) });
+await remoteHosts.load();
 const buildInfo = await loadBuildInfo();
 startLocalHotScheduler();
 startLocalColdScheduler();
@@ -647,9 +648,8 @@ async function buildUsage(url: URL, config: AppConfig) {
   }));
   const normalizedFiles = usageSources.length ? await usageStore.readNormalizedAll(range.from, range.to) : [];
   if (usageSources.length && await localHotNeedsRun(today)) queueLocalHot();
-  const remoteState = remoteUsageStore.getSnapshot();
-  const configuredStaleSeconds = Number(process.env.MQTT_STALE_AFTER_SECONDS || 900);
-  const staleAfterMs = (Number.isFinite(configuredStaleSeconds) && configuredStaleSeconds > 0 ? configuredStaleSeconds : 900) * 1000;
+  const remoteState = remoteHosts.snapshot();
+  const staleAfterMs = remoteStaleAfterSeconds * 1000;
   const storedFiles = normalizedFiles.filter((file) => file.timezone === usageTimezone);
   if (usageSources.length) queueOpenRouterHot(false);
   let openRouterRecords: import("./lib/usage.js").UsageRecord[] = [];
@@ -678,12 +678,12 @@ async function buildUsage(url: URL, config: AppConfig) {
   const storedRecords = [...storedFiles.flatMap((file) => file.records.map((record) => ({ ...record, hostId: file.hostId }))), ...openRouterRecords, ...cursorRecords];
   const records = filterUsageRecords(usageSources, storedRecords);
   const summary = summarizeUsage(records);
-  const hostIds = new Set<string>([localHostId, ...persistedHostIds, ...storedFiles.map((file) => file.hostId), ...Object.keys(remoteState.hosts)]);
+  const hostIds = new Set<string>([localHostId, ...persistedHostIds, ...storedFiles.map((file) => file.hostId), ...Object.keys(remoteState)]);
   // Machines whose only usage is imported Cursor rows: listed for every range, so the import menu keeps them,
   // and healthy, since there is no collector whose freshness or coverage could be judged.
   const importOnlyHostIds = new Set([...cursorHostIds, ...cursorRecords.map((record) => record.hostId!)].filter((hostId) => !hostIds.has(hostId)));
   for (const hostId of importOnlyHostIds) hostIds.add(hostId);
-  const activeHostIds = new Set<string>([localHostId, ...Object.keys(remoteState.hosts)]);
+  const activeHostIds = new Set<string>([localHostId, ...Object.keys(remoteState)]);
   const storageErrorsByHost = new Map<string, string | null>();
   const storedDatesByHost = new Map<string, Set<string>>();
   if (usageSources.length) await Promise.all([...hostIds].filter((hostId) => !importOnlyHostIds.has(hostId)).map(async (hostId) => storedDatesByHost.set(hostId, await usageStore.readStoredDates(hostId, range.from, range.to))));
@@ -693,11 +693,10 @@ async function buildUsage(url: URL, config: AppConfig) {
       return { hostId, generatedAt: null, timezone: usageTimezone, category: null, range: { from: range.from, to: range.to }, status: "ok", severity: null as UsageSeverity, error: null,
         active: false, stale: false, local: false, included: true, complete: true, missingDates: [] as string[], usable: true, disabledReason: null };
     }
-    const state = remoteState.hosts[hostId];
+    const state = remoteState[hostId];
     const latest = latestByHost.get(hostId) || null;
     // Only a recorded hot run counts as fresh. Before a host's first one (a new host, or data from before the record
     // existed) generatedAt stays null: the newest stored date can belong to a run whose other date is still missing.
-    // The subscriber's in-memory message is not used either: it arrives before the run is stored.
     const hotRun = hotRunByHost.get(hostId) || null;
     const generatedAt = hotRun?.generatedAt ?? null;
     // A host is stale by its newest run of any kind; generatedAt and category describe its latest hot run.
@@ -709,22 +708,25 @@ async function buildUsage(url: URL, config: AppConfig) {
     const ingestError = remoteUsagePersistence.error(hostId) || state?.ingestError || null;
     const storageError = ingestError || (isLocal ? localUsageHealth.hotError : null) || null;
     storageErrorsByHost.set(hostId, storageError);
-    const error = storageError || state?.error?.error || state?.status?.error || null;
+    const error = storageError || state?.error || null;
     const coveredDates = storedDatesByHost.get(hostId) ?? new Set<string>();
     const missingDates = dateList(range.from, range.to).filter((date) => !coveredDates.has(date));
     const complete = missingDates.length === 0;
     const stale = !Number.isFinite(generatedTime) || generatedTime > Date.now() + 60_000 || Date.now() - generatedTime > (isLocal ? 10 * 60 * 1000 : staleAfterMs);
-    const status = error ? "error" : state?.status?.status || (hostRecords.length ? "ok" : "unknown");
-    const included = !error && (latest?.timezone ?? state?.usage?.timezone ?? usageTimezone) === usageTimezone;
+    // A host is offline once it said so on shutdown, or once it has not checked in within the stale window.
+    const lastSeen = state?.lastSeen ? Date.parse(state.lastSeen) : NaN;
+    const publisherStatus = state ? (state.status === "offline" || !Number.isFinite(lastSeen) || Date.now() - lastSeen > staleAfterMs ? "offline" : state.status ?? "online") : undefined;
+    const status = error ? "error" : publisherStatus || (hostRecords.length ? "ok" : "unknown");
+    const included = !error && (latest?.timezone ?? state?.timezone ?? usageTimezone) === usageTimezone;
     const healthy = ["ok", "online"].includes(status) && !error && !stale && included && (isLocal || complete);
-    const warning = offlineUsageWarning({ local: isLocal, brokerConnected: remoteState.configured && remoteState.connection === "connected", publisherStatus: state?.status?.status, error, included, generatedAt: lastRunAt, missingDates, today });
+    const warning = offlineUsageWarning({ local: isLocal, publisherStatus, error, included, generatedAt: lastRunAt, missingDates, today });
     const severity: UsageSeverity = warning ? "warning" : healthy ? null : "error";
     return {
       hostId,
       generatedAt,
-      timezone: latest?.timezone ?? state?.usage?.timezone ?? state?.status?.timezone ?? usageTimezone,
-      category: hotRun ? "hot" : latest?.category ?? state?.usage?.category ?? state?.status?.category ?? null,
-      range: hotRun?.range ?? latest?.range ?? state?.usage?.range ?? { from: range.from, to: range.to },
+      timezone: latest?.timezone ?? state?.timezone ?? usageTimezone,
+      category: hotRun ? "hot" : latest?.category ?? null,
+      range: hotRun?.range ?? latest?.range ?? { from: range.from, to: range.to },
       status,
       severity,
       error,
@@ -745,7 +747,7 @@ async function buildUsage(url: URL, config: AppConfig) {
       || (!host.local && !["ok", "online"].includes(host.status));
   });
   const hostProblem = problemHosts.length > 0;
-  const severity = aggregateUsageSeverity([...problemHosts.map((host) => host.severity), ...(openRouterUsageError || cursorUsageError ? ["error" as const] : []), ...(remoteState.configured && remoteState.connection !== "connected" ? ["error" as const] : [])]);
+  const severity = aggregateUsageSeverity([...problemHosts.map((host) => host.severity), ...(openRouterUsageError || cursorUsageError ? ["error" as const] : [])]);
   const usageStatus = usageSources.length === 0 ? "disabled" : hostProblem || openRouterUsageError || cursorUsageError ? (records.length ? "partial" : "error") : "ok";
   const usageResult = usageSources.length ? {
     status: usageStatus,
@@ -761,7 +763,6 @@ async function buildUsage(url: URL, config: AppConfig) {
     ...usageResult,
     sourceLabels,
     analyticsRefreshing: Boolean(openRouterHotPromise),
-    mqtt: { configured: remoteState.configured, connection: remoteState.connection },
     hosts: usageSources.length ? hosts : [],
   };
   return { range, usage: { ...usage, from: range.from, to: range.to, providers: usageSources } };
@@ -836,7 +837,7 @@ async function rawBody(request: import("node:http").IncomingMessage, limit: numb
 }
 
 async function knownHostIds(): Promise<Set<string>> {
-  return new Set([localHostId, ...await usageStore.listHostIds(), ...Object.keys(remoteUsageStore.getSnapshot().hosts), ...await cursorUsageStore.hostIds()]);
+  return new Set([localHostId, ...await usageStore.listHostIds(), ...remoteHosts.hostIds(), ...await cursorUsageStore.hostIds()]);
 }
 
 async function importCursorUsage(request: import("node:http").IncomingMessage, response: import("node:http").ServerResponse, url: URL, httpId: string): Promise<void> {
@@ -886,17 +887,118 @@ async function importCursorUsage(request: import("node:http").IncomingMessage, r
   });
 }
 
-function publishRemoteRefresh(category: "hot" | "cold", from: string, to: string, mode: "online" | "offline", requestId: string = randomUUID(), httpId?: string): void {
-  for (const hostId of Object.keys(remoteUsageStore.getSnapshot().hosts)) {
-    if (hostId === localHostId) continue;
-    if (category === "cold") logColdLocal(requestId, `remote dispatch target=${hostId} range=${from}..${to} mode=${mode}`);
-    void remoteUsageStore.publishCommand(hostId, { requestId, category, from, to, mode }).then((published) => {
-      dailyLogger.log(`[${category}] [remote] [${requestId}] command ${published ? "published" : "failed"}${httpId ? ` httpId=${httpId}` : ""} target=${hostId} range=${from}..${to} mode=${mode}`);
+/**
+ * Queue a command for remote hosts: the given one, or every known remote host. Resolves once each queue is on disk, so a
+ * trigger sent after the caller's 202 finds the command. Hosts that advertised a trigger URL are then woken.
+ */
+async function dispatchRemoteCommand(command: RemoteCommand, httpId: string | undefined, hostId?: string): Promise<void> {
+  const { requestId, category, from, to, mode } = command;
+  const targets = (hostId ? [hostId] : remoteHosts.hostIds()).filter((target) => target !== localHostId);
+  await Promise.all(targets.map(async (target) => {
+    if (category === "cold") logColdLocal(requestId, `remote dispatch${httpId ? ` httpId=${httpId}` : ""} target=${target} range=${from}..${to} mode=${mode}`);
+    let result: Awaited<ReturnType<typeof remoteHosts.enqueue>> | "failed";
+    try {
+      result = remoteHosts.has(target) ? await remoteHosts.enqueue(target, command) : "failed";
+    } catch {
+      result = "failed";
+    }
+    dailyLogger.log(`[${category}] [remote] [${requestId}] command ${result === "queued" || result === "duplicate" ? "queued" : "failed"}${result === "duplicate" ? " duplicate=true" : result === "full" ? " reason=queue-full" : result === "failed" ? " reason=unknown-host-or-write-failure" : ""}${httpId ? ` httpId=${httpId}` : ""} target=${target} range=${from}..${to} mode=${mode}`);
+    if (result === "queued") void wakeRemoteHost(target, requestId, category);
+  }));
+}
+
+/** Ask an always-on agent to fetch its commands now. Best effort: the command waits in the queue either way. */
+async function wakeRemoteHost(hostId: string, requestId: string, category: string): Promise<void> {
+  const triggerUrl = remoteHosts.get(hostId)?.triggerUrl;
+  if (!triggerUrl || !remoteApiToken) return;
+  let target = "unknown";
+  try { target = new URL(triggerUrl).host; } catch { /* Validated when stored. */ }
+  try {
+    const response = await fetch(triggerUrl, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${remoteApiToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ hostId }),
+      redirect: "manual",
+      signal: AbortSignal.timeout(REMOTE_TRIGGER_TIMEOUT_MS),
     });
+    await response.body?.cancel().catch(() => undefined);
+    dailyLogger.log(`[${category}] [remote] [${requestId}] trigger ${response.ok ? "sent" : "failed"} target=${hostId} url=${target} status=${response.status}`);
+  } catch (error) {
+    dailyLogger.log(`[${category}] [remote] [${requestId}] trigger failed target=${hostId} url=${target} error=${error instanceof Error && error.name === "TimeoutError" ? "timeout" : "network"}`);
   }
 }
 
+function remoteTokenMatches(request: import("node:http").IncomingMessage): boolean {
+  const match = /^Bearer\s+(.+)$/i.exec(request.headers.authorization?.trim() ?? "");
+  if (!match || !remoteApiToken) return false;
+  // Compare digests, so the time taken does not depend on where the tokens differ or on their lengths.
+  return timingSafeEqual(createHash("sha256").update(match[1]).digest(), createHash("sha256").update(remoteApiToken).digest());
+}
+
+/** The endpoints remote agents call. They exist only when REMOTE_API_TOKEN is set, and every call needs the token. */
+async function handleRemoteApi(request: import("node:http").IncomingMessage, response: import("node:http").ServerResponse, url: URL, httpId: string): Promise<void> {
+  if (!remoteApiToken) return json(response, 404, { error: "Not found" });
+  if (!remoteTokenMatches(request)) {
+    request.resume();
+    dailyLogger.log(`remote request rejected httpId=${httpId} reason=token`);
+    response.setHeader("WWW-Authenticate", "Bearer");
+    return json(response, 401, { error: "Unauthorized" });
+  }
+  if (url.pathname === REMOTE_COMMANDS_PATH) {
+    if (request.method !== "GET") return json(response, 405, { error: "Method not allowed" });
+    const hostId = url.searchParams.get("hostId");
+    if (!isValidHostId(hostId)) return json(response, 400, { error: "hostId is invalid" });
+    if (hostId === localHostId) return json(response, 409, { error: "hostId is the dashboard's own host" });
+    if (!await remoteHosts.touch(hostId)) return json(response, 429, { error: "Too many remote hosts" });
+    dashboardCache.clear();
+    const commands = await remoteHosts.lease(hostId);
+    dailyLogger.log(`remote commands fetched httpId=${httpId} host=${hostId} count=${commands.length}`);
+    if (!commands.length) { response.writeHead(204, { "Cache-Control": "no-store" }); return void response.end(); }
+    return json(response, 200, { ok: true, commands });
+  }
+  if (request.method !== "POST") return json(response, 405, { error: "Method not allowed" });
+  let value: unknown;
+  try {
+    value = JSON.parse(await rawBody(request, remoteMaxBodyBytes));
+  } catch (error) {
+    if (error instanceof PayloadTooLargeError) { response.setHeader("Connection", "close"); return json(response, 413, { error: `Request body must be ${remoteMaxBodyBytes} bytes or smaller` }); }
+    return json(response, 400, { error: "Request body must be JSON" });
+  }
+  const parsed = parseIngestRequest(value);
+  if (!parsed.ok) {
+    dailyLogger.log(`remote ingest rejected httpId=${httpId} reason=validation`);
+    return json(response, 400, { error: parsed.reason });
+  }
+  const ingest = parsed.request;
+  const hostId = ingest.hostId;
+  if (hostId === localHostId) return json(response, 409, { error: "hostId is the dashboard's own host" });
+  if (!remoteHosts.has(hostId) && remoteHosts.full) return json(response, 429, { error: "Too many remote hosts" });
+  const timezoneError = ingest.timezone === usageTimezone ? null : `Timezone ${ingest.timezone} does not match ${usageTimezone}`;
+  await remoteHosts.recordContact(ingest, timezoneError);
+  dashboardCache.clear();
+  dailyLogger.log(`remote ingest received httpId=${httpId} host=${hostId}${ingest.status ? ` status=${ingest.status}` : ""}${ingest.run ? ` category=${ingest.run.category} runId=${ingest.run.runId} days=${ingest.run.days.length}` : ""}${ingest.completed?.length ? ` completed=${ingest.completed.length}` : ""}`);
+  if (ingest.run && timezoneError) {
+    dailyLogger.log(`remote ingest rejected httpId=${httpId} host=${hostId} reason=timezone`);
+    return json(response, 422, { error: timezoneError });
+  }
+  if (ingest.run) {
+    // One request holds a whole hot run, or one chunk of a cold run. Dates are stored in order, through the same
+    // per-host queue as every other request from this host, and the agent hears about a failure.
+    try {
+      for (const snapshot of usageSnapshots(ingest)) await remoteUsagePersistence.store(snapshot);
+    } catch {
+      dashboardCache.clear();
+      return json(response, 500, { error: "Usage could not be stored" });
+    }
+    dashboardCache.clear();
+  }
+  const commands = ingest.status === "offline" ? [] : await remoteHosts.lease(hostId);
+  if (commands.length) dailyLogger.log(`remote commands delivered httpId=${httpId} host=${hostId} count=${commands.length}`);
+  return json(response, 200, { ok: true, commands });
+}
+
 async function handleApi(request: import("node:http").IncomingMessage, response: import("node:http").ServerResponse, url: URL, httpId: string): Promise<void> {
+  if (url.pathname === REMOTE_INGEST_PATH || url.pathname === REMOTE_COMMANDS_PATH) return handleRemoteApi(request, response, url, httpId);
   if (request.method === "POST" && url.pathname === "/api/v1/icons/refresh") {
     if (!sameOrigin(request)) return json(response, 403, { error: "Forbidden" });
     await syncIconAssignments();
@@ -939,7 +1041,7 @@ async function handleApi(request: import("node:http").IncomingMessage, response:
   }
   if (request.method === "GET" && url.pathname === "/api/v1/providers") {
     const statuses = Object.fromEntries(await Promise.all(config.providerOrder.map(async (id) => [id, providerStatus({ id, config: config.providers[id], result: { configured: await configuredStatus(id, config.providers[id].enabled) } })])));
-    return json(response, 200, { version: buildInfo.version, apiVersion: 1, providerOrder: config.providerOrder, providers: statuses, usageSources: config.usageSources, usageSourceLabels: (await openRouterUsageLabels()).labels });
+    return json(response, 200, { version: buildInfo.version, apiVersion: 1, providerOrder: config.providerOrder, providers: statuses, usageSources: config.usageSources, usageSourceLabels: (await openRouterUsageLabels()).labels, remoteTriggerPort: remoteLocalTriggerPort });
   }
   if (request.method === "GET" && url.pathname === "/api/v1/usage") {
     const { range, usage } = await buildUsage(url, config);
@@ -951,7 +1053,7 @@ async function handleApi(request: import("node:http").IncomingMessage, response:
     const requestId = randomUUID();
     logHotLocal(requestId, `API receipt httpId=${httpId} requestId=${requestId} range=${range.from}..${range.to}`);
     queueLocalHot(false, { httpId, requestId });
-    publishRemoteRefresh("hot", range.from, range.to, "online", requestId, httpId);
+    await dispatchRemoteCommand({ requestId, category: "hot", from: range.from, to: range.to, mode: "online" }, httpId);
     return json(response, 202, { accepted: true, category: "hot", from: range.from, to: range.to });
   }
   if (request.method === "POST" && url.pathname === "/api/v1/usage/cold") {
@@ -982,11 +1084,7 @@ async function handleApi(request: import("node:http").IncomingMessage, response:
       }
       if (!hostId && (queueResult === "accepted" || queueResult === "duplicate")) localAccepted = true;
     }
-    if (hostId && hostId !== localHostId) {
-      logColdLocal(requestId, `remote dispatch httpId=${httpId} target=${hostId} range=${from}..${to} mode=${mode}`);
-      void remoteUsageStore.publishCommand(hostId, { requestId, category: "cold", from, to, mode }).then((published) => dailyLogger.log(`[cold] [remote] [${requestId}] command ${published ? "published" : "failed"} httpId=${httpId} target=${hostId} range=${from}..${to} mode=${mode}`));
-    }
-    if (!hostId) publishRemoteRefresh("cold", from, to, mode, requestId, httpId);
+    if (!hostId || hostId !== localHostId) await dispatchRemoteCommand({ requestId, category: "cold", from, to, mode }, httpId, hostId);
     return json(response, 202, { accepted: true, requestId, ...(localAccepted === undefined ? {} : { localAccepted }), category: "cold", from, to, mode, hostId: target });
   }
   if (request.method === "POST" && url.pathname === "/api/v1/usage/import") return importCursorUsage(request, response, url, httpId);
@@ -1149,7 +1247,6 @@ async function shutdown(): Promise<void> {
   await localHotSchedulePromise?.catch(() => undefined);
   await localColdSchedulePromise?.catch(() => undefined);
   await Promise.all([localHotPromise, localColdPromise].map((job) => job?.catch(() => undefined)));
-  await remoteUsageStore.stop().catch(() => { dailyLogger.log("mqtt shutdown failed error=connection-failure"); console.error("Remote MQTT shutdown failed: connection-failure"); });
   server.close(() => { void dailyLogger.close(2000).finally(() => process.exit(0)); });
 }
 
