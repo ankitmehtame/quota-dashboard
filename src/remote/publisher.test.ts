@@ -208,6 +208,14 @@ test("polling fetches commands with the host ID and treats 204 as none", async (
   await flush(20);
 });
 
+test("a command fetch answered by something other than the controller is a failure, not an empty queue", async () => {
+  const { publisher, controller, logs, infoLogs } = makePublisher();
+  controller.queue.push(() => Response.json({}), () => new Response(null, { status: 200 }));
+  await publisher.pollCommands("poll");
+  await publisher.pollCommands("poll");
+  assert.equal([...logs, ...infoLogs].filter((line) => /http commands failed .*without "ok": true/.test(line)).length, 2);
+});
+
 test("losing the controller is logged once, and its return once", async () => {
   const { publisher, controller, logs } = makePublisher();
   controller.queue.push(
