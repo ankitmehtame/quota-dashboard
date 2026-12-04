@@ -123,6 +123,8 @@ export function readRemotePublisherConfig(env: NodeJS.ProcessEnv = process.env):
   if (!controllerUrl) throw new Error("QUOTA_DASHBOARD_URL is required");
   const token = env.REMOTE_API_TOKEN?.trim();
   if (!token) throw new Error("REMOTE_API_TOKEN is required");
+  // fetch refuses header values outside Latin-1, which would look like an unreachable controller on every request.
+  if (/[^\x20-\x7e]/.test(token)) throw new Error("REMOTE_API_TOKEN must contain only printable ASCII characters; check for curly quotes");
   const hostId = sanitizeHostId(env.HOST_ID?.trim() || os.hostname());
   const timezone = env.CCUSAGE_TIMEZONE?.trim() || env.TIMEZONE?.trim() || env.TZ?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone;
   new Intl.DateTimeFormat("en-CA", { timeZone: timezone }).format();

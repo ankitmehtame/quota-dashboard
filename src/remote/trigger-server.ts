@@ -107,7 +107,10 @@ export class TriggerServer {
     const path = (request.url ?? "").split("?")[0];
     if (path !== REMOTE_TRIGGER_PATH) return this.reply(response, 404, { ok: false });
     const origin = typeof request.headers.origin === "string" ? request.headers.origin : undefined;
-    const loopback = isLoopbackAddress(request.socket.remoteAddress);
+    // A reverse proxy on this machine makes every caller look like loopback. A forwarded request is treated as remote,
+    // so it needs the token.
+    const forwarded = ["forwarded", "x-forwarded-for", "x-real-ip", "cf-connecting-ip"].some((name) => request.headers[name] !== undefined);
+    const loopback = !forwarded && isLoopbackAddress(request.socket.remoteAddress);
     const originAllowed = origin !== undefined && this.allowedOrigins.has(origin);
     const corsHeaders: Record<string, string> = originAllowed && loopback
       ? { "Access-Control-Allow-Origin": origin, Vary: "Origin" }
