@@ -289,11 +289,13 @@ test("a host whose wake cannot connect is reported unreachable until it checks i
 
 test("a gateway error is unreachable, but a host that fetches its command while its wake times out is not", { timeout: 60_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), "quota-remote-wake-"));
-  let answer: "gateway" | "hang" = "gateway";
+  // How the trigger answers each wake in turn; the last answer repeats.
+  let answers: Array<"gateway" | "hang"> = ["gateway"];
   let wakes = 0;
   const hung: Array<import("node:http").ServerResponse> = [];
   const triggerServer = createHttpServer((request, response) => {
     request.resume();
+    const answer = answers.length > 1 ? answers.shift()! : answers[0];
     wakes++;
     if (answer === "gateway") { response.writeHead(502); response.end(); } else hung.push(response);
   });
@@ -318,8 +320,8 @@ test("a gateway error is unreachable, but a host that fetches its command while 
     assert.equal((await poll()).status, 200);
 
     // The host fetches its command while the wake is still waiting for an answer that never comes.
-    answer = "hang";
-    const before = wakes;
+    answers = ["hang"];
+    let before = wakes;
     assert.equal((await fetch(`${base}/api/v1/usage/refresh`, { method: "POST" })).status, 202);
     await waitFor(() => wakes > before);
     assert.equal((await poll()).status, 200);
@@ -327,6 +329,20 @@ test("a gateway error is unreachable, but a host that fetches its command while 
     await waitFor(async () => (await logs()).includes("error=timeout"));
     assert.match(await logs(), /trigger failed target=laptop .*error=timeout/);
     assert.equal((await laptop())?.unreachable, false);
+
+    // An older wake that times out after a newer one failed does not undo that failure.
+    answers = ["hang", "gateway"];
+    before = wakes;
+    assert.equal((await fetch(`${base}/api/v1/usage/refresh`, { method: "POST" })).status, 202);
+    await waitFor(() => wakes > before);
+    assert.equal((await poll()).status, 200);
+    assert.equal((await fetch(`${base}/api/v1/usage/refresh`, { method: "POST" })).status, 202);
+    await waitFor(async () => Boolean((await laptop())?.unreachable));
+    assert.equal((await laptop())?.unreachable, true);
+    const timeouts = (await logs()).match(/error=timeout/g)?.length ?? 0;
+    await waitFor(async () => ((await logs()).match(/error=timeout/g)?.length ?? 0) > timeouts);
+    assert.equal(((await logs()).match(/error=timeout/g)?.length ?? 0), timeouts + 1);
+    assert.equal((await laptop())?.unreachable, true, "the newer wake's failure stands");
   } finally {
     for (const response of hung) response.destroy();
     await stopServer(child);
