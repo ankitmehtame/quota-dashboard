@@ -26,11 +26,14 @@ export const COMMAND_LEASE_MS: Record<UsageCategory, number> = { hot: 15 * 60 * 
 export const MAX_COMMAND_DELIVERIES = 5;
 export const MAX_REMOTE_HOSTS = 64;
 const MAX_COMMANDS_PER_HOST = 64;
+const MAX_ALIASES = 16;
 const STATUS_VALUES: readonly PublisherStatus[] = ["online", "ok", "error", "offline"];
 /** A poll only refreshes lastSeen, so it is written to disk at most this often. A restart loses less than this. */
 const LAST_SEEN_PERSIST_MS = 60_000;
 
 export type QueuedCommand = RemoteCommand & {
+  /** Request IDs of later requests for the same undelivered work, so a retry of one of them is still a duplicate. */
+  aliases?: string[];
   queuedAt: string;
   expiresAt: string;
   leasedUntil: string | null;
@@ -89,6 +92,7 @@ function parseQueuedCommand(value: unknown): QueuedCommand | null {
     expiresAt: value.expiresAt,
     leasedUntil: optionalString(value.leasedUntil),
     deliveries: Number.isSafeInteger(value.deliveries) ? value.deliveries as number : 0,
+    ...(Array.isArray(value.aliases) ? { aliases: value.aliases.filter(isValidRequestId).slice(0, MAX_ALIASES) } : {}),
   };
 }
 
@@ -119,6 +123,8 @@ export class RemoteHostStore {
   private readonly writes = new Map<string, Promise<void>>();
   /** When each host's record was last written, so polls do not rewrite it every few seconds. */
   private readonly persistedAt = new Map<string, number>();
+  /** Enqueues for a host run one at a time, so one never sees another's command before it is on disk. */
+  private readonly enqueues = new Map<string, Promise<unknown>>();
   private readonly now: () => number;
   private readonly maxHosts: number;
 
@@ -241,14 +247,35 @@ export class RemoteHostStore {
    * Queue a command for a known host. Resolves once the queue is on disk, so a trigger sent next finds it. If the write
    * fails the command is taken back out and the error is thrown, so a retry is not mistaken for a duplicate.
    */
-  async enqueue(hostId: string, command: RemoteCommand): Promise<EnqueueResult> {
+  enqueue(hostId: string, command: RemoteCommand): Promise<EnqueueResult> {
+    const previous = this.enqueues.get(hostId) ?? Promise.resolve();
+    const next = previous.catch(() => undefined).then(() => this.enqueueNow(hostId, command));
+    this.enqueues.set(hostId, next);
+    const forget = () => { if (this.enqueues.get(hostId) === next) this.enqueues.delete(hostId); };
+    void next.then(forget, forget);
+    return next;
+  }
+
+  private async enqueueNow(hostId: string, command: RemoteCommand): Promise<EnqueueResult> {
     const record = this.hosts.get(hostId);
     if (!record) return "unknown";
     this.prune(record);
-    if (record.commands.some((queued) => queued.requestId === command.requestId)) return "duplicate";
-    // The same work still waiting for its first delivery covers this request too.
-    if (record.commands.some((queued) => queued.deliveries === 0 && queued.category === command.category && queued.from === command.from
-      && queued.to === command.to && queued.mode === command.mode)) return "duplicate";
+    if (record.commands.some((queued) => queued.requestId === command.requestId || queued.aliases?.includes(command.requestId))) return "duplicate";
+    // The same work still waiting for its first delivery covers this request too. Its ID is kept, so a retry of it is
+    // still a duplicate after the work goes out.
+    const same = record.commands.find((queued) => queued.deliveries === 0 && queued.category === command.category && queued.from === command.from
+      && queued.to === command.to && queued.mode === command.mode);
+    if (same && (same.aliases?.length ?? 0) < MAX_ALIASES) {
+      const before = same.aliases;
+      same.aliases = [...(before ?? []), command.requestId];
+      try {
+        await this.persist(record);
+      } catch (error) {
+        if (before) same.aliases = before; else delete same.aliases;
+        throw error;
+      }
+      return "duplicate";
+    }
     if (record.commands.length >= MAX_COMMANDS_PER_HOST) return "full";
     const now = this.now();
     const queued: QueuedCommand = { ...command, queuedAt: new Date(now).toISOString(), expiresAt: new Date(now + COMMAND_TTL_MS[command.category]).toISOString(), leasedUntil: null, deliveries: 0 };
@@ -294,7 +321,7 @@ export class RemoteHostStore {
   private persist(record: RemoteHostRecord): Promise<void> {
     const hostId = record.hostId;
     const contents = `${JSON.stringify(record, null, 2)}\n`;
-    this.persistedAt.set(hostId, this.now());
+    const writtenAt = this.now();
     const previous = this.writes.get(hostId) ?? Promise.resolve();
     const next = previous.catch(() => undefined).then(async () => {
       await mkdir(this.options.directory, { recursive: true, mode: 0o700 });
@@ -303,6 +330,8 @@ export class RemoteHostStore {
       try {
         await writeFile(temp, contents, { mode: 0o600 });
         await rename(temp, target);
+        // Only a write that landed starts the poll throttle.
+        this.persistedAt.set(hostId, writtenAt);
       } catch (error) {
         await rm(temp, { force: true }).catch(() => undefined);
         throw error;

@@ -143,13 +143,43 @@ test("a command whose write fails is taken back out, so a retry queues it", asyn
 });
 
 test("the same work waiting for its first delivery is not queued twice", async () => {
-  await withStore(async (store) => {
+  await withStore(async (store, { reopen }) => {
     await store.recordContact(checkIn(), null);
     assert.equal(await store.enqueue("laptop", cold), "queued");
     assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), "duplicate");
     await store.lease("laptop");
+    // A retry of the coalesced request is still a duplicate after the work went out, and after a restart.
+    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), "duplicate");
+    assert.equal(await (await reopen()).enqueue("laptop", { ...cold, requestId: "cold-2" }), "duplicate");
     // Once the first is out, a new request for the same range is real new work.
     assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-3" }), "queued");
+  });
+});
+
+test("a concurrent enqueue of the same command waits for the first write, and queues it if that write failed", async () => {
+  await withStore(async (store, { directory }) => {
+    await store.recordContact(checkIn(), null);
+    await rm(join(directory, "laptop.json"));
+    await mkdir(join(directory, "laptop.json"));
+    const first = store.enqueue("laptop", hot);
+    const second = store.enqueue("laptop", hot);
+    await assert.rejects(first);
+    await assert.rejects(second, "the second does not report a duplicate of a command that never reached disk");
+    await rm(join(directory, "laptop.json"), { recursive: true });
+    const [third, fourth] = await Promise.all([store.enqueue("laptop", hot), store.enqueue("laptop", hot)]);
+    assert.deepEqual([third, fourth], ["queued", "duplicate"]);
+  });
+});
+
+test("a failed write does not start the poll throttle", async () => {
+  await withStore(async (store, { directory, advance }) => {
+    await store.recordContact(checkIn(), null);
+    advance(60_000);
+    await rm(join(directory, "laptop.json"));
+    await mkdir(join(directory, "laptop.json"));
+    await assert.rejects(store.touch("laptop"));
+    advance(1_000);
+    await assert.rejects(store.touch("laptop"), "the next poll tries the write again");
   });
 });
 
