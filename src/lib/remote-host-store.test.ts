@@ -276,15 +276,21 @@ test("a hot run whose store failed can be stored by a retry", async () => {
   });
 });
 
-test("a hot run stored when the record could not be written still blocks older runs", async () => {
-  await withStore(async (store, { directory }) => {
+test("the newest-run marker is on disk before the usage it protects, and survives a restart", async () => {
+  await withStore(async (store, { directory, reopen }) => {
     await store.recordContact(checkIn(), null);
+    const stored: number[] = [];
+    // A marker that cannot be written stores nothing, so an older run may still be stored afterwards.
     await rm(join(directory, "laptop.json"));
     await mkdir(join(directory, "laptop.json"));
-    const stored: number[] = [];
     await assert.rejects(store.storeHotRun("laptop", { publisherId: "p1", sequence: 2, generatedAt: "2026-09-13T11:59:00.000Z" }, async () => { stored.push(2); }));
-    assert.equal(await store.storeHotRun("laptop", { publisherId: "p1", sequence: 1, generatedAt: "2026-09-13T11:58:00.000Z" }, async () => { stored.push(1); }), "superseded");
-    assert.deepEqual(stored, [2]);
+    assert.equal(stored.length, 0);
+    await rm(join(directory, "laptop.json"), { recursive: true });
+    // A usage store that fails after the marker is saved: after a restart, an older run is still refused.
+    await assert.rejects(store.storeHotRun("laptop", { publisherId: "p1", sequence: 3, generatedAt: "2026-09-13T11:59:30.000Z" }, async () => { throw new Error("disk full"); }));
+    const restarted = await reopen();
+    assert.equal(await restarted.storeHotRun("laptop", { publisherId: "p1", sequence: 1, generatedAt: "2026-09-13T11:58:00.000Z" }, async () => { stored.push(1); }), "superseded");
+    assert.equal(stored.length, 0);
   });
 });
 
