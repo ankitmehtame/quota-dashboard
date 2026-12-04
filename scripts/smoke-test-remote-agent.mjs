@@ -117,6 +117,8 @@ try {
   const systemctlContents = await readFile(systemctlLog, "utf8");
   assert.match(systemctlContents, /enable quota-dashboard-remote\.service/);
   assert.equal((systemctlContents.match(/restart quota-dashboard-remote\.service/g) || []).length, 2);
+  // The check ignores variables exported in the shell running setup: only the new remote.env counts.
+  await runSetup(setup, linuxEnv({ REMOTE_HEADER_KEY_9: "X-Stray", REMOTE_TRIGGER_URL: "not a url" }), "\n\n\n\n\n\ny\n\n\n");
 
   // A Mac set up for MQTT keeps its host ID and timezone; the MQTT settings are dropped.
   await writeFile(unameStub, "#!/bin/sh\nprintf 'Darwin\\n'\n");
