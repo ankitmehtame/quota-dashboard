@@ -1008,7 +1008,8 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
   if (!remoteHosts.has(hostId) && remoteHosts.full) return json(response, 429, { error: "Too many remote hosts" });
   const timezoneError = ingest.timezone === usageTimezone ? null : `Timezone ${ingest.timezone} does not match ${usageTimezone}`;
   // The limit is checked again inside the store: another new host may have taken the last place meanwhile.
-  if (!await remoteHosts.recordContact(ingest, timezoneError)) return json(response, 429, { error: "Too many remote hosts" });
+  const contact = await remoteHosts.recordContact(ingest, timezoneError);
+  if (contact === "full") return json(response, 429, { error: "Too many remote hosts" });
   dashboardCache.clear();
   dailyLogger.log(`remote ingest received httpId=${httpId} host=${hostId}${ingest.status ? ` status=${ingest.status}` : ""}${ingest.run ? ` category=${ingest.run.category} runId=${ingest.run.runId} days=${ingest.run.days.length}` : ""}${ingest.completed?.length ? ` completed=${ingest.completed.length}` : ""}`);
   if (ingest.run && timezoneError) {
@@ -1048,7 +1049,8 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
     }
     dashboardCache.clear();
   }
-  const commands = ingest.status === "offline" ? [] : await remoteHosts.lease(hostId);
+  // A replaced agent process gets no commands: leasing them to it would hide them from the live one.
+  const commands = ingest.status === "offline" || contact === "superseded" ? [] : await remoteHosts.lease(hostId);
   if (commands.length) dailyLogger.log(`remote commands delivered httpId=${httpId} host=${hostId} count=${commands.length}`);
   return json(response, 200, { ok: true, commands });
 }
