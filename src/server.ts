@@ -17,6 +17,7 @@ import { createIconCache, isIconId, isIconSlug } from "./lib/provider-icons.js";
 import { resolveOpenRouterKeys, resolveOpenRouterUsageSelection } from "./lib/openrouter.js";
 import { filterUsageRecords, summarizeUsage } from "./lib/usage.js";
 import { FilesystemUsageStore } from "./lib/usage-store.js";
+import { createRemoteUsagePersistence } from "./lib/remote-usage-persistence.js";
 import { OpenRouterUsageStore } from "./lib/openrouter-usage-store.js";
 import { OpenRouterUsageCollector } from "./lib/openrouter-usage-collector.js";
 import { CURSOR_SOURCE_ID, UnifiedUsageCsvError, aggregateCursorEvents, applyCcusagePrices, localDate, parseUnifiedUsageCsv, priceWithCcusage, recordKey, type CcusagePrices, type HostCursorEvent } from "./lib/cursor-usage.js";
@@ -26,7 +27,7 @@ import { createDailyLogger, formatLocalTimestamp } from "./lib/daily-logger.js";
 import { createHttpRequestLog } from "./lib/http-request-log.js";
 import { ccusageErrorMessage, DEFAULT_CCUSAGE_MAX_BUFFER, DEFAULT_COLD_CCUSAGE_TIMEOUT_MS, DEFAULT_HOT_CCUSAGE_TIMEOUT_MS, DEFAULT_ROLLING_DAYS, rollingDateRange, runCcusage, sliceCcusageDocument } from "./remote/ccusage.js";
 import { DEFAULT_COLD_INTERVAL_MS, DEFAULT_PUBLISH_INTERVAL_MS } from "./remote/publisher.js";
-import { isValidRequestId, sanitizeHostId } from "./remote/protocol.js";
+import { isValidRequestId, sanitizeHostId, type UsageSnapshot } from "./remote/protocol.js";
 import { RemoteMqttStore, readRemoteMqttSubscriberConfig } from "./remote/subscriber.js";
 
 function loadEnvironmentFile(path: string): void {
@@ -135,8 +136,16 @@ const iconCache = createIconCache({
   bundledDirectory: join(publicRoot, "icons"),
   log: (message) => dailyLogger.log(message),
 });
-const remotePersistenceErrors = new Map<string, string>();
-const remotePersistenceChains = new Map<string, Promise<void>>();
+const remoteUsagePersistence = createRemoteUsagePersistence<UsageSnapshot>({
+  ingest: (message) => usageStore.ingest(message),
+  onStored: (message, result) => {
+    dashboardCache.clear();
+    dailyLogger.log(`mqtt persistence success host=${message.hostId} date=${message.date} category=${message.category} runId=${message.runId}${result.hotRunRecorded ? " hotRun=recorded" : ""}`);
+  },
+  onFailed: (message) => {
+    dailyLogger.log(`mqtt persistence failure host=${message.hostId} date=${message.date} category=${message.category} runId=${message.runId} error=persistence-failure`);
+  },
+});
 let localHotPromise: Promise<void> | null = null;
 let localHotJobId: string | null = null;
 let localColdPromise: Promise<void> | null = null;
@@ -153,29 +162,9 @@ const MAX_LOCAL_COLD_QUEUE = 10;
 const remoteUsageStore = new RemoteMqttStore({
   ...readRemoteMqttSubscriberConfig(),
   usageTimezone,
-  onUsage: (message) => {
-    // One queue per host, so a run's dates are stored in the order the publisher sent them.
-    const key = message.hostId;
-    const previous = remotePersistenceChains.get(key) || Promise.resolve();
-    const next = previous.catch(() => undefined).then(() => usageStore.ingest({ ...message, hostId: message.hostId })).then(() => {
-      remotePersistenceErrors.delete(message.hostId);
-      dashboardCache.clear();
-      dailyLogger.log(`mqtt persistence success host=${message.hostId} date=${message.date} category=${message.category} runId=${message.runId}`);
-    }, (error) => {
-      dailyLogger.log(`mqtt persistence failure host=${message.hostId} date=${message.date} category=${message.category} runId=${message.runId} error=persistence-failure`);
-      throw error;
-    });
-    remotePersistenceChains.set(key, next);
-    void next.then(
-      () => { if (remotePersistenceChains.get(key) === next) remotePersistenceChains.delete(key); },
-      () => { if (remotePersistenceChains.get(key) === next) remotePersistenceChains.delete(key); },
-    );
-    return next;
-  },
-  onUsageError: (message, error) => {
-    remotePersistenceErrors.set(message.hostId, error instanceof Error ? error.message : String(error));
-    dashboardCache.clear();
-  },
+  // One queue per host, so a run's dates are stored in the order the publisher sent them.
+  onUsage: (message) => remoteUsagePersistence.store(message),
+  onUsageError: () => dashboardCache.clear(),
   infoLog: (message) => dailyLogger.log(`mqtt ${message}`),
 });
 remoteUsageStore.addChangeListener(() => dashboardCache.clear());
@@ -706,17 +695,18 @@ async function buildUsage(url: URL, config: AppConfig) {
     }
     const state = remoteState.hosts[hostId];
     const latest = latestByHost.get(hostId) || null;
-    // Hosts without a recorded hot run (data from before it existed) fall back to their newest stored date. The
-    // subscriber's in-memory message is not used: it arrives before the run is stored.
+    // Only a recorded hot run counts as fresh. Before a host's first one (a new host, or data from before the record
+    // existed) generatedAt stays null: the newest stored date can belong to a run whose other date is still missing.
+    // The subscriber's in-memory message is not used either: it arrives before the run is stored.
     const hotRun = hotRunByHost.get(hostId) || null;
-    const generatedAt = hotRun?.generatedAt ?? latest?.generatedAt ?? null;
+    const generatedAt = hotRun?.generatedAt ?? null;
     // A host is stale by its newest run of any kind; generatedAt and category describe its latest hot run.
-    const lastRunAt = [hotRun?.generatedAt, latest?.lastGeneratedAt, generatedAt]
+    const lastRunAt = [hotRun?.generatedAt, latest?.lastGeneratedAt]
       .reduce<string | null>((newest, value) => value && (!newest || Date.parse(value) > Date.parse(newest)) ? value : newest, null);
     const generatedTime = lastRunAt ? Date.parse(lastRunAt) : NaN;
     const hostRecords = records.filter((record) => record.hostId === hostId);
     const isLocal = hostId === localHostId;
-    const ingestError = remotePersistenceErrors.get(hostId) || state?.ingestError || null;
+    const ingestError = remoteUsagePersistence.error(hostId) || state?.ingestError || null;
     const storageError = ingestError || (isLocal ? localUsageHealth.hotError : null) || null;
     storageErrorsByHost.set(hostId, storageError);
     const error = storageError || state?.error?.error || state?.status?.error || null;

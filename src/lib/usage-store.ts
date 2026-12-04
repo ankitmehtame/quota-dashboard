@@ -69,7 +69,7 @@ export type StoredHotRun = {
 
 export type UsageStoreOptions = {
   dataRoot: string;
-  /** Used for archive names. Injecting it keeps archive tests deterministic. */
+  /** Used for archive names and to spot a hot run recorded from a clock that ran ahead. Injecting it keeps tests deterministic. */
   now?: () => Date;
   log?: (message: string) => void;
 };
@@ -80,6 +80,8 @@ export type IngestResult = {
   date?: string;
   toolIds?: string[];
   archivedRawFile?: string;
+  /** True when this ingest completed a hot run and recorded it as the host's newest. */
+  hotRunRecorded?: boolean;
 };
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -370,8 +372,8 @@ export class FilesystemUsageStore {
       for (const file of tempFiles) await renameTempFile(file.temp, file.target);
       this.toolDiscoveryRevision++;
       this.toolIdsCache = null;
-      if (container.category === "hot") await this.commitHotRun(container);
-      return { written: true, hostId, date: container.date, toolIds, ...(archivedRawFile ? { archivedRawFile } : {}) };
+      const hotRunRecorded = container.category === "hot" && await this.commitHotRun(container);
+      return { written: true, hostId, date: container.date, toolIds, ...(archivedRawFile ? { archivedRawFile } : {}), ...(hotRunRecorded ? { hotRunRecorded } : {}) };
     } finally {
       for (const file of tempFiles) await rm(file.temp, { force: true }).catch(() => undefined);
     }
@@ -379,34 +381,43 @@ export class FilesystemUsageStore {
 
   /**
    * Record a hot run once every date it covers holds this run's hot snapshot. Each ingest writes its own date before
-   * checking the others, so whichever date lands last sees the whole run, in any order. A run without a usable range
-   * (older publishers) covers only its own date.
+   * checking the others, so whichever date lands last sees the whole run, in any order. A run without a range (older
+   * publishers) covers only its own date. A run with an unusable range is never recorded.
+   * The record only moves forward: see `replacesHotRun`. Retained MQTT messages replay old runs after a restart.
    */
-  private async commitHotRun(container: RawUsageContainer): Promise<void> {
+  private async commitHotRun(container: RawUsageContainer): Promise<boolean> {
     const hostId = container.hostId;
-    const usable = hotRunRange(container);
-    if (container.range && !usable) this.log(`Hot run ${container.runId} for ${hostId} has an unusable range; recording ${container.date} alone`);
-    const range = usable ?? { from: container.date, to: container.date };
+    const range = container.range ? hotRunRange(container) : { from: container.date, to: container.date };
+    if (!range) {
+      this.log(`Not recording hot run ${container.runId} for ${hostId}: range ${container.range!.from}..${container.range!.to} must contain ${container.date} and span at most ${MAX_HOT_RUN_DAYS} days`);
+      return false;
+    }
     let generatedAt = container.generatedAt;
     for (let date = range.from; date <= range.to; date = nextDate(date)) {
+      const path = join(datePath(this.dataRoot, hostId, date), HOT_SNAPSHOT_FILE);
       let snapshot: unknown;
       try {
-        snapshot = await readJson(join(datePath(this.dataRoot, hostId, date), HOT_SNAPSHOT_FILE));
-      } catch {
-        return;
+        snapshot = await readJson(path);
+      } catch (error) {
+        if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return false;
+        if (!(error instanceof SyntaxError)) throw error;
+        this.log(`Skipping unreadable usage snapshot ${path}: ${error.message}`);
+        return false;
       }
-      if (!isObject(snapshot) || snapshot.runId !== container.runId) return;
+      if (!isObject(snapshot) || snapshot.runId !== container.runId) return false;
       if (typeof snapshot.generatedAt === "string" && Date.parse(snapshot.generatedAt) > Date.parse(generatedAt)) generatedAt = snapshot.generatedAt;
     }
-    const target = join(this.dataRoot, hostId, HOT_RUN_FILE);
-    if ((await this.readHotRunFile(target))?.runId === container.runId) return;
     const run: StoredHotRun = { hostId, timezone: container.timezone, runId: container.runId, generatedAt, range };
+    const target = join(this.dataRoot, hostId, HOT_RUN_FILE);
+    const existing = await this.readHotRunFile(target);
+    if (existing && !replacesHotRun(existing, run, this.now())) return false;
     const temp = await writeTempFile(join(this.dataRoot, hostId), `${JSON.stringify(run)}\n`);
     try {
       await renameTempFile(temp, target);
     } finally {
       await rm(temp, { force: true }).catch(() => undefined);
     }
+    return true;
   }
 
   /** Read the host's newest hot run whose dates are all stored, or null before its first one. */
@@ -630,6 +641,18 @@ export class FilesystemUsageStore {
   async read(hostId: string, from: string, to: string): Promise<UsageRecord[]> {
     return this.readRecords(hostId, from, to);
   }
+}
+
+/**
+ * Whether a completed run replaces the recorded one: it ends on a later date, or on the same date with a newer
+ * timestamp. Ordering by end date keeps an older publisher's run (one date per message) from moving the record back
+ * to yesterday once today is recorded, as `main` did. A record from a clock that ran ahead is always replaced, or it
+ * would block every later run.
+ */
+function replacesHotRun(existing: StoredHotRun, run: StoredHotRun, now: Date): boolean {
+  if (Date.parse(existing.generatedAt) > now.getTime() + 60_000) return true;
+  if (run.range.to !== existing.range.to) return run.range.to > existing.range.to;
+  return Date.parse(run.generatedAt) > Date.parse(existing.generatedAt);
 }
 
 /** A hot run's range when it is short and contains the container's date, else null. */

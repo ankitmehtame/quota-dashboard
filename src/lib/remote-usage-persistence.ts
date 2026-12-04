@@ -1,0 +1,52 @@
+import type { IngestResult, RawUsageContainer } from "./usage-store.js";
+
+export type RemoteUsagePersistenceOptions<T extends RawUsageContainer> = {
+  ingest: (message: T) => Promise<IngestResult>;
+  onStored?: (message: T, result: IngestResult) => void;
+  onFailed?: (message: T, error: unknown) => void;
+};
+
+export type RemoteUsagePersistence<T extends RawUsageContainer> = {
+  /** Store one message after every earlier message for the same host. Rejects when the ingest fails. */
+  store: (message: T) => Promise<void>;
+  /** The host's persistence error, if any of its dates failed since its last recorded hot run. */
+  error: (hostId: string) => string | null;
+};
+
+/**
+ * Stores remote usage messages one host at a time, in arrival order, so a run's dates land in the order the publisher
+ * sent them. Errors are kept per date: a date that keeps failing would hold the host's hot run back, so another date's
+ * success must not hide it. A date's own success, or a recorded hot run, clears it.
+ */
+export function createRemoteUsagePersistence<T extends RawUsageContainer>(options: RemoteUsagePersistenceOptions<T>): RemoteUsagePersistence<T> {
+  const chains = new Map<string, Promise<void>>();
+  const errors = new Map<string, Map<string, string>>();
+  return {
+    store(message) {
+      const hostId = message.hostId;
+      const previous = chains.get(hostId) || Promise.resolve();
+      const next = previous.catch(() => undefined).then(() => options.ingest(message)).then((result) => {
+        if (result.hotRunRecorded) errors.delete(hostId);
+        else errors.get(hostId)?.delete(message.date);
+        if (errors.get(hostId)?.size === 0) errors.delete(hostId);
+        options.onStored?.(message, result);
+      }, (error) => {
+        const dates = errors.get(hostId) ?? new Map<string, string>();
+        dates.set(message.date, error instanceof Error ? error.message : String(error));
+        errors.set(hostId, dates);
+        options.onFailed?.(message, error);
+        throw error;
+      });
+      chains.set(hostId, next);
+      const forget = () => { if (chains.get(hostId) === next) chains.delete(hostId); };
+      void next.then(forget, forget);
+      return next;
+    },
+    error(hostId) {
+      const dates = errors.get(hostId);
+      if (!dates) return null;
+      const newest = [...dates.keys()].sort().at(-1)!;
+      return dates.get(newest)!;
+    },
+  };
+}

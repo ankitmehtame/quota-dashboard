@@ -568,9 +568,7 @@ export class RemoteMqttPublisher {
       const dayStartedAt = Date.now();
       this.logCold(job.runId, `day ${date} start`, !verbose);
       try {
-        // The range tells the server which dates make up the run, so it reports the run only once all are stored.
-        const metadata = { ...this.nextMetadata(date, job.category, job.runId), range: { from: job.range.from, to: job.range.to } };
-        const message = makeUsageSnapshot(metadata, documents.get(date) ?? { daily: [] });
+        const message = makeUsageSnapshot(this.nextMetadata(date, job.category, job.runId), documents.get(date) ?? { daily: [] });
         await this.send(this.client, makeUsageTopic(this.config.mqttPrefix, this.config.hostId, date), message);
         succeeded += 1;
         this.logCold(job.runId, `day ${date} end elapsed=${((Date.now() - dayStartedAt) / 1000).toFixed(3)}s`, !verbose);

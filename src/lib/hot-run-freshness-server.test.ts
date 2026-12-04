@@ -61,7 +61,9 @@ test("a host's hot run counts as fresh only once all its dates are stored", { ti
   // A completed run whose dates are both stored.
   await hotDay("complete", yesterday, "run-1", at(2), range);
   await hotDay("complete", today, "run-1", at(1), range);
-  // Data stored before hosts had a recorded hot run falls back to its newest date.
+  // A host's first hot run, with only yesterday stored so far.
+  await hotDay("first-run", yesterday, "run-1", at(1), range);
+  // Data stored before hosts had a recorded hot run has no record until its next complete run.
   await hotDay("legacy", today, "run-1", at(3));
   await rm(join(data, "legacy", "hot-run.json"));
 
@@ -105,10 +107,11 @@ test("a host's hot run counts as fresh only once all its dates are stored", { ti
     assert.equal(host("today-first")?.generatedAt, at(5), "a run with only today stored is not reported yet");
     assert.equal(host("new-day")?.generatedAt, at(8), "the first run of a day waits for today's files");
     assert.equal(host("complete")?.generatedAt, at(1), "a completed run reports its newest date's timestamp");
-    assert.equal(host("legacy")?.generatedAt, at(3));
-    for (const hostId of ["yesterday-first", "today-first", "new-day", "complete", "legacy"]) assert.equal(host(hostId)?.category, "hot", hostId);
+    assert.equal(host("first-run")?.generatedAt, null, "a host's first run waits for all its dates");
+    assert.equal(host("legacy")?.generatedAt, null, "the newest stored date may belong to a partly stored run");
+    for (const hostId of ["yesterday-first", "today-first", "new-day", "complete"]) assert.equal(host(hostId)?.category, "hot", hostId);
     // Staleness follows the newest run of any kind, so a partly stored run still keeps the host from looking stale.
-    assert.equal(host("yesterday-first")?.stale, false);
+    for (const hostId of ["yesterday-first", "first-run", "legacy"]) assert.equal(host(hostId)?.stale, false, hostId);
   } finally {
     if (child.exitCode === null && child.signalCode === null) {
       child.kill("SIGTERM");

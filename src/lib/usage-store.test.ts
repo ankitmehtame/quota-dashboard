@@ -480,16 +480,98 @@ test("a hot run on the first day of a new date is not reported until today is st
   });
 });
 
-test("a hot run without a usable range covers only its own date", async () => {
+test("a hot run without a range covers only its own date", async () => {
   await withStore(async (store) => {
-    await store.ingest(hotDay("2026-09-18", "run-1", "2026-09-18T10:00:00.000Z", null));
-    assert.deepEqual((await store.readHotRun("my-laptop"))?.range, { from: "2026-09-18", to: "2026-09-18" });
-    await store.ingest(hotDay("2026-09-18", "run-2", "2026-09-18T11:00:00.000Z", { from: "2026-09-19", to: "2026-09-20" }));
-    assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-2");
-    await store.ingest(hotDay("2026-09-18", "run-3", "2026-09-18T12:00:00.000Z", { from: "2026-01-01", to: "2026-09-18" }));
+    const result = await store.ingest(hotDay("2026-09-18", "run-1", "2026-09-18T10:00:00.000Z", null));
+    assert.equal(result.hotRunRecorded, true);
     assert.deepEqual(await store.readHotRun("my-laptop"), {
-      hostId: "my-laptop", timezone: "UTC", runId: "run-3", generatedAt: "2026-09-18T12:00:00.000Z", range: { from: "2026-09-18", to: "2026-09-18" },
+      hostId: "my-laptop", timezone: "UTC", runId: "run-1", generatedAt: "2026-09-18T10:00:00.000Z", range: { from: "2026-09-18", to: "2026-09-18" },
     });
+  });
+});
+
+test("a hot run with an unusable range is never recorded", async () => {
+  const logs: string[] = [];
+  const root = await mkdtemp(join(tmpdir(), "quota-dashboard-store-"));
+  try {
+    const store = new FilesystemUsageStore({ dataRoot: root, now: () => new Date("2026-09-18T12:00:00.000Z"), log: (message) => logs.push(message) });
+    // The range doesn't contain the date.
+    assert.equal((await store.ingest(hotDay("2026-09-18", "run-1", "2026-09-18T10:00:00.000Z", { from: "2026-09-19", to: "2026-09-20" }))).hotRunRecorded, undefined);
+    // The range is longer than a hot run can be, so its other dates would never be checked.
+    assert.equal((await store.ingest(hotDay("2026-09-18", "run-2", "2026-09-18T11:00:00.000Z", { from: "2026-01-01", to: "2026-09-18" }))).hotRunRecorded, undefined);
+    assert.equal(await store.readHotRun("my-laptop"), null);
+    assert.equal(logs.filter((line) => line.startsWith("Not recording hot run")).length, 2);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("an older publisher's run is recorded once its newest date is stored", async () => {
+  await withStore(async (store) => {
+    // Older publishers send no range but share one runId across yesterday and today.
+    await store.ingest(hotDay("2026-09-17", "run-0", "2026-09-18T09:00:00.000Z", null));
+    await store.ingest(hotDay("2026-09-18", "run-0", "2026-09-18T09:00:01.000Z", null));
+    assert.equal((await store.readHotRun("my-laptop"))?.generatedAt, "2026-09-18T09:00:01.000Z");
+    // Yesterday ends before the recorded run, so it doesn't move the record while today is still the previous run's.
+    await store.ingest(hotDay("2026-09-17", "run-1", "2026-09-18T10:00:00.000Z", null));
+    assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-0");
+    await store.ingest(hotDay("2026-09-18", "run-1", "2026-09-18T10:00:01.000Z", null));
+    assert.deepEqual(await store.readHotRun("my-laptop"), {
+      hostId: "my-laptop", timezone: "UTC", runId: "run-1", generatedAt: "2026-09-18T10:00:01.000Z", range: { from: "2026-09-18", to: "2026-09-18" },
+    });
+  });
+});
+
+test("retained messages from older runs replayed after a restart do not move the record back", async () => {
+  await withStore(async (store) => {
+    await store.ingest(hotDay("2026-09-17", "run-9", "2026-09-18T10:00:00.000Z"));
+    await store.ingest(hotDay("2026-09-18", "run-9", "2026-09-18T10:00:01.000Z"));
+    // A complete two-day run from days ago: nothing newer overwrote its dates.
+    const old = { from: "2026-09-09", to: "2026-09-10" };
+    await store.ingest(hotDay("2026-09-09", "run-1", "2026-09-10T10:00:00.000Z", old));
+    assert.equal((await store.ingest(hotDay("2026-09-10", "run-1", "2026-09-10T10:00:01.000Z", old))).hotRunRecorded, undefined);
+    // An older publisher's message for an old date is a complete single-date run.
+    await store.ingest(hotDay("2026-09-05", "run-0", "2026-09-05T10:00:00.000Z", null));
+    // The same run delivered again.
+    await store.ingest(hotDay("2026-09-18", "run-9", "2026-09-18T10:00:01.000Z"));
+    assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-9");
+  });
+});
+
+test("a hot run recorded from a clock that ran ahead is replaced by the next run", async () => {
+  await withStore(async (store) => {
+    // The store's clock reads 2026-09-18T12:00Z.
+    await store.ingest(hotDay("2026-09-17", "run-1", "2026-09-19T10:00:00.000Z"));
+    await store.ingest(hotDay("2026-09-18", "run-1", "2026-09-19T10:00:01.000Z"));
+    await store.ingest(hotDay("2026-09-17", "run-2", "2026-09-18T11:00:00.000Z"));
+    await store.ingest(hotDay("2026-09-18", "run-2", "2026-09-18T11:00:01.000Z"));
+    assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-2");
+  });
+});
+
+test("an unreadable date fails the ingest instead of silently leaving the run unrecorded", async (t) => {
+  await withStore(async (store) => {
+    await store.ingest(hotDay("2026-09-17", "run-1", "2026-09-18T10:00:00.000Z"));
+    const readFile = fs.readFile;
+    const reads = t.mock.method(fs, "readFile", async (...args: Parameters<typeof fs.readFile>) => {
+      if (String(args[0]).endsWith(join("2026", "09", "17", "raw.hot.json"))) throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+      return readFile(...args);
+    });
+    syncBuiltinESMExports();
+    t.after(() => { reads.mock.restore(); syncBuiltinESMExports(); });
+    await assert.rejects(store.ingest(hotDay("2026-09-18", "run-1", "2026-09-18T10:00:01.000Z")), /EIO/);
+    reads.mock.restore();
+    syncBuiltinESMExports();
+    assert.equal(await store.readHotRun("my-laptop"), null);
+  });
+});
+
+test("a corrupt hot snapshot on another date leaves the run unrecorded", async () => {
+  await withStore(async (store, root) => {
+    await store.ingest(hotDay("2026-09-17", "run-1", "2026-09-18T10:00:00.000Z"));
+    await writeFile(join(root, "my-laptop", "2026", "09", "17", "raw.hot.json"), "{");
+    assert.equal((await store.ingest(hotDay("2026-09-18", "run-1", "2026-09-18T10:00:01.000Z"))).hotRunRecorded, undefined);
+    assert.equal(await store.readHotRun("my-laptop"), null);
   });
 });
 
