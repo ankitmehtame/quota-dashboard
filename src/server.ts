@@ -174,6 +174,9 @@ const REMOTE_TRIGGER_TIMEOUT_MS = 3_000;
  * out counts: the host fetched its command. In memory only: a restart forgets it, and the next wake retries.
  */
 const remoteWakeFailures = new Map<string, number>();
+/** The newest wake sent to each remote host. Only its outcome counts: an older one may answer or time out later. */
+const remoteLatestWake = new Map<string, number>();
+let remoteWakeCount = 0;
 // Under USAGE_DATA_DIR, so instances with different usage roots never share it. A host ID cannot start with a dot,
 // so the usage store never takes this directory for a host.
 const remoteHosts = new RemoteHostStore({ directory: join(usageDataRoot, ".remote-hosts"), log: (message) => dailyLogger.log(message) });
@@ -954,6 +957,9 @@ async function wakeRemoteHost(hostId: string, requestId: string, category: strin
   let target = "unknown";
   try { target = new URL(triggerUrl).host; } catch { /* Validated when stored. */ }
   const sentAt = Date.now();
+  const wake = ++remoteWakeCount;
+  remoteLatestWake.set(hostId, wake);
+  const latest = () => remoteLatestWake.get(hostId) === wake;
   try {
     const response = await fetch(triggerUrl, {
       method: "POST",
@@ -965,14 +971,16 @@ async function wakeRemoteHost(hostId: string, requestId: string, category: strin
     await response.body?.cancel().catch(() => undefined);
     // An answer from the agent means it is up, even one that refused the wake: it still fetches commands on its own
     // schedule. A gateway error is a reverse proxy answering for an agent it could not reach.
-    if ([502, 503, 504].includes(response.status)) {
+    if (!latest()) { /* A newer wake decides. */ } else if ([502, 503, 504].includes(response.status)) {
       remoteWakeFailures.set(hostId, sentAt);
       dashboardCache.clear();
     } else if (remoteWakeFailures.delete(hostId)) dashboardCache.clear();
     dailyLogger.log(`[${category}] [remote] [${requestId}] trigger ${response.ok ? "sent" : "failed"} target=${hostId} url=${target} status=${response.status}`);
   } catch (error) {
-    remoteWakeFailures.set(hostId, sentAt);
-    dashboardCache.clear();
+    if (latest()) {
+      remoteWakeFailures.set(hostId, sentAt);
+      dashboardCache.clear();
+    }
     dailyLogger.log(`[${category}] [remote] [${requestId}] trigger failed target=${hostId} url=${target} error=${error instanceof Error && error.name === "TimeoutError" ? "timeout" : "network"}`);
   }
 }
