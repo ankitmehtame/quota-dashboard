@@ -168,7 +168,9 @@ const remoteLocalTriggerPort = (() => {
   return Number.isInteger(port) && port >= 1 && port <= 65_535 ? port : 4174;
 })();
 const REMOTE_TRIGGER_TIMEOUT_MS = 3_000;
-const remoteHosts = new RemoteHostStore({ directory: join(dirname(usageDataRoot), "remote-hosts"), log: (message) => dailyLogger.log(message) });
+// Under USAGE_DATA_DIR, so instances with different usage roots never share it. A host ID cannot start with a dot,
+// so the usage store never takes this directory for a host.
+const remoteHosts = new RemoteHostStore({ directory: join(usageDataRoot, ".remote-hosts"), log: (message) => dailyLogger.log(message) });
 await remoteHosts.load();
 const buildInfo = await loadBuildInfo();
 startLocalHotScheduler();
