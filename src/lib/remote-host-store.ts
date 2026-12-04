@@ -341,14 +341,6 @@ export class RemoteHostStore {
     return next;
   }
 
-  async setIngestError(hostId: string, error: string | null): Promise<void> {
-    await this.transact(hostId, false, (record) => {
-      const write = record.ingestError !== error;
-      record.ingestError = error;
-      return { result: undefined, write };
-    });
-  }
-
   /**
    * Queue a command for a known host. Resolves once the queue is on disk, so a trigger sent next finds it. If the write
    * fails nothing changes and the error is thrown, so a retry is not mistaken for a duplicate.

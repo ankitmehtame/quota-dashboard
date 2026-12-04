@@ -1028,13 +1028,15 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
     const storeRun = async () => {
       const generatedAt = Date.parse(ingest.run!.generatedAt);
       for (const snapshot of usageSnapshots(ingest)) {
-        // A read error fails the upload (500) rather than letting it overwrite usage it could not check.
-        const existingAt = await usageStore.newestStoredAt(hostId, snapshot.date, Date.now() + 60_000);
-        if (existingAt !== null && existingAt > generatedAt) {
-          dailyLogger.log(`remote ingest skipped httpId=${httpId} host=${hostId} date=${snapshot.date} runId=${ingest.run!.runId} reason=newer-usage-stored`);
-          continue;
-        }
-        await remoteUsagePersistence.store(snapshot);
+        // The check runs inside the store, so a read error fails the upload (500) the same way a write error does: it
+        // is logged and shown as the host's error, and nothing is written over usage that could not be checked.
+        const outcome = await remoteUsagePersistence.store(snapshot, {
+          skip: async () => {
+            const existingAt = await usageStore.newestStoredAt(hostId, snapshot.date, Date.now() + 60_000);
+            return existingAt !== null && existingAt > generatedAt;
+          },
+        });
+        if (outcome === "skipped") dailyLogger.log(`remote ingest skipped httpId=${httpId} host=${hostId} date=${snapshot.date} runId=${ingest.run!.runId} reason=newer-usage-stored`);
       }
     };
     try {
