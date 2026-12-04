@@ -384,7 +384,8 @@ export class RemoteHttpPublisher {
             await this.send({});
             continue;
           }
-          const response = await this.client.get(REMOTE_COMMANDS_PATH, { hostId: this.config.hostId });
+          // The process ID lets the controller refuse a poll from a process it has seen replaced.
+          const response = await this.client.get(REMOTE_COMMANDS_PATH, { hostId: this.config.hostId, publisherId: this.publisherId });
           // The controller answers 204 or 200 { ok: true, commands }. Anything else came from something in front of it.
           if (response.status !== 204 && (!response.body || typeof response.body !== "object" || (response.body as { ok?: unknown }).ok !== true)) {
             throw new RemoteHttpError("invalid-response", `GET ${REMOTE_COMMANDS_PATH} returned HTTP ${response.status} without "ok": true; check that QUOTA_DASHBOARD_URL points at the dashboard`, response.status);

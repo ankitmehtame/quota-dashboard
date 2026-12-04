@@ -206,6 +206,7 @@ test("polling fetches commands with the host ID and treats 204 as none", async (
   assert.equal(controller.sent[0].method, "GET");
   assert.equal(controller.sent[0].path, "/api/v1/remote/commands");
   assert.equal(controller.sent[0].query.get("hostId"), "workstation");
+  assert.match(controller.sent[0].query.get("publisherId") ?? "", /.+/, "the poll names its agent process");
   assert.equal(seen.length, 0);
   let offered = false;
   controller.commandsFor = (request) => {

@@ -979,12 +979,15 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
     const hostId = url.searchParams.get("hostId");
     if (!isValidHostId(hostId)) return json(response, 400, { error: "hostId is invalid" });
     if (hostId === localHostId) return json(response, 409, { error: "hostId is the dashboard's own host" });
+    const publisherId = url.searchParams.get("publisherId");
+    if (publisherId !== null && !isValidRequestId(publisherId)) return json(response, 400, { error: "publisherId is invalid" });
     const previous = remoteHosts.get(hostId);
     if (!await remoteHosts.touch(hostId)) return json(response, 429, { error: "Too many remote hosts" });
     // A poll changes what the dashboard shows only when it brings a host back from stale or unknown.
     const lastSeen = Date.parse(previous?.lastSeen ?? "");
     if (!previous || !Number.isFinite(lastSeen) || Date.now() - lastSeen > remoteStaleAfterSeconds * 1000) dashboardCache.clear();
-    const commands = await remoteHosts.lease(hostId);
+    // A poll from an agent process the host has since moved on from gets nothing, as on ingest.
+    const commands = await remoteHosts.lease(hostId, publisherId ?? undefined);
     dailyLogger.log(`remote commands fetched httpId=${httpId} host=${hostId} count=${commands.length}`);
     if (!commands.length) { response.writeHead(204, { "Cache-Control": "no-store" }); return void response.end(); }
     return json(response, 200, { ok: true, commands });
