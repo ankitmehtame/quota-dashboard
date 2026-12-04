@@ -23,7 +23,7 @@ export type MqttMetadata = {
   date: string;
   category: MqttCategory;
   runId: string;
-  /** Kept optional for source compatibility until the server seam is updated. */
+  /** The dates a hot run covers, sent on each of its day messages. Optional: older publishers omit it, and the server then treats each day as a run of its own. */
   range?: MqttDateRange;
 };
 

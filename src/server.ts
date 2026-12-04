@@ -154,7 +154,8 @@ const remoteUsageStore = new RemoteMqttStore({
   ...readRemoteMqttSubscriberConfig(),
   usageTimezone,
   onUsage: (message) => {
-    const key = `${message.hostId}/${message.date}`;
+    // One queue per host, so a run's dates are stored in the order the publisher sent them.
+    const key = message.hostId;
     const previous = remotePersistenceChains.get(key) || Promise.resolve();
     const next = previous.catch(() => undefined).then(() => usageStore.ingest({ ...message, hostId: message.hostId })).then(() => {
       remotePersistenceErrors.delete(message.hostId);
@@ -378,7 +379,8 @@ async function runLocalUsageJob(range: { from: string; to: string }, category: "
           date,
           timezone: usageTimezone,
           category,
-          runId: category === "cold" ? coldRequestId : randomUUID(),
+          // Every date of a run shares its id, so the store can tell when the whole hot run is stored.
+          runId: coldRequestId,
           generatedAt: new Date().toISOString(),
           ...(ccusageVersion() ? { ccusageVersion: ccusageVersion() } : {}),
           range,
@@ -645,10 +647,15 @@ async function buildUsage(url: URL, config: AppConfig) {
   const usageSources = Object.keys(config.usageSources).filter((id) => config.usageSources[id].enabled);
   const today = localDateRange(1, usageTimezone).to;
   const persistedHostIds = usageSources.length ? await usageStore.listHostIds() : [];
-  // Freshness comes from the newest run a host published, including runs that found no usage. Read it before the
-  // usage records: ingest writes the hot marker last, so records read afterwards are at least as new as that run.
+  // Freshness comes from the newest hot run whose dates are all stored, including runs that found no usage. Read it
+  // before the usage records: ingest records the run after its files, so records read afterwards are at least as new.
   const latestByHost = new Map<string, Awaited<ReturnType<typeof usageStore.readLatestSnapshot>>>();
-  await Promise.all(persistedHostIds.map(async (hostId) => { latestByHost.set(hostId, await usageStore.readLatestSnapshot(hostId, today)); }));
+  const hotRunByHost = new Map<string, Awaited<ReturnType<typeof usageStore.readHotRun>>>();
+  await Promise.all(persistedHostIds.map(async (hostId) => {
+    const [hotRun, latest] = await Promise.all([usageStore.readHotRun(hostId), usageStore.readLatestSnapshot(hostId, today)]);
+    hotRunByHost.set(hostId, hotRun);
+    latestByHost.set(hostId, latest);
+  }));
   const normalizedFiles = usageSources.length ? await usageStore.readNormalizedAll(range.from, range.to) : [];
   if (usageSources.length && await localHotNeedsRun(today)) queueLocalHot();
   const remoteState = remoteUsageStore.getSnapshot();
@@ -699,9 +706,13 @@ async function buildUsage(url: URL, config: AppConfig) {
     }
     const state = remoteState.hosts[hostId];
     const latest = latestByHost.get(hostId) || null;
-    const generatedAt = latest?.generatedAt ?? state?.usage?.generatedAt ?? null;
+    // Hosts without a recorded hot run (data from before it existed) fall back to their newest stored date. The
+    // subscriber's in-memory message is not used: it arrives before the run is stored.
+    const hotRun = hotRunByHost.get(hostId) || null;
+    const generatedAt = hotRun?.generatedAt ?? latest?.generatedAt ?? null;
     // A host is stale by its newest run of any kind; generatedAt and category describe its latest hot run.
-    const lastRunAt = latest?.lastGeneratedAt ?? generatedAt;
+    const lastRunAt = [hotRun?.generatedAt, latest?.lastGeneratedAt, generatedAt]
+      .reduce<string | null>((newest, value) => value && (!newest || Date.parse(value) > Date.parse(newest)) ? value : newest, null);
     const generatedTime = lastRunAt ? Date.parse(lastRunAt) : NaN;
     const hostRecords = records.filter((record) => record.hostId === hostId);
     const isLocal = hostId === localHostId;
@@ -722,8 +733,8 @@ async function buildUsage(url: URL, config: AppConfig) {
       hostId,
       generatedAt,
       timezone: latest?.timezone ?? state?.usage?.timezone ?? state?.status?.timezone ?? usageTimezone,
-      category: latest?.category ?? state?.usage?.category ?? state?.status?.category ?? null,
-      range: latest?.range ?? state?.usage?.range ?? { from: range.from, to: range.to },
+      category: hotRun ? "hot" : latest?.category ?? state?.usage?.category ?? state?.status?.category ?? null,
+      range: hotRun?.range ?? latest?.range ?? state?.usage?.range ?? { from: range.from, to: range.to },
       status,
       severity,
       error,

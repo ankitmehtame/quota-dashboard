@@ -11,6 +11,10 @@ const MAX_ID_LENGTH = 128;
 const MAX_RAW_ARCHIVES = 3;
 /** Metadata of the date's latest hot run. A later cold run can replace raw.json, so freshness reads this first. */
 const HOT_SNAPSHOT_FILE = "raw.hot.json";
+/** Per host: the newest hot run whose dates are all stored. Freshness comes from this file, not from one date. */
+const HOT_RUN_FILE = "hot-run.json";
+/** A hot run covers yesterday and today. Longer ranges are malformed and count as single-date runs. */
+const MAX_HOT_RUN_DAYS = 31;
 
 export type RawUsageContainer = {
   schemaVersion: number;
@@ -51,6 +55,16 @@ export type StoredRunSnapshot = {
   range?: { from: string; to: string };
   /** When the host last ran anything for this date. A cold run can be newer than the hot run described above. */
   lastGeneratedAt: string;
+};
+
+/** A hot run whose every date is stored. Written once the run's last date lands, so it never describes a partial run. */
+export type StoredHotRun = {
+  hostId: string;
+  timezone: string;
+  runId: string;
+  /** The newest `generatedAt` among the run's dates. */
+  generatedAt: string;
+  range: { from: string; to: string };
 };
 
 export type UsageStoreOptions = {
@@ -356,10 +370,67 @@ export class FilesystemUsageStore {
       for (const file of tempFiles) await renameTempFile(file.temp, file.target);
       this.toolDiscoveryRevision++;
       this.toolIdsCache = null;
+      if (container.category === "hot") await this.commitHotRun(container);
       return { written: true, hostId, date: container.date, toolIds, ...(archivedRawFile ? { archivedRawFile } : {}) };
     } finally {
       for (const file of tempFiles) await rm(file.temp, { force: true }).catch(() => undefined);
     }
+  }
+
+  /**
+   * Record a hot run once every date it covers holds this run's hot snapshot. Each ingest writes its own date before
+   * checking the others, so whichever date lands last sees the whole run, in any order. A run without a usable range
+   * (older publishers) covers only its own date.
+   */
+  private async commitHotRun(container: RawUsageContainer): Promise<void> {
+    const hostId = container.hostId;
+    const usable = hotRunRange(container);
+    if (container.range && !usable) this.log(`Hot run ${container.runId} for ${hostId} has an unusable range; recording ${container.date} alone`);
+    const range = usable ?? { from: container.date, to: container.date };
+    let generatedAt = container.generatedAt;
+    for (let date = range.from; date <= range.to; date = nextDate(date)) {
+      let snapshot: unknown;
+      try {
+        snapshot = await readJson(join(datePath(this.dataRoot, hostId, date), HOT_SNAPSHOT_FILE));
+      } catch {
+        return;
+      }
+      if (!isObject(snapshot) || snapshot.runId !== container.runId) return;
+      if (typeof snapshot.generatedAt === "string" && Date.parse(snapshot.generatedAt) > Date.parse(generatedAt)) generatedAt = snapshot.generatedAt;
+    }
+    const target = join(this.dataRoot, hostId, HOT_RUN_FILE);
+    if ((await this.readHotRunFile(target))?.runId === container.runId) return;
+    const run: StoredHotRun = { hostId, timezone: container.timezone, runId: container.runId, generatedAt, range };
+    const temp = await writeTempFile(join(this.dataRoot, hostId), `${JSON.stringify(run)}\n`);
+    try {
+      await renameTempFile(temp, target);
+    } finally {
+      await rm(temp, { force: true }).catch(() => undefined);
+    }
+  }
+
+  /** Read the host's newest hot run whose dates are all stored, or null before its first one. */
+  async readHotRun(hostId: string): Promise<StoredHotRun | null> {
+    const safeHostId = sanitizeHostId(hostId);
+    return this.readHotRunFile(join(this.dataRoot, safeHostId, HOT_RUN_FILE));
+  }
+
+  private async readHotRunFile(path: string): Promise<StoredHotRun | null> {
+    let value: unknown;
+    try {
+      value = await readJson(path);
+    } catch (error) {
+      if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return null;
+      this.log(`Skipping unreadable hot run ${path}: ${error instanceof Error ? error.message : String(error)}`);
+      return null;
+    }
+    if (!isObject(value) || typeof value.hostId !== "string" || typeof value.timezone !== "string" || typeof value.runId !== "string"
+      || typeof value.generatedAt !== "string" || !Number.isFinite(Date.parse(value.generatedAt))
+      || !isObject(value.range) || !isCalendarDate(value.range.from) || !isCalendarDate(value.range.to)) {
+      this.log(`Skipping invalid hot run ${path}`);
+      return null;
+    }
+    return { hostId: value.hostId, timezone: value.timezone, runId: value.runId, generatedAt: value.generatedAt, range: { from: value.range.from, to: value.range.to } };
   }
 
   /** Read normalized per-tool files without opening raw.json or its archives. */
@@ -559,6 +630,14 @@ export class FilesystemUsageStore {
   async read(hostId: string, from: string, to: string): Promise<UsageRecord[]> {
     return this.readRecords(hostId, from, to);
   }
+}
+
+/** A hot run's range when it is short and contains the container's date, else null. */
+function hotRunRange(container: RawUsageContainer): { from: string; to: string } | null {
+  const range = container.range;
+  if (!range || container.date < range.from || container.date > range.to) return null;
+  const days = Math.round((Date.parse(`${range.to}T12:00:00.000Z`) - Date.parse(`${range.from}T12:00:00.000Z`)) / 86_400_000) + 1;
+  return days <= MAX_HOT_RUN_DAYS ? { from: range.from, to: range.to } : null;
 }
 
 function nextDate(value: string): string {
