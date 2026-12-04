@@ -1031,9 +1031,10 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
         await remoteHosts.withHost(hostId, async () => {
           const generatedAt = Date.parse(ingest.run!.generatedAt);
           for (const snapshot of usageSnapshots(ingest)) {
-            const existing = await usageStore.readSnapshot(hostId, snapshot.date).catch(() => null);
-            const existingAt = Date.parse(existing?.lastGeneratedAt ?? "");
-            if (Number.isFinite(existingAt) && existingAt > generatedAt && existingAt <= Date.now() + 60_000) {
+            // Snapshots stamped ahead of the dashboard's clock are left out, so they neither block this chunk nor hide a
+            // corrected snapshot written after them.
+            const existingAt = await usageStore.newestStoredAt(hostId, snapshot.date, Date.now() + 60_000).catch(() => null);
+            if (existingAt !== null && existingAt > generatedAt) {
               dailyLogger.log(`remote ingest skipped httpId=${httpId} host=${hostId} date=${snapshot.date} runId=${ingest.run!.runId} reason=newer-usage-stored`);
               continue;
             }

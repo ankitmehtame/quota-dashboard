@@ -823,3 +823,14 @@ test("creates private store files and directories", async () => {
     await chmod(root, 0o700);
   });
 });
+
+test("newestStoredAt leaves out snapshots stamped ahead, so they cannot hide a corrected one", async () => {
+  await withStore(async (store) => {
+    assert.equal(await store.newestStoredAt("my-laptop", "2026-09-18", Date.parse("2026-09-18T12:01:00.000Z")), null);
+    // A hot run from a clock three minutes ahead, then a corrected cold run written after it.
+    await store.ingest(container({ daily: [row("Codex", 1)] }, { category: "hot", runId: "ahead", generatedAt: "2026-09-18T12:03:00.000Z", range: { from: "2026-09-17", to: "2026-09-18" } }));
+    await store.ingest(container({ daily: [row("Codex", 2)] }, { category: "cold", runId: "corrected", generatedAt: "2026-09-18T11:59:30.000Z" }));
+    assert.equal(await store.newestStoredAt("my-laptop", "2026-09-18", Date.parse("2026-09-18T12:01:00.000Z")), Date.parse("2026-09-18T11:59:30.000Z"));
+    assert.equal(await store.newestStoredAt("my-laptop", "2026-09-18", Date.parse("2026-09-18T12:05:00.000Z")), Date.parse("2026-09-18T12:03:00.000Z"));
+  });
+});

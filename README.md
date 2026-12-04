@@ -595,7 +595,7 @@ run's dates are stored, so a 500 tells the agent the upload failed. `status` is 
 `online`, `ok`, `error`, or `offline`; a check-in without `run` or `status` only records
 that the host is alive and picks up commands.
 
-`GET /api/v1/remote/commands?hostId=<host-id>` returns `200 { "commands": [...] }`, or
+`GET /api/v1/remote/commands?hostId=<host-id>` returns `200 { "ok": true, "commands": [...] }`, or
 `204` when nothing is queued.
 
 A failed ccusage query does not replace the last successful date snapshot. The agent

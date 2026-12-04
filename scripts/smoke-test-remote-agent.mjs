@@ -105,6 +105,11 @@ try {
   assert.match(envContents, /^REMOTE_TRIGGER_ALLOWED_ORIGINS='https:\/\/quota\.example,https:\/\/other\.example'$/m);
   assert.match(envContents, /^REMOTE_REQUEST_TIMEOUT_MS='30000'$/m);
   assert.match(envContents, /^REMOTE_COMMAND_POLL_INTERVAL_MS='15000'$/m);
+
+  // URLs the agent would refuse at startup are refused here, and the existing settings are left alone.
+  await assert.rejects(runSetup(setup, linuxEnv(), "quota.example.com\n"), /dashboard URL is not a URL/);
+  await assert.rejects(runSetup(setup, linuxEnv(), "\n\n\n\n\n\ny\n\nhttp://10.0.0.5:4174\n"), /trigger URL must end in \/trigger/);
+  assert.equal(await readFile(envFile, "utf8"), envContents);
   assert.ok(envContents.includes(`QUOTA_LOG_DIR='${path.join(homeDir, "custom logs")}'`));
   const systemctlContents = await readFile(systemctlLog, "utf8");
   assert.match(systemctlContents, /enable quota-dashboard-remote\.service/);

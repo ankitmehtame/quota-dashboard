@@ -325,3 +325,12 @@ test("a late request from the agent process that was replaced does not take over
     assert.equal(store.get("laptop")!.status, "offline");
   });
 });
+
+test("a late request from a replaced agent process leaves the host's ingest error alone", async () => {
+  await withStore(async (store) => {
+    await store.recordContact(checkIn({ publisherId: "p2", sequence: 1, sentAt: "2026-09-13T12:00:00.000Z", status: "ok" }), null);
+    await store.recordContact(checkIn({ publisherId: "p1", sequence: 9, sentAt: "2026-09-13T11:59:00.000Z", timezone: "Asia/Tokyo" }), "Timezone Asia/Tokyo does not match UTC");
+    assert.equal(store.get("laptop")!.ingestError, null);
+    assert.equal(store.get("laptop")!.status, "ok");
+  });
+});

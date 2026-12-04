@@ -121,6 +121,7 @@ function nonNegativeNumber(value: string | undefined, fallback: number): number 
 export function readRemotePublisherConfig(env: NodeJS.ProcessEnv = process.env): RemotePublisherConfig {
   const controllerUrl = env.QUOTA_DASHBOARD_URL?.trim();
   if (!controllerUrl) throw new Error("QUOTA_DASHBOARD_URL is required");
+  if (!URL.canParse(controllerUrl)) throw new Error("QUOTA_DASHBOARD_URL is not a URL; include the scheme, such as https://quota.example.com");
   const token = env.REMOTE_API_TOKEN?.trim();
   if (!token) throw new Error("REMOTE_API_TOKEN is required");
   // fetch refuses header values outside Latin-1, which would look like an unreachable controller on every request.

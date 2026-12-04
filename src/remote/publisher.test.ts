@@ -336,6 +336,7 @@ test("reads the agent's settings and refuses incomplete ones", () => {
   assert.equal(read.triggerBind, null);
   assert.deepEqual(read.headers, []);
   assert.throws(() => readRemotePublisherConfig({ ...base, REMOTE_API_TOKEN: "tok\u2019en" }), /printable ASCII/);
+  assert.throws(() => readRemotePublisherConfig({ ...base, QUOTA_DASHBOARD_URL: "quota.example.com" }), /QUOTA_DASHBOARD_URL is not a URL/);
   assert.equal(readRemotePublisherConfig({ ...base, REMOTE_COMMAND_POLL_INTERVAL_MS: "15000", REMOTE_HOT_INTERVAL_MS: "300000" }).commandPollIntervalMs, 15_000);
   assert.deepEqual(readRemotePublisherConfig({ ...base, REMOTE_TRIGGER_BIND: "4174" }).triggerBind, { host: "127.0.0.1", port: 4174 });
   assert.deepEqual(readRemotePublisherConfig({ ...base, REMOTE_TRIGGER_BIND: "0.0.0.0:4180", REMOTE_TRIGGER_URL: "http://192.168.1.5:4180/trigger" }).triggerBind, { host: "0.0.0.0", port: 4180 });

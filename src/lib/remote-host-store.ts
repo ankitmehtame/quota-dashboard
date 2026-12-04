@@ -240,7 +240,8 @@ export class RemoteHostStore {
       // time ahead of the dashboard's clock does not block, so a corrected clock is not locked out.
       const lastSentAt = Date.parse(record.sentAt ?? "");
       if (newProcess && Number.isFinite(lastSentAt) && Date.parse(request.sentAt) < lastSentAt && lastSentAt <= this.now() + HOT_CLOCK_SKEW_MS) {
-        record.ingestError = ingestError;
+        // Its acknowledgements still count, but its timezone problem is not the current process's, so the host's
+        // ingest error is left as it is.
         this.applyCompleted(record, request);
         return { result: true, write: true };
       }

@@ -52,6 +52,7 @@ export function readCustomHeaders(env: NodeJS.ProcessEnv): CustomHeader[] {
     if (!HEADER_NAME.test(name)) throw new Error(`REMOTE_HEADER_KEY_${index} is not a valid header name`);
     if (seen.has(name.toLowerCase())) throw new Error(`REMOTE_HEADER_KEY_${index} repeats the header ${name}`);
     if (/[\r\n\0]/.test(value)) throw new Error(`REMOTE_HEADER_VALUE_${index} must not contain line breaks`);
+    if (/[\x00-\x08\x0b-\x1f\x7f]/.test(value)) throw new Error(`REMOTE_HEADER_VALUE_${index} must not contain control characters`);
     if (/[^\x00-\xff]/.test(value)) throw new Error(`REMOTE_HEADER_VALUE_${index} must contain only Latin-1 characters; check for curly quotes`);
     seen.add(name.toLowerCase());
     headers.push({ name, value });
