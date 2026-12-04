@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createServer as createTcpServer } from "node:net";
 import { createServer as createHttpServer, type IncomingMessage } from "node:http";
 import { spawn, type ChildProcess } from "node:child_process";
-import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -283,6 +283,54 @@ test("a host whose wake cannot connect is reported unreachable until it checks i
     assert.equal((await laptop())?.unreachable, false);
   } finally {
     await stopServer(child);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a gateway error is unreachable, but a host that fetches its command while its wake times out is not", { timeout: 60_000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), "quota-remote-wake-"));
+  let answer: "gateway" | "hang" = "gateway";
+  let wakes = 0;
+  const hung: Array<import("node:http").ServerResponse> = [];
+  const triggerServer = createHttpServer((request, response) => {
+    request.resume();
+    wakes++;
+    if (answer === "gateway") { response.writeHead(502); response.end(); } else hung.push(response);
+  });
+  await new Promise<void>((resolve) => triggerServer.listen(0, "127.0.0.1", resolve));
+  const address = triggerServer.address();
+  assert.ok(address && typeof address !== "string");
+  const { base, child, output } = await startServer(root, { REMOTE_API_TOKEN: TOKEN });
+  try {
+    const triggerUrl = `http://127.0.0.1:${address.port}/trigger`;
+    assert.equal((await post(base, ingestBody({ status: "ok", error: null, triggerUrl }))).status, 200, output());
+    const laptop = async () => (await usageHosts(base)).hosts.find((host) => host.hostId === "laptop") as UsageHost & { unreachable?: boolean } | undefined;
+    const waitFor = async (done: () => boolean | Promise<boolean>) => {
+      const deadline = Date.now() + 10_000;
+      while (!await done() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+    };
+    const poll = () => fetch(`${base}/api/v1/remote/commands?hostId=laptop`, { headers: { Authorization: `Bearer ${TOKEN}` } });
+
+    // A reverse proxy answers 502 for an agent it cannot reach.
+    assert.equal((await fetch(`${base}/api/v1/usage/refresh`, { method: "POST" })).status, 202);
+    await waitFor(async () => Boolean((await laptop())?.unreachable));
+    assert.equal((await laptop())?.unreachable, true, output());
+    assert.equal((await poll()).status, 200);
+
+    // The host fetches its command while the wake is still waiting for an answer that never comes.
+    answer = "hang";
+    const before = wakes;
+    assert.equal((await fetch(`${base}/api/v1/usage/refresh`, { method: "POST" })).status, 202);
+    await waitFor(() => wakes > before);
+    assert.equal((await poll()).status, 200);
+    const logs = async () => (await Promise.all((await readdir(join(root, "logs")).catch(() => [])).map((name) => readFile(join(root, "logs", name), "utf8")))).join("");
+    await waitFor(async () => (await logs()).includes("error=timeout"));
+    assert.match(await logs(), /trigger failed target=laptop .*error=timeout/);
+    assert.equal((await laptop())?.unreachable, false);
+  } finally {
+    for (const response of hung) response.destroy();
+    await stopServer(child);
+    await new Promise<void>((resolve) => triggerServer.close(() => resolve()));
     await rm(root, { recursive: true, force: true });
   }
 });

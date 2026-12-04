@@ -27,12 +27,15 @@ function setup() {
       clearTimeout(id: number) { timers.delete(id); },
       setTimeout(callback: () => void, delay: number) { timers.set(++timerId, { callback, delay }); return timerId; },
     },
-    Date, Set, Map, messages, showToast: (message: string) => messages.push(message),
+    Date, Set, Map, AbortController, messages, showToast: (message: string) => messages.push(message),
     $: (selector: string) => selector === "#usage-refresh-status" ? status : { textContent: "" },
     HOT_USAGE_RETRY_GRACE_PERIOD_MS: 15_000,
     HOT_USAGE_POLL_TIMEOUT_MS: 120_000,
     HOT_USAGE_POLL_INTERVAL_MS: 5_000,
+    USAGE_REQUEST_TIMEOUT_MS: 20_000,
   };
+  const usageRequests: Array<{ signal: AbortSignal; resolve: (usage: unknown) => void }> = [];
+  Object.assign(context, { loadUsage: (_silent: boolean, signal: AbortSignal) => new Promise((resolve) => usageRequests.push({ signal, resolve })) });
   const api = runInNewContext(`
     let activeRefreshes = 0;
     let activeRefreshButton = null;
@@ -40,10 +43,10 @@ function setup() {
     let refreshCompletionTimer = null;
     let hotUsagePoller = null;
     ${lifecycle}
-    ({ beginRefresh, endRefresh, stopHotUsagePolling, startHotUsagePolling,
+    ({ beginRefresh, endRefresh, stopHotUsagePolling, startHotUsagePolling, pollHotUsage,
        evaluate: (usage) => evaluateHotUsagePoll(hotUsagePoller, usage) });
   `, context);
-  return { api, buttons, messages, status, timers };
+  return { api, buttons, messages, status, timers, usageRequests };
 }
 
 for (const buttonId of ["refresh-button", "usage-refresh-button"]) {
@@ -93,6 +96,22 @@ test("a click while hosts are awaited starts the refresh over", () => {
   assert.equal(buttons[0].refreshing, true);
   assert.equal(buttons[1].refreshing, false);
   assert.equal(api.beginRefresh("usage-refresh-button"), false, "no second refresh while one is being started");
+  assert.equal(buttons[1].title, "Refresh usage", "the button left behind does not keep the old waiting title");
+});
+
+test("starting over cancels a poll still waiting for its answer", async () => {
+  const { api, usageRequests } = setup();
+  const host = { hostId: "laptop", category: "hot", generatedAt: "2026-10-21T12:00:00Z", status: "online" };
+  api.beginRefresh("usage-refresh-button");
+  api.startHotUsagePolling(new Map([["laptop", { generatedAt: Date.parse(host.generatedAt), error: null }]]), { hosts: [host] }, Date.now(), new Set(["laptop"]));
+  api.endRefresh();
+  const poll = api.pollHotUsage();
+  assert.equal(usageRequests.length, 1);
+  assert.equal(usageRequests[0].signal.aborted, false);
+  api.beginRefresh("usage-refresh-button");
+  assert.equal(usageRequests[0].signal.aborted, true, "the late answer is not applied");
+  usageRequests[0].resolve(null);
+  await poll;
 });
 
 test("a host that cannot be woken is waited on through the grace period, then skipped", () => {
@@ -106,11 +125,13 @@ test("a host that cannot be woken is waited on through the grace period, then sk
   api.endRefresh();
   assert.equal(api.evaluate({ hosts: [freshLocal, laptop] }), false, "the flag may predate this refresh");
   assert.equal(status.textContent, "Waiting for fresh usage from laptop…");
+  assert.equal(messages.length, 0);
 
   const late = setup();
   late.api.beginRefresh("usage-refresh-button");
-  late.api.startHotUsagePolling(baseline, { hosts: [local, laptop] }, Date.now() - 15_001, new Set(["local", "laptop"]));
+  late.api.startHotUsagePolling(baseline, { hosts: [freshLocal, laptop] }, Date.now() - 15_001, new Set(["local", "laptop"]));
   late.api.endRefresh();
+  assert.equal(late.status.textContent, "Waiting for fresh usage from laptop…", "the usage the refresh starts from never skips a host");
   assert.equal(late.api.evaluate({ hosts: [freshLocal, laptop] }), true);
   assert.equal(late.status.textContent, "Hot usage refresh partially complete: laptop not reachable");
   assert.deepEqual(late.messages.slice(-1), ["Hot usage refresh partially complete: laptop not reachable"]);
@@ -119,9 +140,10 @@ test("a host that cannot be woken is waited on through the grace period, then sk
   alone.api.beginRefresh("usage-refresh-button");
   alone.api.startHotUsagePolling(baseline, { hosts: [laptop] }, Date.now() - 15_001, new Set(["laptop"]));
   alone.api.endRefresh();
+  assert.equal(alone.api.evaluate({ hosts: [laptop] }), true);
   assert.ok(alone.buttons.every((button) => !button.disabled && !button.refreshing));
   assert.equal(alone.status.textContent, "Hot usage refresh failed: laptop not reachable");
-  assert.equal(messages.length, 0);
+  assert.deepEqual(alone.messages, ["Hot usage refresh failed: laptop not reachable"]);
 });
 
 test("starting another refresh cancels the previous completion timer", () => {

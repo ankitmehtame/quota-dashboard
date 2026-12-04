@@ -169,8 +169,9 @@ const remoteLocalTriggerPort = (() => {
 })();
 const REMOTE_TRIGGER_TIMEOUT_MS = 3_000;
 /**
- * When a wake could last not reach each remote host. Until the host is heard from again it is reported unreachable, so
- * the browser stops waiting on a refresh it cannot run. In memory only: a restart forgets it, and the next wake retries.
+ * When the last wake that could not reach each remote host was sent. Until the host is heard from after that it is
+ * reported unreachable, so the browser stops waiting on a refresh it cannot run. A check-in while the wake was timing
+ * out counts: the host fetched its command. In memory only: a restart forgets it, and the next wake retries.
  */
 const remoteWakeFailures = new Map<string, number>();
 // Under USAGE_DATA_DIR, so instances with different usage roots never share it. A host ID cannot start with a dot,
@@ -952,6 +953,7 @@ async function wakeRemoteHost(hostId: string, requestId: string, category: strin
   if (!triggerUrl || !remoteApiToken) return;
   let target = "unknown";
   try { target = new URL(triggerUrl).host; } catch { /* Validated when stored. */ }
+  const sentAt = Date.now();
   try {
     const response = await fetch(triggerUrl, {
       method: "POST",
@@ -961,11 +963,15 @@ async function wakeRemoteHost(hostId: string, requestId: string, category: strin
       signal: AbortSignal.timeout(REMOTE_TRIGGER_TIMEOUT_MS),
     });
     await response.body?.cancel().catch(() => undefined);
-    // Any answer means the agent is up, even one that refused the wake: it still fetches commands on its own schedule.
-    if (remoteWakeFailures.delete(hostId)) dashboardCache.clear();
+    // An answer from the agent means it is up, even one that refused the wake: it still fetches commands on its own
+    // schedule. A gateway error is a reverse proxy answering for an agent it could not reach.
+    if ([502, 503, 504].includes(response.status)) {
+      remoteWakeFailures.set(hostId, sentAt);
+      dashboardCache.clear();
+    } else if (remoteWakeFailures.delete(hostId)) dashboardCache.clear();
     dailyLogger.log(`[${category}] [remote] [${requestId}] trigger ${response.ok ? "sent" : "failed"} target=${hostId} url=${target} status=${response.status}`);
   } catch (error) {
-    remoteWakeFailures.set(hostId, Date.now());
+    remoteWakeFailures.set(hostId, sentAt);
     dashboardCache.clear();
     dailyLogger.log(`[${category}] [remote] [${requestId}] trigger failed target=${hostId} url=${target} error=${error instanceof Error && error.name === "TimeoutError" ? "timeout" : "network"}`);
   }

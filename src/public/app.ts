@@ -163,8 +163,8 @@ type UsageSourceConfig = { enabled: boolean };
 const HOT_USAGE_POLL_INTERVAL_MS = 5_000;
 const HOT_USAGE_RETRY_GRACE_PERIOD_MS = 15_000;
 const HOT_USAGE_POLL_TIMEOUT_MS = 2 * 60 * 1000;
-/** A poll that gets no answer in this time is abandoned, so a hung request cannot stall the refresh. */
-const HOT_USAGE_REQUEST_TIMEOUT_MS = 20_000;
+/** A usage request of a refresh that gets no answer in this time is abandoned, so a hung request cannot stall it. */
+const USAGE_REQUEST_TIMEOUT_MS = 20_000;
 let activeChartTooltip: { anchor: HTMLElement; tooltip: HTMLElement } | null = null;
 let activeQuotaTooltip: { anchor: HTMLElement; tooltip: HTMLElement } | null = null;
 // Set while a redraw puts focus back, so a tooltip the user had dismissed does not reopen by itself.
@@ -175,7 +175,7 @@ let activeHostStatusPopover: { anchor: HTMLButtonElement; popover: HTMLElement }
 let activeDetailsTrigger: HTMLButtonElement | null = null;
 let activeModelDetails: { model: string; provider: string } | null = null;
 type HotUsageBaseline = Map<string, { generatedAt: number; error: string | null }>;
-let hotUsagePoller: { timer: number; startedAt: number; baseline: HotUsageBaseline; targetHostIds: Set<string>; retryGraceHostIds: Set<string>; requestInFlight: boolean } | null = null;
+let hotUsagePoller: { timer: number; startedAt: number; baseline: HotUsageBaseline; targetHostIds: Set<string>; retryGraceHostIds: Set<string>; requestInFlight: boolean; request: AbortController | null } | null = null;
 let activeRefreshes = 0;
 let activeRefreshButton: string | null = null;
 let completedRefreshButton: string | null = null;
@@ -1636,7 +1636,12 @@ function setUsageLoading(loading: boolean): void {
  * or unwritable queue): the local refresh and the other hosts still run, so the page carries on.
  */
 async function startUsageRefresh(): Promise<string | null> {
-  const response = await fetch("/api/v1/usage/refresh", { method: "POST" });
+  let response: Response;
+  try {
+    response = await fetch("/api/v1/usage/refresh", { method: "POST", signal: AbortSignal.timeout(USAGE_REQUEST_TIMEOUT_MS) });
+  } catch {
+    throw new Error("Usage refresh could not be started");
+  }
   if (!response.ok) {
     const result = await response.json().catch(() => ({})) as { failedHosts?: string[]; fullHosts?: string[] };
     const skipped = [...(result.failedHosts ?? []), ...(result.fullHosts ?? [])];
@@ -1674,11 +1679,15 @@ function setRefreshStatus(message: string): void {
   updateRefreshButtons();
 }
 
+function defaultRefreshTitle(buttonId: string): string {
+  return buttonId === "refresh-button" ? "Force-refresh quotas and start usage refresh" : "Refresh usage";
+}
+
 function clearRefreshCompletion(): void {
   if (refreshCompletionTimer !== null) window.clearTimeout(refreshCompletionTimer);
   refreshCompletionTimer = null;
   document.querySelectorAll<HTMLButtonElement>("#refresh-button, #usage-refresh-button").forEach((button) => {
-    if (button.id === completedRefreshButton) button.title = button.id === "refresh-button" ? "Force-refresh quotas and start usage refresh" : "Refresh usage";
+    if (button.id === completedRefreshButton) button.title = defaultRefreshTitle(button.id);
   });
   completedRefreshButton = null;
   updateRefreshButtons();
@@ -1687,11 +1696,13 @@ function clearRefreshCompletion(): void {
 function stopHotUsagePolling(): void {
   if (!hotUsagePoller) return;
   window.clearTimeout(hotUsagePoller.timer);
+  // A poll answered after a newer refresh began would put older usage back on screen.
+  hotUsagePoller.request?.abort();
   hotUsagePoller = null;
   updateRefreshButtons();
 }
 
-function evaluateHotUsagePoll(poller: NonNullable<typeof hotUsagePoller>, usage: Usage | null): boolean {
+function evaluateHotUsagePoll(poller: NonNullable<typeof hotUsagePoller>, usage: Usage | null, initial = false): boolean {
   if (hotUsagePoller !== poller) return true;
   const hosts = usage?.hosts || [];
   const targetHosts = [...poller.targetHostIds].map((hostId) => hosts.find((host) => host.hostId === hostId));
@@ -1699,8 +1710,9 @@ function evaluateHotUsagePoll(poller: NonNullable<typeof hotUsagePoller>, usage:
   const graceExpired = Date.now() - poller.startedAt >= HOT_USAGE_RETRY_GRACE_PERIOD_MS;
   const availableHosts = presentTargetHosts.filter((host) => host.active !== false && host.status !== "offline");
   // A host the dashboard could not wake is waited on through the grace period: the flag can predate this refresh, and
-  // the wake sent for it may still be on its way. After that the refresh finishes without it.
-  const unreachableHostIds = graceExpired ? availableHosts.filter((host) => host.unreachable && !host.error).map((host) => host.hostId) : [];
+  // the wake sent for it may still be on its way. After that the refresh finishes without it. The usage a refresh
+  // starts from can have been read before that wake ended (Refresh all also waits on quotas), so it never decides this.
+  const unreachableHostIds = graceExpired && !initial ? availableHosts.filter((host) => host.unreachable && !host.error).map((host) => host.hostId) : [];
   const reachableHosts = availableHosts.filter((host) => !unreachableHostIds.includes(host.hostId));
   const completionHosts = reachableHosts.filter((host) => !host.error);
   const completionHostIds = new Set(completionHosts.map((host) => host.hostId));
@@ -1778,11 +1790,16 @@ async function pollHotUsage(): Promise<void> {
   const poller = hotUsagePoller;
   if (!poller || poller.requestInFlight) return;
   poller.requestInFlight = true;
+  const request = new AbortController();
+  poller.request = request;
+  const timeout = window.setTimeout(() => request.abort(), USAGE_REQUEST_TIMEOUT_MS);
   try {
-    const usage = await loadUsage(true, HOT_USAGE_REQUEST_TIMEOUT_MS);
+    const usage = await loadUsage(true, request.signal);
     evaluateHotUsagePoll(poller, usage);
   } finally {
+    window.clearTimeout(timeout);
     if (hotUsagePoller === poller) {
+      poller.request = null;
       poller.requestInFlight = false;
       if (Date.now() - poller.startedAt < HOT_USAGE_POLL_TIMEOUT_MS) {
         poller.timer = window.setTimeout(() => void pollHotUsage(), HOT_USAGE_POLL_INTERVAL_MS);
@@ -1799,10 +1816,10 @@ function startHotUsagePolling(baseline: HotUsageBaseline, initialUsage: Usage | 
   }
   setRefreshStatus("Waiting for fresh usage from hosts…");
   const retryGraceHostIds = new Set([...targetHostIds].filter((hostId) => Boolean(baseline.get(hostId)?.error)));
-  const poller = { timer: 0, startedAt, baseline, targetHostIds, retryGraceHostIds, requestInFlight: false };
+  const poller = { timer: 0, startedAt, baseline, targetHostIds, retryGraceHostIds, requestInFlight: false, request: null };
   hotUsagePoller = poller;
   updateRefreshButtons();
-  if (evaluateHotUsagePoll(poller, initialUsage || null)) return;
+  if (evaluateHotUsagePoll(poller, initialUsage || null, true)) return;
   poller.timer = window.setTimeout(() => void pollHotUsage(), HOT_USAGE_POLL_INTERVAL_MS);
 }
 
@@ -1833,6 +1850,8 @@ function beginRefresh(buttonId: string): boolean {
   stopHotUsagePolling();
   activeRefreshes += 1;
   clearRefreshCompletion();
+  // The other button may still show the last refresh's status.
+  document.querySelectorAll<HTMLButtonElement>("#refresh-button, #usage-refresh-button").forEach((button) => { button.title = defaultRefreshTitle(button.id); });
   activeRefreshButton = buttonId;
   setRefreshStatus("Loading saved usage…");
   updateRefreshButtons();
@@ -1844,7 +1863,7 @@ function endRefresh(): void {
   updateRefreshButtons();
 }
 
-async function loadUsage(silent = false, timeoutMs?: number): Promise<Usage | null> {
+async function loadUsage(silent = false, signal?: AbortSignal): Promise<Usage | null> {
   if (!state.dashboard) {
     await loadDashboard();
     const refreshedDashboard = state.dashboard as Dashboard | null;
@@ -1854,9 +1873,10 @@ async function loadUsage(silent = false, timeoutMs?: number): Promise<Usage | nu
   if (scroll) state.chartScrollLeft = scroll.scrollLeft;
   if (!silent) setUsageLoading(true);
   try {
-    const response = await fetch(`/api/v1/usage?${usageQuery()}`, timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : undefined);
+    const response = await fetch(`/api/v1/usage?${usageQuery()}`, signal ? { signal } : undefined);
     if (!response.ok) throw new Error("Usage request failed");
     const data = await response.json() as UsageResponse;
+    if (signal?.aborted) return null;
     sampleServerClock(data.serverNow);
     const usage = mergeUsageSources(data.usage);
     state.dashboard = { ...state.dashboard, usage, serverNow: data.serverNow };
@@ -2466,7 +2486,7 @@ $("#usage-refresh-button").addEventListener("click", async () => {
     startedAt = Date.now();
     const warning = await startUsageRefresh();
     refreshStarted = true;
-    initialUsage = await loadUsage();
+    initialUsage = await loadUsage(false, AbortSignal.timeout(USAGE_REQUEST_TIMEOUT_MS));
     if (!initialUsage) throw new Error("Usage could not be loaded. Refresh usage to try again.");
     showToast(warning ?? "Usage refresh started");
   } catch (error) {
