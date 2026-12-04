@@ -568,19 +568,10 @@ function isCalendarDate(value: unknown): value is string {
   return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
 
-/** True unless one of the runs is a hot run from the last 10 minutes. */
-function localHotIsStale(runs: Array<{ category: string; generatedAt: string }>): boolean {
-  return !runs.some((run) => run.category === "hot" && Date.now() - Date.parse(run.generatedAt) <= 10 * 60 * 1000);
-}
-
-/**
- * Today's raw snapshot counts a hot run that found no usage. A later cold run for today replaces that snapshot
- * but keeps the hot per-tool files, so those are checked before queuing another run.
- */
+/** Today's snapshot prefers the latest hot run, so an idle day or a later cold run for today still counts as fresh. */
 async function localHotNeedsRun(today: string): Promise<boolean> {
   const snapshot = await usageStore.readSnapshot(localHostId, today);
-  if (!localHotIsStale(snapshot ? [snapshot] : [])) return false;
-  return localHotIsStale(await usageStore.readNormalized(localHostId, today, today));
+  return !snapshot || snapshot.category !== "hot" || !(Date.now() - Date.parse(snapshot.generatedAt) <= 10 * 60 * 1000);
 }
 
 function previousDate(value: string): string {

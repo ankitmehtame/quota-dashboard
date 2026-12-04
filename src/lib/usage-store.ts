@@ -9,6 +9,8 @@ export { normalizeUsageToolId } from "./usage-source-id.js";
 
 const MAX_ID_LENGTH = 128;
 const MAX_RAW_ARCHIVES = 3;
+/** Metadata of the date's latest hot run. A later cold run can replace raw.json, so freshness reads this first. */
+const HOT_SNAPSHOT_FILE = "raw.hot.json";
 
 export type RawUsageContainer = {
   schemaVersion: number;
@@ -40,7 +42,7 @@ export type NormalizedToolUsage = {
 };
 
 /** Metadata of a persisted run, without its usage data. */
-export type UsageSnapshot = {
+export type StoredRunSnapshot = {
   hostId: string;
   date: string;
   timezone: string;
@@ -259,13 +261,20 @@ async function archiveRaw(rawPath: string, directory: string, now: Date, log: (m
       throw error;
     }
     try {
-      const archives = (await readdir(directory)).filter((name) => /^raw\..+\.json$/.test(name)).sort((a, b) => b.localeCompare(a));
+      const archives = (await readdir(directory)).filter((name) => /^raw\.\d{4}-.+\.json$/.test(name)).sort((a, b) => b.localeCompare(a));
       await Promise.all(archives.slice(MAX_RAW_ARCHIVES).map((archive) => rm(join(directory, archive), { force: true })));
     } catch (error) {
       log(`Raw archive pruning failed in ${directory}: ${error instanceof Error ? error.message : String(error)}`);
     }
     return name;
   }
+}
+
+function snapshotFrom(hostId: string, date: string, value: unknown): StoredRunSnapshot | null {
+  if (!isObject(value) || typeof value.generatedAt !== "string" || !Number.isFinite(Date.parse(value.generatedAt))
+    || typeof value.category !== "string" || !value.category || typeof value.timezone !== "string" || !value.timezone) return null;
+  const range = isObject(value.range) && typeof value.range.from === "string" && typeof value.range.to === "string" ? { from: value.range.from, to: value.range.to } : undefined;
+  return { hostId, date, timezone: value.timezone, category: value.category, generatedAt: value.generatedAt, ...(range ? { range } : {}) };
 }
 
 export class FilesystemUsageStore {
@@ -313,6 +322,10 @@ export class FilesystemUsageStore {
     const tempFiles: Array<{ temp: string; target: string }> = [];
     try {
       tempFiles.push({ temp: await writeTempFile(directory, rawContents), target: rawPath });
+      if (container.category === "hot") {
+        const { data: _data, ...metadata } = container;
+        tempFiles.push({ temp: await writeTempFile(directory, `${JSON.stringify(metadata)}\n`), target: join(directory, HOT_SNAPSHOT_FILE) });
+      }
       for (const toolId of toolIds) {
         const normalized = containerForFile(container, toolId, grouped.get(toolId) || []);
         tempFiles.push({ temp: await writeTempFile(directory, `${JSON.stringify(normalized)}\n`), target: join(directory, `${toolId}.json`) });
@@ -388,13 +401,26 @@ export class FilesystemUsageStore {
   }
 
   /**
-   * Read the metadata of one persisted run, including runs that found no usage.
-   * Host freshness comes from here: an idle host still writes a raw.json with an empty `daily` list.
+   * Read the run metadata that decides a host's freshness for one date, including runs that found no usage.
+   * An idle host still writes a raw.json with an empty `daily` list. The latest hot run wins over a later cold run
+   * for the same date, because the refresh poll waits for hot runs. Per-tool files are the last resort when the raw
+   * files are missing or unreadable.
    */
-  async readSnapshot(hostId: string, date: string): Promise<UsageSnapshot | null> {
+  async readSnapshot(hostId: string, date: string): Promise<StoredRunSnapshot | null> {
     const safeHostId = sanitizeHostId(hostId);
     if (!isCalendarDate(date)) throw new Error("Invalid usage date");
-    const path = join(datePath(this.dataRoot, safeHostId, date), "raw.json");
+    const directory = datePath(this.dataRoot, safeHostId, date);
+    for (const name of [HOT_SNAPSHOT_FILE, "raw.json"]) {
+      const snapshot = await this.readSnapshotFile(safeHostId, date, join(directory, name));
+      if (snapshot) return snapshot;
+    }
+    const files = await this.readNormalized(safeHostId, date, date);
+    if (files.length === 0) return null;
+    const newest = files.reduce((latest, file) => Date.parse(file.generatedAt) > Date.parse(latest.generatedAt) ? file : latest);
+    return snapshotFrom(safeHostId, date, newest);
+  }
+
+  private async readSnapshotFile(hostId: string, date: string, path: string): Promise<StoredRunSnapshot | null> {
     let raw: unknown;
     try {
       raw = await readJson(path);
@@ -403,20 +429,16 @@ export class FilesystemUsageStore {
       this.log(`Skipping unreadable usage snapshot ${path}: ${error instanceof Error ? error.message : String(error)}`);
       return null;
     }
-    if (!isObject(raw) || typeof raw.generatedAt !== "string" || !Number.isFinite(Date.parse(raw.generatedAt))
-      || typeof raw.category !== "string" || !raw.category || typeof raw.timezone !== "string" || !raw.timezone) {
-      this.log(`Skipping invalid usage snapshot ${path}`);
-      return null;
-    }
-    const range = isObject(raw.range) && typeof raw.range.from === "string" && typeof raw.range.to === "string" ? { from: raw.range.from, to: raw.range.to } : undefined;
-    return { hostId: safeHostId, date, timezone: raw.timezone, category: raw.category, generatedAt: raw.generatedAt, ...(range ? { range } : {}) };
+    const snapshot = snapshotFrom(hostId, date, raw);
+    if (!snapshot) this.log(`Skipping invalid usage snapshot ${path}`);
+    return snapshot;
   }
 
   /**
    * Read the snapshot for a host's newest stored date, independent of a query range.
    * Dates after `notAfter` are skipped: a backfill for a future date finds no usage and must not hide today's run.
    */
-  async readLatestSnapshot(hostId: string, notAfter: string): Promise<UsageSnapshot | null> {
+  async readLatestSnapshot(hostId: string, notAfter: string): Promise<StoredRunSnapshot | null> {
     const safeHostId = sanitizeHostId(hostId);
     if (!isCalendarDate(notAfter)) throw new Error("Invalid usage date");
     const hostRoot = join(this.dataRoot, safeHostId);

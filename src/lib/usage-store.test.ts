@@ -351,6 +351,44 @@ test("readLatestSnapshot falls back past a snapshot with invalid metadata", asyn
   });
 });
 
+test("readSnapshot keeps a date's hot run when a later cold run replaces raw.json", async () => {
+  await withStore(async (store, root) => {
+    await store.ingest(container({ daily: [] }, { category: "hot", runId: "hot", generatedAt: "2026-09-18T11:00:00.000Z" }));
+    await store.ingest(container({ daily: [] }, { category: "cold", runId: "cold", generatedAt: "2026-09-18T11:30:00.000Z" }));
+    const raw = JSON.parse(await readFile(join(root, "my-laptop", "2026", "09", "18", "raw.json"), "utf8"));
+    assert.equal(raw.category, "cold");
+    const snapshot = await store.readSnapshot("my-laptop", "2026-09-18");
+    assert.equal(snapshot?.category, "hot");
+    assert.equal(snapshot?.generatedAt, "2026-09-18T11:00:00.000Z");
+    assert.equal((await store.readLatestSnapshot("my-laptop", "2026-09-18"))?.category, "hot");
+  });
+});
+
+test("readSnapshot falls back to per-tool files when raw.json is unreadable", async () => {
+  await withStore(async (store, root) => {
+    await store.ingest(container({ daily: [row("codex", 1)] }, { category: "cold", generatedAt: "2026-09-18T11:00:00.000Z" }));
+    await writeFile(join(root, "my-laptop", "2026", "09", "18", "raw.json"), "not json");
+    const snapshot = await store.readSnapshot("my-laptop", "2026-09-18");
+    assert.equal(snapshot?.category, "cold");
+    assert.equal(snapshot?.generatedAt, "2026-09-18T11:00:00.000Z");
+  });
+});
+
+test("the hot snapshot file is neither a tool nor a raw archive", async () => {
+  await withStore(async (store, root) => {
+    const directory = join(root, "my-laptop", "2026", "09", "18");
+    for (let index = 0; index < 5; index += 1) {
+      // Dropping a tool archives raw.json, so this cycles through more archives than the store keeps.
+      await store.ingest(container({ daily: [row(index % 2 ? "codex" : "claude", 1)] }, { category: "hot", runId: `run-${index}`, generatedAt: `2026-09-18T11:0${index}:00.000Z` }));
+    }
+    const names = await readdir(directory);
+    assert.ok(names.includes("raw.hot.json"));
+    assert.equal(names.filter((name) => /^raw\.\d{4}-/.test(name)).length, 3);
+    assert.deepEqual(await store.listToolIds(), ["claude", "codex"]);
+    assert.equal((await store.readSnapshot("my-laptop", "2026-09-18"))?.generatedAt, "2026-09-18T11:04:00.000Z");
+  });
+});
+
 test("readSnapshot returns null for a missing or invalid snapshot", async () => {
   await withStore(async (store, root) => {
     assert.equal(await store.readSnapshot("my-laptop", "2026-09-18"), null);

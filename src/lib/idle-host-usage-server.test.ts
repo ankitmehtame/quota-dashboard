@@ -44,7 +44,7 @@ async function hotRuns(counter: string): Promise<number> {
 
 type UsageHostResponse = { hostId: string; category: string | null; generatedAt: string | null; stale: boolean };
 
-test("hosts whose latest run found no usage count as fresh", { timeout: 60_000 }, async () => {
+test("hosts whose latest run found no usage count as fresh", { timeout: 120_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), "quota-idle-host-test-"));
   const data = join(root, "usage");
   const logs = join(root, "logs");
@@ -64,9 +64,9 @@ printf '{"daily":[]}\\n'
 
   // An idle remote host: older usage from a cold run, then a newer hot run that found nothing.
   // The fixtures and the server must agree on today's date. The test takes a few seconds, so start after UTC midnight
-  // rather than in the last 30 seconds before it.
+  // rather than in the last minute before it.
   const untilMidnight = 86_400_000 - (Date.now() % 86_400_000);
-  if (untilMidnight < 30_000) await new Promise((resolve) => setTimeout(resolve, untilMidnight + 1_000));
+  if (untilMidnight < 60_000) await new Promise((resolve) => setTimeout(resolve, untilMidnight + 1_000));
   const now = new Date();
   const today = now.toISOString().slice(0, 10);
   const older = new Date(now.getTime() - 3 * 86_400_000).toISOString().slice(0, 10);
@@ -78,9 +78,11 @@ printf '{"daily":[]}\\n'
     data: { daily: [{ date: older, agent: "codex", modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: 2, cost: 1 }] }] },
   });
   await store.ingest({ schemaVersion: 2, hostId: "idle-mac", date: today, timezone: "UTC", category: "hot", runId: "hot-run", generatedAt: remoteHotAt, data: { daily: [] } });
-  // A backfill that reached into tomorrow found nothing. It must not hide today's hot run.
-  const tomorrow = new Date(now.getTime() + 86_400_000).toISOString().slice(0, 10);
-  await store.ingest({ schemaVersion: 2, hostId: "idle-mac", date: tomorrow, timezone: "UTC", category: "cold", runId: "future-cold", generatedAt: new Date(now.getTime() - 30_000).toISOString(), data: { daily: [] } });
+  // A cold run for today that found nothing finished after the hot run. The hot run still decides freshness.
+  await store.ingest({ schemaVersion: 2, hostId: "idle-mac", date: today, timezone: "UTC", category: "cold", runId: "same-day-cold", generatedAt: new Date(now.getTime() - 20_000).toISOString(), data: { daily: [] } });
+  // A backfill that reached into a future date found nothing. It must not hide today's hot run.
+  const future = new Date(now.getTime() + 2 * 86_400_000).toISOString().slice(0, 10);
+  await store.ingest({ schemaVersion: 2, hostId: "idle-mac", date: future, timezone: "UTC", category: "cold", runId: "future-cold", generatedAt: new Date(now.getTime() - 30_000).toISOString(), data: { daily: [] } });
 
   const port = await freePort();
   const child = spawn(process.execPath, [serverPath], {
@@ -98,6 +100,7 @@ printf '{"daily":[]}\\n'
       CCUSAGE_HOT_INTERVAL_MS: "600000",
       CCUSAGE_COLD_INTERVAL_MS: "600000",
       CCUSAGE_COLD_MODE: "offline",
+      MQTT_STALE_AFTER_SECONDS: "900",
       HOT_COUNTER: counter,
       MQTT_ENABLED: "false",
     },
@@ -131,8 +134,7 @@ printf '{"daily":[]}\\n'
     assert.equal(await hotRuns(counter), runsAfterStartup, "usage requests must not queue more hot runs");
     assert.doesNotMatch(await readLogs(logs), /job accepted source=on-demand/);
 
-    // A same-day cold run that found nothing replaces today's raw snapshot but keeps hot per-tool files.
-    // Those still count, so no hot run is queued.
+    // A same-day cold run that found nothing replaces today's raw.json. The hot run still counts, so no hot run is queued.
     const local = (date: string, category: string, generatedAt: string, daily: unknown[]) => store.ingest({
       schemaVersion: 2, hostId: "local-box", date, timezone: "UTC", category, runId: `${category}-${generatedAt}`, generatedAt, data: { daily },
     });
@@ -141,9 +143,9 @@ printf '{"daily":[]}\\n'
     await local(today, "cold", new Date().toISOString(), []);
     await usage();
     await new Promise((resolve) => setTimeout(resolve, 500));
-    assert.equal(await hotRuns(counter), runsAfterStartup, "retained hot per-tool files keep the local host fresh");
+    assert.equal(await hotRuns(counter), runsAfterStartup, "the latest hot run keeps the local host fresh");
 
-    // Once the hot per-tool files are older than 10 minutes, a usage request queues a hot run.
+    // Once the latest hot run is older than 10 minutes, a usage request queues a hot run.
     const old = new Date(Date.now() - 11 * 60_000).toISOString();
     await local(today, "hot", old, [usageRow]);
     await local(today, "cold", new Date().toISOString(), []);
