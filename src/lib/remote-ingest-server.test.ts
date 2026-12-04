@@ -131,6 +131,11 @@ test("remote agents push usage, receive queued commands and acknowledge them ove
     assert.equal(late.status, 200);
     ({ hosts } = await usageHosts(base));
     assert.equal(hosts.find((host) => host.hostId === "laptop")?.generatedAt, run.generatedAt, "the newer run stays");
+    // So is one from the agent's previous process, sent before it restarted.
+    const previousProcess = await post(base, ingestBody({ publisherId: "agent-0", sequence: 50, run: { ...run, runId: "hot-run-old", generatedAt: new Date(now - 120_000).toISOString() } }));
+    assert.equal(previousProcess.status, 200);
+    ({ hosts } = await usageHosts(base));
+    assert.equal(hosts.find((host) => host.hostId === "laptop")?.generatedAt, run.generatedAt, "a restart does not let an older run in");
     assert.deepEqual(hosts.map((host) => host.hostId).filter((id) => id.includes("remote-hosts")), [], "the queue directory is not a host");
 
     // A refresh is queued before the 202, so a fetch right after it finds the command; the agent is woken.
