@@ -528,8 +528,9 @@ export class FilesystemUsageStore {
   /**
    * The newest generatedAt among a date's stored hot and raw snapshots, ignoring any stamped after `notAfter` (a clock
    * that ran ahead), or null when none qualifies. Used to keep a late, older upload from replacing newer usage, so it
-   * fails closed: a missing file counts as no usage, and a file that is not valid JSON as no usage it can protect (the
-   * upload repairs it), but any other read error is thrown rather than read as "nothing newer is stored".
+   * fails closed: a missing file counts as no usage, and a file that is not valid JSON as no usage it can protect (what
+   * happens to it is then up to `ingest`), but any other read error is thrown rather than read as "nothing newer is
+   * stored".
    */
   async newestStoredAt(hostId: string, date: string, notAfter: number): Promise<number | null> {
     const safeHostId = sanitizeHostId(hostId);

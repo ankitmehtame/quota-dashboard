@@ -27,6 +27,7 @@ export const MAX_COMMAND_DELIVERIES = 5;
 export const MAX_REMOTE_HOSTS = 64;
 const MAX_COMMANDS_PER_HOST = 64;
 const MAX_ALIASES = 16;
+const MAX_RETIRED_PUBLISHERS = 8;
 /**
  * How far ahead of the dashboard's clock a stored hot run may claim to be before it stops blocking older runs. The same
  * minute the usage store and the freshness check allow, so a run they would accept is never skipped here.
@@ -57,6 +58,8 @@ export type RemoteHostRecord = {
   sequence: number;
   /** When the newest accepted request was sent, so a late request from an earlier agent process cannot take over. */
   sentAt: string | null;
+  /** Agent processes that checked in offline: they have shut down, so a late request from one never takes over. */
+  retiredPublishers: string[];
   /** The sequence of the request that set status, so a later request without a status cannot shadow it. */
   statusSequence: number;
   /** The agent process, sequence and generatedAt of the newest hot run stored, so a late, older upload cannot replace it. */
@@ -79,7 +82,7 @@ export type RemoteHostStoreOptions = {
 };
 
 function emptyRecord(hostId: string): RemoteHostRecord {
-  return { hostId, lastSeen: null, status: null, statusAt: null, error: null, timezone: null, triggerUrl: null, publisherId: null, sequence: -1, sentAt: null, statusSequence: -1, hotPublisherId: null, hotSequence: -1, hotGeneratedAt: null, ingestError: null, commands: [] };
+  return { hostId, lastSeen: null, status: null, statusAt: null, error: null, timezone: null, triggerUrl: null, publisherId: null, sequence: -1, sentAt: null, retiredPublishers: [], statusSequence: -1, hotPublisherId: null, hotSequence: -1, hotGeneratedAt: null, ingestError: null, commands: [] };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -121,6 +124,7 @@ function parseHostRecord(value: unknown): RemoteHostRecord | null {
     publisherId: optionalString(value.publisherId),
     sequence: Number.isSafeInteger(value.sequence) ? value.sequence as number : -1,
     sentAt: optionalString(value.sentAt),
+    retiredPublishers: Array.isArray(value.retiredPublishers) ? value.retiredPublishers.filter((id): id is string => typeof id === "string").slice(-MAX_RETIRED_PUBLISHERS) : [],
     statusSequence: Number.isSafeInteger(value.statusSequence) ? value.statusSequence as number : Number.isSafeInteger(value.sequence) ? value.sequence as number : -1,
     hotPublisherId: optionalString(value.hotPublisherId),
     hotSequence: Number.isSafeInteger(value.hotSequence) ? value.hotSequence as number : -1,
@@ -242,7 +246,8 @@ export class RemoteHostStore {
       // time ahead of the dashboard's clock does not block, so a corrected clock is not locked out; nor does a
       // process that checked out offline, which has shut down, so a restart with a clock set back is accepted.
       const lastSentAt = Date.parse(record.sentAt ?? "");
-      if (newProcess && record.status !== "offline" && Number.isFinite(lastSentAt) && Date.parse(request.sentAt) < lastSentAt && lastSentAt <= this.now() + HOT_CLOCK_SKEW_MS) {
+      const retired = newProcess && record.retiredPublishers.includes(request.publisherId);
+      if (retired || (newProcess && record.status !== "offline" && Number.isFinite(lastSentAt) && Date.parse(request.sentAt) < lastSentAt && lastSentAt <= this.now() + HOT_CLOCK_SKEW_MS)) {
         // Its acknowledgements still count, but its timezone problem is not the current process's, so the host's
         // ingest error is left as it is.
         this.applyCompleted(record, request);
@@ -266,6 +271,11 @@ export class RemoteHostStore {
         if (request.triggerUrl !== undefined) record.triggerUrl = request.triggerUrl;
       }
       record.ingestError = ingestError;
+      // A process that checked out offline has shut down: remember it, so its late requests cannot reclaim the host
+      // from a successor whose clock reads earlier.
+      if (request.status === "offline" && record.publisherId === request.publisherId && !record.retiredPublishers.includes(request.publisherId)) {
+        record.retiredPublishers = [...record.retiredPublishers, request.publisherId].slice(-MAX_RETIRED_PUBLISHERS);
+      }
       this.applyCompleted(record, request);
       return { result: "recorded" as const, write: true };
     });
