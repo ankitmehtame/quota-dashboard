@@ -208,6 +208,9 @@ test("remote agents push usage, receive queued commands and acknowledge them ove
     // A late request from a replaced agent process is not handed the queued command.
     const stale = await post(base, ingestBody({ publisherId: "agent-replaced", sequence: 99, sentAt: new Date(Date.now() - 3_600_000).toISOString() }));
     assert.deepEqual(((await stale.json()) as { commands: unknown[] }).commands, []);
+    // Nor is a command poll from that process.
+    const stalePoll = await fetch(`${base}/api/v1/remote/commands?hostId=laptop&publisherId=agent-replaced`, { headers: { Authorization: `Bearer ${TOKEN}` } });
+    assert.equal(stalePoll.status, 204);
     const coldDelivery = await post(base, ingestBody({ sequence: 3 }));
     assert.deepEqual(((await coldDelivery.json()) as { commands: Array<{ requestId: string }> }).commands.map((command) => command.requestId), ["cold-req-1"]);
 
