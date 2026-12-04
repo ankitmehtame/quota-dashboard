@@ -920,10 +920,19 @@ async function dispatchRemoteCommand(command: RemoteCommand, httpId: string | un
   }));
 }
 
-/** A 500 naming the remote hosts whose queue could not be written, or null when every write that was tried landed. */
-function remoteWriteFailure(results: Array<{ target: string; result: RemoteDispatchResult }>): { error: string; failedHosts: string[] } | null {
+/**
+ * Why a command did not reach every remote host it was meant for, or null when it did. A write failure is the
+ * dashboard's fault (500); a full queue means the host is behind (429). Either way the caller does not get a 202.
+ */
+function remoteDispatchFailure(results: Array<{ target: string; result: RemoteDispatchResult }>): { status: 500 | 429; body: { error: string; failedHosts: string[]; fullHosts: string[] } } | null {
   const failedHosts = results.filter(({ result }) => result === "failed").map(({ target }) => target);
-  return failedHosts.length ? { error: `Command could not be queued for ${failedHosts.join(", ")}`, failedHosts } : null;
+  const fullHosts = results.filter(({ result }) => result === "full").map(({ target }) => target);
+  if (!failedHosts.length && !fullHosts.length) return null;
+  const reasons = [
+    ...(failedHosts.length ? [`could not be queued for ${failedHosts.join(", ")}`] : []),
+    ...(fullHosts.length ? [`found a full queue on ${fullHosts.join(", ")}`] : []),
+  ];
+  return { status: failedHosts.length ? 500 : 429, body: { error: `Command ${reasons.join(" and ")}`, failedHosts, fullHosts } };
 }
 
 /** Ask an always-on agent to fetch its commands now. Best effort: the command waits in the queue either way. */
@@ -996,7 +1005,8 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
   if (hostId === localHostId) return json(response, 409, { error: "hostId is the dashboard's own host" });
   if (!remoteHosts.has(hostId) && remoteHosts.full) return json(response, 429, { error: "Too many remote hosts" });
   const timezoneError = ingest.timezone === usageTimezone ? null : `Timezone ${ingest.timezone} does not match ${usageTimezone}`;
-  await remoteHosts.recordContact(ingest, timezoneError);
+  // The limit is checked again inside the store: another new host may have taken the last place meanwhile.
+  if (!await remoteHosts.recordContact(ingest, timezoneError)) return json(response, 429, { error: "Too many remote hosts" });
   dashboardCache.clear();
   dailyLogger.log(`remote ingest received httpId=${httpId} host=${hostId}${ingest.status ? ` status=${ingest.status}` : ""}${ingest.run ? ` category=${ingest.run.category} runId=${ingest.run.runId} days=${ingest.run.days.length}` : ""}${ingest.completed?.length ? ` completed=${ingest.completed.length}` : ""}`);
   if (ingest.run && timezoneError) {
@@ -1075,9 +1085,9 @@ async function handleApi(request: import("node:http").IncomingMessage, response:
     const requestId = randomUUID();
     logHotLocal(requestId, `API receipt httpId=${httpId} requestId=${requestId} range=${range.from}..${range.to}`);
     queueLocalHot(false, { httpId, requestId });
-    // A 202 means every remote host has the refresh on disk. The local refresh runs either way.
-    const failure = remoteWriteFailure(await dispatchRemoteCommand({ requestId, category: "hot", from: range.from, to: range.to, mode: "online" }, httpId));
-    if (failure) return json(response, 500, failure);
+    // A 202 means every remote host has the refresh in its queue on disk. The local refresh runs either way.
+    const failure = remoteDispatchFailure(await dispatchRemoteCommand({ requestId, category: "hot", from: range.from, to: range.to, mode: "online" }, httpId));
+    if (failure) return json(response, failure.status, failure.body);
     return json(response, 202, { accepted: true, category: "hot", from: range.from, to: range.to });
   }
   if (request.method === "POST" && url.pathname === "/api/v1/usage/cold") {
@@ -1113,9 +1123,8 @@ async function handleApi(request: import("node:http").IncomingMessage, response:
       // A backfill is accepted only once it is in the queue of the host asked for, or of every host for an all-host request.
       const result = results[0]?.result;
       if (hostId && result === "unknown") return json(response, 404, { error: `Host ${hostId} has not checked in with this dashboard` });
-      if (hostId && result === "full") return json(response, 429, { error: `Command queue for ${hostId} is full` });
-      const failure = remoteWriteFailure(results);
-      if (failure) return json(response, 500, { ...failure, requestId });
+      const failure = remoteDispatchFailure(results);
+      if (failure) return json(response, failure.status, { ...failure.body, requestId });
     }
     return json(response, 202, { accepted: true, requestId, ...(localAccepted === undefined ? {} : { localAccepted }), category: "cold", from, to, mode, hostId: target });
   }
