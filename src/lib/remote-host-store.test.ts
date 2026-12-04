@@ -352,5 +352,9 @@ test("after a clean offline check-in, a restarted agent is accepted even with it
     assert.equal(await store.recordContact(checkIn({ publisherId: "p2", sequence: 1, sentAt: "2026-09-13T11:55:00.000Z", status: "online" }), null), "recorded");
     assert.equal(store.get("laptop")!.status, "online");
     assert.equal(store.get("laptop")!.publisherId, "p2");
+    // A delayed request from the stopped process, stamped later than p2's clock reads, cannot take the host back.
+    assert.equal(await store.recordContact(checkIn({ publisherId: "p1", sequence: 2, sentAt: "2026-09-13T11:59:59.000Z", status: "ok" }), null), "superseded");
+    assert.equal(store.get("laptop")!.publisherId, "p2");
+    assert.equal(store.get("laptop")!.status, "online");
   });
 });
