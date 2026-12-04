@@ -78,3 +78,19 @@ test("keeps a date's error until that date succeeds or a hot run is recorded", a
   await persistence.store(message("mac", "2026-09-18"));
   assert.equal(persistence.error("mac"), null, "a recorded hot run clears the host's errors");
 });
+
+test("a skip check runs in order before the ingest, and its failure is reported like an ingest failure", async () => {
+  const ingested: string[] = [];
+  const failed: string[] = [];
+  const persistence = createRemoteUsagePersistence({
+    ingest: async (item) => { ingested.push(item.date); return { written: true }; },
+    onFailed: (item) => failed.push(item.date),
+  });
+  assert.equal(await persistence.store(message("mac", "2026-09-17"), { skip: async () => true }), "skipped");
+  assert.equal(await persistence.store(message("mac", "2026-09-18"), { skip: async () => false }), "stored");
+  assert.deepEqual(ingested, ["2026-09-18"]);
+  await assert.rejects(persistence.store(message("mac", "2026-09-16"), { skip: async () => { throw new Error("EIO: read failed"); } }), /EIO/);
+  assert.deepEqual(failed, ["2026-09-16"]);
+  assert.equal(persistence.error("mac"), "EIO: read failed");
+  assert.deepEqual(ingested, ["2026-09-18"], "nothing is written when the check fails");
+});
