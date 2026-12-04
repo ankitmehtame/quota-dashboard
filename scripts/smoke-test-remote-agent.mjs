@@ -109,6 +109,9 @@ try {
   // URLs the agent would refuse at startup are refused here, and the existing settings are left alone.
   await assert.rejects(runSetup(setup, linuxEnv(), "quota.example.com\n"), /dashboard URL is not a URL/);
   await assert.rejects(runSetup(setup, linuxEnv(), "\n\n\n\n\n\ny\n\nhttp://10.0.0.5:4174\n"), /trigger URL must end in \/trigger/);
+  // Any other setting the agent would refuse is caught by the agent's own checks before remote.env is replaced.
+  await assert.rejects(runSetup(setup, linuxEnv(), "\n\n\n\n\n\ny\nlocalhost\n\n"), /would stop the agent at startup/);
+  await assert.rejects(runSetup(setup, linuxEnv(), "\n\n\ny\nCF-Access-Client-Id:\nvalue\nn\n\n\n\n"), /would stop the agent at startup: REMOTE_HEADER_KEY_2/);
   assert.equal(await readFile(envFile, "utf8"), envContents);
   assert.ok(envContents.includes(`QUOTA_LOG_DIR='${path.join(homeDir, "custom logs")}'`));
   const systemctlContents = await readFile(systemctlLog, "utf8");
