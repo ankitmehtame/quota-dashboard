@@ -146,7 +146,7 @@ test("the same work waiting for its first delivery is not queued twice", async (
   await withStore(async (store, { reopen }) => {
     await store.recordContact(checkIn(), null);
     assert.equal(await store.enqueue("laptop", cold), "queued");
-    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), "duplicate");
+    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), "coalesced");
     await store.lease("laptop");
     // A retry of the coalesced request is still a duplicate after the work went out, and after a restart.
     assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), "duplicate");

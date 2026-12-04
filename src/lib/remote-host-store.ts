@@ -57,7 +57,8 @@ export type RemoteHostRecord = {
   commands: QueuedCommand[];
 };
 
-export type EnqueueResult = "queued" | "duplicate" | "full" | "unknown";
+/** `coalesced`: merged into the same undelivered work, which still waits for its host, so it is worth a wake. */
+export type EnqueueResult = "queued" | "coalesced" | "duplicate" | "full" | "unknown";
 
 export type RemoteHostStoreOptions = {
   directory: string;
@@ -277,7 +278,7 @@ export class RemoteHostStore {
         && queued.to === command.to && queued.mode === command.mode);
       if (same && (same.aliases?.length ?? 0) < MAX_ALIASES) {
         same.aliases = [...(same.aliases ?? []), command.requestId];
-        return { result: "duplicate", write: true };
+        return { result: "coalesced", write: true };
       }
       if (record.commands.length >= MAX_COMMANDS_PER_HOST) return { result: "full", write: pruned };
       const now = this.now();
