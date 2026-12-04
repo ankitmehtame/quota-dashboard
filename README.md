@@ -438,7 +438,7 @@ a successful live request, never for stale or cached results. Quota markers and 
 countdowns use a monotonic estimate from fresh dashboard/usage server timestamps,
 subject to network delay and server clock error. Measurement age stays separate.
 
-Local usage is collected in the background for one date at a time. The parsed result is separated into Codex, OpenCode, Hermes, and Antigravity groups using its provider/source fields; those groups are independently toggleable in the Providers dialog. Antigravity usage appears when the installed `ccusage` release supports that source. The dashboard reads normalized records from `USAGE_DATA_DIR` immediately and never waits for a `ccusage` process. Each host/date directory also keeps the exact current document in `raw.json` plus timestamped raw backups when a later complete result omits a previously present tool. After a hot run it also keeps that run's metadata, without usage data, in `raw.hot.json`. The dashboard reads that file first to decide whether a host's data is fresh, because a later cold run for the same date replaces `raw.json`. If you restore an older `raw.json` by hand, delete `raw.hot.json` in that directory too. The dashboard does not read provider-local databases directly. Codex/ChatGPT quota is fetched directly from `https://chatgpt.com/backend-api/wham/usage` using the Codex OAuth credentials in `~/.codex/auth.json`; an expired access token is refreshed automatically when the endpoint returns `401`. OpenCode Go supports rolling, weekly, and monthly windows when its dashboard returns them.
+Local usage is collected in the background for one date at a time. The parsed result is separated into Codex, OpenCode, Hermes, and Antigravity groups using its provider/source fields; those groups are independently toggleable in the Providers dialog. Antigravity usage appears when the installed `ccusage` release supports that source. The dashboard reads normalized records from `USAGE_DATA_DIR` immediately and never waits for a `ccusage` process. Each host/date directory also keeps the exact current document in `raw.json` plus timestamped raw backups when a later complete result omits a previously present tool. After a hot run it also keeps that run's metadata, without usage data, in `raw.hot.json`. The dashboard reads that file first to decide whether a host's data is fresh, because a later cold run for the same date replaces `raw.json`. Once every date of a hot run is stored, the host directory's `hot-run.json` records that run, and the dashboard takes the host's freshness from it, so a refresh is not reported complete while one of the run's dates is still being written. If you restore an older `raw.json` by hand, delete `raw.hot.json` in that directory and the host's `hot-run.json` too. The dashboard does not read provider-local databases directly. Codex/ChatGPT quota is fetched directly from `https://chatgpt.com/backend-api/wham/usage` using the Codex OAuth credentials in `~/.codex/auth.json`; an expired access token is refreshed automatically when the endpoint returns `401`. OpenCode Go supports rolling, weekly, and monthly windows when its dashboard returns them.
 
 ### Grok (X Subscription) usage pool
 
@@ -567,6 +567,7 @@ document remains unchanged under the envelope's `data` field:
   "date": "2026-09-13",
   "category": "hot",
   "runId": "run-42",
+  "range": { "from": "2026-09-12", "to": "2026-09-13" },
   "data": { "daily": [], "totals": {} }
 }
 ```
@@ -584,7 +585,10 @@ Usage, status, and error messages use QoS 1; usage/status/error messages are ret
 while commands are non-retained. Each usage message contains exactly one date. A failed
 ccusage query does not replace the last successful date snapshot. The publisher reports
 the error separately, and the dashboard continues to include stored data while marking
-the host as unhealthy. Older or duplicate deliveries are ignored. Cold requests use a
+the host as unhealthy. Older or duplicate deliveries are ignored. Each day of a hot run
+carries the run's `runId` and its `range`, and the dashboard reports the run as fresh only
+once every date in that range is stored. A hot message without `range`, from an older
+publisher, counts as a run of its own date. Cold requests use a
 command containing `requestId`, `category`, `from`, `to`, and `mode`; the remote agent
 splits a range into one-day jobs.
 

@@ -82,6 +82,10 @@ test("publishes retained date-level hot usage with the hot timeout", async () =>
   ]);
   assert.ok(usage.every((publication) => publication.options.retain && publication.options.qos === 1));
   assert.equal(JSON.parse(usage[0].payload).date, "2026-09-12");
+  // Each day names the run's full range and shares its id, so the server can tell when the whole run is stored.
+  const days = usage.map((publication) => JSON.parse(publication.payload));
+  assert.ok(days.every((day) => day.range?.from === "2026-09-12" && day.range?.to === "2026-09-13"));
+  assert.equal(new Set(days.map((day) => day.runId)).size, 1);
   assert.ok(client.subscriptions.includes("quota-dashboard/v1/hosts/workstation/command"));
   await publisher.stop();
 });

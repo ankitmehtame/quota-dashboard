@@ -423,7 +423,7 @@ test("readLatestSnapshot uses the newest date even when the date before has a ne
   });
 });
 
-test("ingest writes raw.json and then the hot snapshot after the usage files", async (t) => {
+test("ingest writes raw.json, the hot snapshot and then the hot run after the usage files", async (t) => {
   await withStore(async (store) => {
     await store.ingest(container({ daily: [row("codex", 1), row("claude", 2)] }, { category: "hot" }));
     const renames = t.mock.method(fs, "rename");
@@ -432,8 +432,104 @@ test("ingest writes raw.json and then the hot snapshot after the usage files", a
     await store.ingest(container({ daily: [row("codex", 3)] }, { category: "hot", runId: "run-2", generatedAt: "2026-09-18T12:30:00.000Z" }));
     // The second run drops claude, so raw.json is archived and claude.json is rewritten too.
     const targets = renames.mock.calls.map((call) => String(call.arguments[1]).split("/").at(-1)).filter((name) => !/^raw\.\d{4}-/.test(name!));
-    assert.deepEqual(targets.slice(-2), ["raw.json", "raw.hot.json"]);
+    assert.deepEqual(targets.slice(-3), ["raw.json", "raw.hot.json", "hot-run.json"]);
     assert.ok(targets.includes("codex.json") && targets.includes("claude.json"));
+  });
+});
+
+function hotDay(date: string, runId: string, generatedAt: string, range: { from: string; to: string } | null = { from: "2026-09-17", to: "2026-09-18" }) {
+  return container({ daily: [] }, { date, category: "hot", runId, generatedAt, ...(range ? { range } : {}) });
+}
+
+test("readHotRun reports a hot run only after every date in its range is stored", async () => {
+  await withStore(async (store) => {
+    await store.ingest(hotDay("2026-09-17", "run-1", "2026-09-18T10:00:00.000Z"));
+    await store.ingest(hotDay("2026-09-18", "run-1", "2026-09-18T10:00:01.000Z"));
+    assert.deepEqual(await store.readHotRun("my-laptop"), {
+      hostId: "my-laptop", timezone: "UTC", runId: "run-1", generatedAt: "2026-09-18T10:00:01.000Z", range: { from: "2026-09-17", to: "2026-09-18" },
+    });
+    // The next run's first date leaves the previous run in place.
+    await store.ingest(hotDay("2026-09-17", "run-2", "2026-09-18T11:00:00.000Z"));
+    assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-1");
+    await store.ingest(hotDay("2026-09-18", "run-2", "2026-09-18T11:00:01.000Z"));
+    assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-2");
+  });
+});
+
+test("readHotRun waits for yesterday when today is stored first", async () => {
+  await withStore(async (store) => {
+    await store.ingest(hotDay("2026-09-18", "run-1", "2026-09-18T10:00:01.000Z"));
+    assert.equal(await store.readHotRun("my-laptop"), null);
+    await store.ingest(hotDay("2026-09-17", "run-1", "2026-09-18T10:00:00.000Z"));
+    const run = await store.readHotRun("my-laptop");
+    assert.equal(run?.runId, "run-1");
+    // The newest date timestamp in the run, whichever date was stored last.
+    assert.equal(run?.generatedAt, "2026-09-18T10:00:01.000Z");
+  });
+});
+
+test("a hot run on the first day of a new date is not reported until today is stored", async () => {
+  await withStore(async (store) => {
+    // Yesterday's run covered 16..17. The first run of the 18th stores the 17th before the 18th exists.
+    await store.ingest(hotDay("2026-09-16", "run-1", "2026-09-17T23:50:00.000Z", { from: "2026-09-16", to: "2026-09-17" }));
+    await store.ingest(hotDay("2026-09-17", "run-1", "2026-09-17T23:50:01.000Z", { from: "2026-09-16", to: "2026-09-17" }));
+    await store.ingest(hotDay("2026-09-17", "run-2", "2026-09-18T00:10:00.000Z"));
+    assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-1");
+    await store.ingest(hotDay("2026-09-18", "run-2", "2026-09-18T00:10:01.000Z"));
+    assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-2");
+  });
+});
+
+test("a hot run without a usable range covers only its own date", async () => {
+  await withStore(async (store) => {
+    await store.ingest(hotDay("2026-09-18", "run-1", "2026-09-18T10:00:00.000Z", null));
+    assert.deepEqual((await store.readHotRun("my-laptop"))?.range, { from: "2026-09-18", to: "2026-09-18" });
+    await store.ingest(hotDay("2026-09-18", "run-2", "2026-09-18T11:00:00.000Z", { from: "2026-09-19", to: "2026-09-20" }));
+    assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-2");
+    await store.ingest(hotDay("2026-09-18", "run-3", "2026-09-18T12:00:00.000Z", { from: "2026-01-01", to: "2026-09-18" }));
+    assert.deepEqual(await store.readHotRun("my-laptop"), {
+      hostId: "my-laptop", timezone: "UTC", runId: "run-3", generatedAt: "2026-09-18T12:00:00.000Z", range: { from: "2026-09-18", to: "2026-09-18" },
+    });
+  });
+});
+
+test("a cold run neither records nor replaces the hot run", async () => {
+  await withStore(async (store) => {
+    await store.ingest(hotDay("2026-09-17", "run-1", "2026-09-18T10:00:00.000Z"));
+    await store.ingest(hotDay("2026-09-18", "run-1", "2026-09-18T10:00:01.000Z"));
+    await store.ingest(container({ daily: [] }, { date: "2026-09-18", category: "cold", runId: "cold-1", generatedAt: "2026-09-18T11:00:00.000Z", range: { from: "2026-09-17", to: "2026-09-18" } }));
+    assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-1");
+  });
+});
+
+test("an older run replayed after a newer one does not replace it", async () => {
+  await withStore(async (store) => {
+    await store.ingest(hotDay("2026-09-17", "run-2", "2026-09-18T11:00:00.000Z"));
+    await store.ingest(hotDay("2026-09-18", "run-2", "2026-09-18T11:00:01.000Z"));
+    // A late copy of one date of an earlier run can't complete it: the other date holds the newer run.
+    await store.ingest(hotDay("2026-09-18", "run-1", "2026-09-18T10:00:01.000Z"));
+    assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-2");
+  });
+});
+
+test("readHotRun returns null for a missing or invalid file", async () => {
+  await withStore(async (store, root) => {
+    assert.equal(await store.readHotRun("my-laptop"), null);
+    await mkdir(join(root, "my-laptop"), { recursive: true });
+    await writeFile(join(root, "my-laptop", "hot-run.json"), JSON.stringify({ runId: "run-1" }));
+    assert.equal(await store.readHotRun("my-laptop"), null);
+    await writeFile(join(root, "my-laptop", "hot-run.json"), "{");
+    assert.equal(await store.readHotRun("my-laptop"), null);
+  });
+});
+
+test("the hot run file is not a host, tool or date", async () => {
+  await withStore(async (store) => {
+    await store.ingest(hotDay("2026-09-17", "run-1", "2026-09-18T10:00:00.000Z"));
+    await store.ingest(hotDay("2026-09-18", "run-1", "2026-09-18T10:00:01.000Z"));
+    assert.deepEqual(await store.listHostIds(), ["my-laptop"]);
+    assert.deepEqual(await store.listToolIds(), []);
+    assert.equal((await store.readLatestSnapshot("my-laptop", "2026-09-18"))?.date, "2026-09-18");
   });
 });
 
