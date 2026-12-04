@@ -262,3 +262,27 @@ test("without REMOTE_API_TOKEN the remote endpoints do not exist, and saved queu
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("a host whose wake cannot connect is reported unreachable until it checks in again", { timeout: 60_000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), "quota-remote-unreachable-"));
+  const { base, child, output } = await startServer(root, { REMOTE_API_TOKEN: TOKEN });
+  try {
+    // Nothing listens on this port, so the wake fails at once.
+    const triggerUrl = `http://127.0.0.1:${await freePort()}/trigger`;
+    assert.equal((await post(base, ingestBody({ status: "ok", error: null, triggerUrl }))).status, 200, output());
+    const laptop = async () => (await usageHosts(base)).hosts.find((host) => host.hostId === "laptop") as UsageHost & { unreachable?: boolean } | undefined;
+    assert.equal((await laptop())?.unreachable, false);
+
+    assert.equal((await fetch(`${base}/api/v1/usage/refresh`, { method: "POST" })).status, 202);
+    const deadline = Date.now() + 10_000;
+    while (!(await laptop())?.unreachable && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal((await laptop())?.unreachable, true, output());
+
+    // A poll for commands shows the host is back, and is not hidden by a cached answer.
+    assert.equal((await fetch(`${base}/api/v1/remote/commands?hostId=laptop`, { headers: { Authorization: `Bearer ${TOKEN}` } })).status, 200);
+    assert.equal((await laptop())?.unreachable, false);
+  } finally {
+    await stopServer(child);
+    await rm(root, { recursive: true, force: true });
+  }
+});

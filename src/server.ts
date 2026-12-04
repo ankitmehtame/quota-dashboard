@@ -168,6 +168,11 @@ const remoteLocalTriggerPort = (() => {
   return Number.isInteger(port) && port >= 1 && port <= 65_535 ? port : 4174;
 })();
 const REMOTE_TRIGGER_TIMEOUT_MS = 3_000;
+/**
+ * When a wake could last not reach each remote host. Until the host is heard from again it is reported unreachable, so
+ * the browser stops waiting on a refresh it cannot run. In memory only: a restart forgets it, and the next wake retries.
+ */
+const remoteWakeFailures = new Map<string, number>();
 // Under USAGE_DATA_DIR, so instances with different usage roots never share it. A host ID cannot start with a dot,
 // so the usage store never takes this directory for a host.
 const remoteHosts = new RemoteHostStore({ directory: join(usageDataRoot, ".remote-hosts"), log: (message) => dailyLogger.log(message) });
@@ -693,7 +698,7 @@ async function buildUsage(url: URL, config: AppConfig) {
     if (importOnlyHostIds.has(hostId)) {
       storageErrorsByHost.set(hostId, null);
       return { hostId, generatedAt: null, timezone: usageTimezone, category: null, range: { from: range.from, to: range.to }, status: "ok", severity: null as UsageSeverity, error: null,
-        active: false, stale: false, local: false, included: true, complete: true, missingDates: [] as string[], usable: true, disabledReason: null };
+        active: false, stale: false, local: false, included: true, complete: true, missingDates: [] as string[], usable: true, disabledReason: null, unreachable: false };
     }
     const state = remoteState[hostId];
     const latest = latestByHost.get(hostId) || null;
@@ -718,6 +723,9 @@ async function buildUsage(url: URL, config: AppConfig) {
     // A host is offline once it said so on shutdown, or once it has not checked in within the stale window.
     const lastSeen = state?.lastSeen ? Date.parse(state.lastSeen) : NaN;
     const publisherStatus = state ? (state.status === "offline" || !Number.isFinite(lastSeen) || Date.now() - lastSeen > staleAfterMs ? "offline" : state.status ?? "online") : undefined;
+    // The last wake could not connect, and the host has not checked in since.
+    const wakeFailedAt = remoteWakeFailures.get(hostId);
+    const unreachable = !isLocal && wakeFailedAt !== undefined && !(lastSeen >= wakeFailedAt);
     const status = error ? "error" : publisherStatus || (hostRecords.length ? "ok" : "unknown");
     const included = !error && (latest?.timezone ?? state?.timezone ?? usageTimezone) === usageTimezone;
     const healthy = ["ok", "online"].includes(status) && !error && !stale && included && (isLocal || complete);
@@ -740,6 +748,7 @@ async function buildUsage(url: URL, config: AppConfig) {
       missingDates,
       usable: hostRecords.length > 0 || healthy,
       disabledReason: error || (hostRecords.length ? null : `No usable usage data reported by ${hostId}`),
+      unreachable,
     };
   });
   const problemHosts = hosts.filter((host) => {
@@ -952,8 +961,12 @@ async function wakeRemoteHost(hostId: string, requestId: string, category: strin
       signal: AbortSignal.timeout(REMOTE_TRIGGER_TIMEOUT_MS),
     });
     await response.body?.cancel().catch(() => undefined);
+    // Any answer means the agent is up, even one that refused the wake: it still fetches commands on its own schedule.
+    if (remoteWakeFailures.delete(hostId)) dashboardCache.clear();
     dailyLogger.log(`[${category}] [remote] [${requestId}] trigger ${response.ok ? "sent" : "failed"} target=${hostId} url=${target} status=${response.status}`);
   } catch (error) {
+    remoteWakeFailures.set(hostId, Date.now());
+    dashboardCache.clear();
     dailyLogger.log(`[${category}] [remote] [${requestId}] trigger failed target=${hostId} url=${target} error=${error instanceof Error && error.name === "TimeoutError" ? "timeout" : "network"}`);
   }
 }
@@ -983,9 +996,9 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
     if (publisherId !== null && !isValidRequestId(publisherId)) return json(response, 400, { error: "publisherId is invalid" });
     const previous = remoteHosts.get(hostId);
     if (!await remoteHosts.touch(hostId)) return json(response, 429, { error: "Too many remote hosts" });
-    // A poll changes what the dashboard shows only when it brings a host back from stale or unknown.
+    // A poll changes what the dashboard shows only when it brings a host back from stale, unknown or unreachable.
     const lastSeen = Date.parse(previous?.lastSeen ?? "");
-    if (!previous || !Number.isFinite(lastSeen) || Date.now() - lastSeen > remoteStaleAfterSeconds * 1000) dashboardCache.clear();
+    if (remoteWakeFailures.delete(hostId) || !previous || !Number.isFinite(lastSeen) || Date.now() - lastSeen > remoteStaleAfterSeconds * 1000) dashboardCache.clear();
     // A poll from an agent process the host has since moved on from gets nothing, as on ingest.
     const commands = await remoteHosts.lease(hostId, publisherId ?? undefined);
     dailyLogger.log(`remote commands fetched httpId=${httpId} host=${hostId} count=${commands.length}`);
