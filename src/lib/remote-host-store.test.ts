@@ -311,3 +311,17 @@ test("a stored hot run dated ahead of the dashboard's clock does not lock out co
     assert.equal(await store.storeHotRun("laptop", { publisherId: "p2", sequence: 1, generatedAt: "2026-09-13T11:59:00.000Z" }, async () => undefined), "stored");
   });
 });
+
+test("a late request from the agent process that was replaced does not take over", async () => {
+  await withStore(async (store, { advance }) => {
+    await store.recordContact(checkIn({ publisherId: "p2", sequence: 1, sentAt: "2026-09-13T12:00:00.000Z", status: "online" }), null);
+    // The previous process's offline check-in, sent before p2 started, arrives late.
+    await store.recordContact(checkIn({ publisherId: "p1", sequence: 40, sentAt: "2026-09-13T11:59:58.000Z", status: "offline" }), null);
+    assert.equal(store.get("laptop")!.status, "online");
+    assert.equal(store.get("laptop")!.publisherId, "p2");
+    advance(60_000);
+    // A genuinely newer process still takes over.
+    await store.recordContact(checkIn({ publisherId: "p3", sequence: 1, sentAt: "2026-09-13T12:01:00.000Z", status: "offline" }), null);
+    assert.equal(store.get("laptop")!.status, "offline");
+  });
+});
