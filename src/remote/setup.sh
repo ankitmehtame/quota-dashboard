@@ -85,6 +85,19 @@ DEFAULT_TIMEZONE="$(existing_value CCUSAGE_TIMEZONE)"
 EXISTING_URL="$(existing_value QUOTA_DASHBOARD_URL)"
 EXISTING_TOKEN="$(existing_value REMOTE_API_TOKEN)"
 
+# Check a URL the way the agent will at startup, so a mistake is caught here instead of in a restart loop.
+# usage: url_problem dashboard|trigger <url>; prints the problem, or nothing when the URL is fine.
+url_problem() {
+  node -e '
+    const [kind, value] = process.argv.slice(1);
+    let url;
+    try { url = new URL(value); } catch { console.log("is not a URL; include the scheme, such as https://"); process.exit(0); }
+    if (url.protocol !== "http:" && url.protocol !== "https:") console.log("must start with http:// or https://");
+    else if (url.username || url.password) console.log("must not contain a user name or password");
+    else if (kind === "trigger" && (url.search || url.hash || !url.pathname.endsWith("/trigger"))) console.log("must end in /trigger, without a query or fragment");
+  ' "$1" "$2"
+}
+
 QUOTA_DASHBOARD_URL=""
 while [ -z "${QUOTA_DASHBOARD_URL}" ]; do
   if [ -n "${EXISTING_URL}" ]; then
@@ -97,6 +110,15 @@ while [ -z "${QUOTA_DASHBOARD_URL}" ]; do
   if [ -z "${QUOTA_DASHBOARD_URL}" ] && [ ! -t 0 ]; then
     printf '\nA dashboard URL is required.\n' >&2
     exit 1
+  fi
+  if [ -n "${QUOTA_DASHBOARD_URL}" ]; then
+    PROBLEM="$(url_problem dashboard "${QUOTA_DASHBOARD_URL}")"
+    if [ -n "${PROBLEM}" ]; then
+      printf 'The dashboard URL %s.\n' "${PROBLEM}" >&2
+      [ -t 0 ] || exit 1
+      QUOTA_DASHBOARD_URL=""
+      EXISTING_URL=""
+    fi
   fi
 done
 
@@ -172,6 +194,14 @@ if yes_no "Listen for instant refresh triggers? ${TRIGGER_PROMPT}" "${TRIGGER_DE
   read -r REMOTE_TRIGGER_URL || REMOTE_TRIGGER_URL=""
   REMOTE_TRIGGER_URL="${REMOTE_TRIGGER_URL:-${EXISTING_TRIGGER_URL}}"
   [ "${REMOTE_TRIGGER_URL}" != "-" ] || REMOTE_TRIGGER_URL=""
+  while [ -n "${REMOTE_TRIGGER_URL}" ]; do
+    PROBLEM="$(url_problem trigger "${REMOTE_TRIGGER_URL}")"
+    [ -n "${PROBLEM}" ] || break
+    printf 'The trigger URL %s.\n' "${PROBLEM}" >&2
+    [ -t 0 ] || exit 1
+    printf 'Trigger URL the dashboard can call (leave empty on a laptop): '
+    read -r REMOTE_TRIGGER_URL || REMOTE_TRIGGER_URL=""
+  done
 fi
 
 mkdir -p "${CONFIG_DIR}" "${BIN_DIR}"

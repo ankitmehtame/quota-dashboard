@@ -525,6 +525,20 @@ export class FilesystemUsageStore {
     return { ...primary, lastGeneratedAt: newestSnapshot([primary, hot, raw])!.generatedAt };
   }
 
+  /**
+   * The newest generatedAt among a date's stored hot and raw snapshots, ignoring any stamped after `notAfter` (a clock
+   * that ran ahead), or null when none qualifies. Used to keep a late, older upload from replacing newer usage.
+   */
+  async newestStoredAt(hostId: string, date: string, notAfter: number): Promise<number | null> {
+    const safeHostId = sanitizeHostId(hostId);
+    if (!isCalendarDate(date)) throw new Error("Invalid usage date");
+    const directory = datePath(this.dataRoot, safeHostId, date);
+    const times = (await Promise.all([HOT_SNAPSHOT_FILE, "raw.json"].map((name) => this.readSnapshotFile(safeHostId, date, join(directory, name)))))
+      .map((snapshot) => Date.parse(snapshot?.generatedAt ?? ""))
+      .filter((time) => Number.isFinite(time) && time <= notAfter);
+    return times.length ? Math.max(...times) : null;
+  }
+
   private async readSnapshotFile(hostId: string, date: string, path: string): Promise<Omit<StoredRunSnapshot, "lastGeneratedAt"> | null> {
     let raw: unknown;
     try {
