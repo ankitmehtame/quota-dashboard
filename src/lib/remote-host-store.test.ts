@@ -240,3 +240,11 @@ test("merging never stops, and merged work lives as long as the newest request a
     assert.deepEqual((await store.lease("laptop")).map((command) => command.requestId), ["cold-1"], "still queued past the first request's 7 days");
   });
 });
+
+test("two new hosts racing for the last place: only one is recorded", async () => {
+  await withStore(async (store) => {
+    const [first, second] = await Promise.all([store.recordContact(checkIn({ hostId: "one" }), null), store.recordContact(checkIn({ hostId: "two" }), null)]);
+    assert.deepEqual([first, second].sort(), [false, true]);
+    assert.equal(store.hostIds().length, 1);
+  }, 1);
+});

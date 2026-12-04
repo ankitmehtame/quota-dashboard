@@ -190,6 +190,16 @@ test("remote agents push usage, receive queued commands and acknowledge them ove
     ({ hosts } = await usageHosts(base));
     assert.equal(hosts.find((host) => host.hostId === "laptop")?.status, "offline");
 
+    // A refresh that finds a host's queue full is not accepted either.
+    for (let day = 1; day <= 64; day += 1) {
+      const date = new Date(Date.UTC(2025, 0, day)).toISOString().slice(0, 10);
+      const filler = await fetch(`${base}/api/v1/usage/cold`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ hostId: "laptop", from: date, to: date }) });
+      if (filler.status === 429) break;
+    }
+    const full = await fetch(`${base}/api/v1/usage/refresh`, { method: "POST" });
+    assert.equal(full.status, 429);
+    assert.deepEqual(((await full.json()) as { fullHosts: string[] }).fullHosts, ["laptop"]);
+
     // The PWA learns the loopback trigger port from the controller.
     const providers = await (await fetch(`${base}/api/v1/providers`)).json() as { remoteTriggerPort: number };
     assert.equal(providers.remoteTriggerPort, 4174);
