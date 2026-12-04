@@ -8,7 +8,7 @@ const lifecycle = app.slice(app.indexOf("function setRefreshStatus("), app.index
 
 function setup() {
   const buttons = ["refresh-button", "usage-refresh-button"].map((id) => ({
-    id, disabled: false, refreshing: false, completed: false, attributes: new Map<string, string>(),
+    id, title: "", disabled: false, refreshing: false, completed: false, attributes: new Map<string, string>(),
     classList: { toggle(name: string, value: boolean) {
       const button = buttons.find((button) => button.id === id)!;
       if (name === "is-refreshing") button.refreshing = value;
@@ -60,10 +60,10 @@ for (const buttonId of ["refresh-button", "usage-refresh-button"]) {
     const host = { hostId: "local", category: "hot", generatedAt: "2026-10-21T12:00:00Z", status: "online" };
     api.startHotUsagePolling(new Map([["local", { generatedAt: Date.parse(host.generatedAt), error: null }]]), { hosts: [host] }, Date.now(), new Set(["local"]));
     api.endRefresh();
-    assert.equal(status.textContent, "Waiting for fresh usage from hosts…");
+    assert.equal(status.textContent, "Waiting for fresh usage from local…");
     assert.equal(clicked.refreshing, true);
-    assert.ok(buttons.every((button) => button.disabled));
-    assert.equal(api.beginRefresh(buttonId), false);
+    assert.ok(buttons.every((button) => !button.disabled), "waiting on hosts does not lock the buttons");
+    assert.equal(clicked.title, "Waiting for fresh usage from local… Click to refresh again.");
     api.evaluate({ hosts: [{ ...host, generatedAt: "2026-10-21T12:01:00Z" }] });
     assert.ok(buttons.every((button) => !button.disabled && !button.refreshing));
     assert.equal(clicked.attributes.get("aria-busy"), "false");
@@ -79,6 +79,50 @@ for (const buttonId of ["refresh-button", "usage-refresh-button"]) {
     assert.equal(clicked.completed, false);
   });
 }
+
+test("a click while hosts are awaited starts the refresh over", () => {
+  const { api, buttons, timers } = setup();
+  const host = { hostId: "laptop", category: "hot", generatedAt: "2026-10-21T12:00:00Z", status: "online" };
+  api.beginRefresh("usage-refresh-button");
+  api.startHotUsagePolling(new Map([["laptop", { generatedAt: Date.parse(host.generatedAt), error: null }]]), { hosts: [host] }, Date.now(), new Set(["laptop"]));
+  api.endRefresh();
+  assert.equal(timers.size, 1, "the poll is scheduled");
+  assert.equal(api.beginRefresh("refresh-button"), true);
+  assert.equal(timers.size, 0, "the old poll is cancelled");
+  assert.ok(buttons.every((button) => button.disabled), "starting a refresh still locks the buttons");
+  assert.equal(buttons[0].refreshing, true);
+  assert.equal(buttons[1].refreshing, false);
+  assert.equal(api.beginRefresh("usage-refresh-button"), false, "no second refresh while one is being started");
+});
+
+test("a host that cannot be woken is waited on through the grace period, then skipped", () => {
+  const { api, status, messages } = setup();
+  const local = { hostId: "local", category: "hot", generatedAt: "2026-10-21T12:00:00Z", status: "online" };
+  const laptop = { hostId: "laptop", category: "hot", generatedAt: "2026-10-21T11:00:00Z", status: "online", unreachable: true };
+  const baseline = new Map([local, laptop].map((host) => [host.hostId, { generatedAt: Date.parse(host.generatedAt), error: null }]));
+  const freshLocal = { ...local, generatedAt: "2026-10-21T12:01:00Z" };
+  api.beginRefresh("usage-refresh-button");
+  api.startHotUsagePolling(baseline, { hosts: [local, laptop] }, Date.now(), new Set(["local", "laptop"]));
+  api.endRefresh();
+  assert.equal(api.evaluate({ hosts: [freshLocal, laptop] }), false, "the flag may predate this refresh");
+  assert.equal(status.textContent, "Waiting for fresh usage from laptop…");
+
+  const late = setup();
+  late.api.beginRefresh("usage-refresh-button");
+  late.api.startHotUsagePolling(baseline, { hosts: [local, laptop] }, Date.now() - 15_001, new Set(["local", "laptop"]));
+  late.api.endRefresh();
+  assert.equal(late.api.evaluate({ hosts: [freshLocal, laptop] }), true);
+  assert.equal(late.status.textContent, "Hot usage refresh partially complete: laptop not reachable");
+  assert.deepEqual(late.messages.slice(-1), ["Hot usage refresh partially complete: laptop not reachable"]);
+
+  const alone = setup();
+  alone.api.beginRefresh("usage-refresh-button");
+  alone.api.startHotUsagePolling(baseline, { hosts: [laptop] }, Date.now() - 15_001, new Set(["laptop"]));
+  alone.api.endRefresh();
+  assert.ok(alone.buttons.every((button) => !button.disabled && !button.refreshing));
+  assert.equal(alone.status.textContent, "Hot usage refresh failed: laptop not reachable");
+  assert.equal(messages.length, 0);
+});
 
 test("starting another refresh cancels the previous completion timer", () => {
   const { api, buttons, timers } = setup();

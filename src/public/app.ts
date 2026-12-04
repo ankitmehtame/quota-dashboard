@@ -10,7 +10,7 @@ type ChartRepresentation = "auto" | "day" | "week" | "month";
 type ConcreteRepresentation = Exclude<ChartRepresentation, "auto">;
 type UsageBucket = UsageDay & { from: string; to: string; days: UsageDay[] };
 type UsageRecord = PricingStatus & { hostId?: string; date: string; provider: string; model: string; inputTokens: number; cachedInputTokens: number; cacheCreationTokens: number; outputTokens: number; reasoningTokens: number; costUsd: number };
-type UsageHost = { hostId: string; generatedAt?: string | null; category?: string | null; status: string; severity?: "warning" | "error" | null; error?: string | null; stale?: boolean; local?: boolean; active?: boolean; included?: boolean; complete?: boolean; missingDates?: string[]; usable?: boolean; disabledReason?: string | null };
+type UsageHost = { hostId: string; generatedAt?: string | null; category?: string | null; status: string; severity?: "warning" | "error" | null; error?: string | null; stale?: boolean; local?: boolean; active?: boolean; included?: boolean; complete?: boolean; missingDates?: string[]; usable?: boolean; disabledReason?: string | null; unreachable?: boolean };
 type Usage = PricingStatus & { totalCostUsd: number; totalTokens?: number; from?: string; to?: string; providers?: string[]; sourceLabels?: Record<string, string>; analyticsRefreshing?: boolean; daily?: UsageDay[]; byModel?: UsageModel[]; byProvider?: Array<PricingStatus & { provider: string; costUsd: number; totalTokens: number }>; records?: UsageRecord[]; error?: string | null; hosts?: UsageHost[] };
 type Dashboard = { version: string; providerOrder: string[]; providers: Record<string, Provider>; quotas: Record<string, { windows?: QuotaWindow[]; openrouterKeys?: OpenRouterKeyResult[]; accountBalanceUsd?: number; sharedMonthlyUsd?: number; sharedKeys?: number; sharedFetchedAt?: string; byokWindows?: QuotaWindow[]; effectiveBudget?: OpenRouterKeyResult["effectiveBudget"]; spendingLimit?: OpenRouterKeyResult["spendingLimit"]; creditBalance?: { includedUsd: number; purchasedUsd: number | null }; planType?: string; subscriptionActiveUntil?: string | null; resetCredits?: Array<{ id: string; title: string; description?: string | null; expiresAt?: string | null }>; fetchedAt?: string; error?: string | null; status?: string; errorKind?: string; cooldownUntil?: number; stale?: boolean; cached?: boolean }>; usage: Usage; serverNow: string; cache?: { fetchedAt?: string } };
 type UsageResponse = { version: string; apiVersion: number; serverNow: string; timezone: string; from: string; to: string; usage: Usage };
@@ -163,6 +163,8 @@ type UsageSourceConfig = { enabled: boolean };
 const HOT_USAGE_POLL_INTERVAL_MS = 5_000;
 const HOT_USAGE_RETRY_GRACE_PERIOD_MS = 15_000;
 const HOT_USAGE_POLL_TIMEOUT_MS = 2 * 60 * 1000;
+/** A poll that gets no answer in this time is abandoned, so a hung request cannot stall the refresh. */
+const HOT_USAGE_REQUEST_TIMEOUT_MS = 20_000;
 let activeChartTooltip: { anchor: HTMLElement; tooltip: HTMLElement } | null = null;
 let activeQuotaTooltip: { anchor: HTMLElement; tooltip: HTMLElement } | null = null;
 // Set while a redraw puts focus back, so a tooltip the user had dismissed does not reopen by itself.
@@ -1694,11 +1696,25 @@ function evaluateHotUsagePoll(poller: NonNullable<typeof hotUsagePoller>, usage:
   const hosts = usage?.hosts || [];
   const targetHosts = [...poller.targetHostIds].map((hostId) => hosts.find((host) => host.hostId === hostId));
   const presentTargetHosts = targetHosts.filter((host): host is NonNullable<typeof host> => Boolean(host));
-  const completionHosts = presentTargetHosts.filter((host) => host.active !== false && host.status !== "offline" && !host.error);
-  const completionHostIds = new Set(completionHosts.map((host) => host.hostId));
-  const unresolvedRetryHosts = [...poller.retryGraceHostIds].filter((hostId) => !completionHostIds.has(hostId));
   const graceExpired = Date.now() - poller.startedAt >= HOT_USAGE_RETRY_GRACE_PERIOD_MS;
+  const availableHosts = presentTargetHosts.filter((host) => host.active !== false && host.status !== "offline");
+  // A host the dashboard could not wake is waited on through the grace period: the flag can predate this refresh, and
+  // the wake sent for it may still be on its way. After that the refresh finishes without it.
+  const unreachableHostIds = graceExpired ? availableHosts.filter((host) => host.unreachable && !host.error).map((host) => host.hostId) : [];
+  const reachableHosts = availableHosts.filter((host) => !unreachableHostIds.includes(host.hostId));
+  const completionHosts = reachableHosts.filter((host) => !host.error);
+  const completionHostIds = new Set(completionHosts.map((host) => host.hostId));
+  const unresolvedRetryHosts = [...poller.retryGraceHostIds].filter((hostId) => !completionHostIds.has(hostId) && !unreachableHostIds.includes(hostId));
   const retryGracePending = !graceExpired && unresolvedRetryHosts.length > 0;
+  const freshHost = (host: UsageHost): boolean => {
+    if (host.category !== "hot" || !host.generatedAt) return false;
+    const generatedAt = Date.parse(host.generatedAt);
+    const previous = poller.baseline.get(host.hostId);
+    // The server changes a host's hot-run timestamp only when a whole run is stored, so any change is a new run.
+    // A run from a corrected clock can be stamped earlier than the one before it.
+    return Number.isFinite(generatedAt) && (!previous || !Number.isFinite(previous.generatedAt) || generatedAt !== previous.generatedAt);
+  };
+  const unreachableNote = unreachableHostIds.length ? `${unreachableHostIds.join(", ")} not reachable` : "";
   if (presentTargetHosts.length > 0) {
     const errorHost = presentTargetHosts.find((host) => host.error && host.error !== poller.baseline.get(host.hostId)?.error);
     if (errorHost?.error) {
@@ -1709,39 +1725,35 @@ function evaluateHotUsagePoll(poller: NonNullable<typeof hotUsagePoller>, usage:
       $("#status-copy").textContent = message;
       return true;
     }
-    const freshHotUsage = !retryGracePending && completionHosts.length > 0 && completionHosts.every((host) => {
-      if (host.category !== "hot" || !host.generatedAt) return false;
-      const generatedAt = Date.parse(host.generatedAt);
-      const previous = poller.baseline.get(host.hostId);
-      // The server changes a host's hot-run timestamp only when a whole run is stored, so any change is a new run.
-      // A run from a corrected clock can be stamped earlier than the one before it.
-      return Number.isFinite(generatedAt) && (!previous || !Number.isFinite(previous.generatedAt) || generatedAt !== previous.generatedAt);
-    });
+    const freshHotUsage = !retryGracePending && completionHosts.length > 0 && completionHosts.every(freshHost);
     if (freshHotUsage && !usage?.analyticsRefreshing) {
       stopHotUsagePolling();
-      const message = usage?.error ? `Usage refresh incomplete: ${usage.error}` : unresolvedRetryHosts.length > 0
-        ? `Hot usage refresh partially complete: ${unresolvedRetryHosts.join(", ")} did not recover`
+      const partial = [
+        ...(unresolvedRetryHosts.length > 0 ? [`${unresolvedRetryHosts.join(", ")} did not recover`] : []),
+        ...(unreachableNote ? [unreachableNote] : []),
+      ];
+      const message = usage?.error ? `Usage refresh incomplete: ${[usage.error, ...(unreachableNote ? [unreachableNote] : [])].join("; ")}` : partial.length > 0
+        ? `Hot usage refresh partially complete: ${partial.join("; ")}`
         : "Usage refresh complete";
       setRefreshStatus(message);
       showToast(message);
-      if (unresolvedRetryHosts.length > 0) $("#status-copy").textContent = message;
+      if (partial.length > 0) $("#status-copy").textContent = message;
       return true;
     }
   }
   if (usage && graceExpired) {
-    const availableHosts = presentTargetHosts.filter((host) => host.active !== false && host.status !== "offline");
-    const errorHosts = availableHosts.filter((host) => Boolean(host.error));
-    if (availableHosts.length > 0 && errorHosts.length === availableHosts.length) {
+    const errorHosts = reachableHosts.filter((host) => Boolean(host.error));
+    if (reachableHosts.length > 0 && errorHosts.length === reachableHosts.length) {
       stopHotUsagePolling();
-      const message = `Hot usage refresh failed: ${errorHosts.map((host) => `${host.hostId}: ${host.error}`).join("; ")}`;
+      const message = `Hot usage refresh failed: ${[...errorHosts.map((host) => `${host.hostId}: ${host.error}`), ...(unreachableNote ? [unreachableNote] : [])].join("; ")}`;
       setRefreshStatus(message);
       showToast(message);
       $("#status-copy").textContent = message;
       return true;
     }
-    if (availableHosts.length === 0) {
+    if (reachableHosts.length === 0) {
       stopHotUsagePolling();
-      const message = "Hot usage refresh failed: no eligible hosts are available";
+      const message = `Hot usage refresh failed: ${unreachableNote || "no eligible hosts are available"}`;
       setRefreshStatus(message);
       showToast(message);
       $("#status-copy").textContent = message;
@@ -1754,6 +1766,11 @@ function evaluateHotUsagePoll(poller: NonNullable<typeof hotUsagePoller>, usage:
     showToast("Hot usage refresh is still running");
     return true;
   }
+  if (usage) {
+    const pendingHostIds = [...new Set([...completionHosts.filter((host) => !freshHost(host)).map((host) => host.hostId), ...(retryGracePending ? unresolvedRetryHosts : [])])];
+    const message = pendingHostIds.length ? `Waiting for fresh usage from ${pendingHostIds.join(", ")}…` : "Waiting for fresh usage from hosts…";
+    if (($("#usage-refresh-status") as HTMLElement).textContent !== message) setRefreshStatus(message);
+  }
   return false;
 }
 
@@ -1762,7 +1779,7 @@ async function pollHotUsage(): Promise<void> {
   if (!poller || poller.requestInFlight) return;
   poller.requestInFlight = true;
   try {
-    const usage = await loadUsage(true);
+    const usage = await loadUsage(true, HOT_USAGE_REQUEST_TIMEOUT_MS);
     evaluateHotUsagePoll(poller, usage);
   } finally {
     if (hotUsagePoller === poller) {
@@ -1791,10 +1808,14 @@ function startHotUsagePolling(baseline: HotUsageBaseline, initialUsage: Usage | 
 
 function updateRefreshButtons(): void {
   const busy = activeRefreshes > 0 || hotUsagePoller !== null;
+  // Only starting a refresh locks the buttons. While hosts are awaited, a click starts over, so a host that never
+  // answers cannot keep the user from refreshing.
+  const waiting = activeRefreshes === 0 && hotUsagePoller !== null;
   document.querySelectorAll<HTMLButtonElement>("#refresh-button, #usage-refresh-button").forEach((button) => {
     const refreshing = busy && button.id === activeRefreshButton;
     const completed = !refreshing && button.id === completedRefreshButton;
-    button.disabled = busy;
+    button.disabled = activeRefreshes > 0;
+    if (waiting && refreshing) button.title = `${($("#usage-refresh-status") as HTMLElement).textContent} Click to refresh again.`;
     button.classList.toggle("is-refreshing", refreshing);
     button.classList.toggle("is-refreshed", completed);
     button.setAttribute("aria-busy", String(refreshing));
@@ -1807,7 +1828,9 @@ function updateRefreshButtons(): void {
 }
 
 function beginRefresh(buttonId: string): boolean {
-  if (activeRefreshes > 0 || hotUsagePoller) return false;
+  if (activeRefreshes > 0) return false;
+  // A refresh still waiting on its hosts is dropped; the new one takes its baseline from the usage shown now.
+  stopHotUsagePolling();
   activeRefreshes += 1;
   clearRefreshCompletion();
   activeRefreshButton = buttonId;
@@ -1821,7 +1844,7 @@ function endRefresh(): void {
   updateRefreshButtons();
 }
 
-async function loadUsage(silent = false): Promise<Usage | null> {
+async function loadUsage(silent = false, timeoutMs?: number): Promise<Usage | null> {
   if (!state.dashboard) {
     await loadDashboard();
     const refreshedDashboard = state.dashboard as Dashboard | null;
@@ -1831,7 +1854,7 @@ async function loadUsage(silent = false): Promise<Usage | null> {
   if (scroll) state.chartScrollLeft = scroll.scrollLeft;
   if (!silent) setUsageLoading(true);
   try {
-    const response = await fetch(`/api/v1/usage?${usageQuery()}`);
+    const response = await fetch(`/api/v1/usage?${usageQuery()}`, timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : undefined);
     if (!response.ok) throw new Error("Usage request failed");
     const data = await response.json() as UsageResponse;
     sampleServerClock(data.serverNow);
@@ -2416,7 +2439,6 @@ $("#refresh-button").addEventListener("click", async () => {
   let refreshStarted = false;
   let refreshedUsage: Usage | null = null;
   try {
-    stopHotUsagePolling();
     baseline = usageHotBaseline(state.dashboard?.usage);
     startedAt = Date.now();
     const warning = await startUsageRefresh();
@@ -2440,7 +2462,6 @@ $("#usage-refresh-button").addEventListener("click", async () => {
   let refreshStarted = false;
   let initialUsage: Usage | null = null;
   try {
-    stopHotUsagePolling();
     baseline = usageHotBaseline(state.dashboard?.usage);
     startedAt = Date.now();
     const warning = await startUsageRefresh();
