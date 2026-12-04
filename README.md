@@ -647,7 +647,8 @@ Three opt-in ways deliver it sooner. None keeps a connection open:
   when it checks in. The URL's path must end in `/trigger` (a reverse proxy may add a
   prefix), with no credentials, query or fragment. Whenever the dashboard queues a command for that host, it calls the
   URL with the bearer token. That call has a 3-second timeout and never follows redirects.
-  If it cannot connect, the host is reported unreachable until it next checks in, and a
+  If it cannot connect, or a proxy in front of the agent answers with a 5xx error, the host
+  is reported unreachable until it next checks in, and a
   refresh in the browser stops waiting for it after 15 seconds.
 - **A server the dashboard cannot reach.** Set `REMOTE_COMMAND_POLL_INTERVAL_MS`, for
   example to `15000`, and the agent polls `GET /api/v1/remote/commands` at that interval.

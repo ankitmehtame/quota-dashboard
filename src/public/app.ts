@@ -1865,7 +1865,15 @@ function endRefresh(): void {
 
 async function loadUsage(silent = false, signal?: AbortSignal): Promise<Usage | null> {
   if (!state.dashboard) {
-    await loadDashboard();
+    // Before the first load there is no usage to refresh into; give up at the deadline and let that load finish alone.
+    const aborted = signal ? new Promise<"aborted">((resolve) => {
+      if (signal.aborted) resolve("aborted");
+      else signal.addEventListener("abort", () => resolve("aborted"), { once: true });
+    }) : null;
+    const load = loadDashboard();
+    // A load that fails after the deadline has already been given up on.
+    if (aborted) load.catch(() => undefined);
+    if (await (aborted ? Promise.race([load, aborted]) : load) === "aborted") return null;
     const refreshedDashboard = state.dashboard as Dashboard | null;
     return refreshedDashboard ? refreshedDashboard.usage : null;
   }
@@ -1884,7 +1892,8 @@ async function loadUsage(silent = false, signal?: AbortSignal): Promise<Usage | 
     renderStatus(state.dashboard);
     return usage;
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Usage request failed";
+    // An aborted request's own message is the browser's wording; a timeout is the only abort a caller can see.
+    const message = signal?.aborted ? "Usage request timed out" : error instanceof Error ? error.message : "Usage request failed";
     if (!silent) {
       showToast(message);
       $("#status-copy").textContent = message;
@@ -2487,8 +2496,9 @@ $("#usage-refresh-button").addEventListener("click", async () => {
     const warning = await startUsageRefresh();
     refreshStarted = true;
     initialUsage = await loadUsage(false, AbortSignal.timeout(USAGE_REQUEST_TIMEOUT_MS));
-    if (!initialUsage) throw new Error("Usage could not be loaded. Refresh usage to try again.");
-    showToast(warning ?? "Usage refresh started");
+    // loadUsage has already shown why; one toast is enough.
+    if (!initialUsage) setRefreshStatus("Usage could not be loaded. Refresh usage to try again.");
+    else showToast(warning ?? "Usage refresh started");
   } catch (error) {
     const message = error instanceof Error ? error.message : "Usage refresh failed";
     setRefreshStatus(message);

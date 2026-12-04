@@ -177,6 +177,21 @@ const remoteWakeFailures = new Map<string, number>();
 /** The newest wake sent to each remote host. Only its outcome counts: an older one may answer or time out later. */
 const remoteLatestWake = new Map<string, number>();
 let remoteWakeCount = 0;
+/** Bumped whenever remoteWakeFailures changes, so a dashboard built across the change is not cached. */
+let remoteWakeRevision = 0;
+
+function setRemoteWakeFailure(hostId: string, sentAt: number): void {
+  remoteWakeFailures.set(hostId, sentAt);
+  remoteWakeRevision++;
+  dashboardCache.clear();
+}
+
+function clearRemoteWakeFailure(hostId: string): boolean {
+  if (!remoteWakeFailures.delete(hostId)) return false;
+  remoteWakeRevision++;
+  dashboardCache.clear();
+  return true;
+}
 // Under USAGE_DATA_DIR, so instances with different usage roots never share it. A host ID cannot start with a dot,
 // so the usage store never takes this directory for a host.
 const remoteHosts = new RemoteHostStore({ directory: join(usageDataRoot, ".remote-hosts"), log: (message) => dailyLogger.log(message) });
@@ -801,6 +816,7 @@ async function dashboard(url: URL, config: AppConfig) {
   if (!forceRefresh && cached && Date.now() < cached.expiresAt) return { ...cached.value, quotas: liveQuotaCredits(cached.value.quotas), serverNow: new Date().toISOString(), cache: { fetchedAt: cached.fetchedAt, expiresAt: new Date(cached.expiresAt).toISOString() } };
   // An import during this build clears the cache; do not put the pre-import result back.
   const cursorRevision = cursorUsageStore.revision;
+  const wakeRevision = remoteWakeRevision;
   const { usage } = await buildUsage(url, config);
   const enabled = config.providerOrder.filter((id) => config.providers[id].enabled);
   const quotaEntries = await Promise.all(enabled.map(async (id) => [id, await getQuota(id, forceRefresh)] as const));
@@ -810,7 +826,7 @@ async function dashboard(url: URL, config: AppConfig) {
   const value = { version: buildInfo.version, apiVersion: 1, serverNow: new Date().toISOString(), timezone: range.timeZone, providerOrder: config.providerOrder, providers: statuses, quotas, usage };
   // Do not extend a quota TTL or a cooldown by putting it into an aggregate cache.
   const expiresAt = Math.min(Date.now() + 300_000, ...enabled.map((id) => quotaCache.expiresAt(id)));
-  if (revision === quotaRevision && cursorRevision === cursorUsageStore.revision && quotaEntries.every(([id, quota]) => quotaCache.isCurrent(id, quota))) {
+  if (revision === quotaRevision && cursorRevision === cursorUsageStore.revision && wakeRevision === remoteWakeRevision && quotaEntries.every(([id, quota]) => quotaCache.isCurrent(id, quota))) {
     dashboardCache.set(cacheKey, { expiresAt, fetchedAt: value.serverNow, value });
   }
   return { ...value, quotas: liveQuotaCredits(quotas), cache: { fetchedAt: value.serverNow, expiresAt: new Date(expiresAt).toISOString() } };
@@ -970,17 +986,13 @@ async function wakeRemoteHost(hostId: string, requestId: string, category: strin
     });
     await response.body?.cancel().catch(() => undefined);
     // An answer from the agent means it is up, even one that refused the wake: it still fetches commands on its own
-    // schedule. A gateway error is a reverse proxy answering for an agent it could not reach.
-    if (!latest()) { /* A newer wake decides. */ } else if ([502, 503, 504].includes(response.status)) {
-      remoteWakeFailures.set(hostId, sentAt);
-      dashboardCache.clear();
-    } else if (remoteWakeFailures.delete(hostId)) dashboardCache.clear();
+    // schedule. The agent never answers 5xx, so one is a proxy or tunnel (502-504, Cloudflare's 52x and 530) answering
+    // for an agent it could not reach.
+    if (!latest()) { /* A newer wake decides. */ } else if (response.status >= 500) setRemoteWakeFailure(hostId, sentAt);
+    else clearRemoteWakeFailure(hostId);
     dailyLogger.log(`[${category}] [remote] [${requestId}] trigger ${response.ok ? "sent" : "failed"} target=${hostId} url=${target} status=${response.status}`);
   } catch (error) {
-    if (latest()) {
-      remoteWakeFailures.set(hostId, sentAt);
-      dashboardCache.clear();
-    }
+    if (latest()) setRemoteWakeFailure(hostId, sentAt);
     dailyLogger.log(`[${category}] [remote] [${requestId}] trigger failed target=${hostId} url=${target} error=${error instanceof Error && error.name === "TimeoutError" ? "timeout" : "network"}`);
   }
 }
@@ -1012,7 +1024,7 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
     if (!await remoteHosts.touch(hostId)) return json(response, 429, { error: "Too many remote hosts" });
     // A poll changes what the dashboard shows only when it brings a host back from stale, unknown or unreachable.
     const lastSeen = Date.parse(previous?.lastSeen ?? "");
-    if (remoteWakeFailures.delete(hostId) || !previous || !Number.isFinite(lastSeen) || Date.now() - lastSeen > remoteStaleAfterSeconds * 1000) dashboardCache.clear();
+    if (clearRemoteWakeFailure(hostId) || !previous || !Number.isFinite(lastSeen) || Date.now() - lastSeen > remoteStaleAfterSeconds * 1000) dashboardCache.clear();
     // A poll from an agent process the host has since moved on from gets nothing, as on ingest.
     const commands = await remoteHosts.lease(hostId, publisherId ?? undefined);
     dailyLogger.log(`remote commands fetched httpId=${httpId} host=${hostId} count=${commands.length}`);
