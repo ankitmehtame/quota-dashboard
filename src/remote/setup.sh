@@ -260,6 +260,28 @@ TEMP_ENV="$(mktemp "${CONFIG_DIR}/remote.env.XXXXXX")"
   fi
 } > "${TEMP_ENV}"
 chmod 600 "${TEMP_ENV}"
+# Check the new settings with the agent's own startup checks, so a mistake (a listener address, a header name, a
+# character fetch cannot send) is reported here instead of in a restart loop. The old file stays in place on failure.
+if ! CONFIG_PROBLEM="$(
+  set -a
+  # shellcheck disable=SC1090
+  . "${TEMP_ENV}"
+  set +a
+  node --input-type=module -e '
+    import { pathToFileURL } from "node:url";
+    try {
+      const { readRemotePublisherConfig } = await import(pathToFileURL(process.argv[1]).href);
+      readRemotePublisherConfig(process.env);
+    } catch (error) {
+      console.log(error instanceof Error ? error.message : String(error));
+      process.exit(1);
+    }
+  ' "$(dirname "${REMOTE_ENTRY}")/publisher.js" 2>&1
+)"; then
+  rm -f "${TEMP_ENV}"
+  printf 'These settings would stop the agent at startup: %s\nNothing was changed. Run setup again to correct it.\n' "${CONFIG_PROBLEM}" >&2
+  exit 1
+fi
 mv "${TEMP_ENV}" "${ENV_FILE}"
 
 NODE_BIN="$(command -v node)"
