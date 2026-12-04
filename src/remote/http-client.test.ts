@@ -41,6 +41,8 @@ test("refuses incomplete, invalid or repeated header pairs", () => {
   assert.throws(() => readCustomHeaders({ REMOTE_HEADER_KEY_1: "Bad Header", REMOTE_HEADER_VALUE_1: "x" }), /not a valid header name/);
   assert.throws(() => readCustomHeaders({ REMOTE_HEADER_KEY_1: "X-One", REMOTE_HEADER_VALUE_1: "a", REMOTE_HEADER_KEY_2: "x-one", REMOTE_HEADER_VALUE_2: "b" }), /repeats/);
   assert.throws(() => readCustomHeaders({ REMOTE_HEADER_KEY_1: "X-One", REMOTE_HEADER_VALUE_1: "a\r\nInjected: yes" }), /line breaks/);
+  // fetch cannot send these, so they are refused at startup instead of failing every request.
+  assert.throws(() => readCustomHeaders({ REMOTE_HEADER_KEY_1: "X-One", REMOTE_HEADER_VALUE_1: "it\u2019s" }), /Latin-1/);
   // Error messages name settings, never values.
   try {
     readCustomHeaders({ REMOTE_HEADER_KEY_1: "X-One", REMOTE_HEADER_VALUE_1: "super-secret\n" });

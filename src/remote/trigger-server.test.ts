@@ -104,3 +104,14 @@ test("a trigger inside the rate limit wakes the agent once more when the limit a
     assert.equal(triggers(), 2, "the coalesced triggers become one trailing wake");
   }, 50);
 });
+
+test("a request forwarded by a proxy on this machine is not loopback, so it needs the token", async () => {
+  await withServer(async (base, triggers) => {
+    const proxied = await fetch(`${base}/trigger`, { method: "POST", headers: { Origin: "https://quota.example", "X-Forwarded-For": "192.168.1.50" } });
+    assert.equal(proxied.status, 403);
+    assert.equal(triggers(), 0);
+    const withToken = await fetch(`${base}/trigger`, { method: "POST", headers: { Authorization: "Bearer trigger-token", "X-Forwarded-For": "192.168.1.50" } });
+    assert.equal(withToken.status, 200);
+    assert.equal(triggers(), 1);
+  });
+});

@@ -655,7 +655,8 @@ is up. Loopback callers need either an `Origin` allowed for the
 dashboard (the origin of `QUOTA_DASHBOARD_URL`, plus `REMOTE_TRIGGER_ALLOWED_ORIGINS`) or
 the bearer token, so `curl -X POST -H "Authorization: Bearer $TOKEN"
 http://127.0.0.1:4174/trigger` works for testing. Every other caller needs the bearer
-token. The listener answers browser preflights with `Access-Control-Allow-Origin`,
+token, including a request a reverse proxy forwards (one with `Forwarded`,
+`X-Forwarded-For`, `X-Real-IP` or `CF-Connecting-IP`). The listener answers browser preflights with `Access-Control-Allow-Origin`,
 `Access-Control-Allow-Private-Network: true`, and `Vary: Origin`.
 
 The server's `USAGE_TIMEZONE` is authoritative. A run in another IANA timezone is rejected

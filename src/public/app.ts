@@ -1629,10 +1629,21 @@ function setUsageLoading(loading: boolean): void {
   document.querySelectorAll<HTMLButtonElement>(".range-picker [data-range]").forEach((button) => { button.disabled = loading; });
 }
 
-async function startUsageRefresh(): Promise<void> {
+/**
+ * Start a usage refresh. Returns a warning when the refresh started but some remote hosts could not be given it (a full
+ * or unwritable queue): the local refresh and the other hosts still run, so the page carries on.
+ */
+async function startUsageRefresh(): Promise<string | null> {
   const response = await fetch("/api/v1/usage/refresh", { method: "POST" });
-  if (!response.ok) throw new Error("Usage refresh could not be started");
+  if (!response.ok) {
+    const result = await response.json().catch(() => ({})) as { failedHosts?: string[]; fullHosts?: string[] };
+    const skipped = [...(result.failedHosts ?? []), ...(result.fullHosts ?? [])];
+    if (!skipped.length) throw new Error("Usage refresh could not be started");
+    void wakeLocalAgent();
+    return `Refresh started, but not for ${skipped.join(", ")}`;
+  }
   void wakeLocalAgent();
+  return null;
 }
 
 function usageHotBaseline(usage: Usage | undefined): HotUsageBaseline {
@@ -2405,11 +2416,11 @@ $("#refresh-button").addEventListener("click", async () => {
     stopHotUsagePolling();
     baseline = usageHotBaseline(state.dashboard?.usage);
     startedAt = Date.now();
-    await startUsageRefresh();
+    const warning = await startUsageRefresh();
     refreshStarted = true;
     await loadDashboard(true);
     refreshedUsage = state.dashboard?.usage || null;
-    showToast("Quotas and usage refresh started");
+    showToast(warning ?? "Quotas and usage refresh started");
   } catch (error) {
     const message = error instanceof Error ? error.message : "Refresh failed";
     setRefreshStatus(message);
@@ -2429,11 +2440,11 @@ $("#usage-refresh-button").addEventListener("click", async () => {
     stopHotUsagePolling();
     baseline = usageHotBaseline(state.dashboard?.usage);
     startedAt = Date.now();
-    await startUsageRefresh();
+    const warning = await startUsageRefresh();
     refreshStarted = true;
     initialUsage = await loadUsage();
     if (!initialUsage) throw new Error("Usage could not be loaded. Refresh usage to try again.");
-    showToast("Usage refresh started");
+    showToast(warning ?? "Usage refresh started");
   } catch (error) {
     const message = error instanceof Error ? error.message : "Usage refresh failed";
     setRefreshStatus(message);
