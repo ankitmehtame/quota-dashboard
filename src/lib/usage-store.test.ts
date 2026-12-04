@@ -538,14 +538,47 @@ test("retained messages from older runs replayed after a restart do not move the
   });
 });
 
-test("a hot run recorded from a clock that ran ahead is replaced by the next run", async () => {
+test("a hot run recorded from a clock a day ahead is replaced by the next run", async () => {
   await withStore(async (store) => {
-    // The store's clock reads 2026-09-18T12:00Z.
-    await store.ingest(hotDay("2026-09-17", "run-1", "2026-09-19T10:00:00.000Z"));
-    await store.ingest(hotDay("2026-09-18", "run-1", "2026-09-19T10:00:01.000Z"));
+    // The store's clock reads 2026-09-18T12:00Z. The host's clock read a day later, so its run ends on the 19th.
+    const ahead = { from: "2026-09-18", to: "2026-09-19" };
+    await store.ingest(hotDay("2026-09-18", "run-1", "2026-09-19T10:00:00.000Z", ahead));
+    await store.ingest(hotDay("2026-09-19", "run-1", "2026-09-19T10:00:01.000Z", ahead));
+    assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-1");
     await store.ingest(hotDay("2026-09-17", "run-2", "2026-09-18T11:00:00.000Z"));
     await store.ingest(hotDay("2026-09-18", "run-2", "2026-09-18T11:00:01.000Z"));
     assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-2");
+  });
+});
+
+test("a host whose clock is minutes ahead keeps the ordering", async () => {
+  await withStore(async (store) => {
+    // The store's clock reads 12:00Z; the host's reads 12:05Z.
+    await store.ingest(hotDay("2026-09-17", "run-2", "2026-09-18T12:05:00.000Z"));
+    await store.ingest(hotDay("2026-09-18", "run-2", "2026-09-18T12:05:01.000Z"));
+    const old = { from: "2026-09-09", to: "2026-09-10" };
+    await store.ingest(hotDay("2026-09-09", "run-1", "2026-09-10T12:05:00.000Z", old));
+    await store.ingest(hotDay("2026-09-10", "run-1", "2026-09-10T12:05:01.000Z", old));
+    assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-2");
+    // An older publisher's yesterday ends before the record, so it waits for today.
+    await store.ingest(hotDay("2026-09-17", "run-3", "2026-09-18T12:10:00.000Z", null));
+    assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-2");
+  });
+});
+
+test("a hot run whose range ends after the day it ran is never recorded", async () => {
+  await withStore(async (store) => {
+    await store.ingest(hotDay("2026-09-17", "run-1", "2026-09-18T10:00:00.000Z"));
+    await store.ingest(hotDay("2026-09-18", "run-1", "2026-09-18T10:00:01.000Z"));
+    // A command for future dates ran on the 18th. Those dates had no files, so its run is otherwise complete.
+    const future = { from: "2026-09-23", to: "2026-09-24" };
+    await store.ingest(hotDay("2026-09-23", "run-2", "2026-09-18T11:00:00.000Z", future));
+    assert.equal((await store.ingest(hotDay("2026-09-24", "run-2", "2026-09-18T11:00:01.000Z", future))).hotRunRecorded, undefined);
+    assert.equal((await store.readHotRun("my-laptop"))?.runId, "run-1");
+    // A run that crossed midnight while it ran ends on the day before its messages, which is fine.
+    const late = { from: "2026-09-17", to: "2026-09-18" };
+    await store.ingest(hotDay("2026-09-17", "run-3", "2026-09-19T00:00:10.000Z", late));
+    assert.equal((await store.ingest(hotDay("2026-09-18", "run-3", "2026-09-19T00:00:11.000Z", late))).hotRunRecorded, true);
   });
 });
 
