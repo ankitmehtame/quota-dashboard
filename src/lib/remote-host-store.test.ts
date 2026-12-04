@@ -224,3 +224,19 @@ test("a lease running alongside a failed enqueue never hands out the rejected co
     assert.equal(store.get("laptop")!.commands.length, 0);
   });
 });
+
+test("merging never stops, and merged work lives as long as the newest request asks", async () => {
+  await withStore(async (store, { advance }) => {
+    await store.recordContact(checkIn(), null);
+    assert.equal(await store.enqueue("laptop", cold), "queued");
+    for (let index = 0; index < 40; index += 1) assert.equal(await store.enqueue("laptop", { ...cold, requestId: `again-${index}` }), "coalesced");
+    const [only] = store.get("laptop")!.commands;
+    assert.equal(store.get("laptop")!.commands.length, 1);
+    assert.equal(only.aliases!.length, 16);
+    assert.equal(only.aliases!.at(-1), "again-39");
+    advance(COMMAND_TTL_MS.cold - 60_000);
+    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "late" }), "coalesced");
+    advance(120_000);
+    assert.deepEqual((await store.lease("laptop")).map((command) => command.requestId), ["cold-1"], "still queued past the first request's 7 days");
+  });
+});

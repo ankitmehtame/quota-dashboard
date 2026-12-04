@@ -276,8 +276,12 @@ export class RemoteHostStore {
       // still a duplicate after the work goes out.
       const same = record.commands.find((queued) => queued.deliveries === 0 && queued.category === command.category && queued.from === command.from
         && queued.to === command.to && queued.mode === command.mode);
-      if (same && (same.aliases?.length ?? 0) < MAX_ALIASES) {
-        same.aliases = [...(same.aliases ?? []), command.requestId];
+      // The newest IDs are kept: a retry is most likely of a recent request. The merged work lives as long as the
+      // newest request asks for, so a 202 always means the full wait.
+      if (same) {
+        same.aliases = [...(same.aliases ?? []), command.requestId].slice(-MAX_ALIASES);
+        const expiresAt = new Date(this.now() + COMMAND_TTL_MS[command.category]).toISOString();
+        if (expiresAt > same.expiresAt) same.expiresAt = expiresAt;
         return { result: "coalesced", write: true };
       }
       if (record.commands.length >= MAX_COMMANDS_PER_HOST) return { result: "full", write: pruned };
