@@ -1015,15 +1015,19 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
     dailyLogger.log(`remote ingest rejected httpId=${httpId} host=${hostId} reason=timezone`);
     return json(response, 422, { error: timezoneError });
   }
-  // HTTP requests can arrive out of order: a hot upload whose request timed out on the agent may land after a newer
-  // one. A hot run older than the newest this agent process already sent is answered but not stored.
-  if (ingest.run?.category === "hot" && !await remoteHosts.claimHotRun(hostId, ingest.publisherId, ingest.sequence)) {
-    dailyLogger.log(`remote ingest skipped httpId=${httpId} host=${hostId} runId=${ingest.run.runId} reason=superseded sequence=${ingest.sequence}`);
-  } else if (ingest.run) {
+  if (ingest.run) {
     // One request holds a whole hot run, or one chunk of a cold run. Dates are stored in order, through the same
     // per-host queue as every other request from this host, and the agent hears about a failure.
+    const storeRun = async () => { for (const snapshot of usageSnapshots(ingest)) await remoteUsagePersistence.store(snapshot); };
     try {
-      for (const snapshot of usageSnapshots(ingest)) await remoteUsagePersistence.store(snapshot);
+      // HTTP requests can arrive out of order: a hot upload whose request timed out on the agent, or one sent just
+      // before the agent restarted, may land after a newer run. Such a run is answered but not stored.
+      if (ingest.run.category === "hot") {
+        const outcome = await remoteHosts.storeHotRun(hostId, { publisherId: ingest.publisherId, sequence: ingest.sequence, generatedAt: ingest.run.generatedAt }, storeRun);
+        if (outcome === "superseded") dailyLogger.log(`remote ingest skipped httpId=${httpId} host=${hostId} runId=${ingest.run.runId} reason=superseded sequence=${ingest.sequence}`);
+      } else {
+        await storeRun();
+      }
     } catch {
       dashboardCache.clear();
       return json(response, 500, { error: "Usage could not be stored" });

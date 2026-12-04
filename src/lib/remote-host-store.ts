@@ -27,6 +27,8 @@ export const MAX_COMMAND_DELIVERIES = 5;
 export const MAX_REMOTE_HOSTS = 64;
 const MAX_COMMANDS_PER_HOST = 64;
 const MAX_ALIASES = 16;
+/** How far ahead of the dashboard's clock a stored hot run may claim to be before it stops blocking older runs. */
+const HOT_CLOCK_SKEW_MS = 5 * 60 * 1000;
 const STATUS_VALUES: readonly PublisherStatus[] = ["online", "ok", "error", "offline"];
 /** A poll only refreshes lastSeen, so it is written to disk at most this often. A restart loses less than this. */
 const LAST_SEEN_PERSIST_MS = 60_000;
@@ -52,9 +54,10 @@ export type RemoteHostRecord = {
   sequence: number;
   /** The sequence of the request that set status, so a later request without a status cannot shadow it. */
   statusSequence: number;
-  /** The agent process and sequence of the newest hot run stored, so a late, older upload cannot replace it. */
+  /** The agent process, sequence and generatedAt of the newest hot run stored, so a late, older upload cannot replace it. */
   hotPublisherId: string | null;
   hotSequence: number;
+  hotGeneratedAt: string | null;
   /** Why the controller could not take this host's usage, such as a timezone mismatch. */
   ingestError: string | null;
   commands: QueuedCommand[];
@@ -71,7 +74,7 @@ export type RemoteHostStoreOptions = {
 };
 
 function emptyRecord(hostId: string): RemoteHostRecord {
-  return { hostId, lastSeen: null, status: null, statusAt: null, error: null, timezone: null, triggerUrl: null, publisherId: null, sequence: -1, statusSequence: -1, hotPublisherId: null, hotSequence: -1, ingestError: null, commands: [] };
+  return { hostId, lastSeen: null, status: null, statusAt: null, error: null, timezone: null, triggerUrl: null, publisherId: null, sequence: -1, statusSequence: -1, hotPublisherId: null, hotSequence: -1, hotGeneratedAt: null, ingestError: null, commands: [] };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -115,6 +118,7 @@ function parseHostRecord(value: unknown): RemoteHostRecord | null {
     statusSequence: Number.isSafeInteger(value.statusSequence) ? value.statusSequence as number : Number.isSafeInteger(value.sequence) ? value.sequence as number : -1,
     hotPublisherId: optionalString(value.hotPublisherId),
     hotSequence: Number.isSafeInteger(value.hotSequence) ? value.hotSequence as number : -1,
+    hotGeneratedAt: optionalString(value.hotGeneratedAt),
     ingestError: optionalString(value.ingestError),
     commands: Array.isArray(value.commands) ? value.commands.map(parseQueuedCommand).filter((command): command is QueuedCommand => command !== null) : [],
   };
@@ -262,17 +266,35 @@ export class RemoteHostStore {
   }
 
   /**
-   * Claim the right to store a hot run. False when the same agent process already sent a newer one: requests can
-   * arrive out of order, and an older run must not replace newer usage. A new agent process always wins.
+   * Store a hot run unless a newer one is already stored. Requests can arrive out of order, even across an agent restart,
+   * and an older run must not replace newer usage. Within one agent process the sequence decides; across processes,
+   * generatedAt does, unless the stored run claims a time ahead of the dashboard's clock (a host whose clock was ahead
+   * must not be locked out once it is corrected). The run is stored while the host is locked, and recorded as the newest
+   * only after it is stored, so a failed store leaves a retry free to store it.
    */
-  async claimHotRun(hostId: string, publisherId: string, sequence: number): Promise<boolean> {
-    const claimed = await this.transact(hostId, false, (record) => {
-      if (record.hotPublisherId === publisherId && sequence <= record.hotSequence) return { result: false, write: false };
-      record.hotPublisherId = publisherId;
-      record.hotSequence = sequence;
-      return { result: true, write: true };
+  async storeHotRun(hostId: string, run: { publisherId: string; sequence: number; generatedAt: string }, store: () => Promise<void>): Promise<"stored" | "superseded" | "unknown"> {
+    const previous = this.locks.get(hostId) ?? Promise.resolve();
+    const next = previous.catch(() => undefined).then(async (): Promise<"stored" | "superseded" | "unknown"> => {
+      const existing = this.hosts.get(hostId);
+      if (!existing) return "unknown";
+      const storedAt = Date.parse(existing.hotGeneratedAt ?? "");
+      const superseded = existing.hotPublisherId === run.publisherId
+        ? run.sequence <= existing.hotSequence
+        : Number.isFinite(storedAt) && Date.parse(run.generatedAt) < storedAt && storedAt <= this.now() + HOT_CLOCK_SKEW_MS;
+      if (superseded) return "superseded";
+      await store();
+      const draft = copyRecord(existing);
+      draft.hotPublisherId = run.publisherId;
+      draft.hotSequence = run.sequence;
+      draft.hotGeneratedAt = run.generatedAt;
+      await this.write(draft);
+      this.hosts.set(hostId, draft);
+      return "stored";
     });
-    return claimed === true;
+    this.locks.set(hostId, next);
+    const forget = () => { if (this.locks.get(hostId) === next) this.locks.delete(hostId); };
+    void next.then(forget, forget);
+    return next;
   }
 
   async setIngestError(hostId: string, error: string | null): Promise<void> {

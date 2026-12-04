@@ -249,14 +249,38 @@ test("two new hosts racing for the last place: only one is recorded", async () =
   }, 1);
 });
 
-test("only a hot run newer than the last one from the same agent process may be stored", async () => {
+test("a hot run older than the newest stored is not stored, within one agent process or across a restart", async () => {
   await withStore(async (store, { reopen }) => {
     await store.recordContact(checkIn(), null);
-    assert.equal(await store.claimHotRun("laptop", "p1", 5), true);
-    assert.equal(await store.claimHotRun("laptop", "p1", 4), false);
-    assert.equal(await store.claimHotRun("laptop", "p1", 5), false);
-    assert.equal(await (await reopen()).claimHotRun("laptop", "p1", 3), false, "survives a restart");
-    assert.equal(await store.claimHotRun("laptop", "p2", 1), true, "a new agent process always wins");
-    assert.equal(await store.claimHotRun("ghost", "p1", 9), false);
+    const stored: string[] = [];
+    const run = (publisherId: string, sequence: number, generatedAt: string) => store.storeHotRun("laptop", { publisherId, sequence, generatedAt }, async () => { stored.push(`${publisherId}#${sequence}`); });
+    assert.equal(await run("p1", 5, "2026-09-13T11:55:00.000Z"), "stored");
+    assert.equal(await run("p1", 4, "2026-09-13T11:56:00.000Z"), "superseded", "same process: the sequence decides");
+    assert.equal(await (await reopen()).storeHotRun("laptop", { publisherId: "p1", sequence: 3, generatedAt: "2026-09-13T11:59:00.000Z" }, async () => undefined), "superseded", "survives a restart");
+    // A late upload from the previous agent process, generated before the newest stored run.
+    assert.equal(await run("p0", 99, "2026-09-13T11:50:00.000Z"), "superseded", "another process: generatedAt decides");
+    assert.equal(await run("p2", 1, "2026-09-13T11:58:00.000Z"), "stored", "a newer run from a new process wins");
+    assert.deepEqual(stored, ["p1#5", "p2#1"]);
+    assert.equal(await store.storeHotRun("ghost", { publisherId: "p1", sequence: 9, generatedAt: "2026-09-13T12:00:00.000Z" }, async () => undefined), "unknown");
+  });
+});
+
+test("a hot run whose store failed can be stored by a retry", async () => {
+  await withStore(async (store) => {
+    await store.recordContact(checkIn(), null);
+    const hot = { publisherId: "p1", sequence: 2, generatedAt: "2026-09-13T11:59:00.000Z" };
+    await assert.rejects(store.storeHotRun("laptop", hot, async () => { throw new Error("disk full"); }));
+    let stored = false;
+    assert.equal(await store.storeHotRun("laptop", hot, async () => { stored = true; }), "stored");
+    assert.equal(stored, true);
+  });
+});
+
+test("a stored hot run dated ahead of the dashboard's clock does not lock out corrected runs", async () => {
+  await withStore(async (store) => {
+    await store.recordContact(checkIn(), null);
+    // The store's clock is 2026-09-13T12:00Z; this host's clock was two days ahead.
+    assert.equal(await store.storeHotRun("laptop", { publisherId: "p1", sequence: 1, generatedAt: "2026-09-15T12:00:00.000Z" }, async () => undefined), "stored");
+    assert.equal(await store.storeHotRun("laptop", { publisherId: "p2", sequence: 1, generatedAt: "2026-09-13T11:59:00.000Z" }, async () => undefined), "stored");
   });
 });
