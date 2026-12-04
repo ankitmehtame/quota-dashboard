@@ -27,8 +27,11 @@ export const MAX_COMMAND_DELIVERIES = 5;
 export const MAX_REMOTE_HOSTS = 64;
 const MAX_COMMANDS_PER_HOST = 64;
 const MAX_ALIASES = 16;
-/** How far ahead of the dashboard's clock a stored hot run may claim to be before it stops blocking older runs. */
-const HOT_CLOCK_SKEW_MS = 5 * 60 * 1000;
+/**
+ * How far ahead of the dashboard's clock a stored hot run may claim to be before it stops blocking older runs. The same
+ * minute the usage store and the freshness check allow, so a run they would accept is never skipped here.
+ */
+const HOT_CLOCK_SKEW_MS = 60_000;
 const STATUS_VALUES: readonly PublisherStatus[] = ["online", "ok", "error", "offline"];
 /** A poll only refreshes lastSeen, so it is written to disk at most this often. A restart loses less than this. */
 const LAST_SEEN_PERSIST_MS = 60_000;
@@ -287,8 +290,10 @@ export class RemoteHostStore {
       draft.hotPublisherId = run.publisherId;
       draft.hotSequence = run.sequence;
       draft.hotGeneratedAt = run.generatedAt;
-      await this.write(draft);
+      // The usage is stored now, so the dashboard holds this run as the newest even if the record cannot be written:
+      // otherwise an older run could replace it. The next write of the record saves it.
       this.hosts.set(hostId, draft);
+      await this.write(draft);
       return "stored";
     });
     this.locks.set(hostId, next);
