@@ -1868,7 +1868,12 @@ function endRefresh(): void {
 
 async function loadUsage(silent = false, signal?: AbortSignal): Promise<Usage | null> {
   if (!state.dashboard) {
-    await loadDashboard();
+    // A refresh after a failed first load loads the dashboard again, within the refresh's deadline.
+    try {
+      await loadDashboard(false, signal);
+    } catch (error) {
+      throw signal?.aborted ? new Error("Usage request timed out") : error;
+    }
     const refreshedDashboard = state.dashboard as Dashboard | null;
     return refreshedDashboard ? refreshedDashboard.usage : null;
   }
@@ -1900,7 +1905,7 @@ async function loadUsage(silent = false, signal?: AbortSignal): Promise<Usage | 
   }
 }
 
-async function loadDashboard(refresh = false): Promise<void> {
+async function loadDashboard(refresh = false, signal?: AbortSignal): Promise<void> {
   if (refresh) {
     const scroll = document.querySelector<HTMLElement>(".chart-scroll");
     if (scroll) state.chartScrollLeft = scroll.scrollLeft;
@@ -1919,9 +1924,11 @@ async function loadDashboard(refresh = false): Promise<void> {
   const endGridLoad = () => { if (!gridLoadPending) return; gridLoadPending = false; quotaGridLoads = Math.max(0, quotaGridLoads - 1); state.quotaGridRefreshing = quotaGridLoads > 0; };
   if (refresh) { quotaGridLoads += 1; state.quotaGridRefreshing = true; rerenderQuotas(); }
   try {
-    const [response] = await Promise.all([fetch(`/api/v1/dashboard?${usageQuery()}${refresh ? "&refresh=1" : ""}`), fetchToolColors(), fetchLabelIcons()]);
+    const [response] = await Promise.all([fetch(`/api/v1/dashboard?${usageQuery()}${refresh ? "&refresh=1" : ""}`, signal ? { signal } : undefined), fetchToolColors(), fetchLabelIcons()]);
     if (!response.ok) throw new Error("Dashboard request failed");
     const loaded = await response.json() as Dashboard;
+    // An aborted load writes nothing, so it cannot replace usage a later load has shown.
+    if (signal?.aborted) throw new Error("Dashboard request aborted");
     state.dashboard = { ...loaded, usage: mergeUsageSources(loaded.usage) };
     sampleServerClock(state.dashboard?.serverNow);
     endGridLoad();
