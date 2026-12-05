@@ -282,6 +282,14 @@ test("a host whose wake cannot connect is reported unreachable until it checks i
     assert.equal((await fetch(`${base}/api/v1/remote/commands?hostId=laptop`, { headers: { Authorization: `Bearer ${TOKEN}` } })).status, 200);
     assert.equal((await laptop())?.unreachable, false);
 
+    // A failed wake for a cold backfill does not: the browser waits only on hot refreshes.
+    assert.equal((await fetch(`${base}/api/v1/usage/cold`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ hostId: "laptop" }) })).status, 202);
+    const logs = async () => (await Promise.all((await readdir(join(root, "logs")).catch(() => [])).map((name) => readFile(join(root, "logs", name), "utf8")))).join("");
+    const coldDeadline = Date.now() + 10_000;
+    while (!/\[cold\] \[remote\] .*trigger failed target=laptop/.test(await logs()) && Date.now() < coldDeadline) await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.match(await logs(), /\[cold\] \[remote\] .*trigger failed target=laptop/);
+    assert.equal((await laptop())?.unreachable, false);
+
     // So does an upload.
     assert.equal((await fetch(`${base}/api/v1/usage/refresh`, { method: "POST" })).status, 202);
     const again = Date.now() + 10_000;

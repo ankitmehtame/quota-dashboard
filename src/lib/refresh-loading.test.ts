@@ -253,7 +253,9 @@ test("a usage answer that arrives after its request was given up on is reported 
   assert.equal(statusCopy.textContent, "Usage request timed out");
 });
 
-test("the Refresh usage button does not start before the page's first load", () => {
+test("the Refresh usage button waits for the page's first load, and retries it once it has failed", () => {
   const handler = app.slice(app.indexOf('$("#usage-refresh-button").addEventListener('), app.indexOf("bindSettingsDialog();", app.indexOf('$("#usage-refresh-button").addEventListener(')));
-  assert.ok(handler.indexOf("if (!state.dashboard) throw") < handler.indexOf("startUsageRefresh()"));
+  assert.ok(handler.indexOf("if (!state.dashboard && firstDashboardLoadPending) throw") < handler.indexOf("startUsageRefresh()"));
+  // Only while that load runs: after it fails, a click loads the dashboard again.
+  assert.match(app, /loadDashboard\(\)\.catch\([^\n]*\)\n\s*\.finally\(\(\) => \{ firstDashboardLoadPending = false; \}\);/);
 });
