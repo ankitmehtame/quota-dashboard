@@ -273,6 +273,7 @@ test("a refresh that loads the dashboard again does so within its deadline", asy
 });
 
 function runLoadDashboard(fetchDashboard: (signal?: AbortSignal) => Promise<unknown>, appearance: () => Promise<void>) {
+  const appearanceSignals: unknown[] = [];
   const start = app.indexOf("async function loadDashboard(");
   const source = app.slice(start, app.indexOf("\nasync function ", start + 1) > 0 && app.indexOf("\nasync function ", start + 1) < app.indexOf("\nfunction ", start + 1) ? app.indexOf("\nasync function ", start + 1) : app.indexOf("\nfunction ", start + 1));
   const element = () => ({ textContent: "", innerHTML: "", hidden: false });
@@ -283,10 +284,11 @@ function runLoadDashboard(fetchDashboard: (signal?: AbortSignal) => Promise<unkn
     usageQuery: () => "", mergeUsageSources: (usage: unknown) => usage, sampleServerClock: () => {},
     renderQuotas: () => {}, renderUsage: () => {}, renderStatus: () => {}, providerOrder: [] as string[],
     fetch: (_url: string, init?: { signal?: AbortSignal }) => fetchDashboard(init?.signal),
-    fetchToolColors: appearance, fetchLabelIcons: async () => {}, Promise,
+    fetchToolColors: (signal?: AbortSignal) => { appearanceSignals.push(signal); return appearance(); },
+    fetchLabelIcons: async (signal?: AbortSignal) => { appearanceSignals.push(signal); }, Promise,
   };
   const loadDashboard = runInNewContext(`${source}; loadDashboard`, context) as (refresh: boolean, signal?: AbortSignal) => Promise<void>;
-  return { context, loadDashboard };
+  return { context, loadDashboard, appearanceSignals };
 }
 
 test("an aborted dashboard load writes nothing, even when its answer is parsed afterwards", async () => {
@@ -299,8 +301,9 @@ test("an aborted dashboard load writes nothing, even when its answer is parsed a
 // A stall that the code under test fails to end must fail here, not hang the run.
 test("the deadline also ends a dashboard load stalled on its appearance requests", { timeout: 2_000 }, async () => {
   const deadline = new AbortController();
-  const { context, loadDashboard } = runLoadDashboard(async () => ({ ok: true, json: async () => ({ usage: { hosts: [] }, providerOrder: [], serverNow: "" }) }), () => new Promise<void>(() => {}));
+  const { context, loadDashboard, appearanceSignals } = runLoadDashboard(async () => ({ ok: true, json: async () => ({ usage: { hosts: [] }, providerOrder: [], serverNow: "" }) }), () => new Promise<void>(() => {}));
   const load = loadDashboard(false, deadline.signal);
+  assert.deepEqual(appearanceSignals, [deadline.signal, deadline.signal], "both appearance requests get the deadline, so they drop late answers");
   deadline.abort();
   await assert.rejects(load, /aborted/);
   assert.equal(context.state.dashboard, null);
@@ -351,7 +354,9 @@ test("the page's first load clears the pending flag once it settles, also when i
 
 
 test("appearance answers that arrive after the deadline are dropped", async () => {
-  const deadline = new AbortController();
+  // One deadline per call, so each reaches its fetch before being aborted.
+  let deadline = new AbortController();
+  const fetched: string[] = [];
   const adopted: unknown[] = [];
   const extract = (name: string) => { const start = app.indexOf(`async function ${name}(`); return app.slice(start, app.indexOf("\n}\n", start) + 2); };
   const context = {
@@ -360,12 +365,14 @@ test("appearance answers that arrive after the deadline are dropped", async () =
     labelIcons: { kept: "icon" } as Record<string, string>, savedLabelIcons: {}, configuredLabelNames: { kept: "label" }, labelIconErrors: new Map(),
     labelIconInputBaselines: new Map(), previewedLabelIcons: new Map(), iconRevisions: {}, document: { querySelectorAll: () => [] },
     // Each answer is parsed only after the deadline has passed.
-    fetch: async () => ({ ok: true, json: async () => { deadline.abort(); return { colors: { a: "#fff" }, labels: {}, icons: {} }; } }),
+    fetch: async (url: string) => { fetched.push(url); return { ok: true, json: async () => { deadline.abort(); return { colors: { a: "#fff" }, labels: {}, icons: {} }; } }; },
   };
   const api = runInNewContext(`${extract("fetchToolColors")}\n${extract("fetchLabelIcons")}\n({ fetchToolColors, fetchLabelIcons, icons: () => labelIcons, names: () => configuredLabelNames })`, context);
   await api.fetchToolColors(deadline.signal);
   assert.deepEqual(adopted, [], "late colors are not adopted");
+  deadline = new AbortController();
   await api.fetchLabelIcons(deadline.signal);
+  assert.deepEqual(fetched, ["/colors", "/icons"], "both answers were fetched and parsed");
   assert.deepEqual(api.icons(), { kept: "icon" }, "late icons are not applied");
   assert.deepEqual(api.names(), { kept: "label" });
 });
