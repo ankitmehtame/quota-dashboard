@@ -1052,6 +1052,8 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
   // The limit is checked again inside the store: another new host may have taken the last place meanwhile.
   const contact = await remoteHosts.recordContact(ingest, timezoneError);
   if (contact === "full") return json(response, 429, { error: "Too many remote hosts" });
+  // The host is reachable again; a dashboard built across this change must not be cached either.
+  clearRemoteWakeFailure(hostId);
   dashboardCache.clear();
   dailyLogger.log(`remote ingest received httpId=${httpId} host=${hostId}${contact === "superseded" ? " contact=superseded" : ""}${ingest.status ? ` status=${ingest.status}` : ""}${ingest.run ? ` category=${ingest.run.category} runId=${ingest.run.runId} days=${ingest.run.days.length}` : ""}${ingest.completed?.length ? ` completed=${ingest.completed.length}` : ""}`);
   if (ingest.run && timezoneError) {
