@@ -296,7 +296,8 @@ test("an aborted dashboard load writes nothing, even when its answer is parsed a
   assert.equal(context.state.dashboard, null);
 });
 
-test("the deadline also ends a dashboard load stalled on its appearance requests", async () => {
+// A stall that the code under test fails to end must fail here, not hang the run.
+test("the deadline also ends a dashboard load stalled on its appearance requests", { timeout: 2_000 }, async () => {
   const deadline = new AbortController();
   const { context, loadDashboard } = runLoadDashboard(async () => ({ ok: true, json: async () => ({ usage: { hosts: [] }, providerOrder: [], serverNow: "" }) }), () => new Promise<void>(() => {}));
   const load = loadDashboard(false, deadline.signal);
@@ -312,22 +313,59 @@ test("the Refresh usage button waits for the page's first load, and retries it o
     let click: () => Promise<void> = async () => {};
     const posts: string[] = [];
     const toasts: string[] = [];
+    const usageSignals: unknown[] = [];
     const context = {
       $: () => ({ addEventListener: (_event: string, listener: () => Promise<void>) => { click = listener; } }),
       firstDashboardLoadPending, state: { dashboard: null },
       beginRefresh: () => true, endRefresh: () => {}, setRefreshStatus: () => {}, showToast: (message: string) => toasts.push(message),
       usageHotBaseline: () => new Map(), usageHotTargetIds: () => new Set(), startHotUsagePolling: () => {},
       startUsageRefresh: async () => { posts.push("refresh"); return null; },
-      loadUsage: async () => ({ hosts: [] }), AbortSignal, USAGE_REQUEST_TIMEOUT_MS: 20_000, Date,
+      loadUsage: async (_silent: boolean, signal: unknown) => { usageSignals.push(signal); return { hosts: [] }; }, AbortSignal, USAGE_REQUEST_TIMEOUT_MS: 20_000, Date,
     };
     runInNewContext(source, context);
     await click();
-    return { posts, toasts };
+    return { posts, toasts, usageSignals };
   };
   const loading = await run(true);
   assert.deepEqual(loading.posts, [], "no refresh while the first load runs");
   assert.deepEqual(loading.toasts, ["Usage is still loading. Refresh usage once it appears."]);
   const failed = await run(false);
   assert.deepEqual(failed.posts, ["refresh"], "after the first load failed, a click starts a refresh that loads it again");
+  assert.equal(failed.usageSignals.length, 1);
+  assert.ok(failed.usageSignals[0] instanceof AbortSignal, "the usage load runs under the refresh's deadline");
 });
 
+test("the page's first load clears the pending flag once it settles, also when it fails", async () => {
+  const start = app.indexOf("loadDashboard().catch(");
+  const source = app.slice(start, app.indexOf(";\n", app.indexOf(".finally(", start)) + 1);
+  const context = {
+    firstDashboardLoadPending: true,
+    loadDashboard: () => Promise.reject(new Error("Dashboard request failed")),
+    $: () => ({ textContent: "" }), showToast: () => {},
+  };
+  runInNewContext(source, context);
+  assert.equal(context.firstDashboardLoadPending, true);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(context.firstDashboardLoadPending, false);
+});
+
+
+test("appearance answers that arrive after the deadline are dropped", async () => {
+  const deadline = new AbortController();
+  const adopted: unknown[] = [];
+  const extract = (name: string) => { const start = app.indexOf(`async function ${name}(`); return app.slice(start, app.indexOf("\n}\n", start) + 2); };
+  const context = {
+    keepaliveColorSave: null, keepaliveIconSave: null, toolColorsPath: "/colors", labelIconsPath: "/icons",
+    adoptServerColors: (colors: unknown) => adopted.push(colors), cleanToolColors: (colors: unknown) => colors,
+    labelIcons: { kept: "icon" } as Record<string, string>, savedLabelIcons: {}, configuredLabelNames: { kept: "label" }, labelIconErrors: new Map(),
+    labelIconInputBaselines: new Map(), previewedLabelIcons: new Map(), iconRevisions: {}, document: { querySelectorAll: () => [] },
+    // Each answer is parsed only after the deadline has passed.
+    fetch: async () => ({ ok: true, json: async () => { deadline.abort(); return { colors: { a: "#fff" }, labels: {}, icons: {} }; } }),
+  };
+  const api = runInNewContext(`${extract("fetchToolColors")}\n${extract("fetchLabelIcons")}\n({ fetchToolColors, fetchLabelIcons, icons: () => labelIcons, names: () => configuredLabelNames })`, context);
+  await api.fetchToolColors(deadline.signal);
+  assert.deepEqual(adopted, [], "late colors are not adopted");
+  await api.fetchLabelIcons(deadline.signal);
+  assert.deepEqual(api.icons(), { kept: "icon" }, "late icons are not applied");
+  assert.deepEqual(api.names(), { kept: "label" });
+});
