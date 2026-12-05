@@ -270,14 +270,64 @@ test("a refresh that loads the dashboard again does so within its deadline", asy
   assert.equal(signals[0], deadline.signal, "the deadline reaches the dashboard request");
   deadline.abort();
   await assert.rejects(result, /Usage request timed out/);
-  const dashboard = app.slice(app.indexOf("async function loadDashboard("), app.indexOf("\n}\n", app.indexOf("async function loadDashboard(")));
-  assert.match(dashboard, /fetch\(`\/api\/v1\/dashboard\?[^`]*`, signal \? \{ signal \} : undefined\)/);
-  assert.ok(dashboard.indexOf("if (signal?.aborted) throw") < dashboard.indexOf("state.dashboard = "), "an aborted load writes nothing");
 });
 
-test("the Refresh usage button waits for the page's first load, and retries it once it has failed", () => {
-  const handler = app.slice(app.indexOf('$("#usage-refresh-button").addEventListener('), app.indexOf("bindSettingsDialog();", app.indexOf('$("#usage-refresh-button").addEventListener(')));
-  assert.ok(handler.indexOf("if (!state.dashboard && firstDashboardLoadPending) throw") < handler.indexOf("startUsageRefresh()"));
-  // Only while that load runs: after it fails, a click loads the dashboard again.
-  assert.match(app, /loadDashboard\(\)\.catch\([^\n]*\)\n\s*\.finally\(\(\) => \{ firstDashboardLoadPending = false; \}\);/);
+function runLoadDashboard(fetchDashboard: (signal?: AbortSignal) => Promise<unknown>, appearance: () => Promise<void>) {
+  const start = app.indexOf("async function loadDashboard(");
+  const source = app.slice(start, app.indexOf("\nasync function ", start + 1) > 0 && app.indexOf("\nasync function ", start + 1) < app.indexOf("\nfunction ", start + 1) ? app.indexOf("\nasync function ", start + 1) : app.indexOf("\nfunction ", start + 1));
+  const element = () => ({ textContent: "", innerHTML: "", hidden: false });
+  const context = {
+    state: { dashboard: null as unknown, range: "30d" },
+    document: { querySelector: () => null },
+    setUsageLoading: () => {}, $: element, usagePresetLabel: () => "", rerenderQuotas: () => {}, quotaGridLoads: 0,
+    usageQuery: () => "", mergeUsageSources: (usage: unknown) => usage, sampleServerClock: () => {},
+    renderQuotas: () => {}, renderUsage: () => {}, renderStatus: () => {}, providerOrder: [] as string[],
+    fetch: (_url: string, init?: { signal?: AbortSignal }) => fetchDashboard(init?.signal),
+    fetchToolColors: appearance, fetchLabelIcons: async () => {}, Promise,
+  };
+  const loadDashboard = runInNewContext(`${source}; loadDashboard`, context) as (refresh: boolean, signal?: AbortSignal) => Promise<void>;
+  return { context, loadDashboard };
+}
+
+test("an aborted dashboard load writes nothing, even when its answer is parsed afterwards", async () => {
+  const deadline = new AbortController();
+  const { context, loadDashboard } = runLoadDashboard(async () => ({ ok: true, json: async () => { deadline.abort(); return { usage: { hosts: [] }, providerOrder: [], serverNow: "" }; } }), async () => {});
+  await assert.rejects(loadDashboard(false, deadline.signal), /aborted/);
+  assert.equal(context.state.dashboard, null);
 });
+
+test("the deadline also ends a dashboard load stalled on its appearance requests", async () => {
+  const deadline = new AbortController();
+  const { context, loadDashboard } = runLoadDashboard(async () => ({ ok: true, json: async () => ({ usage: { hosts: [] }, providerOrder: [], serverNow: "" }) }), () => new Promise<void>(() => {}));
+  const load = loadDashboard(false, deadline.signal);
+  deadline.abort();
+  await assert.rejects(load, /aborted/);
+  assert.equal(context.state.dashboard, null);
+});
+
+test("the Refresh usage button waits for the page's first load, and retries it once it has failed", async () => {
+  const start = app.indexOf('$("#usage-refresh-button").addEventListener(');
+  const source = app.slice(start, app.indexOf("bindSettingsDialog();", start));
+  const run = async (firstDashboardLoadPending: boolean) => {
+    let click: () => Promise<void> = async () => {};
+    const posts: string[] = [];
+    const toasts: string[] = [];
+    const context = {
+      $: () => ({ addEventListener: (_event: string, listener: () => Promise<void>) => { click = listener; } }),
+      firstDashboardLoadPending, state: { dashboard: null },
+      beginRefresh: () => true, endRefresh: () => {}, setRefreshStatus: () => {}, showToast: (message: string) => toasts.push(message),
+      usageHotBaseline: () => new Map(), usageHotTargetIds: () => new Set(), startHotUsagePolling: () => {},
+      startUsageRefresh: async () => { posts.push("refresh"); return null; },
+      loadUsage: async () => ({ hosts: [] }), AbortSignal, USAGE_REQUEST_TIMEOUT_MS: 20_000, Date,
+    };
+    runInNewContext(source, context);
+    await click();
+    return { posts, toasts };
+  };
+  const loading = await run(true);
+  assert.deepEqual(loading.posts, [], "no refresh while the first load runs");
+  assert.deepEqual(loading.toasts, ["Usage is still loading. Refresh usage once it appears."]);
+  const failed = await run(false);
+  assert.deepEqual(failed.posts, ["refresh"], "after the first load failed, a click starts a refresh that loads it again");
+});
+

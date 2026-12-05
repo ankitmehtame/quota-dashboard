@@ -1924,7 +1924,14 @@ async function loadDashboard(refresh = false, signal?: AbortSignal): Promise<voi
   const endGridLoad = () => { if (!gridLoadPending) return; gridLoadPending = false; quotaGridLoads = Math.max(0, quotaGridLoads - 1); state.quotaGridRefreshing = quotaGridLoads > 0; };
   if (refresh) { quotaGridLoads += 1; state.quotaGridRefreshing = true; rerenderQuotas(); }
   try {
-    const [response] = await Promise.all([fetch(`/api/v1/dashboard?${usageQuery()}${refresh ? "&refresh=1" : ""}`, signal ? { signal } : undefined), fetchToolColors(), fetchLabelIcons()]);
+    const requests = Promise.all([fetch(`/api/v1/dashboard?${usageQuery()}${refresh ? "&refresh=1" : ""}`, signal ? { signal } : undefined), fetchToolColors(), fetchLabelIcons()]);
+    // The appearance requests take no signal: the deadline ends the wait for all three, and this load then writes nothing.
+    const aborted = signal ? new Promise<never>((_resolve, reject) => {
+      const stop = () => reject(new Error("Dashboard request aborted"));
+      if (signal.aborted) stop(); else signal.addEventListener("abort", stop, { once: true });
+    }) : null;
+    aborted?.catch(() => undefined);
+    const [response] = await (aborted ? Promise.race([requests, aborted]) : requests);
     if (!response.ok) throw new Error("Dashboard request failed");
     const loaded = await response.json() as Dashboard;
     // An aborted load writes nothing, so it cannot replace usage a later load has shown.
