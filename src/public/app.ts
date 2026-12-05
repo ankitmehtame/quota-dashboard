@@ -177,6 +177,8 @@ let activeModelDetails: { model: string; provider: string } | null = null;
 type HotUsageBaseline = Map<string, { generatedAt: number; error: string | null }>;
 let hotUsagePoller: { timer: number; startedAt: number; baseline: HotUsageBaseline; targetHostIds: Set<string>; retryGraceHostIds: Set<string>; requestInFlight: boolean; request: AbortController | null } | null = null;
 let activeRefreshes = 0;
+/** True until the page's first dashboard load settles. A refresh then waits for it instead of starting a second load. */
+let firstDashboardLoadPending = true;
 let activeRefreshButton: string | null = null;
 let completedRefreshButton: string | null = null;
 let refreshCompletionTimer: number | null = null;
@@ -2487,8 +2489,9 @@ $("#usage-refresh-button").addEventListener("click", async () => {
   try {
     baseline = usageHotBaseline(state.dashboard?.usage);
     startedAt = Date.now();
-    // Before the page's first load there is no usage to refresh from, and that load is not this refresh's to cut short.
-    if (!state.dashboard) throw new Error("Usage is still loading. Refresh usage once it appears.");
+    // While the page's first load runs there is no usage to refresh from, and that load is not this refresh's to cut
+    // short. Once it has failed, a refresh loads the dashboard again, as before.
+    if (!state.dashboard && firstDashboardLoadPending) throw new Error("Usage is still loading. Refresh usage once it appears.");
     const warning = await startUsageRefresh();
     refreshStarted = true;
     initialUsage = await loadUsage(false, AbortSignal.timeout(USAGE_REQUEST_TIMEOUT_MS));
@@ -2639,7 +2642,8 @@ bindHeaderRefreshTooltip();
 bindQuotaTooltipDismissal();
 updateRangeControls();
 updateRepresentationControls(); renderClock(); setInterval(renderClock, 30_000); setInterval(() => { if (state.dashboard) renderQuotas(state.dashboard); }, 60_000);
-loadDashboard().catch((error) => { const message = error instanceof Error ? error.message : "Dashboard request failed"; $("#status-copy").textContent = message; showToast(message); });
+loadDashboard().catch((error) => { const message = error instanceof Error ? error.message : "Dashboard request failed"; $("#status-copy").textContent = message; showToast(message); })
+  .finally(() => { firstDashboardLoadPending = false; });
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
 
 function repositionActiveChartTooltip(): void {

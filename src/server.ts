@@ -973,9 +973,12 @@ async function wakeRemoteHost(hostId: string, requestId: string, category: strin
   let target = "unknown";
   try { target = new URL(triggerUrl).host; } catch { /* Validated when stored. */ }
   const sentAt = Date.now();
+  // Only a hot refresh's wake decides whether the host is reachable: that is what the browser waits on. A cold wake
+  // that fails while the host is running a hot command it already fetched must not end that wait.
+  const hot = category === "hot";
   const wake = ++remoteWakeCount;
-  remoteLatestWake.set(hostId, wake);
-  const latest = () => remoteLatestWake.get(hostId) === wake;
+  if (hot) remoteLatestWake.set(hostId, wake);
+  const latest = () => hot && remoteLatestWake.get(hostId) === wake;
   try {
     const response = await fetch(triggerUrl, {
       method: "POST",
