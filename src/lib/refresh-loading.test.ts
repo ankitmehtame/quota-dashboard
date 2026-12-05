@@ -136,6 +136,14 @@ test("a host that cannot be woken is waited on through the grace period, then sk
   assert.equal(late.status.textContent, "Hot usage refresh partially complete: laptop not reachable");
   assert.deepEqual(late.messages.slice(-1), ["Hot usage refresh partially complete: laptop not reachable"]);
 
+  const arrived = setup();
+  arrived.api.beginRefresh("usage-refresh-button");
+  arrived.api.startHotUsagePolling(baseline, { hosts: [local, laptop] }, Date.now() - 15_001, new Set(["local", "laptop"]));
+  arrived.api.endRefresh();
+  const freshLaptop = { ...laptop, generatedAt: "2026-10-21T11:05:00Z" };
+  assert.equal(arrived.api.evaluate({ hosts: [freshLocal, freshLaptop] }), true);
+  assert.equal(arrived.status.textContent, "Usage refresh complete", "a host whose new run arrived is not reported missing");
+
   const alone = setup();
   alone.api.beginRefresh("usage-refresh-button");
   alone.api.startHotUsagePolling(baseline, { hosts: [laptop] }, Date.now() - 15_001, new Set(["laptop"]));
@@ -222,27 +230,30 @@ test("both refresh controls use decorative icons and motion respects user prefer
   assert.match(css, /\.usage-refresh-status\s*\{ position: absolute; width: 1px; height: 1px;/);
 });
 
-test("a refresh before the first dashboard load gives up at its deadline", async () => {
+test("a usage answer that arrives after its request was given up on is reported and not applied", async () => {
   const start = app.indexOf("async function loadUsage(");
   const loadUsageSource = app.slice(start, app.indexOf("\nasync function ", start + 1));
-  let finishLoad: () => void = () => {};
-  let failLoad: (error: Error) => void = () => {};
+  const deadline = new AbortController();
+  const toasts: string[] = [];
+  const statusCopy = { textContent: "" };
+  const shown = { usage: { hosts: ["shown"] } };
   const context = {
-    state: { dashboard: null as unknown },
-    loadDashboard: () => new Promise<void>((resolve, reject) => { finishLoad = resolve; failLoad = reject; }),
-    AbortController, Promise,
+    state: { dashboard: shown, chartScrollLeft: 0 },
+    document: { querySelector: () => null },
+    setUsageLoading: () => {}, usageQuery: () => "", sampleServerClock: () => {}, mergeUsageSources: (usage: unknown) => usage,
+    renderUsage: () => { throw new Error("late usage rendered"); }, renderStatus: () => {},
+    showToast: (message: string) => toasts.push(message), $: () => statusCopy,
+    // The response is parsed only after the deadline has passed.
+    fetch: async () => ({ ok: true, json: async () => { deadline.abort(); return { usage: { hosts: ["late"] }, serverNow: "" }; } }),
   };
   const loadUsage = runInNewContext(`${loadUsageSource}; loadUsage`, context) as (silent: boolean, signal?: AbortSignal) => Promise<unknown>;
-  const deadline = new AbortController();
-  const result = loadUsage(false, deadline.signal);
-  deadline.abort();
-  assert.equal(await result, null);
-  failLoad(new Error("late failure"));
-  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(await loadUsage(false, deadline.signal), null);
+  assert.equal(context.state.dashboard, shown);
+  assert.deepEqual(toasts, ["Usage request timed out"]);
+  assert.equal(statusCopy.textContent, "Usage request timed out");
+});
 
-  const usage = { hosts: [] };
-  const unbounded = loadUsage(false);
-  context.state.dashboard = { usage };
-  finishLoad();
-  assert.equal(await unbounded, usage);
+test("the Refresh usage button does not start before the page's first load", () => {
+  const handler = app.slice(app.indexOf('$("#usage-refresh-button").addEventListener('), app.indexOf("bindSettingsDialog();", app.indexOf('$("#usage-refresh-button").addEventListener(')));
+  assert.ok(handler.indexOf("if (!state.dashboard) throw") < handler.indexOf("startUsageRefresh()"));
 });

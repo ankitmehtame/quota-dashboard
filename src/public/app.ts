@@ -1709,15 +1709,6 @@ function evaluateHotUsagePoll(poller: NonNullable<typeof hotUsagePoller>, usage:
   const presentTargetHosts = targetHosts.filter((host): host is NonNullable<typeof host> => Boolean(host));
   const graceExpired = Date.now() - poller.startedAt >= HOT_USAGE_RETRY_GRACE_PERIOD_MS;
   const availableHosts = presentTargetHosts.filter((host) => host.active !== false && host.status !== "offline");
-  // A host the dashboard could not wake is waited on through the grace period: the flag can predate this refresh, and
-  // the wake sent for it may still be on its way. After that the refresh finishes without it. The usage a refresh
-  // starts from can have been read before that wake ended (Refresh all also waits on quotas), so it never decides this.
-  const unreachableHostIds = graceExpired && !initial ? availableHosts.filter((host) => host.unreachable && !host.error).map((host) => host.hostId) : [];
-  const reachableHosts = availableHosts.filter((host) => !unreachableHostIds.includes(host.hostId));
-  const completionHosts = reachableHosts.filter((host) => !host.error);
-  const completionHostIds = new Set(completionHosts.map((host) => host.hostId));
-  const unresolvedRetryHosts = [...poller.retryGraceHostIds].filter((hostId) => !completionHostIds.has(hostId) && !unreachableHostIds.includes(hostId));
-  const retryGracePending = !graceExpired && unresolvedRetryHosts.length > 0;
   const freshHost = (host: UsageHost): boolean => {
     if (host.category !== "hot" || !host.generatedAt) return false;
     const generatedAt = Date.parse(host.generatedAt);
@@ -1726,6 +1717,16 @@ function evaluateHotUsagePoll(poller: NonNullable<typeof hotUsagePoller>, usage:
     // A run from a corrected clock can be stamped earlier than the one before it.
     return Number.isFinite(generatedAt) && (!previous || !Number.isFinite(previous.generatedAt) || generatedAt !== previous.generatedAt);
   };
+  // A host the dashboard could not wake is waited on through the grace period: the flag can predate this refresh, and
+  // the wake sent for it may still be on its way. After that the refresh finishes without it, unless its new run has
+  // arrived anyway (a later wake can fail after this refresh's command was fetched). The usage a refresh
+  // starts from can have been read before that wake ended (Refresh all also waits on quotas), so it never decides this.
+  const unreachableHostIds = graceExpired && !initial ? availableHosts.filter((host) => host.unreachable && !host.error && !freshHost(host)).map((host) => host.hostId) : [];
+  const reachableHosts = availableHosts.filter((host) => !unreachableHostIds.includes(host.hostId));
+  const completionHosts = reachableHosts.filter((host) => !host.error);
+  const completionHostIds = new Set(completionHosts.map((host) => host.hostId));
+  const unresolvedRetryHosts = [...poller.retryGraceHostIds].filter((hostId) => !completionHostIds.has(hostId) && !unreachableHostIds.includes(hostId));
+  const retryGracePending = !graceExpired && unresolvedRetryHosts.length > 0;
   const unreachableNote = unreachableHostIds.length ? `${unreachableHostIds.join(", ")} not reachable` : "";
   if (presentTargetHosts.length > 0) {
     const errorHost = presentTargetHosts.find((host) => host.error && host.error !== poller.baseline.get(host.hostId)?.error);
@@ -1865,15 +1866,7 @@ function endRefresh(): void {
 
 async function loadUsage(silent = false, signal?: AbortSignal): Promise<Usage | null> {
   if (!state.dashboard) {
-    // Before the first load there is no usage to refresh into; give up at the deadline and let that load finish alone.
-    const aborted = signal ? new Promise<"aborted">((resolve) => {
-      if (signal.aborted) resolve("aborted");
-      else signal.addEventListener("abort", () => resolve("aborted"), { once: true });
-    }) : null;
-    const load = loadDashboard();
-    // A load that fails after the deadline has already been given up on.
-    if (aborted) load.catch(() => undefined);
-    if (await (aborted ? Promise.race([load, aborted]) : load) === "aborted") return null;
+    await loadDashboard();
     const refreshedDashboard = state.dashboard as Dashboard | null;
     return refreshedDashboard ? refreshedDashboard.usage : null;
   }
@@ -1884,7 +1877,8 @@ async function loadUsage(silent = false, signal?: AbortSignal): Promise<Usage | 
     const response = await fetch(`/api/v1/usage?${usageQuery()}`, signal ? { signal } : undefined);
     if (!response.ok) throw new Error("Usage request failed");
     const data = await response.json() as UsageResponse;
-    if (signal?.aborted) return null;
+    // Answered after the deadline or after a newer refresh began: report it like any abort, and write nothing.
+    if (signal?.aborted) throw new Error("Usage request timed out");
     sampleServerClock(data.serverNow);
     const usage = mergeUsageSources(data.usage);
     state.dashboard = { ...state.dashboard, usage, serverNow: data.serverNow };
@@ -2493,6 +2487,8 @@ $("#usage-refresh-button").addEventListener("click", async () => {
   try {
     baseline = usageHotBaseline(state.dashboard?.usage);
     startedAt = Date.now();
+    // Before the page's first load there is no usage to refresh from, and that load is not this refresh's to cut short.
+    if (!state.dashboard) throw new Error("Usage is still loading. Refresh usage once it appears.");
     const warning = await startUsageRefresh();
     refreshStarted = true;
     initialUsage = await loadUsage(false, AbortSignal.timeout(USAGE_REQUEST_TIMEOUT_MS));

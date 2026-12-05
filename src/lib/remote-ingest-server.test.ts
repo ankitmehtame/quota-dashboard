@@ -281,6 +281,14 @@ test("a host whose wake cannot connect is reported unreachable until it checks i
     // A poll for commands shows the host is back, and is not hidden by a cached answer.
     assert.equal((await fetch(`${base}/api/v1/remote/commands?hostId=laptop`, { headers: { Authorization: `Bearer ${TOKEN}` } })).status, 200);
     assert.equal((await laptop())?.unreachable, false);
+
+    // So does an upload.
+    assert.equal((await fetch(`${base}/api/v1/usage/refresh`, { method: "POST" })).status, 202);
+    const again = Date.now() + 10_000;
+    while (!(await laptop())?.unreachable && Date.now() < again) await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal((await laptop())?.unreachable, true);
+    assert.equal((await post(base, ingestBody({ sequence: 2 }))).status, 200);
+    assert.equal((await laptop())?.unreachable, false);
   } finally {
     await stopServer(child);
     await rm(root, { recursive: true, force: true });
