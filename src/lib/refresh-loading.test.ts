@@ -253,6 +253,28 @@ test("a usage answer that arrives after its request was given up on is reported 
   assert.equal(statusCopy.textContent, "Usage request timed out");
 });
 
+test("a refresh that loads the dashboard again does so within its deadline", async () => {
+  const start = app.indexOf("async function loadUsage(");
+  const loadUsageSource = app.slice(start, app.indexOf("\nasync function ", start + 1));
+  const signals: Array<AbortSignal | undefined> = [];
+  const context = {
+    state: { dashboard: null },
+    loadDashboard: (_refresh: boolean, signal?: AbortSignal) => {
+      signals.push(signal);
+      return new Promise<void>((_resolve, reject) => signal?.addEventListener("abort", () => reject(new Error("The operation was aborted."))));
+    },
+  };
+  const loadUsage = runInNewContext(`${loadUsageSource}; loadUsage`, context) as (silent: boolean, signal?: AbortSignal) => Promise<unknown>;
+  const deadline = new AbortController();
+  const result = loadUsage(false, deadline.signal);
+  assert.equal(signals[0], deadline.signal, "the deadline reaches the dashboard request");
+  deadline.abort();
+  await assert.rejects(result, /Usage request timed out/);
+  const dashboard = app.slice(app.indexOf("async function loadDashboard("), app.indexOf("\n}\n", app.indexOf("async function loadDashboard(")));
+  assert.match(dashboard, /fetch\(`\/api\/v1\/dashboard\?[^`]*`, signal \? \{ signal \} : undefined\)/);
+  assert.ok(dashboard.indexOf("if (signal?.aborted) throw") < dashboard.indexOf("state.dashboard = "), "an aborted load writes nothing");
+});
+
 test("the Refresh usage button waits for the page's first load, and retries it once it has failed", () => {
   const handler = app.slice(app.indexOf('$("#usage-refresh-button").addEventListener('), app.indexOf("bindSettingsDialog();", app.indexOf('$("#usage-refresh-button").addEventListener(')));
   assert.ok(handler.indexOf("if (!state.dashboard && firstDashboardLoadPending) throw") < handler.indexOf("startUsageRefresh()"));
