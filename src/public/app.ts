@@ -1924,8 +1924,9 @@ async function loadDashboard(refresh = false, signal?: AbortSignal): Promise<voi
   const endGridLoad = () => { if (!gridLoadPending) return; gridLoadPending = false; quotaGridLoads = Math.max(0, quotaGridLoads - 1); state.quotaGridRefreshing = quotaGridLoads > 0; };
   if (refresh) { quotaGridLoads += 1; state.quotaGridRefreshing = true; rerenderQuotas(); }
   try {
-    const requests = Promise.all([fetch(`/api/v1/dashboard?${usageQuery()}${refresh ? "&refresh=1" : ""}`, signal ? { signal } : undefined), fetchToolColors(), fetchLabelIcons()]);
-    // The appearance requests take no signal: the deadline ends the wait for all three, and this load then writes nothing.
+    const requests = Promise.all([fetch(`/api/v1/dashboard?${usageQuery()}${refresh ? "&refresh=1" : ""}`, signal ? { signal } : undefined), fetchToolColors(signal), fetchLabelIcons(signal)]);
+    // The appearance requests drop a late answer themselves, but may first wait on a pending save: the deadline ends the
+    // wait for all three, and this load then writes nothing.
     const aborted = signal ? new Promise<never>((_resolve, reject) => {
       const stop = () => reject(new Error("Dashboard request aborted"));
       if (signal.aborted) stop(); else signal.addEventListener("abort", stop, { once: true });
@@ -2153,11 +2154,16 @@ function adoptServerColors(next: Record<string, string>): void {
   savedToolColors = next;
 }
 
-async function fetchToolColors(): Promise<void> {
+/** With a signal, an answer that arrives after it was aborted is dropped, so it cannot replace newer colors. */
+async function fetchToolColors(signal?: AbortSignal): Promise<void> {
   try {
     while (keepaliveColorSave) await keepaliveColorSave;
-    const response = await fetch(toolColorsPath);
-    if (response.ok) adoptServerColors(cleanToolColors((await response.json()).colors));
+    if (signal?.aborted) return;
+    const response = await fetch(toolColorsPath, signal ? { signal } : undefined);
+    if (!response.ok) return;
+    const colors = (await response.json()).colors;
+    if (signal?.aborted) return;
+    adoptServerColors(cleanToolColors(colors));
   } catch { /* Colors fall back to the last known values. */ }
 }
 
@@ -2240,12 +2246,15 @@ let iconSaveQueue: Promise<void> = Promise.resolve();
 let keepaliveIconSave: Promise<void> | null = null;
 const labelIconsPath = "/api/v1/appearance/icons";
 
-async function fetchLabelIcons(): Promise<void> {
+/** With a signal, an answer that arrives after it was aborted is dropped, so it cannot replace newer icons. */
+async function fetchLabelIcons(signal?: AbortSignal): Promise<void> {
   try {
     while (keepaliveIconSave) await keepaliveIconSave;
-    const response = await fetch(labelIconsPath);
+    if (signal?.aborted) return;
+    const response = await fetch(labelIconsPath, signal ? { signal } : undefined);
     if (!response.ok) return;
     const data = await response.json();
+    if (signal?.aborted) return;
     const next: Record<string, string> = {};
     configuredLabelNames = {};
     for (const [id, label] of Object.entries(data.labels || {})) if (/^openrouter-[a-f0-9]{24}$/.test(id) && typeof label === "string") configuredLabelNames[id] = label;
