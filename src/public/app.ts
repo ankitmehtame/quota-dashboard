@@ -162,7 +162,8 @@ let providerOrder = ["codex", "openrouter", "opencode-go", "ollama", "claude", "
 type UsageSourceConfig = { enabled: boolean };
 const HOT_USAGE_POLL_INTERVAL_MS = 5_000;
 const HOT_USAGE_RETRY_GRACE_PERIOD_MS = 15_000;
-const HOT_USAGE_POLL_TIMEOUT_MS = 2 * 60 * 1000;
+/** Room for a hot run whose online attempt times out (2 minutes by default) before it falls back to cached pricing. */
+const HOT_USAGE_POLL_TIMEOUT_MS = 4 * 60 * 1000;
 /** A usage request of a refresh that gets no answer in this time is abandoned, so a hung request cannot stall it. */
 const USAGE_REQUEST_TIMEOUT_MS = 20_000;
 let activeChartTooltip: { anchor: HTMLElement; tooltip: HTMLElement } | null = null;
