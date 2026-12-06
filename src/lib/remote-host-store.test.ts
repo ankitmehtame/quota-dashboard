@@ -116,6 +116,32 @@ test("a warning write that fails after the run is recorded lands when the run is
   });
 });
 
+test("a read under the host lock never sees a recorded hot run without its warning", async () => {
+  const warning = "Pricing fetch failed; using cached pricing";
+  await withStore(async (store) => {
+    await store.recordContact(checkIn({ status: "ok" }), null);
+    let recorded = false;
+    let releaseStore!: () => void;
+    const storeStarted = new Promise<void>((resolve) => {
+      void store.storeHotRun("laptop", { publisherId: "p1", sequence: 2, generatedAt: "2026-09-13T12:02:00.000Z", warning }, async () => {
+        recorded = true;
+        resolve();
+        // The usage store has recorded the run; the warning write comes after this resolves.
+        await new Promise<void>((done) => { releaseStore = done; });
+        return true;
+      });
+    });
+    await storeStarted;
+    let read: { recorded: boolean; warning: string | null } | null = null;
+    const reading = store.withHost("laptop", async () => { read = { recorded, warning: store.get("laptop")!.warning }; });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(read, null, "the read waits for the run in flight");
+    releaseStore();
+    await reading;
+    assert.deepEqual(read, { recorded: true, warning });
+  });
+});
+
 test("queued commands are on disk before enqueue resolves, and survive a restart", async () => {
   await withStore(async (store, { directory, reopen }) => {
     await store.recordContact(checkIn(), null);
