@@ -417,14 +417,20 @@ test("a remote agent's cached-pricing warning shows on its host until an online 
     // Nor does an upload that reuses the recorded run's id: its dates are skipped, so the recorded run is still the old one.
     assert.equal((await post(base, ingestBody({ sequence: 7, status: "ok", error: null, warning: null, run: run("hot-1", 4_000) }))).status, 200);
     assert.equal((await laptop()).host.warning, warning, "a reused run id is not the recorded run");
+    // Nor does a newer, partial upload under the recorded run's id: its only date is stored, but the other date is the old run's.
+    const reusedPartial = { ...run("hot-1", 25_000), days: run("unused", 0).days.slice(1) };
+    assert.equal((await post(base, ingestBody({ sequence: 8, status: "ok", error: null, warning: null, run: reusedPartial }))).status, 200);
+    assert.equal((await laptop()).host.warning, warning, "a partial upload under a recorded run's id leaves the warning");
 
-    // A failed run keeps the warning next to its error.
-    assert.equal((await post(base, ingestBody({ sequence: 8, status: "error", error: "ccusage failed" }))).status, 200);
+    // A failed run keeps the warning next to its error, and the error carries the time of the failed run.
+    const failedAt = new Date().toISOString();
+    assert.equal((await post(base, ingestBody({ sequence: 9, sentAt: failedAt, status: "error", error: "ccusage failed" }))).status, 200);
     ({ host } = await laptop());
     assert.equal(host.warning, warning);
+    assert.equal((host as WarnedHost & { errorAt: string | null }).errorAt, failedAt);
     assert.equal(host.severity, "error");
 
-    assert.equal((await post(base, ingestBody({ sequence: 9, status: "ok", error: null, warning: null, run: run("hot-2", 30_000) }))).status, 200);
+    assert.equal((await post(base, ingestBody({ sequence: 10, status: "ok", error: null, warning: null, run: run("hot-2", 30_000) }))).status, 200);
     ({ host, usage } = await laptop());
     assert.equal(host.warning, null);
     assert.equal(host.severity, null);

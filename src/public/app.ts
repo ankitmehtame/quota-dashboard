@@ -10,7 +10,7 @@ type ChartRepresentation = "auto" | "day" | "week" | "month";
 type ConcreteRepresentation = Exclude<ChartRepresentation, "auto">;
 type UsageBucket = UsageDay & { from: string; to: string; days: UsageDay[] };
 type UsageRecord = PricingStatus & { hostId?: string; date: string; provider: string; model: string; inputTokens: number; cachedInputTokens: number; cacheCreationTokens: number; outputTokens: number; reasoningTokens: number; costUsd: number };
-type UsageHost = { hostId: string; generatedAt?: string | null; category?: string | null; status: string; severity?: "warning" | "error" | null; error?: string | null; warning?: string | null; stale?: boolean; local?: boolean; active?: boolean; included?: boolean; complete?: boolean; missingDates?: string[]; usable?: boolean; disabledReason?: string | null; unreachable?: boolean };
+type UsageHost = { hostId: string; generatedAt?: string | null; category?: string | null; status: string; severity?: "warning" | "error" | null; error?: string | null; errorAt?: string | null; warning?: string | null; stale?: boolean; local?: boolean; active?: boolean; included?: boolean; complete?: boolean; missingDates?: string[]; usable?: boolean; disabledReason?: string | null; unreachable?: boolean };
 type Usage = PricingStatus & { totalCostUsd: number; totalTokens?: number; from?: string; to?: string; providers?: string[]; sourceLabels?: Record<string, string>; analyticsRefreshing?: boolean; daily?: UsageDay[]; byModel?: UsageModel[]; byProvider?: Array<PricingStatus & { provider: string; costUsd: number; totalTokens: number }>; records?: UsageRecord[]; error?: string | null; hosts?: UsageHost[] };
 type Dashboard = { version: string; providerOrder: string[]; providers: Record<string, Provider>; quotas: Record<string, { windows?: QuotaWindow[]; openrouterKeys?: OpenRouterKeyResult[]; accountBalanceUsd?: number; sharedMonthlyUsd?: number; sharedKeys?: number; sharedFetchedAt?: string; byokWindows?: QuotaWindow[]; effectiveBudget?: OpenRouterKeyResult["effectiveBudget"]; spendingLimit?: OpenRouterKeyResult["spendingLimit"]; creditBalance?: { includedUsd: number; purchasedUsd: number | null }; planType?: string; subscriptionActiveUntil?: string | null; resetCredits?: Array<{ id: string; title: string; description?: string | null; expiresAt?: string | null }>; fetchedAt?: string; error?: string | null; status?: string; errorKind?: string; cooldownUntil?: number; stale?: boolean; cached?: boolean }>; usage: Usage; serverNow: string; cache?: { fetchedAt?: string } };
 type UsageResponse = { version: string; apiVersion: number; serverNow: string; timezone: string; from: string; to: string; usage: Usage };
@@ -175,7 +175,7 @@ const quotaTooltipOpeners = new WeakMap<HTMLElement, () => void>();
 let activeHostStatusPopover: { anchor: HTMLButtonElement; popover: HTMLElement } | null = null;
 let activeDetailsTrigger: HTMLButtonElement | null = null;
 let activeModelDetails: { model: string; provider: string } | null = null;
-type HotUsageBaseline = Map<string, { generatedAt: number; error: string | null }>;
+type HotUsageBaseline = Map<string, { generatedAt: number; error: string | null; errorAt?: string | null }>;
 let hotUsagePoller: { timer: number; startedAt: number; baseline: HotUsageBaseline; targetHostIds: Set<string>; retryGraceHostIds: Set<string>; requestInFlight: boolean; request: AbortController | null } | null = null;
 let activeRefreshes = 0;
 /** True until the page's first dashboard load settles. A refresh then waits for it instead of starting a second load. */
@@ -1661,6 +1661,7 @@ function usageHotBaseline(usage: Usage | undefined): HotUsageBaseline {
   return new Map((usage?.hosts || []).map((host) => [host.hostId, {
     generatedAt: host.generatedAt ? Date.parse(host.generatedAt) : NaN,
     error: host.error || null,
+    errorAt: host.errorAt || null,
   }]));
 }
 
@@ -1730,10 +1731,22 @@ function evaluateHotUsagePoll(poller: NonNullable<typeof hotUsagePoller>, usage:
   const completionHosts = reachableHosts.filter((host) => !host.error);
   const completionHostIds = new Set(completionHosts.map((host) => host.hostId));
   const unresolvedRetryHosts = [...poller.retryGraceHostIds].filter((hostId) => !completionHostIds.has(hostId) && !unreachableHostIds.includes(hostId));
-  const retryGracePending = !graceExpired && unresolvedRetryHosts.length > 0;
+  // A host still showing the error it had when the refresh began, with the time of the run that failed: its retry is
+  // still running (an online attempt can take minutes before it falls back to cached pricing), so it is waited on
+  // until the refresh deadline. An error with no time can't be told apart from a repeat, so it gets the grace period.
+  const sameError = (host: UsageHost): boolean => {
+    const previous = poller.baseline.get(host.hostId);
+    return Boolean(host.error && host.errorAt && previous && host.error === previous.error && host.errorAt === previous.errorAt);
+  };
+  const retryingHostIds = new Set(reachableHosts.filter(sameError).map((host) => host.hostId));
+  const retryGracePending = unresolvedRetryHosts.some((hostId) => retryingHostIds.has(hostId)) || (!graceExpired && unresolvedRetryHosts.length > 0);
   const unreachableNote = unreachableHostIds.length ? `${unreachableHostIds.join(", ")} not reachable` : "";
   if (presentTargetHosts.length > 0) {
-    const errorHost = presentTargetHosts.find((host) => host.error && host.error !== poller.baseline.get(host.hostId)?.error);
+    // A different error, or the same one from a newer failed run, is this refresh's failure.
+    const errorHost = presentTargetHosts.find((host) => {
+      const previous = poller.baseline.get(host.hostId);
+      return host.error && (host.error !== previous?.error || Boolean(host.errorAt && host.errorAt !== previous?.errorAt));
+    });
     if (errorHost?.error) {
       stopHotUsagePolling();
       const message = `Hot usage refresh failed: ${errorHost.error}`;
@@ -1760,7 +1773,7 @@ function evaluateHotUsagePoll(poller: NonNullable<typeof hotUsagePoller>, usage:
   }
   if (usage && graceExpired) {
     const errorHosts = reachableHosts.filter((host) => Boolean(host.error));
-    if (reachableHosts.length > 0 && errorHosts.length === reachableHosts.length) {
+    if (reachableHosts.length > 0 && errorHosts.length === reachableHosts.length && !errorHosts.some((host) => retryingHostIds.has(host.hostId))) {
       stopHotUsagePolling();
       const message = `Hot usage refresh failed: ${[...errorHosts.map((host) => `${host.hostId}: ${host.error}`), ...(unreachableNote ? [unreachableNote] : [])].join("; ")}`;
       setRefreshStatus(message);

@@ -152,12 +152,20 @@ export async function runCcusage({
   }
 }
 
-/** A timeout or non-zero exit may be a pricing fetch problem; a missing binary, bad JSON or buffer overflow would fail offline too. */
+/** Failures offline would repeat: a missing or unrunnable binary, invalid JSON, or output past the buffer limit. */
+const OFFLINE_REPEATED_FAILURE_CODES = new Set(["ENOENT", "EACCES", "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"]);
+
+/**
+ * Whether a failed online hot run should be tried again offline. Anything but a failure offline would repeat goes to
+ * the offline run: a timeout, a non-zero exit, a kill the dashboard did not send (such as the OOM killer) or a
+ * transient spawn error (EAGAIN, ENOMEM). The online attempt has no retries of its own, so the offline run, which keeps
+ * them, also covers transient failures.
+ */
 export function isOfflineRecoverableFailure(error: unknown): boolean {
+  if (error instanceof SyntaxError) return false;
   if (!isObject(error) && !(error instanceof Error)) return false;
-  const { code, killed } = error as { code?: unknown; killed?: unknown };
-  if (typeof code === "number") return true;
-  return code === undefined || code === null ? killed === true : false;
+  const { code } = error as { code?: unknown };
+  return !(typeof code === "string" && OFFLINE_REPEATED_FAILURE_CODES.has(code));
 }
 
 export type HotCcusageResult = CcusageCommandResult & {
