@@ -44,6 +44,11 @@ export type IngestRequest = {
   /** The agent's state. Omitted by plain check-ins that do not change it. */
   status?: PublisherStatus;
   error?: string | null;
+  /**
+   * A non-fatal note on the agent's hot usage, such as usage priced from the offline cache. A string sets it. On an ok
+   * status, null clears it; omitted keeps it, so a run that says nothing about pricing (an explicit offline run) leaves it.
+   */
+  warning?: string | null;
   /** Where the controller can wake this agent. null withdraws an earlier one. */
   triggerUrl?: string | null;
   /** Command requestIds the agent finished. The controller removes them from the queue. */
@@ -182,6 +187,7 @@ export function parseIngestRequest(value: unknown): { ok: true; request: IngestR
   if (value.ccusageVersion !== undefined && !isBoundedString(value.ccusageVersion)) return fail("ccusageVersion is invalid");
   if (value.status !== undefined && !["online", "ok", "error", "offline"].includes(value.status as string)) return fail("status is invalid");
   if (value.error !== undefined && value.error !== null && !isBoundedString(value.error, MAX_ERROR_LENGTH)) return fail("error is invalid");
+  if (value.warning !== undefined && value.warning !== null && !isBoundedString(value.warning, MAX_ERROR_LENGTH)) return fail("warning is invalid");
   if (value.triggerUrl !== undefined && value.triggerUrl !== null && !isValidTriggerUrl(value.triggerUrl)) return fail("triggerUrl must be an http(s) URL ending in /trigger, without credentials or a query");
   if (value.completed !== undefined && (!Array.isArray(value.completed) || value.completed.length > MAX_COMPLETED || !value.completed.every(isValidRequestId))) return fail("completed is invalid");
   if (value.run !== undefined) {
