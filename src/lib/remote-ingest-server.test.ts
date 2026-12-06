@@ -410,14 +410,18 @@ test("a remote agent's cached-pricing warning shows on its host until an online 
     assert.equal((await post(base, ingestBody({ sequence: 4, run: cold }))).status, 200);
     assert.equal((await post(base, ingestBody({ sequence: 5, status: "ok", error: null, warning: null, run: run("hot-skipped", 3_000) }))).status, 200);
     assert.equal((await laptop()).host.warning, warning, "a run that stored no usage leaves the warning");
+    // A run that leaves out a date of its range is stored but not recorded as the hot run, so it leaves it too.
+    const partial = { ...run("hot-partial", 20_000), days: run("unused", 0).days.slice(1) };
+    assert.equal((await post(base, ingestBody({ sequence: 6, status: "ok", error: null, warning: null, run: partial }))).status, 200);
+    assert.equal((await laptop()).host.warning, warning, "a run the usage store did not record leaves the warning");
 
     // A failed run keeps the warning next to its error.
-    assert.equal((await post(base, ingestBody({ sequence: 6, status: "error", error: "ccusage failed" }))).status, 200);
+    assert.equal((await post(base, ingestBody({ sequence: 7, status: "error", error: "ccusage failed" }))).status, 200);
     ({ host } = await laptop());
     assert.equal(host.warning, warning);
     assert.equal(host.severity, "error");
 
-    assert.equal((await post(base, ingestBody({ sequence: 7, status: "ok", error: null, warning: null, run: run("hot-2", 10_000) }))).status, 200);
+    assert.equal((await post(base, ingestBody({ sequence: 8, status: "ok", error: null, warning: null, run: run("hot-2", 30_000) }))).status, 200);
     ({ host, usage } = await laptop());
     assert.equal(host.warning, null);
     assert.equal(host.severity, null);

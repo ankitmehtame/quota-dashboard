@@ -82,7 +82,7 @@ test("a pricing warning changes only with a stored hot run, and survives a resta
     // A superseded run changes nothing.
     assert.equal(await hotRun(1, null), "superseded");
     assert.equal(store.get("laptop")!.warning, warning);
-    // A run whose usage failed to store, or skipped a date for newer usage, leaves it.
+    // A run whose usage failed to store, or that the usage store did not record as the hot run, leaves it.
     await assert.rejects(hotRun(3, null, new Error("disk full")));
     assert.equal(store.get("laptop")!.warning, warning);
     assert.equal(await hotRun(4, null, false), "stored");

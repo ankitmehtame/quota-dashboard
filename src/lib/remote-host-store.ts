@@ -318,9 +318,10 @@ export class RemoteHostStore {
    * must not be locked out once it is corrected). While the host is locked, the run is first saved as the newest, then
    * its usage is stored: the marker is on disk before any usage it protects, so it survives a restart, and a failed
    * marker write stores nothing. A replay of the same run is allowed, so a retry after a failed store lands.
-   * The run's pricing warning describes the usage it stored, so it is saved only after `store` resolves with every
-   * date stored (it returns false when a date was skipped for newer usage). A superseded run, a failed store or a
-   * skipped date leaves it as it is, and so does `warning` undefined (an explicit offline run).
+   * The run's pricing warning describes the host's recorded hot run, so it is saved only after `store` resolves true:
+   * the usage store took the run as the host's hot run. A superseded run, a failed store, or a run the usage store did
+   * not record (a skipped or missing date, an older range) leaves it as it is, and so does `warning` undefined (an
+   * explicit offline run).
    */
   async storeHotRun(hostId: string, run: { publisherId: string; sequence: number; generatedAt: string; warning?: string | null }, store: () => Promise<boolean | void>): Promise<"stored" | "superseded" | "unknown"> {
     const previous = this.locks.get(hostId) ?? Promise.resolve();
@@ -338,8 +339,8 @@ export class RemoteHostStore {
       draft.hotGeneratedAt = run.generatedAt;
       await this.write(draft);
       this.hosts.set(hostId, draft);
-      const complete = await store();
-      if (complete !== false && run.warning !== undefined && draft.warning !== run.warning) {
+      const recorded = await store();
+      if (recorded === true && run.warning !== undefined && draft.warning !== run.warning) {
         const warned = copyRecord(this.hosts.get(hostId) ?? draft);
         warned.warning = run.warning;
         await this.write(warned);
