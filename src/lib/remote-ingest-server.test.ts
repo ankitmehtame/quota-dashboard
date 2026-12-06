@@ -405,14 +405,19 @@ test("a remote agent's cached-pricing warning shows on its host until an online 
     assert.equal((await post(base, ingestBody({ sequence: 3 }))).status, 200);
     assert.equal((await post(base, ingestBody({ sequence: 0, status: "ok", error: null, warning: null, run: run("hot-old", -60_000) }))).status, 200);
     assert.equal((await laptop()).host.warning, warning, "a late, older upload is superseded and leaves the warning");
+    // An upload whose dates are all skipped, because newer usage is already stored, stores nothing and leaves it too.
+    const cold = { category: "cold", runId: "cold-newer", generatedAt: new Date(now + 5_000).toISOString(), days: run("unused", 0).days };
+    assert.equal((await post(base, ingestBody({ sequence: 4, run: cold }))).status, 200);
+    assert.equal((await post(base, ingestBody({ sequence: 5, status: "ok", error: null, warning: null, run: run("hot-skipped", 3_000) }))).status, 200);
+    assert.equal((await laptop()).host.warning, warning, "a run that stored no usage leaves the warning");
 
     // A failed run keeps the warning next to its error.
-    assert.equal((await post(base, ingestBody({ sequence: 4, status: "error", error: "ccusage failed" }))).status, 200);
+    assert.equal((await post(base, ingestBody({ sequence: 6, status: "error", error: "ccusage failed" }))).status, 200);
     ({ host } = await laptop());
     assert.equal(host.warning, warning);
     assert.equal(host.severity, "error");
 
-    assert.equal((await post(base, ingestBody({ sequence: 5, status: "ok", error: null, warning: null, run: run("hot-2", 1_000) }))).status, 200);
+    assert.equal((await post(base, ingestBody({ sequence: 7, status: "ok", error: null, warning: null, run: run("hot-2", 10_000) }))).status, 200);
     ({ host, usage } = await laptop());
     assert.equal(host.warning, null);
     assert.equal(host.severity, null);
