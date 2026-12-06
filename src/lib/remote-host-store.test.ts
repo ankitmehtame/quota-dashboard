@@ -66,8 +66,12 @@ test("a pricing warning changes only with a stored hot run, and survives a resta
   await withStore(async (store, { reopen }) => {
     await store.recordContact(checkIn({ sequence: 1, status: "ok" }), null);
     const stored: string[] = [];
-    const hotRun = (sequence: number, value: string | null | undefined, publisherId = "p1", generatedAt = `2026-09-13T12:0${sequence}:00.000Z`) =>
-      store.storeHotRun("laptop", { publisherId, sequence, generatedAt, ...(value === undefined ? {} : { warning: value }) }, async () => { stored.push(`${publisherId}:${sequence}`); });
+    const hotRun = (sequence: number, value: string | null | undefined, outcome: boolean | Error = true, publisherId = "p1", generatedAt = `2026-09-13T12:0${sequence}:00.000Z`) =>
+      store.storeHotRun("laptop", { publisherId, sequence, generatedAt, ...(value === undefined ? {} : { warning: value }) }, async () => {
+        if (outcome instanceof Error) throw outcome;
+        stored.push(`${publisherId}:${sequence}`);
+        return outcome;
+      });
     assert.equal(await hotRun(2, warning), "stored");
     assert.equal(store.get("laptop")!.warning, warning);
     // Statuses never touch it, even an ok one that says null: only a stored run does.
@@ -78,13 +82,18 @@ test("a pricing warning changes only with a stored hot run, and survives a resta
     // A superseded run changes nothing.
     assert.equal(await hotRun(1, null), "superseded");
     assert.equal(store.get("laptop")!.warning, warning);
+    // A run whose usage failed to store, or skipped a date for newer usage, leaves it.
+    await assert.rejects(hotRun(3, null, new Error("disk full")));
+    assert.equal(store.get("laptop")!.warning, warning);
+    assert.equal(await hotRun(4, null, false), "stored");
+    assert.equal(store.get("laptop")!.warning, warning);
     // A stored run without the field (an explicit offline run) keeps it; one with null (an online success) clears it.
     assert.equal(await hotRun(5, undefined), "stored");
     assert.equal(store.get("laptop")!.warning, warning);
     assert.equal(await hotRun(6, null), "stored");
     assert.equal(store.get("laptop")!.warning, null);
     assert.equal((await reopen()).get("laptop")!.warning, null);
-    assert.deepEqual(stored, ["p1:2", "p1:5", "p1:6"]);
+    assert.deepEqual(stored, ["p1:2", "p1:4", "p1:5", "p1:6"]);
   });
 });
 

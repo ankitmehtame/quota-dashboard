@@ -1086,8 +1086,10 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
     // arrive out of order, so a date whose stored usage is newer than this run (of either category) is left alone.
     // Snapshots stamped ahead of the dashboard's clock are left out of that comparison, so they neither block this
     // run nor hide a corrected snapshot written after them. Callers hold the host's lock.
-    const storeRun = async () => {
+    // Resolves true when every date was stored, false when one was skipped for newer usage.
+    const storeRun = async (): Promise<boolean> => {
       const generatedAt = Date.parse(ingest.run!.generatedAt);
+      let complete = true;
       for (const snapshot of usageSnapshots(ingest)) {
         // The check runs inside the store, so a read error fails the upload (500) the same way a write error does: it
         // is logged and shown as the host's error, and nothing is written over usage that could not be checked.
@@ -1097,8 +1099,12 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
             return existingAt !== null && existingAt > generatedAt;
           },
         });
-        if (outcome === "skipped") dailyLogger.log(`remote ingest skipped httpId=${httpId} host=${hostId} date=${snapshot.date} runId=${ingest.run!.runId} reason=newer-usage-stored`);
+        if (outcome === "skipped") {
+          complete = false;
+          dailyLogger.log(`remote ingest skipped httpId=${httpId} host=${hostId} date=${snapshot.date} runId=${ingest.run!.runId} reason=newer-usage-stored`);
+        }
       }
+      return complete;
     };
     try {
       if (ingest.run.category === "hot") {

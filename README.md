@@ -611,8 +611,9 @@ The response is `{ "ok": true, "commands": [...] }`. The dashboard answers only 
 run's dates are stored, so a 500 tells the agent the upload failed. `status` is one of
 `online`, `ok`, `error`, or `offline`; a check-in without `run` or `status` only records
 that the host is alive and picks up commands. `warning` is optional and goes with a hot
-run: a string sets the host's warning and `null` clears it, but only once the run is
-stored, so a rejected or superseded upload changes nothing. Leaving it out keeps the
+run: a string sets the host's warning and `null` clears it, but only once every date of
+the run is stored, so a rejected, superseded or failed upload, or one whose dates were
+skipped for newer usage, changes nothing. Leaving it out keeps the
 stored warning.
 
 `GET /api/v1/remote/commands?hostId=<host-id>&publisherId=<publisher-id>` returns

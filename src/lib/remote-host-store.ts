@@ -318,10 +318,11 @@ export class RemoteHostStore {
    * must not be locked out once it is corrected). While the host is locked, the run is first saved as the newest, then
    * its usage is stored: the marker is on disk before any usage it protects, so it survives a restart, and a failed
    * marker write stores nothing. A replay of the same run is allowed, so a retry after a failed store lands.
-   * The run's pricing warning is saved with the marker, so only a run that is stored sets or clears it: a superseded
-   * upload changes nothing. `warning` undefined (an explicit offline run) leaves the stored one as it is.
+   * The run's pricing warning describes the usage it stored, so it is saved only after `store` resolves with every
+   * date stored (it returns false when a date was skipped for newer usage). A superseded run, a failed store or a
+   * skipped date leaves it as it is, and so does `warning` undefined (an explicit offline run).
    */
-  async storeHotRun(hostId: string, run: { publisherId: string; sequence: number; generatedAt: string; warning?: string | null }, store: () => Promise<void>): Promise<"stored" | "superseded" | "unknown"> {
+  async storeHotRun(hostId: string, run: { publisherId: string; sequence: number; generatedAt: string; warning?: string | null }, store: () => Promise<boolean | void>): Promise<"stored" | "superseded" | "unknown"> {
     const previous = this.locks.get(hostId) ?? Promise.resolve();
     const next = previous.catch(() => undefined).then(async (): Promise<"stored" | "superseded" | "unknown"> => {
       const existing = this.hosts.get(hostId);
@@ -335,10 +336,15 @@ export class RemoteHostStore {
       draft.hotPublisherId = run.publisherId;
       draft.hotSequence = run.sequence;
       draft.hotGeneratedAt = run.generatedAt;
-      if (run.warning !== undefined) draft.warning = run.warning;
       await this.write(draft);
       this.hosts.set(hostId, draft);
-      await store();
+      const complete = await store();
+      if (complete !== false && run.warning !== undefined && draft.warning !== run.warning) {
+        const warned = copyRecord(this.hosts.get(hostId) ?? draft);
+        warned.warning = run.warning;
+        await this.write(warned);
+        this.hosts.set(hostId, warned);
+      }
       return "stored";
     });
     this.locks.set(hostId, next);
