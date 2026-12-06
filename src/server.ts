@@ -763,7 +763,8 @@ async function buildUsage(url: URL, config: AppConfig) {
     const warning = offlineUsageWarning({ local: isLocal, publisherStatus, error, included, generatedAt: lastRunAt, missingDates, today });
     // Usage priced from the offline cache is a warning, not an error, and leaves the host's status and health as they are.
     const pricingWarning = (isLocal ? localUsageHealth.hotWarning : state?.warning) || null;
-    const severity: UsageSeverity = warning || (healthy && pricingWarning) ? "warning" : healthy ? null : "error";
+    // A local host is healthy without full coverage, so its coverage gap must not be hidden behind the pricing warning.
+    const severity: UsageSeverity = warning || (healthy && complete && pricingWarning) ? "warning" : healthy ? null : "error";
     return {
       hostId,
       generatedAt,
@@ -792,7 +793,7 @@ async function buildUsage(url: URL, config: AppConfig) {
       || (!host.local && !["ok", "online"].includes(host.status));
   });
   const hostProblem = problemHosts.length > 0;
-  const degradedHosts = hosts.filter((host) => activeHostIds.has(host.hostId) && Boolean(host.warning) && !problemHosts.includes(host));
+  const degradedHosts = hosts.filter((host) => activeHostIds.has(host.hostId) && Boolean(host.warning) && host.severity === "warning" && !problemHosts.includes(host));
   const severity = aggregateUsageSeverity([...problemHosts.map((host) => host.severity), ...degradedHosts.map(() => "warning" as const), ...(openRouterUsageError || cursorUsageError ? ["error" as const] : [])]);
   const usageStatus = usageSources.length === 0 ? "disabled" : hostProblem || openRouterUsageError || cursorUsageError ? (records.length ? "partial" : "error") : "ok";
   const usageResult = usageSources.length ? {
@@ -1102,7 +1103,7 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
     try {
       if (ingest.run.category === "hot") {
         // A hot upload that timed out on the agent, or was sent just before it restarted, may land after a newer run.
-        const outcome = await remoteHosts.storeHotRun(hostId, { publisherId: ingest.publisherId, sequence: ingest.sequence, generatedAt: ingest.run.generatedAt }, storeRun);
+        const outcome = await remoteHosts.storeHotRun(hostId, { publisherId: ingest.publisherId, sequence: ingest.sequence, generatedAt: ingest.run.generatedAt, warning: ingest.warning }, storeRun);
         if (outcome === "superseded") dailyLogger.log(`remote ingest skipped httpId=${httpId} host=${hostId} runId=${ingest.run.runId} reason=superseded sequence=${ingest.sequence}`);
       } else {
         await remoteHosts.withHost(hostId, storeRun);

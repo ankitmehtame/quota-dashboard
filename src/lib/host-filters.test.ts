@@ -67,6 +67,12 @@ test("a pricing warning stays visible next to a separate coverage error", () => 
   assert.match(html, /Range incomplete/);
   assert.doesNotMatch(html, /usage-host-pill [^"]*\bwarning\b/, "the coverage error keeps its error styling");
   assert.match(html, /<span>Pricing fetch failed; using cached pricing<\/span>/);
+  // A local host with a coverage gap keeps severity null on the server; the warning still must not restyle it.
+  const local = render([{ hostId: "workstation", status: "ok", severity: null as unknown as string, complete: false, warning: pricingWarning }], ["workstation"]);
+  assert.match(local, /class="usage-host-pill selected unhealthy /);
+  assert.doesNotMatch(local, /usage-host-pill [^"]*\bwarning\b/);
+  assert.match(local, /Range incomplete/);
+  assert.match(local, /<span>Pricing fetch failed; using cached pricing<\/span>/);
 });
 
 test("a healthy usable host with no records shows a known zero, not unavailable data", () => {

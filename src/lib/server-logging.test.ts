@@ -273,8 +273,9 @@ esac
 printf '{"daily":[{"date":"%s","modelBreakdowns":[{"modelName":"m","cost":1,"inputTokens":1}]}]}\\n' "$(date -u +%F)"
 `,
   });
-  const usage = async () => {
-    const body = await (await fetch(`http://127.0.0.1:${server.port}/api/v1/usage`)).json() as { usage: { severity: string | null; status: string; error: string | null; hosts: Array<{ local: boolean; severity: string | null; warning: string | null; error: string | null; status: string }> } };
+  // One day: the run covers it, so the host is complete and the warning alone sets its severity.
+  const usage = async (days = 1) => {
+    const body = await (await fetch(`http://127.0.0.1:${server.port}/api/v1/usage?days=${days}`)).json() as { usage: { severity: string | null; status: string; error: string | null; hosts: Array<{ local: boolean; severity: string | null; warning: string | null; error: string | null; status: string }> } };
     return { ...body.usage, host: body.usage.hosts.find((host) => host.local)! };
   };
   try {
@@ -289,6 +290,10 @@ printf '{"daily":[{"date":"%s","modelBreakdowns":[{"modelName":"m","cost":1,"inp
     assert.equal(degraded.status, "ok");
     assert.equal(degraded.error, null);
     assert.doesNotMatch(server.stdout(), /Local hot usage refresh failed/);
+    // Over a range the local host does not cover, the coverage gap is not hidden behind a warning severity.
+    const uncovered = await usage(30);
+    assert.equal(uncovered.host.warning, "Pricing fetch failed; using cached pricing");
+    assert.equal(uncovered.host.severity, null);
 
     await writeFile(join(server.root, "cold-gate"), "ready");
     await waitFor(async () => (await usage()).host.warning === null, 12_000, "warning cleared");

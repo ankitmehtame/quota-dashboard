@@ -61,24 +61,30 @@ test("status only moves forward within one agent process, but a new process alwa
   });
 });
 
-test("a pricing warning stays until an ok status without one, and survives a restart", async () => {
+test("a pricing warning changes only with a stored hot run, and survives a restart", async () => {
   const warning = "Pricing fetch failed; using cached pricing";
   await withStore(async (store, { reopen }) => {
-    await store.recordContact(checkIn({ sequence: 1, status: "ok", warning }), null);
+    await store.recordContact(checkIn({ sequence: 1, status: "ok" }), null);
+    const stored: string[] = [];
+    const hotRun = (sequence: number, value: string | null | undefined, publisherId = "p1", generatedAt = `2026-09-13T12:0${sequence}:00.000Z`) =>
+      store.storeHotRun("laptop", { publisherId, sequence, generatedAt, ...(value === undefined ? {} : { warning: value }) }, async () => { stored.push(`${publisherId}:${sequence}`); });
+    assert.equal(await hotRun(2, warning), "stored");
     assert.equal(store.get("laptop")!.warning, warning);
-    // A check-in, a failed run, a new process and a shutdown say nothing about pricing.
-    await store.recordContact(checkIn({ sequence: 2, status: "error", error: "boom" }), null);
-    await store.recordContact(checkIn({ publisherId: "p2", sequence: 1, status: "online" }), null);
-    await store.recordContact(checkIn({ publisherId: "p2", sequence: 2, status: "offline" }), null);
+    // Statuses never touch it, even an ok one that says null: only a stored run does.
+    await store.recordContact(checkIn({ sequence: 3, status: "error", error: "boom" }), null);
+    await store.recordContact(checkIn({ sequence: 4, status: "ok", warning: null }), null);
+    await store.recordContact(checkIn({ publisherId: "p2", sequence: 1, status: "offline" }), null);
     assert.equal((await reopen()).get("laptop")!.warning, warning);
-    // An ok without the field (an explicit offline run) keeps it; an ok with null (an online success) clears it.
-    await store.recordContact(checkIn({ publisherId: "p3", sequence: 1, status: "ok" }), null);
+    // A superseded run changes nothing.
+    assert.equal(await hotRun(1, null), "superseded");
     assert.equal(store.get("laptop")!.warning, warning);
-    await store.recordContact(checkIn({ publisherId: "p3", sequence: 2, status: "ok", warning: null }), null);
+    // A stored run without the field (an explicit offline run) keeps it; one with null (an online success) clears it.
+    assert.equal(await hotRun(5, undefined), "stored");
+    assert.equal(store.get("laptop")!.warning, warning);
+    assert.equal(await hotRun(6, null), "stored");
     assert.equal(store.get("laptop")!.warning, null);
-    // A late, older request does not bring it back.
-    await store.recordContact(checkIn({ publisherId: "p3", sequence: 1, status: "ok", warning }), null);
-    assert.equal(store.get("laptop")!.warning, null);
+    assert.equal((await reopen()).get("laptop")!.warning, null);
+    assert.deepEqual(stored, ["p1:2", "p1:5", "p1:6"]);
   });
 });
 

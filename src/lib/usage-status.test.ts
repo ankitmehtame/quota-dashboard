@@ -27,6 +27,27 @@ test("dashboard summary counts offline warnings separately from errors", () => {
   assert.match(render([warning, { status: "error", severity: "error" }]), /1 source need attention.*1 usage warning/);
 });
 
+test("a pricing warning does not hide a host's coverage problem from the summary", () => {
+  const elements = new Map<string, { textContent: string; setAttribute(): void }>();
+  const healthySource = app.slice(app.indexOf("function hostHealthy("), app.indexOf("function enabledUsageProviders("));
+  const render = (hosts: unknown[]) => {
+    runInNewContext(`${healthySource}\n${statusRenderer}\nrenderStatus(data);`, {
+      data: { providers: { codex: { id: "codex", enabled: true, status: "ok" } }, quotas: {}, usage: { hosts }, serverNow: "2026-01-02", version: "test" },
+      relativeTime: String, formatRefreshTime: String,
+      renderHeaderRefresh() {},
+      $: (selector: string) => {
+        if (!elements.has(selector)) elements.set(selector, { textContent: "", setAttribute() {} });
+        return elements.get(selector);
+      },
+    });
+    return elements.get("#status-copy")!.textContent;
+  };
+  const warning = "Pricing fetch failed; using cached pricing";
+  // What the server sends: a complete host gets warning severity, an incomplete local one keeps severity null.
+  assert.match(render([{ status: "ok", severity: "warning", warning, complete: true }]), /active · 1 usage host combined · 1 usage warning/);
+  assert.match(render([{ status: "ok", severity: null, warning, complete: false }]), /1 source need attention/);
+});
+
 test("dashboard summary counts partial OpenRouter failures and valid usage from any key", () => {
   const elements = new Map<string, { textContent: string; setAttribute(): void }>();
   runInNewContext(`${statusRenderer}\nrenderStatus(data);`, {

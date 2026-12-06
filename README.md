@@ -558,11 +558,15 @@ If the online run times out or exits non-zero, the job reruns with `--offline` (
 pricing) using the 10-minute hot timeout and normal retries. A missing binary, invalid JSON
 or an output-size overflow fails the job without a fallback, since offline would fail the
 same way. A fallback run reports `ok` with a `warning` ("Pricing fetch failed; using cached
-pricing"), which the dashboard shows on the machine as a warning, not an error. The
-dashboard local hot run works the same way. The warning stays until an online hot run
-succeeds; an explicit offline hot run leaves it in place. A host where the online run is
-always slower than the online timeout falls back on every run and keeps the warning;
-raise `CCUSAGE_HOT_ONLINE_TIMEOUT_MS` for it.
+pricing"), which the dashboard shows on the machine as a warning, not an error. A
+remote host's warning is saved with its host record, so it survives a dashboard restart,
+and it changes only when a hot run is stored: an online run clears it, and an explicit
+offline hot run leaves it in place. The dashboard's own hot run falls back the same way,
+but keeps its warning in memory: after a dashboard restart the local warning is gone until
+the startup hot run falls back again. A host where the online run is always slower than
+the online timeout falls back on every run and keeps the warning; raise
+`CCUSAGE_HOT_ONLINE_TIMEOUT_MS` for it. On an agent, add it to `remote.env`; rerunning
+setup keeps it.
 
 Agents talk to the dashboard over plain HTTP(S) requests. There is no broker and no
 connection held open between requests, so an agent works on the LAN and away from home
@@ -606,9 +610,10 @@ under `data`:
 The response is `{ "ok": true, "commands": [...] }`. The dashboard answers only after the
 run's dates are stored, so a 500 tells the agent the upload failed. `status` is one of
 `online`, `ok`, `error`, or `offline`; a check-in without `run` or `status` only records
-that the host is alive and picks up commands. `warning` is optional: a string sets the
-host's warning, and on an `ok` status `null` clears it. Leaving it out keeps the stored
-warning.
+that the host is alive and picks up commands. `warning` is optional and goes with a hot
+run: a string sets the host's warning and `null` clears it, but only once the run is
+stored, so a rejected or superseded upload changes nothing. Leaving it out keeps the
+stored warning.
 
 `GET /api/v1/remote/commands?hostId=<host-id>&publisherId=<publisher-id>` returns
 `200 { "ok": true, "commands": [...] }`, or `204` when nothing is queued. A poll from an
