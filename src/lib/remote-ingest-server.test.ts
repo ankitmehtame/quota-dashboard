@@ -398,13 +398,21 @@ test("a remote agent's cached-pricing warning shows on its host until an online 
     assert.equal(usage.severity, "warning");
     assert.equal(usage.status, "ok");
 
+    // A rejected or superseded upload changes nothing, even one that says pricing works again.
+    assert.equal((await post(base, ingestBody({ sequence: 2, timezone: "Asia/Tokyo", status: "ok", error: null, warning: null, run: run("hot-tz", 2_000) }))).status, 422);
+    assert.equal((await laptop()).host.warning, warning);
+    // Restore the timezone first: the host's ingest error from the rejected upload would otherwise stay.
+    assert.equal((await post(base, ingestBody({ sequence: 3 }))).status, 200);
+    assert.equal((await post(base, ingestBody({ sequence: 0, status: "ok", error: null, warning: null, run: run("hot-old", -60_000) }))).status, 200);
+    assert.equal((await laptop()).host.warning, warning, "a late, older upload is superseded and leaves the warning");
+
     // A failed run keeps the warning next to its error.
-    assert.equal((await post(base, ingestBody({ sequence: 2, status: "error", error: "ccusage failed" }))).status, 200);
+    assert.equal((await post(base, ingestBody({ sequence: 4, status: "error", error: "ccusage failed" }))).status, 200);
     ({ host } = await laptop());
     assert.equal(host.warning, warning);
     assert.equal(host.severity, "error");
 
-    assert.equal((await post(base, ingestBody({ sequence: 3, status: "ok", error: null, warning: null, run: run("hot-2", 1_000) }))).status, 200);
+    assert.equal((await post(base, ingestBody({ sequence: 5, status: "ok", error: null, warning: null, run: run("hot-2", 1_000) }))).status, 200);
     ({ host, usage } = await laptop());
     assert.equal(host.warning, null);
     assert.equal(host.severity, null);

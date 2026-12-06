@@ -147,10 +147,15 @@ test("imports Cursor rows from an xAI usage CSV, prices them with ccusage and me
       server.upload("Date,Model\n2026-11-27,x\n"),
       server.upload(csv, "", { origin: "http://evil.example" }),
       server.upload(csv, "", { "sec-fetch-site": "cross-site" }),
-      server.upload(Buffer.alloc(10 * 1024 * 1024 + 1, 0x61)),
+      // The server answers 413 and closes without reading the rest of the body, so a client still sending can see the
+      // connection drop (EPIPE) before it reads the answer. Either way the upload is refused.
+      server.upload(Buffer.alloc(10 * 1024 * 1024 + 1, 0x61)).then((response) => response.status, (error: Error & { cause?: { code?: string } }) => {
+        assert.match(String(error.cause?.code), /^(EPIPE|ECONNRESET)$/, String(error));
+        return 413;
+      }),
     ]);
-    assert.deepEqual(rejected.map((response) => response.status), [400, 400, 403, 403, 413]);
-    assert.match(((await rejected[1].json()) as any).error, /Not an xAI unified usage export/);
+    assert.deepEqual(rejected.map((response) => typeof response === "number" ? response : response.status), [400, 400, 403, 403, 413]);
+    assert.match(((await (rejected[1] as Response).json()) as any).error, /Not an xAI unified usage export/);
 
     // Stored files hold no personal columns.
     const stored = await Promise.all((await readdir(join(root, "data", "cursor-usage"))).map((name) => readFile(join(root, "data", "cursor-usage", name), "utf8")));

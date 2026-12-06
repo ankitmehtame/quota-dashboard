@@ -52,7 +52,7 @@ export type RemoteHostRecord = {
   status: PublisherStatus | null;
   statusAt: string | null;
   error: string | null;
-  /** A non-fatal note on the host's hot usage, such as pricing from the offline cache. Cleared by an ok status without one. */
+  /** A non-fatal note on the host's stored hot usage, such as pricing from the offline cache. Changes only with a stored hot run. */
   warning: string | null;
   timezone: string | null;
   triggerUrl: string | null;
@@ -262,10 +262,6 @@ export class RemoteHostStore {
         record.status = request.status;
         record.statusAt = request.sentAt;
         record.error = request.status === "error" ? request.error ?? null : null;
-        // A warning sticks until an ok status says pricing worked again. Other statuses (a check-in, a failed run, a
-        // shutdown) say nothing about pricing, so they only add one.
-        if (request.warning) record.warning = request.warning;
-        else if (request.status === "ok" && request.warning === null) record.warning = null;
         record.statusSequence = request.sequence;
       } else if (newProcess) {
         record.statusSequence = -1;
@@ -322,8 +318,10 @@ export class RemoteHostStore {
    * must not be locked out once it is corrected). While the host is locked, the run is first saved as the newest, then
    * its usage is stored: the marker is on disk before any usage it protects, so it survives a restart, and a failed
    * marker write stores nothing. A replay of the same run is allowed, so a retry after a failed store lands.
+   * The run's pricing warning is saved with the marker, so only a run that is stored sets or clears it: a superseded
+   * upload changes nothing. `warning` undefined (an explicit offline run) leaves the stored one as it is.
    */
-  async storeHotRun(hostId: string, run: { publisherId: string; sequence: number; generatedAt: string }, store: () => Promise<void>): Promise<"stored" | "superseded" | "unknown"> {
+  async storeHotRun(hostId: string, run: { publisherId: string; sequence: number; generatedAt: string; warning?: string | null }, store: () => Promise<void>): Promise<"stored" | "superseded" | "unknown"> {
     const previous = this.locks.get(hostId) ?? Promise.resolve();
     const next = previous.catch(() => undefined).then(async (): Promise<"stored" | "superseded" | "unknown"> => {
       const existing = this.hosts.get(hostId);
@@ -337,6 +335,7 @@ export class RemoteHostStore {
       draft.hotPublisherId = run.publisherId;
       draft.hotSequence = run.sequence;
       draft.hotGeneratedAt = run.generatedAt;
+      if (run.warning !== undefined) draft.warning = run.warning;
       await this.write(draft);
       this.hosts.set(hostId, draft);
       await store();

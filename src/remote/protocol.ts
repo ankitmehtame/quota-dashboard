@@ -45,8 +45,8 @@ export type IngestRequest = {
   status?: PublisherStatus;
   error?: string | null;
   /**
-   * A non-fatal note on the agent's hot usage, such as usage priced from the offline cache. A string sets it. On an ok
-   * status, null clears it; omitted keeps it, so a run that says nothing about pricing (an explicit offline run) leaves it.
+   * A non-fatal note on a hot run, such as usage priced from the offline cache. Read only with a hot run, and saved only
+   * once that run is stored: a string sets it, null clears it, and omitted (an explicit offline run) keeps it.
    */
   warning?: string | null;
   /** Where the controller can wake this agent. null withdraws an earlier one. */
