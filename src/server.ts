@@ -155,6 +155,16 @@ let localColdSchedulePromise: Promise<void> | null = null;
 let localHotTimer: NodeJS.Timeout | null = null;
 let localColdTimer: NodeJS.Timeout | null = null;
 const localUsageHealth = { hotError: null as string | null, hotWarning: null as string | null, coldError: null as string | null };
+/**
+ * Orders the local hot run's commit (storing its dates, then setting its warning) with the usage API's read of the local
+ * hot run and warning, so a read never sees the new run without its warning.
+ */
+let localHotLock: Promise<unknown> = Promise.resolve();
+function withLocalHotLock<T>(work: () => Promise<T>): Promise<T> {
+  const next = localHotLock.then(work);
+  localHotLock = next.catch(() => undefined);
+  return next;
+}
 const localColdQueue: LocalColdJob[] = [];
 const localColdQueued = new Set<string>();
 const localColdQueuedJobIds = new Map<string, string>();
@@ -433,13 +443,18 @@ async function runLocalUsageJob(range: { from: string; to: string }, category: "
     if (result.failures.length > 0) throw new Error(result.failures.map(({ date, error }) => `${date}: ${error instanceof Error ? error.message : String(error)}`).join("; "));
     return null;
   }
-  for (const date of dateList(range.from, range.to)) {
-    try {
-      await runDate(date);
-    } catch (error) {
-      failures.push(`${date}: ${error instanceof Error ? error.message : String(error)}`);
+  await withLocalHotLock(async () => {
+    for (const date of dateList(range.from, range.to)) {
+      try {
+        await runDate(date);
+      } catch (error) {
+        failures.push(`${date}: ${error instanceof Error ? error.message : String(error)}`);
+      }
     }
-  }
+    // The run is recorded once every date is stored, so its warning takes effect in the same locked step. A run with a
+    // failed date is not recorded and leaves the warning as it is.
+    if (failures.length === 0) localUsageHealth.hotWarning = warning;
+  });
   dashboardCache.clear();
   logHotLocal(coldRequestId, `summary succeeded=${dates.length - failures.length} failed=${failures.length} elapsed=${elapsedSeconds(startedAt)}`, scheduled);
   if (failures.length > 0) throw new Error(failures.join("; "));
@@ -459,10 +474,7 @@ function queueLocalHot(scheduled = false, correlation: { httpId?: string; reques
   localHotPromise = runLocalUsageJob(range, "hot", false, localHotTimeoutMs, jobId, scheduled)
     .then((warning) => {
       const recovered = localUsageHealth.hotError !== null;
-      const warningChanged = localUsageHealth.hotWarning !== warning;
       localUsageHealth.hotError = null;
-      localUsageHealth.hotWarning = warning;
-      if (warningChanged) dashboardCache.clear();
       logHotLocal(jobId, `job complete status=${warning ? "degraded" : "success"} duration=${elapsedSeconds(startedAt)}${context}`, scheduled);
       if (recovered) logHotLocal(jobId, `health recovered${context}`, false);
     })
@@ -678,8 +690,20 @@ async function buildUsage(url: URL, config: AppConfig) {
   // before the usage records: ingest records the run after its files, so records read afterwards are at least as new.
   const latestByHost = new Map<string, Awaited<ReturnType<typeof usageStore.readLatestSnapshot>>>();
   const hotRunByHost = new Map<string, Awaited<ReturnType<typeof usageStore.readHotRun>>>();
+  // A host's pricing warning is read with its hot run, under the lock its hot run is committed under, so the two always
+  // belong together: a refresh that sees the new run also sees its warning.
+  const pricingWarningByHost = new Map<string, string | null>();
+  const readHotRunAndWarning = (hostId: string) => {
+    const read = async () => {
+      const hotRun = await usageStore.readHotRun(hostId);
+      pricingWarningByHost.set(hostId, hostId === localHostId ? localUsageHealth.hotWarning : remoteHosts.get(hostId)?.warning ?? null);
+      return hotRun;
+    };
+    if (hostId === localHostId) return withLocalHotLock(read);
+    return remoteHosts.has(hostId) ? remoteHosts.withHost(hostId, read) : read();
+  };
   await Promise.all(persistedHostIds.map(async (hostId) => {
-    const [hotRun, latest] = await Promise.all([usageStore.readHotRun(hostId), usageStore.readLatestSnapshot(hostId, today)]);
+    const [hotRun, latest] = await Promise.all([readHotRunAndWarning(hostId), usageStore.readLatestSnapshot(hostId, today)]);
     hotRunByHost.set(hostId, hotRun);
     latestByHost.set(hostId, latest);
   }));
@@ -762,7 +786,7 @@ async function buildUsage(url: URL, config: AppConfig) {
     const healthy = ["ok", "online"].includes(status) && !error && !stale && included && (isLocal || complete);
     const warning = offlineUsageWarning({ local: isLocal, publisherStatus, error, included, generatedAt: lastRunAt, missingDates, today });
     // Usage priced from the offline cache is a warning, not an error, and leaves the host's status and health as they are.
-    const pricingWarning = (isLocal ? localUsageHealth.hotWarning : state?.warning) || null;
+    const pricingWarning = (pricingWarningByHost.has(hostId) ? pricingWarningByHost.get(hostId) : isLocal ? localUsageHealth.hotWarning : state?.warning) || null;
     // A local host is healthy without full coverage, so its coverage gap must not be hidden behind the pricing warning.
     const severity: UsageSeverity = warning || (healthy && complete && pricingWarning) ? "warning" : healthy ? null : "error";
     return {
@@ -1107,8 +1131,10 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
           dailyLogger.log(`remote ingest skipped httpId=${httpId} host=${hostId} date=${snapshot.date} runId=${ingest.run!.runId} reason=newer-usage-stored`);
         }
       }
+      // Only a hot run's result is used, by storeHotRun; a cold chunk skips the read.
+      if (ingest.run!.category !== "hot" || !whole) return false;
       const recorded = await usageStore.readHotRun(hostId);
-      return whole && recorded?.runId === ingest.run!.runId && Date.parse(recorded.generatedAt) === generatedAt
+      return recorded?.runId === ingest.run!.runId && Date.parse(recorded.generatedAt) === generatedAt
         && recorded.range.from === range!.from && recorded.range.to === range!.to;
     };
     try {
