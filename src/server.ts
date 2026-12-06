@@ -17,6 +17,7 @@ import { createIconCache, isIconId, isIconSlug } from "./lib/provider-icons.js";
 import { resolveOpenRouterKeys, resolveOpenRouterUsageSelection } from "./lib/openrouter.js";
 import { filterUsageRecords, summarizeUsage } from "./lib/usage.js";
 import { FilesystemUsageStore } from "./lib/usage-store.js";
+import { createSerialLock, readHotRunWithWarning, type HotRunReadDependencies } from "./lib/hot-run-read.js";
 import { createRemoteUsagePersistence } from "./lib/remote-usage-persistence.js";
 import { OpenRouterUsageStore } from "./lib/openrouter-usage-store.js";
 import { OpenRouterUsageCollector } from "./lib/openrouter-usage-collector.js";
@@ -159,12 +160,7 @@ const localUsageHealth = { hotError: null as string | null, hotWarning: null as 
  * Orders the local hot run's commit (storing its dates, then setting its warning) with the usage API's read of the local
  * hot run and warning, so a read never sees the new run without its warning.
  */
-let localHotLock: Promise<unknown> = Promise.resolve();
-function withLocalHotLock<T>(work: () => Promise<T>): Promise<T> {
-  const next = localHotLock.then(work);
-  localHotLock = next.catch(() => undefined);
-  return next;
-}
+const withLocalHotLock = createSerialLock();
 const localColdQueue: LocalColdJob[] = [];
 const localColdQueued = new Set<string>();
 const localColdQueuedJobIds = new Map<string, string>();
@@ -207,6 +203,13 @@ function clearRemoteWakeFailure(hostId: string): boolean {
 // so the usage store never takes this directory for a host.
 const remoteHosts = new RemoteHostStore({ directory: join(usageDataRoot, ".remote-hosts"), log: (message) => dailyLogger.log(message) });
 await remoteHosts.load();
+const hotRunReadDependencies: HotRunReadDependencies<Awaited<ReturnType<typeof usageStore.readHotRun>>> = {
+  localHostId,
+  readHotRun: (hostId) => usageStore.readHotRun(hostId),
+  localLock: withLocalHotLock,
+  localWarning: () => localUsageHealth.hotWarning,
+  remote: { has: (hostId) => remoteHosts.has(hostId), withHost: (hostId, work) => remoteHosts.withHost(hostId, work), warning: (hostId) => remoteHosts.get(hostId)?.warning ?? null },
+};
 const buildInfo = await loadBuildInfo();
 startLocalHotScheduler();
 startLocalColdScheduler();
@@ -693,17 +696,9 @@ async function buildUsage(url: URL, config: AppConfig) {
   // A host's pricing warning is read with its hot run, under the lock its hot run is committed under, so the two always
   // belong together: a refresh that sees the new run also sees its warning.
   const pricingWarningByHost = new Map<string, string | null>();
-  const readHotRunAndWarning = (hostId: string) => {
-    const read = async () => {
-      const hotRun = await usageStore.readHotRun(hostId);
-      pricingWarningByHost.set(hostId, hostId === localHostId ? localUsageHealth.hotWarning : remoteHosts.get(hostId)?.warning ?? null);
-      return hotRun;
-    };
-    if (hostId === localHostId) return withLocalHotLock(read);
-    return remoteHosts.has(hostId) ? remoteHosts.withHost(hostId, read) : read();
-  };
   await Promise.all(persistedHostIds.map(async (hostId) => {
-    const [hotRun, latest] = await Promise.all([readHotRunAndWarning(hostId), usageStore.readLatestSnapshot(hostId, today)]);
+    const [{ hotRun, warning }, latest] = await Promise.all([readHotRunWithWarning(hostId, hotRunReadDependencies), usageStore.readLatestSnapshot(hostId, today)]);
+    pricingWarningByHost.set(hostId, warning);
     hotRunByHost.set(hostId, hotRun);
     latestByHost.set(hostId, latest);
   }));
