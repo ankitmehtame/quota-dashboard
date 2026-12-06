@@ -614,7 +614,9 @@ that the host is alive and picks up commands. `warning` is optional and goes wit
 run: a string sets the host's warning and `null` clears it, but only once the run is
 recorded as the host's hot run (every date of its range stored, and newer than the one
 recorded). A rejected, superseded or failed upload, or one the dashboard stores without
-recording, changes nothing. Leaving it out keeps the
+recording, changes nothing. An agent from before this field never sends it, so its
+hosts never get a warning; but if a host is rolled back to such an agent after it fell
+back once, its last warning stays until it runs a current agent again. Leaving it out keeps the
 stored warning.
 
 `GET /api/v1/remote/commands?hostId=<host-id>&publisherId=<publisher-id>` returns

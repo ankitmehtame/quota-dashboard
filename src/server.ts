@@ -1086,8 +1086,8 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
     // arrive out of order, so a date whose stored usage is newer than this run (of either category) is left alone.
     // Snapshots stamped ahead of the dashboard's clock are left out of that comparison, so they neither block this
     // run nor hide a corrected snapshot written after them. Callers hold the host's lock.
-    // Resolves true when the host's recorded hot run is now this run: newly recorded, or recorded by an earlier attempt
-    // that this one retries. A run with a date skipped for newer usage, a date missing from its range, or a range older
+    // Resolves true when the host's recorded hot run is now this run, matched by runId and generatedAt: newly recorded,
+    // or recorded by an earlier attempt that this one retries. An upload that reuses a recorded run's id is not it. A run with a date skipped for newer usage, a date missing from its range, or a range older
     // than the recorded one is stored but not recorded.
     const storeRun = async (): Promise<boolean> => {
       const generatedAt = Date.parse(ingest.run!.generatedAt);
@@ -1104,7 +1104,8 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
           dailyLogger.log(`remote ingest skipped httpId=${httpId} host=${hostId} date=${snapshot.date} runId=${ingest.run!.runId} reason=newer-usage-stored`);
         }
       }
-      return (await usageStore.readHotRun(hostId))?.runId === ingest.run!.runId;
+      const recorded = await usageStore.readHotRun(hostId);
+      return recorded?.runId === ingest.run!.runId && Date.parse(recorded.generatedAt) === generatedAt;
     };
     try {
       if (ingest.run.category === "hot") {
