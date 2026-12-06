@@ -1733,20 +1733,20 @@ function evaluateHotUsagePoll(poller: NonNullable<typeof hotUsagePoller>, usage:
   const unresolvedRetryHosts = [...poller.retryGraceHostIds].filter((hostId) => !completionHostIds.has(hostId) && !unreachableHostIds.includes(hostId));
   // A host still showing the error it had when the refresh began, with the time of the run that failed: its retry is
   // still running (an online attempt can take minutes before it falls back to cached pricing), so it is waited on
-  // until the refresh deadline. An error with no time can't be told apart from a repeat, so it gets the grace period.
+  // until the refresh deadline. Once its errorAt changes, the retry has ended without recovering, and the host is
+  // handled like any other that did not recover. An error with no time can't be told apart from a repeat, so it gets
+  // the grace period, and so does a host the dashboard could not wake, since no retry is running there.
   const sameError = (host: UsageHost): boolean => {
     const previous = poller.baseline.get(host.hostId);
     return Boolean(host.error && host.errorAt && previous && host.error === previous.error && host.errorAt === previous.errorAt);
   };
-  const retryingHostIds = new Set(reachableHosts.filter(sameError).map((host) => host.hostId));
+  const retryingHostIds = new Set(reachableHosts.filter((host) => sameError(host) && !(graceExpired && host.unreachable)).map((host) => host.hostId));
   const retryGracePending = unresolvedRetryHosts.some((hostId) => retryingHostIds.has(hostId)) || (!graceExpired && unresolvedRetryHosts.length > 0);
   const unreachableNote = unreachableHostIds.length ? `${unreachableHostIds.join(", ")} not reachable` : "";
   if (presentTargetHosts.length > 0) {
-    // A different error, or the same one from a newer failed run, is this refresh's failure.
-    const errorHost = presentTargetHosts.find((host) => {
-      const previous = poller.baseline.get(host.hostId);
-      return host.error && (host.error !== previous?.error || Boolean(host.errorAt && host.errorAt !== previous?.errorAt));
-    });
+    // A different error is this refresh's failure. The same error from a newer run means the host did not recover, which
+    // the checks below report once the other hosts are done.
+    const errorHost = presentTargetHosts.find((host) => host.error && host.error !== poller.baseline.get(host.hostId)?.error);
     if (errorHost?.error) {
       stopHotUsagePolling();
       const message = `Hot usage refresh failed: ${errorHost.error}`;
