@@ -566,7 +566,11 @@ offline hot run leaves it in place. The dashboard's own hot run falls back the s
 but keeps its warning in memory: after a dashboard restart the local warning is gone until
 the startup hot run falls back again. A host where the online run is always slower than
 the online timeout falls back on every run and keeps the warning; raise
-`CCUSAGE_HOT_ONLINE_TIMEOUT_MS` for it. On an agent, add it to `remote.env`; rerunning
+`CCUSAGE_HOT_ONLINE_TIMEOUT_MS` for it. A manual Refresh waits up to 4 minutes for fresh
+hot usage, which leaves room for the online timeout and the fallback. A machine that
+already showed an error when Refresh was clicked, and still shows it 15 seconds later, is
+reported as not recovered even if its retry then succeeds from cached pricing; the next
+refresh or page load shows the result. On an agent, add it to `remote.env`; rerunning
 setup keeps it.
 
 Agents talk to the dashboard over plain HTTP(S) requests. There is no broker and no

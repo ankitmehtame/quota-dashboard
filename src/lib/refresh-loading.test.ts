@@ -154,60 +154,6 @@ test("a host that cannot be woken is waited on through the grace period, then sk
   assert.deepEqual(alone.messages, ["Hot usage refresh failed: laptop not reachable"]);
 });
 
-test("a retry of a failed host is waited on while its run is still going, and a new failure ends the refresh", () => {
-  const failed = { hostId: "local", category: "hot", generatedAt: "2026-10-21T12:00:00Z", status: "error", error: "Collection failed", errorAt: "2026-10-21T12:05:00Z" };
-  const baseline = new Map([[failed.hostId, { generatedAt: Date.parse(failed.generatedAt), error: failed.error, errorAt: failed.errorAt }]]);
-  const start = () => {
-    const context = setup();
-    context.api.beginRefresh("usage-refresh-button");
-    // Past the 15-second grace period: the online attempt alone can take two minutes.
-    context.api.startHotUsagePolling(baseline, { hosts: [failed] }, Date.now() - 15_001, new Set(["local"]));
-    context.api.endRefresh();
-    return context;
-  };
-
-  const waiting = start();
-  assert.equal(waiting.api.evaluate({ hosts: [failed] }), false, "the error from before the refresh is not this refresh's failure");
-  assert.equal(waiting.status.textContent, "Waiting for fresh usage from local…");
-  assert.equal(waiting.messages.length, 0);
-  const recovered = { ...failed, status: "ok", error: null, errorAt: null, generatedAt: "2026-10-21T12:12:00Z" };
-  assert.equal(waiting.api.evaluate({ hosts: [recovered] }), true);
-  assert.equal(waiting.status.textContent, "Usage refresh complete");
-
-  // The same error from a newer run: the retry ended without recovering. Alone, the host fails the refresh.
-  const again = start();
-  assert.equal(again.api.evaluate({ hosts: [{ ...failed, errorAt: "2026-10-21T12:12:00Z" }] }), true);
-  assert.equal(again.status.textContent, "Hot usage refresh failed: local: Collection failed");
-
-  // Next to a healthy host, it does not stop the refresh before that host reports, and is then reported as not recovered.
-  const desk = { hostId: "desk", category: "hot", generatedAt: "2026-10-21T12:00:00Z", status: "ok" };
-  const mixedBaseline = new Map<string, { generatedAt: number; error: string | null; errorAt: string | null }>([...baseline, [desk.hostId, { generatedAt: Date.parse(desk.generatedAt), error: null, errorAt: null }]]);
-  const mixed = setup();
-  mixed.api.beginRefresh("usage-refresh-button");
-  mixed.api.startHotUsagePolling(mixedBaseline, { hosts: [failed, desk] }, Date.now() - 15_001, new Set(["local", "desk"]));
-  mixed.api.endRefresh();
-  const failedAgain = { ...failed, errorAt: "2026-10-21T12:12:00Z" };
-  assert.equal(mixed.api.evaluate({ hosts: [failedAgain, desk] }), false, "desk has not reported yet");
-  assert.equal(mixed.api.evaluate({ hosts: [failedAgain, { ...desk, generatedAt: "2026-10-21T12:12:30Z" }] }), true);
-  assert.equal(mixed.status.textContent, "Hot usage refresh partially complete: local did not recover");
-
-  // A host the dashboard could not wake runs no retry, so its unchanged error gets only the grace period.
-  const asleep = setup();
-  const unreachable = { ...failed, unreachable: true };
-  asleep.api.beginRefresh("usage-refresh-button");
-  asleep.api.startHotUsagePolling(baseline, { hosts: [unreachable] }, Date.now() - 15_001, new Set(["local"]));
-  asleep.api.endRefresh();
-  assert.match(asleep.status.textContent, /failed: local: Collection failed/);
-
-  // An error with no time behind it keeps the grace period.
-  const untimed = setup();
-  const storage = { ...failed, error: "Usage could not be stored", errorAt: null };
-  untimed.api.beginRefresh("usage-refresh-button");
-  untimed.api.startHotUsagePolling(new Map([["local", { generatedAt: Date.parse(storage.generatedAt), error: storage.error, errorAt: null }]]), { hosts: [storage] }, Date.now() - 15_001, new Set(["local"]));
-  untimed.api.endRefresh();
-  assert.match(untimed.status.textContent, /failed: local: Usage could not be stored/);
-});
-
 test("starting another refresh cancels the previous completion timer", () => {
   const { api, buttons, timers } = setup();
   api.beginRefresh("refresh-button");

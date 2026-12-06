@@ -154,7 +154,7 @@ let localHotSchedulePromise: Promise<void> | null = null;
 let localColdSchedulePromise: Promise<void> | null = null;
 let localHotTimer: NodeJS.Timeout | null = null;
 let localColdTimer: NodeJS.Timeout | null = null;
-const localUsageHealth = { hotError: null as string | null, hotErrorAt: null as string | null, hotWarning: null as string | null, coldError: null as string | null };
+const localUsageHealth = { hotError: null as string | null, hotWarning: null as string | null, coldError: null as string | null };
 const localColdQueue: LocalColdJob[] = [];
 const localColdQueued = new Set<string>();
 const localColdQueuedJobIds = new Map<string, string>();
@@ -461,7 +461,6 @@ function queueLocalHot(scheduled = false, correlation: { httpId?: string; reques
       const recovered = localUsageHealth.hotError !== null;
       const warningChanged = localUsageHealth.hotWarning !== warning;
       localUsageHealth.hotError = null;
-      localUsageHealth.hotErrorAt = null;
       localUsageHealth.hotWarning = warning;
       if (warningChanged) dashboardCache.clear();
       logHotLocal(jobId, `job complete status=${warning ? "degraded" : "success"} duration=${elapsedSeconds(startedAt)}${context}`, scheduled);
@@ -469,7 +468,6 @@ function queueLocalHot(scheduled = false, correlation: { httpId?: string; reques
     })
     .catch((error) => {
       localUsageHealth.hotError = ccusageErrorMessage(error, localCcusageBinary);
-      localUsageHealth.hotErrorAt = new Date().toISOString();
       dashboardCache.clear();
       logHotLocal(jobId, `job complete status=failure duration=${elapsedSeconds(startedAt)} error=${safeCcusageLogSummary(error)}${context}`, scheduled, true);
       console.error(`Local hot usage refresh failed: ${safeCcusageLogSummary(error)}`);
@@ -729,7 +727,7 @@ async function buildUsage(url: URL, config: AppConfig) {
   const hosts = [...hostIds].map((hostId) => {
     if (importOnlyHostIds.has(hostId)) {
       storageErrorsByHost.set(hostId, null);
-      return { hostId, generatedAt: null, timezone: usageTimezone, category: null, range: { from: range.from, to: range.to }, status: "ok", severity: null as UsageSeverity, error: null, errorAt: null as string | null, warning: null as string | null,
+      return { hostId, generatedAt: null, timezone: usageTimezone, category: null, range: { from: range.from, to: range.to }, status: "ok", severity: null as UsageSeverity, error: null, warning: null as string | null,
         active: false, stale: false, local: false, included: true, complete: true, missingDates: [] as string[], usable: true, disabledReason: null, unreachable: false };
     }
     const state = remoteState[hostId];
@@ -748,11 +746,6 @@ async function buildUsage(url: URL, config: AppConfig) {
     const storageError = ingestError || (isLocal ? localUsageHealth.hotError : null) || null;
     storageErrorsByHost.set(hostId, storageError);
     const error = storageError || state?.error || null;
-    // When the run behind the error failed, so a refresh can tell a new failure from the one before it. Errors with no
-    // run behind them (storage, timezone) have none.
-    const errorAt = storageError
-      ? (isLocal && !ingestError && storageError === localUsageHealth.hotError ? localUsageHealth.hotErrorAt : null)
-      : error && state?.status === "error" ? state.statusAt : null;
     const coveredDates = storedDatesByHost.get(hostId) ?? new Set<string>();
     const missingDates = dateList(range.from, range.to).filter((date) => !coveredDates.has(date));
     const complete = missingDates.length === 0;
@@ -781,7 +774,6 @@ async function buildUsage(url: URL, config: AppConfig) {
       status,
       severity,
       error,
-      errorAt,
       warning: pricingWarning,
       active: activeHostIds.has(hostId),
       stale,
