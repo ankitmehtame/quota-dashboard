@@ -10,10 +10,9 @@ export type RemoteUsagePersistence<T extends RawUsageContainer> = {
   /**
    * Store one message after every earlier message for the same host. Rejects when the ingest fails. `skip`, when given,
    * runs in the same place first: true leaves the message unstored ("skipped"), and an error from it is handled like an
-   * ingest failure, so it is logged and shown as the host's error. "recorded" is "stored" where this message also
-   * completed the host's newest hot run, so the usage store now holds it as the host's hot run.
+   * ingest failure, so it is logged and shown as the host's error.
    */
-  store: (message: T, options?: { skip?: () => Promise<boolean> }) => Promise<"stored" | "recorded" | "skipped">;
+  store: (message: T, options?: { skip?: () => Promise<boolean> }) => Promise<"stored" | "skipped">;
   /** The host's persistence error, if any of its dates failed since its last recorded hot run. */
   error: (hostId: string) => string | null;
 };
@@ -33,13 +32,13 @@ export function createRemoteUsagePersistence<T extends RawUsageContainer>(option
       const next = previous.catch(() => undefined).then(async () => {
         if (await storeOptions.skip?.()) return null;
         return options.ingest(message);
-      }).then((result): "stored" | "recorded" | "skipped" => {
+      }).then((result): "stored" | "skipped" => {
         if (!result) return "skipped";
         if (result.hotRunRecorded) errors.delete(hostId);
         else errors.get(hostId)?.delete(message.date);
         if (errors.get(hostId)?.size === 0) errors.delete(hostId);
         options.onStored?.(message, result);
-        return result.hotRunRecorded ? "recorded" : "stored";
+        return "stored";
       }, (error) => {
         const dates = errors.get(hostId) ?? new Map<string, string>();
         dates.set(message.date, error instanceof Error ? error.message : String(error));

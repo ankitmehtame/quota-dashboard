@@ -97,6 +97,25 @@ test("a pricing warning changes only with a stored hot run, and survives a resta
   });
 });
 
+test("a warning write that fails after the run is recorded lands when the run is retried", async () => {
+  const warning = "Pricing fetch failed; using cached pricing";
+  await withStore(async (store, { directory }) => {
+    await store.recordContact(checkIn({ status: "ok" }), null);
+    const run = { publisherId: "p1", sequence: 2, generatedAt: "2026-09-13T12:02:00.000Z", warning };
+    // The usage is stored and recorded, then a directory where the host file goes makes the warning write fail.
+    await assert.rejects(store.storeHotRun("laptop", run, async () => {
+      await rm(join(directory, "laptop.json"));
+      await mkdir(join(directory, "laptop.json"));
+      return true;
+    }));
+    assert.equal(store.get("laptop")!.warning, null);
+    await rm(join(directory, "laptop.json"), { recursive: true });
+    // The agent retries the same run; the usage store still holds it as the hot run.
+    assert.equal(await store.storeHotRun("laptop", run, async () => true), "stored");
+    assert.equal(store.get("laptop")!.warning, warning);
+  });
+});
+
 test("queued commands are on disk before enqueue resolves, and survive a restart", async () => {
   await withStore(async (store, { directory, reopen }) => {
     await store.recordContact(checkIn(), null);

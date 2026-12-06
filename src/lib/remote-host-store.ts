@@ -319,7 +319,8 @@ export class RemoteHostStore {
    * its usage is stored: the marker is on disk before any usage it protects, so it survives a restart, and a failed
    * marker write stores nothing. A replay of the same run is allowed, so a retry after a failed store lands.
    * The run's pricing warning describes the host's recorded hot run, so it is saved only after `store` resolves true:
-   * the usage store took the run as the host's hot run. A superseded run, a failed store, or a run the usage store did
+   * the usage store holds this run as the host's hot run. A retry of a run already recorded resolves true too, so a
+   * warning write that failed after the run was recorded lands on the retry. A superseded run, a failed store, or a run the usage store did
    * not record (a skipped or missing date, an older range) leaves it as it is, and so does `warning` undefined (an
    * explicit offline run).
    */
