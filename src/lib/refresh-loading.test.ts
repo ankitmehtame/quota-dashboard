@@ -174,9 +174,30 @@ test("a retry of a failed host is waited on while its run is still going, and a 
   assert.equal(waiting.api.evaluate({ hosts: [recovered] }), true);
   assert.equal(waiting.status.textContent, "Usage refresh complete");
 
+  // The same error from a newer run: the retry ended without recovering. Alone, the host fails the refresh.
   const again = start();
-  assert.equal(again.api.evaluate({ hosts: [{ ...failed, errorAt: "2026-10-21T12:12:00Z" }] }), true, "the same error from a newer run is a new failure");
-  assert.equal(again.status.textContent, "Hot usage refresh failed: Collection failed");
+  assert.equal(again.api.evaluate({ hosts: [{ ...failed, errorAt: "2026-10-21T12:12:00Z" }] }), true);
+  assert.equal(again.status.textContent, "Hot usage refresh failed: local: Collection failed");
+
+  // Next to a healthy host, it does not stop the refresh before that host reports, and is then reported as not recovered.
+  const desk = { hostId: "desk", category: "hot", generatedAt: "2026-10-21T12:00:00Z", status: "ok" };
+  const mixedBaseline = new Map<string, { generatedAt: number; error: string | null; errorAt: string | null }>([...baseline, [desk.hostId, { generatedAt: Date.parse(desk.generatedAt), error: null, errorAt: null }]]);
+  const mixed = setup();
+  mixed.api.beginRefresh("usage-refresh-button");
+  mixed.api.startHotUsagePolling(mixedBaseline, { hosts: [failed, desk] }, Date.now() - 15_001, new Set(["local", "desk"]));
+  mixed.api.endRefresh();
+  const failedAgain = { ...failed, errorAt: "2026-10-21T12:12:00Z" };
+  assert.equal(mixed.api.evaluate({ hosts: [failedAgain, desk] }), false, "desk has not reported yet");
+  assert.equal(mixed.api.evaluate({ hosts: [failedAgain, { ...desk, generatedAt: "2026-10-21T12:12:30Z" }] }), true);
+  assert.equal(mixed.status.textContent, "Hot usage refresh partially complete: local did not recover");
+
+  // A host the dashboard could not wake runs no retry, so its unchanged error gets only the grace period.
+  const asleep = setup();
+  const unreachable = { ...failed, unreachable: true };
+  asleep.api.beginRefresh("usage-refresh-button");
+  asleep.api.startHotUsagePolling(baseline, { hosts: [unreachable] }, Date.now() - 15_001, new Set(["local"]));
+  asleep.api.endRefresh();
+  assert.match(asleep.status.textContent, /failed: local: Collection failed/);
 
   // An error with no time behind it keeps the grace period.
   const untimed = setup();

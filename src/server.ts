@@ -1095,7 +1095,7 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
     // Snapshots stamped ahead of the dashboard's clock are left out of that comparison, so they neither block this
     // run nor hide a corrected snapshot written after them. Callers hold the host's lock.
     // Resolves true when the host's recorded hot run is now exactly this upload: it covered every date of its range,
-    // none was skipped for newer usage, and the recorded run has its runId and generatedAt. That holds for a new run and
+    // none was skipped for newer usage, and the recorded run has its runId, generatedAt and range. That holds for a new run and
     // for a retry of one already recorded. A partial upload, an older range, or one reusing a recorded run's id is not it.
     const storeRun = async (): Promise<boolean> => {
       const generatedAt = Date.parse(ingest.run!.generatedAt);
@@ -1116,7 +1116,8 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
         }
       }
       const recorded = await usageStore.readHotRun(hostId);
-      return whole && recorded?.runId === ingest.run!.runId && Date.parse(recorded.generatedAt) === generatedAt;
+      return whole && recorded?.runId === ingest.run!.runId && Date.parse(recorded.generatedAt) === generatedAt
+        && recorded.range.from === range!.from && recorded.range.to === range!.to;
     };
     try {
       if (ingest.run.category === "hot") {

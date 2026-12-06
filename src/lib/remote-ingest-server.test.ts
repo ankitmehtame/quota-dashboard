@@ -435,6 +435,16 @@ test("a remote agent's cached-pricing warning shows on its host until an online 
     assert.equal(host.warning, null);
     assert.equal(host.severity, null);
     assert.equal(usage.severity, null);
+
+    // An upload with a recorded run's id and time but a narrower range is not that run either.
+    const desk = (body: Record<string, unknown>) => post(base, ingestBody({ hostId: "desk", publisherId: "desk-agent", ...body }));
+    const deskHost = async () => ((await (await fetch(`${base}/api/v1/usage?days=2`)).json()) as { usage: { hosts: WarnedHost[] } }).usage.hosts.find((entry) => entry.hostId === "desk")!;
+    const deskRun = run("desk-1", 0);
+    assert.equal((await desk({ sequence: 1, status: "ok", error: null, warning, run: deskRun })).status, 200);
+    assert.equal((await deskHost()).warning, warning);
+    const narrower = { ...deskRun, range: { from: today, to: today }, days: deskRun.days.slice(1) };
+    assert.equal((await desk({ sequence: 2, status: "ok", error: null, warning: null, run: narrower })).status, 200);
+    assert.equal((await deskHost()).warning, warning, "a narrower replay of a recorded run leaves the warning");
   } finally {
     await stopServer(child);
     await rm(root, { recursive: true, force: true });
