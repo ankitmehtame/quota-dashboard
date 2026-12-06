@@ -154,7 +154,7 @@ let localHotSchedulePromise: Promise<void> | null = null;
 let localColdSchedulePromise: Promise<void> | null = null;
 let localHotTimer: NodeJS.Timeout | null = null;
 let localColdTimer: NodeJS.Timeout | null = null;
-const localUsageHealth = { hotError: null as string | null, hotWarning: null as string | null, coldError: null as string | null };
+const localUsageHealth = { hotError: null as string | null, hotErrorAt: null as string | null, hotWarning: null as string | null, coldError: null as string | null };
 const localColdQueue: LocalColdJob[] = [];
 const localColdQueued = new Set<string>();
 const localColdQueuedJobIds = new Map<string, string>();
@@ -461,6 +461,7 @@ function queueLocalHot(scheduled = false, correlation: { httpId?: string; reques
       const recovered = localUsageHealth.hotError !== null;
       const warningChanged = localUsageHealth.hotWarning !== warning;
       localUsageHealth.hotError = null;
+      localUsageHealth.hotErrorAt = null;
       localUsageHealth.hotWarning = warning;
       if (warningChanged) dashboardCache.clear();
       logHotLocal(jobId, `job complete status=${warning ? "degraded" : "success"} duration=${elapsedSeconds(startedAt)}${context}`, scheduled);
@@ -468,6 +469,7 @@ function queueLocalHot(scheduled = false, correlation: { httpId?: string; reques
     })
     .catch((error) => {
       localUsageHealth.hotError = ccusageErrorMessage(error, localCcusageBinary);
+      localUsageHealth.hotErrorAt = new Date().toISOString();
       dashboardCache.clear();
       logHotLocal(jobId, `job complete status=failure duration=${elapsedSeconds(startedAt)} error=${safeCcusageLogSummary(error)}${context}`, scheduled, true);
       console.error(`Local hot usage refresh failed: ${safeCcusageLogSummary(error)}`);
@@ -727,7 +729,7 @@ async function buildUsage(url: URL, config: AppConfig) {
   const hosts = [...hostIds].map((hostId) => {
     if (importOnlyHostIds.has(hostId)) {
       storageErrorsByHost.set(hostId, null);
-      return { hostId, generatedAt: null, timezone: usageTimezone, category: null, range: { from: range.from, to: range.to }, status: "ok", severity: null as UsageSeverity, error: null, warning: null as string | null,
+      return { hostId, generatedAt: null, timezone: usageTimezone, category: null, range: { from: range.from, to: range.to }, status: "ok", severity: null as UsageSeverity, error: null, errorAt: null as string | null, warning: null as string | null,
         active: false, stale: false, local: false, included: true, complete: true, missingDates: [] as string[], usable: true, disabledReason: null, unreachable: false };
     }
     const state = remoteState[hostId];
@@ -746,6 +748,11 @@ async function buildUsage(url: URL, config: AppConfig) {
     const storageError = ingestError || (isLocal ? localUsageHealth.hotError : null) || null;
     storageErrorsByHost.set(hostId, storageError);
     const error = storageError || state?.error || null;
+    // When the run behind the error failed, so a refresh can tell a new failure from the one before it. Errors with no
+    // run behind them (storage, timezone) have none.
+    const errorAt = storageError
+      ? (isLocal && !ingestError && storageError === localUsageHealth.hotError ? localUsageHealth.hotErrorAt : null)
+      : error && state?.status === "error" ? state.statusAt : null;
     const coveredDates = storedDatesByHost.get(hostId) ?? new Set<string>();
     const missingDates = dateList(range.from, range.to).filter((date) => !coveredDates.has(date));
     const complete = missingDates.length === 0;
@@ -774,6 +781,7 @@ async function buildUsage(url: URL, config: AppConfig) {
       status,
       severity,
       error,
+      errorAt,
       warning: pricingWarning,
       active: activeHostIds.has(hostId),
       stale,
@@ -1086,11 +1094,13 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
     // arrive out of order, so a date whose stored usage is newer than this run (of either category) is left alone.
     // Snapshots stamped ahead of the dashboard's clock are left out of that comparison, so they neither block this
     // run nor hide a corrected snapshot written after them. Callers hold the host's lock.
-    // Resolves true when the host's recorded hot run is now this run, matched by runId and generatedAt: newly recorded,
-    // or recorded by an earlier attempt that this one retries. An upload that reuses a recorded run's id is not it. A run with a date skipped for newer usage, a date missing from its range, or a range older
-    // than the recorded one is stored but not recorded.
+    // Resolves true when the host's recorded hot run is now exactly this upload: it covered every date of its range,
+    // none was skipped for newer usage, and the recorded run has its runId and generatedAt. That holds for a new run and
+    // for a retry of one already recorded. A partial upload, an older range, or one reusing a recorded run's id is not it.
     const storeRun = async (): Promise<boolean> => {
       const generatedAt = Date.parse(ingest.run!.generatedAt);
+      const range = ingest.run!.range;
+      let whole = Boolean(range) && dateList(range!.from, range!.to).every((date) => ingest.run!.days.some((day) => day.date === date));
       for (const snapshot of usageSnapshots(ingest)) {
         // The check runs inside the store, so a read error fails the upload (500) the same way a write error does: it
         // is logged and shown as the host's error, and nothing is written over usage that could not be checked.
@@ -1101,11 +1111,12 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
           },
         });
         if (outcome === "skipped") {
+          whole = false;
           dailyLogger.log(`remote ingest skipped httpId=${httpId} host=${hostId} date=${snapshot.date} runId=${ingest.run!.runId} reason=newer-usage-stored`);
         }
       }
       const recorded = await usageStore.readHotRun(hostId);
-      return recorded?.runId === ingest.run!.runId && Date.parse(recorded.generatedAt) === generatedAt;
+      return whole && recorded?.runId === ingest.run!.runId && Date.parse(recorded.generatedAt) === generatedAt;
     };
     try {
       if (ingest.run.category === "hot") {

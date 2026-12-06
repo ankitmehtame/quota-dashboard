@@ -554,10 +554,11 @@ date, once per day or when requested by the dashboard. Cold jobs use a 30-minute
 and default to `--offline`.
 
 Hot jobs run online with a 2-minute timeout and no retries (`CCUSAGE_HOT_ONLINE_TIMEOUT_MS`).
-If the online run times out or exits non-zero, the job reruns with `--offline` (cached
-pricing) using the 10-minute hot timeout and normal retries. A missing binary, invalid JSON
-or an output-size overflow fails the job without a fallback, since offline would fail the
-same way. A fallback run reports `ok` with a `warning` ("Pricing fetch failed; using cached
+If the online run fails, the job reruns with `--offline` (cached pricing) using the
+10-minute hot timeout and normal retries. That covers a timeout, a non-zero exit, a kill
+the agent did not send and a transient spawn error. A missing or unrunnable binary, invalid
+JSON or an output-size overflow fails the job without a fallback, since offline would fail
+the same way. A fallback run reports `ok` with a `warning` ("Pricing fetch failed; using cached
 pricing"), which the dashboard shows on the machine as a warning, not an error. A
 remote host's warning is saved with its host record, so it survives a dashboard restart,
 and it changes only when a hot run is stored: an online run clears it, and an explicit
@@ -611,9 +612,9 @@ The response is `{ "ok": true, "commands": [...] }`. The dashboard answers only 
 run's dates are stored, so a 500 tells the agent the upload failed. `status` is one of
 `online`, `ok`, `error`, or `offline`; a check-in without `run` or `status` only records
 that the host is alive and picks up commands. `warning` is optional and goes with a hot
-run: a string sets the host's warning and `null` clears it, but only once the run is
-recorded as the host's hot run (every date of its range stored, and newer than the one
-recorded). A rejected, superseded or failed upload, or one the dashboard stores without
+run: a string sets the host's warning and `null` clears it, but only once that upload is
+recorded as the host's hot run (it carries every date of its range, none was skipped for
+newer usage, and it is newer than the run already recorded). A rejected, superseded or failed upload, or one the dashboard stores without
 recording, changes nothing. An agent from before this field never sends it, so its
 hosts never get a warning; but if a host is rolled back to such an agent after it fell
 back once, its last warning stays until it runs a current agent again. Leaving it out keeps the

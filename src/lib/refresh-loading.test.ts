@@ -154,6 +154,39 @@ test("a host that cannot be woken is waited on through the grace period, then sk
   assert.deepEqual(alone.messages, ["Hot usage refresh failed: laptop not reachable"]);
 });
 
+test("a retry of a failed host is waited on while its run is still going, and a new failure ends the refresh", () => {
+  const failed = { hostId: "local", category: "hot", generatedAt: "2026-10-21T12:00:00Z", status: "error", error: "Collection failed", errorAt: "2026-10-21T12:05:00Z" };
+  const baseline = new Map([[failed.hostId, { generatedAt: Date.parse(failed.generatedAt), error: failed.error, errorAt: failed.errorAt }]]);
+  const start = () => {
+    const context = setup();
+    context.api.beginRefresh("usage-refresh-button");
+    // Past the 15-second grace period: the online attempt alone can take two minutes.
+    context.api.startHotUsagePolling(baseline, { hosts: [failed] }, Date.now() - 15_001, new Set(["local"]));
+    context.api.endRefresh();
+    return context;
+  };
+
+  const waiting = start();
+  assert.equal(waiting.api.evaluate({ hosts: [failed] }), false, "the error from before the refresh is not this refresh's failure");
+  assert.equal(waiting.status.textContent, "Waiting for fresh usage from local…");
+  assert.equal(waiting.messages.length, 0);
+  const recovered = { ...failed, status: "ok", error: null, errorAt: null, generatedAt: "2026-10-21T12:12:00Z" };
+  assert.equal(waiting.api.evaluate({ hosts: [recovered] }), true);
+  assert.equal(waiting.status.textContent, "Usage refresh complete");
+
+  const again = start();
+  assert.equal(again.api.evaluate({ hosts: [{ ...failed, errorAt: "2026-10-21T12:12:00Z" }] }), true, "the same error from a newer run is a new failure");
+  assert.equal(again.status.textContent, "Hot usage refresh failed: Collection failed");
+
+  // An error with no time behind it keeps the grace period.
+  const untimed = setup();
+  const storage = { ...failed, error: "Usage could not be stored", errorAt: null };
+  untimed.api.beginRefresh("usage-refresh-button");
+  untimed.api.startHotUsagePolling(new Map([["local", { generatedAt: Date.parse(storage.generatedAt), error: storage.error, errorAt: null }]]), { hosts: [storage] }, Date.now() - 15_001, new Set(["local"]));
+  untimed.api.endRefresh();
+  assert.match(untimed.status.textContent, /failed: local: Usage could not be stored/);
+});
+
 test("starting another refresh cancels the previous completion timer", () => {
   const { api, buttons, timers } = setup();
   api.beginRefresh("refresh-button");

@@ -154,6 +154,7 @@ test("hot usage does not fall back for failures offline would repeat", async () 
   const failures = [
     Object.assign(new Error("not found"), { code: "ENOENT" }),
     Object.assign(new Error("maxBuffer exceeded"), { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER", killed: true }),
+    Object.assign(new Error("permission denied"), { code: "EACCES" }),
   ] as NodeJS.ErrnoException[];
   for (const failure of failures) {
     const calls: Call[] = [];
@@ -167,7 +168,23 @@ test("hot usage does not fall back for failures offline would repeat", async () 
   }), SyntaxError);
   assert.equal(calls.length, 1);
   assert.equal(isOfflineRecoverableFailure("string"), false);
-  assert.equal(isOfflineRecoverableFailure(new Error("plain")), false);
+});
+
+test("hot usage falls back for transient failures the online attempt no longer retries", async () => {
+  const failures = [
+    // A kill the dashboard did not send, such as the OOM killer.
+    Object.assign(new Error("killed"), { code: null, killed: false, signal: "SIGKILL" }),
+    Object.assign(new Error("spawn EAGAIN"), { code: "EAGAIN" }),
+    Object.assign(new Error("spawn ENOMEM"), { code: "ENOMEM" }),
+    new Error("plain"),
+  ] as NodeJS.ErrnoException[];
+  for (const failure of failures) {
+    assert.equal(isOfflineRecoverableFailure(failure), true, failure.message);
+    const calls: Call[] = [];
+    const result = await runHotCcusage({ binary: "ccusage-test", range: hotRange, runner: hotRunner(calls, failure) as never, sleep: async () => undefined });
+    assert.deepEqual(calls.map((call) => call.offline), [false, true], failure.message);
+    assert.ok(result.fallback);
+  }
 });
 
 test("hot usage rethrows the offline error when the fallback also fails", async () => {
