@@ -52,6 +52,8 @@ export type RemoteHostRecord = {
   status: PublisherStatus | null;
   statusAt: string | null;
   error: string | null;
+  /** A non-fatal note on the host's hot usage, such as pricing from the offline cache. Cleared by an ok status without one. */
+  warning: string | null;
   timezone: string | null;
   triggerUrl: string | null;
   publisherId: string | null;
@@ -82,7 +84,7 @@ export type RemoteHostStoreOptions = {
 };
 
 function emptyRecord(hostId: string): RemoteHostRecord {
-  return { hostId, lastSeen: null, status: null, statusAt: null, error: null, timezone: null, triggerUrl: null, publisherId: null, sequence: -1, sentAt: null, retiredPublishers: [], statusSequence: -1, hotPublisherId: null, hotSequence: -1, hotGeneratedAt: null, ingestError: null, commands: [] };
+  return { hostId, lastSeen: null, status: null, statusAt: null, error: null, warning: null, timezone: null, triggerUrl: null, publisherId: null, sequence: -1, sentAt: null, retiredPublishers: [], statusSequence: -1, hotPublisherId: null, hotSequence: -1, hotGeneratedAt: null, ingestError: null, commands: [] };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -119,6 +121,7 @@ function parseHostRecord(value: unknown): RemoteHostRecord | null {
     status: STATUS_VALUES.includes(value.status as PublisherStatus) ? value.status as PublisherStatus : null,
     statusAt: optionalString(value.statusAt),
     error: optionalString(value.error),
+    warning: optionalString(value.warning),
     timezone: optionalString(value.timezone),
     triggerUrl: isValidTriggerUrl(value.triggerUrl) ? value.triggerUrl : null,
     publisherId: optionalString(value.publisherId),
@@ -259,6 +262,10 @@ export class RemoteHostStore {
         record.status = request.status;
         record.statusAt = request.sentAt;
         record.error = request.status === "error" ? request.error ?? null : null;
+        // A warning sticks until an ok status says pricing worked again. Other statuses (a check-in, a failed run, a
+        // shutdown) say nothing about pricing, so they only add one.
+        if (request.warning) record.warning = request.warning;
+        else if (request.status === "ok" && request.warning === null) record.warning = null;
         record.statusSequence = request.sequence;
       } else if (newProcess) {
         record.statusSequence = -1;

@@ -57,12 +57,12 @@ function makePublisher(dependencies: PublisherDependencies = {}, overrides: Part
   const controller = new FakeController();
   const logs: string[] = [];
   const infoLogs: string[] = [];
-  const ccusageCalls: Array<{ from: string; to: string; timeoutMs?: number; offline?: boolean }> = [];
+  const ccusageCalls: Array<{ from: string; to: string; timeoutMs?: number; offline?: boolean; retry?: boolean }> = [];
   const publisher = new RemoteHttpPublisher({ ...config, ...overrides }, {
     fetch: controller.fetch,
     now: () => new Date("2026-09-13T12:00:00.000Z"),
-    runCcusage: (async ({ range, timeoutMs, offline }: { range: { from: string; to: string }; timeoutMs?: number; offline?: boolean }) => {
-      ccusageCalls.push({ from: range.from, to: range.to, timeoutMs, offline });
+    runCcusage: (async ({ range, timeoutMs, offline, retry }: { range: { from: string; to: string }; timeoutMs?: number; offline?: boolean; retry?: boolean }) => {
+      ccusageCalls.push({ from: range.from, to: range.to, timeoutMs, offline, ...(retry === false ? { retry } : {}) });
       return { document: { daily: [{ date: "2026-09-12", totalCost: 2 }, { date: "2026-09-13", totalCost: 3 }] }, stdout: "{}", stderr: "" };
     }) as never,
     log: (message) => logs.push(message),
@@ -76,7 +76,8 @@ function makePublisher(dependencies: PublisherDependencies = {}, overrides: Part
 test("a hot run goes up as one request with both dates, auth headers and no redirects", async () => {
   const { publisher, controller, ccusageCalls } = makePublisher();
   assert.equal(await publisher.publishHot(true), true);
-  assert.deepEqual(ccusageCalls, [{ from: "2026-09-12", to: "2026-09-13", timeoutMs: 10 * 60 * 1000, offline: false }]);
+  // The online attempt fails fast, without retries, so a cached-pricing fallback can start promptly.
+  assert.deepEqual(ccusageCalls, [{ from: "2026-09-12", to: "2026-09-13", timeoutMs: 2 * 60 * 1000, offline: false, retry: false }]);
   assert.equal(controller.sent.length, 1);
   const [request] = controller.sent;
   assert.equal(request.method, "POST");
@@ -89,6 +90,7 @@ test("a hot run goes up as one request with both dates, auth headers and no redi
   assert.equal(body.hostId, "workstation");
   assert.equal(body.status, "ok");
   assert.equal(body.error, null);
+  assert.equal(body.warning, null, "an online success clears any pricing warning");
   assert.equal(body.triggerUrl, null);
   assert.equal(body.run?.category, "hot");
   assert.deepEqual(body.run?.range, { from: "2026-09-12", to: "2026-09-13" });
@@ -105,6 +107,53 @@ test("a failed hot collection reports the error instead of a run", async () => {
   assert.equal(body.status, "error");
   assert.match(body.error ?? "", /ccusage exploded/);
   assert.equal(body.run, undefined);
+});
+
+const PRICING_WARNING = "Pricing fetch failed; using cached pricing";
+const hotDocument = { document: { daily: [{ date: "2026-09-13", totalCost: 3 }] }, stdout: "{}", stderr: "" };
+
+test("a failed online hot run falls back to cached pricing and reports ok with a warning", async () => {
+  const calls: Array<{ offline?: boolean; timeoutMs?: number; retry?: boolean }> = [];
+  const { publisher, controller, infoLogs } = makePublisher({
+    runCcusage: (async ({ offline, timeoutMs, retry }: { offline?: boolean; timeoutMs?: number; retry?: boolean }) => {
+      calls.push({ offline, timeoutMs, retry });
+      if (!offline) throw Object.assign(new Error("Command failed"), { code: 1, stderr: "fetch failed" });
+      return hotDocument;
+    }) as never,
+  });
+  assert.equal(await publisher.publishHot(true), true);
+  assert.deepEqual(calls, [{ offline: false, timeoutMs: 2 * 60 * 1000, retry: false }, { offline: true, timeoutMs: 10 * 60 * 1000, retry: undefined }]);
+  const [body] = controller.ingests();
+  assert.equal(body.status, "ok");
+  assert.equal(body.error, null);
+  assert.equal(body.warning, PRICING_WARNING);
+  assert.equal(body.run?.days.length, 2);
+  assert.ok(infoLogs.some((line) => /mode=online->offline reason=/.test(line)));
+});
+
+test("a missing ccusage binary fails the hot run without a cached-pricing fallback", async () => {
+  const calls: boolean[] = [];
+  const { publisher, controller } = makePublisher({
+    runCcusage: (async ({ offline }: { offline?: boolean }) => { calls.push(Boolean(offline)); throw Object.assign(new Error("spawn ccusage ENOENT"), { code: "ENOENT" }); }) as never,
+  });
+  assert.equal(await publisher.publishHot(true), false);
+  assert.deepEqual(calls, [false]);
+  const [body] = controller.ingests();
+  assert.equal(body.status, "error");
+  assert.equal(body.warning, undefined);
+});
+
+test("an explicit offline hot command runs offline once and leaves the stored warning alone", async () => {
+  const calls: Array<{ offline?: boolean; timeoutMs?: number }> = [];
+  const { publisher, controller } = makePublisher({
+    runCcusage: (async ({ offline, timeoutMs }: { offline?: boolean; timeoutMs?: number }) => { calls.push({ offline, timeoutMs }); return hotDocument; }) as never,
+  });
+  publisher.processCommand({ requestId: "offline-hot", category: "hot", from: "2026-09-12", to: "2026-09-13", mode: "offline" });
+  await flush(20);
+  assert.deepEqual(calls, [{ offline: true, timeoutMs: 10 * 60 * 1000 }]);
+  const body = controller.ingests().find((entry) => entry.run?.category === "hot")!;
+  assert.equal(body.status, "ok");
+  assert.equal("warning" in body, false, "an offline run says nothing about whether pricing can be fetched");
 });
 
 test("cold runs use offline mode and the cold timeout, and go up newest-first in 31-day chunks", async () => {
@@ -343,6 +392,8 @@ test("reads the agent's settings and refuses incomplete ones", () => {
   assert.equal(read.publishIntervalMs, 10 * 60 * 1000);
   assert.equal(read.commandPollIntervalMs, 0);
   assert.equal(read.hotTimeoutMs, 10 * 60 * 1000);
+  assert.equal(read.hotOnlineTimeoutMs, 2 * 60 * 1000);
+  assert.equal(readRemotePublisherConfig({ ...base, CCUSAGE_HOT_ONLINE_TIMEOUT_MS: "300000" }).hotOnlineTimeoutMs, 5 * 60 * 1000);
   assert.equal(read.coldTimeoutMs, 30 * 60 * 1000);
   assert.equal(read.triggerBind, null);
   assert.deepEqual(read.headers, []);

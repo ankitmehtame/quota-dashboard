@@ -59,6 +59,8 @@ test("rejects malformed ingest requests with a reason", () => {
     [request({ hostId: "../etc" }), /hostId/],
     [request({ timezone: "Not/AZone" }), /timezone/],
     [request({ status: "sleeping" }), /status/],
+    [request({ status: "ok", warning: "" }), /warning/],
+    [request({ status: "ok", warning: 3 }), /warning/],
     [request({ triggerUrl: "ftp://agent.local/trigger" }), /triggerUrl/],
     [request({ triggerUrl: "http://user:pass@agent.local/trigger" }), /triggerUrl/],
     [request({ completed: ["ok", "bad\nid"] }), /completed/],
@@ -111,4 +113,9 @@ test("trigger URLs must be http(s) without credentials", () => {
   assert.equal(isValidTriggerUrl("http://10.0.0.5:8080/admin"), false);
   assert.equal(isValidTriggerUrl("http://10.0.0.5/trigger?x=1"), false);
   assert.equal(isValidTriggerUrl("http://10.0.0.5/trigger#x"), false);
+});
+
+test("accepts a pricing warning, and null to clear it", () => {
+  assert.equal(parseIngestRequest(request({ status: "ok", warning: "Pricing fetch failed; using cached pricing" })).ok, true);
+  assert.equal(parseIngestRequest(request({ status: "ok", warning: null })).ok, true);
 });

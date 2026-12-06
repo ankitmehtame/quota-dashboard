@@ -61,6 +61,27 @@ test("status only moves forward within one agent process, but a new process alwa
   });
 });
 
+test("a pricing warning stays until an ok status without one, and survives a restart", async () => {
+  const warning = "Pricing fetch failed; using cached pricing";
+  await withStore(async (store, { reopen }) => {
+    await store.recordContact(checkIn({ sequence: 1, status: "ok", warning }), null);
+    assert.equal(store.get("laptop")!.warning, warning);
+    // A check-in, a failed run, a new process and a shutdown say nothing about pricing.
+    await store.recordContact(checkIn({ sequence: 2, status: "error", error: "boom" }), null);
+    await store.recordContact(checkIn({ publisherId: "p2", sequence: 1, status: "online" }), null);
+    await store.recordContact(checkIn({ publisherId: "p2", sequence: 2, status: "offline" }), null);
+    assert.equal((await reopen()).get("laptop")!.warning, warning);
+    // An ok without the field (an explicit offline run) keeps it; an ok with null (an online success) clears it.
+    await store.recordContact(checkIn({ publisherId: "p3", sequence: 1, status: "ok" }), null);
+    assert.equal(store.get("laptop")!.warning, warning);
+    await store.recordContact(checkIn({ publisherId: "p3", sequence: 2, status: "ok", warning: null }), null);
+    assert.equal(store.get("laptop")!.warning, null);
+    // A late, older request does not bring it back.
+    await store.recordContact(checkIn({ publisherId: "p3", sequence: 1, status: "ok", warning }), null);
+    assert.equal(store.get("laptop")!.warning, null);
+  });
+});
+
 test("queued commands are on disk before enqueue resolves, and survive a restart", async () => {
   await withStore(async (store, { directory, reopen }) => {
     await store.recordContact(checkIn(), null);

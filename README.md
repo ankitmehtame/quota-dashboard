@@ -160,6 +160,7 @@ No machine-specific absolute paths or identifiers are stored in the application.
 - `QUOTA_LOG_DIR` (optional daily-log directory; see Logging below)
 - `CCUSAGE_HOT_INTERVAL_MS` (local hot refresh interval; defaults to 600000)
 - `CCUSAGE_HOT_TIMEOUT_MS` (local hot command timeout; defaults to 600000)
+- `CCUSAGE_HOT_ONLINE_TIMEOUT_MS` (timeout for the online hot attempt before falling back to cached pricing; defaults to 120000)
 - `CCUSAGE_COLD_TIMEOUT_MS` (local cold command timeout; defaults to 1800000)
 - `CCUSAGE_COLD_INTERVAL_MS` (local cold scheduler interval; defaults to 86400000)
 - `CCUSAGE_COLD_MODE` (`offline` or `online`, defaults to `offline`)
@@ -549,8 +550,19 @@ Settings → Sources.
 
 Each remote agent runs a hot collection for today and yesterday at startup and every
 10 minutes. Cold history is collected one date at a time, starting with the newest stale
-date, once per day or when requested by the dashboard. Hot jobs use a 10-minute timeout;
-cold jobs use a 30-minute timeout and default to `--offline`.
+date, once per day or when requested by the dashboard. Cold jobs use a 30-minute timeout
+and default to `--offline`.
+
+Hot jobs run online with a 2-minute timeout and no retries (`CCUSAGE_HOT_ONLINE_TIMEOUT_MS`).
+If the online run times out or exits non-zero, the job reruns with `--offline` (cached
+pricing) using the 10-minute hot timeout and normal retries. A missing binary, invalid JSON
+or an output-size overflow fails the job without a fallback, since offline would fail the
+same way. A fallback run reports `ok` with a `warning` ("Pricing fetch failed; using cached
+pricing"), which the dashboard shows on the machine as a warning, not an error. The
+dashboard local hot run works the same way. The warning stays until an online hot run
+succeeds; an explicit offline hot run leaves it in place. A host where the online run is
+always slower than the online timeout falls back on every run and keeps the warning;
+raise `CCUSAGE_HOT_ONLINE_TIMEOUT_MS` for it.
 
 Agents talk to the dashboard over plain HTTP(S) requests. There is no broker and no
 connection held open between requests, so an agent works on the LAN and away from home
@@ -575,6 +587,7 @@ under `data`:
   "ccusageVersion": "ccusage 20.0.20",
   "status": "ok",
   "error": null,
+  "warning": null,
   "triggerUrl": null,
   "completed": ["5d0f6c1e-0d1f-4b55-9a39-0c7f8f1f2a10"],
   "run": {
@@ -593,7 +606,9 @@ under `data`:
 The response is `{ "ok": true, "commands": [...] }`. The dashboard answers only after the
 run's dates are stored, so a 500 tells the agent the upload failed. `status` is one of
 `online`, `ok`, `error`, or `offline`; a check-in without `run` or `status` only records
-that the host is alive and picks up commands.
+that the host is alive and picks up commands. `warning` is optional: a string sets the
+host's warning, and on an `ok` status `null` clears it. Leaving it out keeps the stored
+warning.
 
 `GET /api/v1/remote/commands?hostId=<host-id>&publisherId=<publisher-id>` returns
 `200 { "ok": true, "commands": [...] }`, or `204` when nothing is queued. A poll from an
@@ -721,7 +736,7 @@ The agent reads these environment variables:
 | `REMOTE_TRIGGER_BIND` | Opt-in `/trigger` listener address, as a port or `host:port`. |
 | `REMOTE_TRIGGER_URL` | URL the dashboard calls to wake this agent. Needs `REMOTE_TRIGGER_BIND`. |
 | `REMOTE_TRIGGER_ALLOWED_ORIGINS` | Comma-separated extra origins allowed to trigger from loopback. |
-| `CCUSAGE_DAYS`, `CCUSAGE_HOT_TIMEOUT_MS`, `CCUSAGE_COLD_TIMEOUT_MS`, `CCUSAGE_COLD_INTERVAL_MS`, `CCUSAGE_COLD_MODE`, `CCUSAGE_BIN`, `CCUSAGE_MAX_BUFFER`, `CCUSAGE_VERSION` | ccusage settings, as before. |
+| `CCUSAGE_DAYS`, `CCUSAGE_HOT_TIMEOUT_MS`, `CCUSAGE_HOT_ONLINE_TIMEOUT_MS`, `CCUSAGE_COLD_TIMEOUT_MS`, `CCUSAGE_COLD_INTERVAL_MS`, `CCUSAGE_COLD_MODE`, `CCUSAGE_BIN`, `CCUSAGE_MAX_BUFFER`, `CCUSAGE_VERSION` | ccusage settings, as before. |
 | `QUOTA_LOG_DIR` | Optional daily-log directory. |
 
 Set `QUOTA_LOG_DIR` when running setup to keep an override in `remote.env`; setup doesn't

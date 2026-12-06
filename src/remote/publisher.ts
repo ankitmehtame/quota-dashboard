@@ -27,8 +27,10 @@ import {
   DEFAULT_COLD_CCUSAGE_TIMEOUT_MS,
   DEFAULT_CCUSAGE_MAX_BUFFER,
   DEFAULT_HOT_CCUSAGE_TIMEOUT_MS,
+  DEFAULT_HOT_ONLINE_CCUSAGE_TIMEOUT_MS,
   rollingDateRange,
   runCcusage,
+  runHotCcusage,
   sliceCcusageDocument,
   type ExecFileRunner,
 } from "./ccusage.js";
@@ -58,6 +60,8 @@ export type RemotePublisherConfig = {
   /** Kept as an optional compatibility input. New callers should use hotTimeoutMs. */
   ccusageTimeoutMs?: number;
   hotTimeoutMs?: number;
+  /** Timeout for the online hot attempt before falling back to cached pricing. */
+  hotOnlineTimeoutMs?: number;
   coldTimeoutMs?: number;
   coldIntervalMs?: number;
   ccusageMaxBuffer: number;
@@ -73,8 +77,9 @@ export type RemotePublisherConfig = {
   triggerAllowedOrigins?: string[];
 };
 
-type NormalizedPublisherConfig = Omit<RemotePublisherConfig, "hotTimeoutMs" | "coldTimeoutMs" | "coldIntervalMs" | "coldMode" | "commandPollIntervalMs" | "coldRetryDelaysMs"> & {
+type NormalizedPublisherConfig = Omit<RemotePublisherConfig, "hotTimeoutMs" | "hotOnlineTimeoutMs" | "coldTimeoutMs" | "coldIntervalMs" | "coldMode" | "commandPollIntervalMs" | "coldRetryDelaysMs"> & {
   hotTimeoutMs: number;
+  hotOnlineTimeoutMs: number;
   coldTimeoutMs: number;
   coldIntervalMs: number;
   coldMode: CommandMode;
@@ -147,6 +152,7 @@ export function readRemotePublisherConfig(env: NodeJS.ProcessEnv = process.env):
     publishIntervalMs: positiveNumber(env.REMOTE_HOT_INTERVAL_MS, DEFAULT_PUBLISH_INTERVAL_MS),
     commandPollIntervalMs: nonNegativeNumber(env.REMOTE_COMMAND_POLL_INTERVAL_MS, 0),
     hotTimeoutMs: positiveNumber(env.CCUSAGE_HOT_TIMEOUT_MS, legacyTimeout),
+    hotOnlineTimeoutMs: positiveNumber(env.CCUSAGE_HOT_ONLINE_TIMEOUT_MS, DEFAULT_HOT_ONLINE_CCUSAGE_TIMEOUT_MS),
     coldTimeoutMs: positiveNumber(env.CCUSAGE_COLD_TIMEOUT_MS, DEFAULT_COLD_CCUSAGE_TIMEOUT_MS),
     coldIntervalMs: positiveNumber(env.CCUSAGE_COLD_INTERVAL_MS, DEFAULT_COLD_INTERVAL_MS),
     ccusageMaxBuffer: positiveNumber(env.CCUSAGE_MAX_BUFFER, DEFAULT_CCUSAGE_MAX_BUFFER),
@@ -231,6 +237,7 @@ export class RemoteHttpPublisher {
       ...config,
       hostId: sanitizeHostId(config.hostId),
       hotTimeoutMs: config.hotTimeoutMs ?? config.ccusageTimeoutMs ?? DEFAULT_HOT_CCUSAGE_TIMEOUT_MS,
+      hotOnlineTimeoutMs: config.hotOnlineTimeoutMs ?? DEFAULT_HOT_ONLINE_CCUSAGE_TIMEOUT_MS,
       coldTimeoutMs: config.coldTimeoutMs ?? DEFAULT_COLD_CCUSAGE_TIMEOUT_MS,
       coldIntervalMs: config.coldIntervalMs ?? DEFAULT_COLD_INTERVAL_MS,
       coldMode: config.coldMode ?? "offline",
@@ -302,7 +309,7 @@ export class RemoteHttpPublisher {
   }
 
   /** Send one ingest request, apply its acknowledgements and run the commands it returns. */
-  private async send(fields: Pick<IngestRequest, "status" | "error" | "run">, options: { timeoutMs?: number; processCommands?: boolean } = {}): Promise<void> {
+  private async send(fields: Pick<IngestRequest, "status" | "error" | "warning" | "run">, options: { timeoutMs?: number; processCommands?: boolean } = {}): Promise<void> {
     const acks = [...this.pendingAcks];
     const body: IngestRequest = {
       schemaVersion: REMOTE_SCHEMA_VERSION,
@@ -575,16 +582,21 @@ export class RemoteHttpPublisher {
       return;
     }
     let documents: Map<string, Record<string, unknown>>;
+    let warning: string | null = null;
     const dates = dateList(job.range);
     try {
-      const result = await this.dependencies.runCcusage({
+      const result = await runHotCcusage({
+        run: this.dependencies.runCcusage,
         binary: this.config.ccusageBinary,
         range: { from: job.range.from, to: job.range.to, timezone: this.config.timezone },
         timeoutMs,
+        onlineTimeoutMs: this.config.hotOnlineTimeoutMs,
         maxBuffer: this.config.ccusageMaxBuffer,
         offline: job.mode === "offline",
         runner: this.dependencies.execFileRunner,
+        onFallback: (fallbackError) => this.log(`[hot] [${job.runId}] mode=online->offline reason=${safeError(fallbackError)}`, quiet),
       });
+      warning = result.fallback?.warning ?? null;
       documents = new Map(dates.map((date) => [date, sliceCcusageDocument(result.document, date)]));
     } catch (error) {
       if (this.stopped) return;
@@ -614,7 +626,8 @@ export class RemoteHttpPublisher {
     try {
       // One request carries the whole run, so the server stores and records it together. A failed upload is dropped:
       // the next scheduled run supersedes it.
-      await this.send({ status: "ok", error: null, run });
+      // Only an online run tells whether pricing could be fetched, so an explicit offline run leaves the warning as it is.
+      await this.send({ status: "ok", error: null, ...(job.mode === "offline" ? {} : { warning }), run });
     } catch (error) {
       this.log(`[hot] [${job.runId}] completion duration=${((Date.now() - startedAt) / 1000).toFixed(3)}s failed`, true);
       throw error;

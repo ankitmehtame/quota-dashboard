@@ -367,3 +367,50 @@ test("a gateway error is unreachable, but a host that fetches its command while 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("a remote agent's cached-pricing warning shows on its host until an online run clears it", { timeout: 60_000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), "quota-remote-warning-"));
+  const { base, child, output } = await startServer(root, { REMOTE_API_TOKEN: TOKEN });
+  try {
+    const now = Date.now();
+    const today = new Date(now).toISOString().slice(0, 10);
+    const yesterday = new Date(now - 86_400_000).toISOString().slice(0, 10);
+    const run = (runId: string, offsetMs: number) => ({
+      category: "hot", runId, generatedAt: new Date(now + offsetMs).toISOString(), range: { from: yesterday, to: today },
+      days: [
+        { date: yesterday, data: { daily: [{ date: yesterday, agent: "codex", modelBreakdowns: [{ modelName: "model-a", inputTokens: 10, outputTokens: 20, cost: 1.5 }] }] } },
+        { date: today, data: { daily: [] } },
+      ],
+    });
+    type WarnedHost = UsageHost & { warning: string | null; severity: string | null };
+    // Two days, so the stored hot run covers the whole range and the host is otherwise healthy.
+    const laptop = async () => {
+      const usage = ((await (await fetch(`${base}/api/v1/usage?days=2`)).json()) as { usage: Record<string, unknown> & { hosts: WarnedHost[] } }).usage;
+      return { host: usage.hosts.find((entry) => entry.hostId === "laptop")!, usage };
+    };
+    const warning = "Pricing fetch failed; using cached pricing";
+    assert.equal((await post(base, ingestBody({ sequence: 1, status: "ok", error: null, warning, run: run("hot-1", 0) }))).status, 200, output());
+    let { host, usage } = await laptop();
+    assert.equal(host.warning, warning);
+    assert.equal(host.status, "ok");
+    assert.equal(host.error, null);
+    assert.equal(host.severity, "warning");
+    assert.equal(usage.severity, "warning");
+    assert.equal(usage.status, "ok");
+
+    // A failed run keeps the warning next to its error.
+    assert.equal((await post(base, ingestBody({ sequence: 2, status: "error", error: "ccusage failed" }))).status, 200);
+    ({ host } = await laptop());
+    assert.equal(host.warning, warning);
+    assert.equal(host.severity, "error");
+
+    assert.equal((await post(base, ingestBody({ sequence: 3, status: "ok", error: null, warning: null, run: run("hot-2", 1_000) }))).status, 200);
+    ({ host, usage } = await laptop());
+    assert.equal(host.warning, null);
+    assert.equal(host.severity, null);
+    assert.equal(usage.severity, null);
+  } finally {
+    await stopServer(child);
+    await rm(root, { recursive: true, force: true });
+  }
+});
