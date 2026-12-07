@@ -439,8 +439,8 @@ async function runLocalUsageJob(range: { from: string; to: string }, category: "
     if (result.failures.length > 0) throw new Error(result.failures.map(({ date, error }) => `${date}: ${error instanceof Error ? error.message : String(error)}`).join("; "));
     return null;
   }
-  // The run is recorded once every date is stored, so its warning takes effect in the same locked step. A run with a
-  // failed date is not recorded and leaves the warning as it is.
+  // The run's warning takes effect in the same locked step that records it. A run with a failed date, or one the store
+  // does not record, leaves the warning as it is.
   await hotRuns.commitLocal(warning, async () => {
     for (const date of dateList(range.from, range.to)) {
       try {
@@ -449,7 +449,10 @@ async function runLocalUsageJob(range: { from: string; to: string }, category: "
         failures.push(`${date}: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
-    return failures.length === 0;
+    if (failures.length > 0) return false;
+    // The store records a hot run only if it is newer than the one it holds (a clock set back keeps the old one), so the
+    // warning takes effect only if this run is now the recorded one, as for a remote upload.
+    return (await usageStore.readHotRun(localHostId))?.runId === coldRequestId;
   });
   dashboardCache.clear();
   logHotLocal(coldRequestId, `summary succeeded=${dates.length - failures.length} failed=${failures.length} elapsed=${elapsedSeconds(startedAt)}`, scheduled);
