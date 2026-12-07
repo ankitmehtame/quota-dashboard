@@ -37,7 +37,7 @@ async function readLog(directory: string): Promise<string> {
   }
 }
 
-async function startServer(options: { enabled: boolean; hotIntervalMs?: number; coldIntervalMs?: number; stub?: string }): Promise<{
+async function startServer(options: { enabled: boolean; hotIntervalMs?: number; coldIntervalMs?: number; stub?: string; localHostId?: string; seed?: (data: string) => Promise<void> }): Promise<{
   root: string;
   port: number;
   process: ChildProcess;
@@ -53,6 +53,7 @@ async function startServer(options: { enabled: boolean; hotIntervalMs?: number; 
   const binary = join(root, "ccusage-stub.sh");
   const port = await freePort();
   await mkdir(home, { recursive: true });
+  await options.seed?.(data);
   const enabled = options.enabled;
   await writeFile(configPath, JSON.stringify({ usageSources: Object.fromEntries(["codex", "opencode", "hermes", "antigravity"].map((id) => [id, { enabled }])) }));
   await writeFile(binary, options.stub ?? `#!/bin/sh
@@ -90,6 +91,7 @@ printf '{"daily":[]}\n'
       HOT_COUNTER: join(root, "hot-counter"),
       COLD_GATE: join(root, "cold-gate"),
       CCUSAGE_TEST_SECRET: "TEST_CCUSAGE_SECRET_DO_NOT_LOG",
+      ...(options.localHostId ? { LOCAL_HOST_ID: options.localHostId } : {}),
      
     },
     stdio: ["ignore", "pipe", "pipe"],
@@ -300,6 +302,37 @@ printf '{"daily":[{"date":"%s","modelBreakdowns":[{"modelName":"m","cost":1,"inp
     const recovered = await usage();
     assert.equal(recovered.host.severity, null);
     assert.equal(recovered.severity, null);
+  } finally {
+    await server.stop();
+  }
+});
+
+test("a local fallback the store does not record as the hot run leaves the warning unset", { timeout: 30_000 }, async () => {
+  // A hot run recorded a little ahead of this clock, as after the clock is set back: a newer run on the slower clock is
+  // stored but not recorded, so its warning must not be paired with the recorded run.
+  const today = new Date().toISOString().slice(0, 10);
+  const generatedAt = new Date(Date.now() + 50_000).toISOString();
+  const server = await startServer({
+    enabled: true,
+    hotIntervalMs: 60_000,
+    localHostId: "local-box",
+    seed: async (data) => {
+      await mkdir(join(data, "local-box"), { recursive: true });
+      await writeFile(join(data, "local-box", "hot-run.json"), `${JSON.stringify({ hostId: "local-box", timezone: "UTC", runId: "ahead", generatedAt, range: { from: today, to: today } })}\n`);
+    },
+    stub: `#!/bin/sh
+case " $* " in
+  *" --no-offline "*) echo "network down" >&2; exit 1 ;;
+esac
+printf '{"daily":[]}\\n'
+`,
+  });
+  try {
+    await waitFor(async () => (await readLog(server.logs)).includes("job complete status=degraded"), 12_000, "degraded hot run");
+    const body = await (await fetch(`http://127.0.0.1:${server.port}/api/v1/usage?days=1`)).json() as { usage: { hosts: Array<{ local: boolean; warning: string | null; generatedAt: string | null }> } };
+    const host = body.usage.hosts.find((candidate) => candidate.local)!;
+    assert.equal(host.generatedAt, generatedAt, "the record ahead of the clock is kept");
+    assert.equal(host.warning, null);
   } finally {
     await server.stop();
   }

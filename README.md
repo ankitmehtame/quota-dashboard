@@ -619,7 +619,10 @@ that the host is alive and picks up commands. `warning` is optional and goes wit
 run: a string sets the host's warning and `null` clears it, but only once that upload is
 recorded as the host's hot run (it carries every date of its range, none was skipped for
 newer usage, and it is newer than the run already recorded). A rejected, superseded or failed upload, or one the dashboard stores without
-recording, changes nothing. An agent from before this field never sends it, so its
+recording, changes nothing. The one exception is an upload whose run is recorded but whose
+warning cannot be saved: the dashboard answers 500 but shows the new warning at once, and
+saves it with that host's next write. If the dashboard restarts before then, the old saved
+warning comes back until the host's next hot run. An agent from before this field never sends it, so its
 hosts never get a warning; but if a host is rolled back to such an agent after it fell
 back once, its last warning stays until it runs a current agent again. Leaving it out keeps the
 stored warning.
