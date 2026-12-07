@@ -319,8 +319,8 @@ export class RemoteHostStore {
    * its usage is stored: the marker is on disk before any usage it protects, so it survives a restart, and a failed
    * marker write stores nothing. A replay of the same run is allowed, so a retry after a failed store lands.
    * The run's pricing warning describes the host's recorded hot run, so it is saved only after `store` resolves true:
-   * the usage store holds this run as the host's hot run. A retry of a run already recorded resolves true too, so a
-   * warning write that failed after the run was recorded lands on the retry. A superseded run, a failed store, or a run the usage store did
+   * the usage store holds this run as the host's hot run. If saving the warning fails, it still takes effect in memory
+   * and is saved with the host's next write, such as a retry of the same run. A superseded run, a failed store, or a run the usage store did
    * not record (a skipped or missing date, an older range) leaves it as it is, and so does `warning` undefined (an
    * explicit offline run).
    */
@@ -342,10 +342,13 @@ export class RemoteHostStore {
       this.hosts.set(hostId, draft);
       const recorded = await store();
       if (recorded === true && run.warning !== undefined && draft.warning !== run.warning) {
+        // The run is recorded, so its warning is the host's warning now, even if saving it fails: the agent does not
+        // resend a failed hot upload, and an old warning would stay on the new run until its next one. A failed save
+        // still fails the upload; the record holding the warning is saved with the host's next write.
         const warned = copyRecord(this.hosts.get(hostId) ?? draft);
         warned.warning = run.warning;
-        await this.write(warned);
         this.hosts.set(hostId, warned);
+        await this.write(warned);
       }
       return "stored";
     });

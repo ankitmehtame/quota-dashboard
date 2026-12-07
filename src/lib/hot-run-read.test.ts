@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { createSerialLock, readHotRunWithWarning, type HotRunReadDependencies, type SerialLock } from "./hot-run-read.js";
+import { createHotRunLedger, createSerialLock, readHotRunWithWarning, type HotRunReadDependencies, type SerialLock } from "./hot-run-read.js";
 import { RemoteHostStore } from "./remote-host-store.js";
 import { REMOTE_SCHEMA_VERSION } from "../remote/protocol.js";
 
@@ -108,4 +108,54 @@ test("a host with no record is read at once, and a failed locked call does not b
     remote: { has: () => false, withHost: () => { throw new Error("no host lock for an unknown host"); }, warning: () => "stale" },
   };
   assert.deepEqual(await readHotRunWithWarning("ghost", dependencies), { hotRun: "ghost-run", warning: "stale" });
+});
+
+test("the ledger's local commit and read share one lock, and a partly stored run keeps the old warning", async () => {
+  let recordedRun = "old-run";
+  const noRemote = { has: () => false, withHost: <T>(_hostId: string, work: () => Promise<T>) => work(), get: () => undefined };
+  const ledger = createHotRunLedger({ localHostId: "local", readHotRun: async () => recordedRun, remoteHosts: noRemote });
+  const between = gate();
+  const committing = ledger.commitLocal(WARNING, async () => {
+    recordedRun = "new-run";
+    await between.opened;
+    return true;
+  });
+  let read: { hotRun: string; warning: string | null } | null = null;
+  const reading = ledger.read("local").then((value) => { read = value; });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(read, null, "the read waits for the commit in flight");
+  between.open();
+  assert.equal(await committing, true);
+  await reading;
+  assert.deepEqual(read, { hotRun: "new-run", warning: WARNING });
+  assert.equal(await ledger.commitLocal(null, async () => false), false);
+  assert.equal(ledger.localWarning(), WARNING);
+});
+
+test("the ledger reads a remote host under the lock storeHotRun holds", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "quota-hot-run-ledger-"));
+  try {
+    const store = new RemoteHostStore({ directory, now: () => Date.parse("2026-09-13T12:00:00.000Z") });
+    await store.recordContact({ schemaVersion: REMOTE_SCHEMA_VERSION, hostId: "laptop", publisherId: "p1", sequence: 1, sentAt: "2026-09-13T12:00:00.000Z", timezone: "UTC", status: "ok" }, null);
+    let recordedRun = "old-run";
+    const ledger = createHotRunLedger({ localHostId: "local", readHotRun: async () => recordedRun, remoteHosts: store });
+    const between = gate();
+    const recorded = gate();
+    const storing = store.storeHotRun("laptop", { publisherId: "p1", sequence: 2, generatedAt: "2026-09-13T12:02:00.000Z", warning: WARNING }, async () => {
+      recordedRun = "new-run";
+      recorded.open();
+      await between.opened;
+      return true;
+    });
+    await recorded.opened;
+    let read: { hotRun: string; warning: string | null } | null = null;
+    const reading = ledger.read("laptop").then((value) => { read = value; });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(read, null, "the read waits for the run in flight");
+    between.open();
+    await Promise.all([storing, reading]);
+    assert.deepEqual(read, { hotRun: "new-run", warning: WARNING });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });

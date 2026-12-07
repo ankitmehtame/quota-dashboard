@@ -17,7 +17,7 @@ import { createIconCache, isIconId, isIconSlug } from "./lib/provider-icons.js";
 import { resolveOpenRouterKeys, resolveOpenRouterUsageSelection } from "./lib/openrouter.js";
 import { filterUsageRecords, summarizeUsage } from "./lib/usage.js";
 import { FilesystemUsageStore } from "./lib/usage-store.js";
-import { createSerialLock, readHotRunWithWarning, type HotRunReadDependencies } from "./lib/hot-run-read.js";
+import { createHotRunLedger } from "./lib/hot-run-read.js";
 import { createRemoteUsagePersistence } from "./lib/remote-usage-persistence.js";
 import { OpenRouterUsageStore } from "./lib/openrouter-usage-store.js";
 import { OpenRouterUsageCollector } from "./lib/openrouter-usage-collector.js";
@@ -155,12 +155,7 @@ let localHotSchedulePromise: Promise<void> | null = null;
 let localColdSchedulePromise: Promise<void> | null = null;
 let localHotTimer: NodeJS.Timeout | null = null;
 let localColdTimer: NodeJS.Timeout | null = null;
-const localUsageHealth = { hotError: null as string | null, hotWarning: null as string | null, coldError: null as string | null };
-/**
- * Orders the local hot run's commit (storing its dates, then setting its warning) with the usage API's read of the local
- * hot run and warning, so a read never sees the new run without its warning.
- */
-const withLocalHotLock = createSerialLock();
+const localUsageHealth = { hotError: null as string | null, coldError: null as string | null };
 const localColdQueue: LocalColdJob[] = [];
 const localColdQueued = new Set<string>();
 const localColdQueuedJobIds = new Map<string, string>();
@@ -203,13 +198,11 @@ function clearRemoteWakeFailure(hostId: string): boolean {
 // so the usage store never takes this directory for a host.
 const remoteHosts = new RemoteHostStore({ directory: join(usageDataRoot, ".remote-hosts"), log: (message) => dailyLogger.log(message) });
 await remoteHosts.load();
-const hotRunReadDependencies: HotRunReadDependencies<Awaited<ReturnType<typeof usageStore.readHotRun>>> = {
-  localHostId,
-  readHotRun: (hostId) => usageStore.readHotRun(hostId),
-  localLock: withLocalHotLock,
-  localWarning: () => localUsageHealth.hotWarning,
-  remote: { has: (hostId) => remoteHosts.has(hostId), withHost: (hostId, work) => remoteHosts.withHost(hostId, work), warning: (hostId) => remoteHosts.get(hostId)?.warning ?? null },
-};
+/**
+ * Orders each hot run's commit (storing its dates, then setting its warning) with the usage API's read of the hot run
+ * and warning, so a read never sees the new run without its warning.
+ */
+const hotRuns = createHotRunLedger({ localHostId, readHotRun: (hostId) => usageStore.readHotRun(hostId), remoteHosts });
 const buildInfo = await loadBuildInfo();
 startLocalHotScheduler();
 startLocalColdScheduler();
@@ -446,7 +439,9 @@ async function runLocalUsageJob(range: { from: string; to: string }, category: "
     if (result.failures.length > 0) throw new Error(result.failures.map(({ date, error }) => `${date}: ${error instanceof Error ? error.message : String(error)}`).join("; "));
     return null;
   }
-  await withLocalHotLock(async () => {
+  // The run is recorded once every date is stored, so its warning takes effect in the same locked step. A run with a
+  // failed date is not recorded and leaves the warning as it is.
+  await hotRuns.commitLocal(warning, async () => {
     for (const date of dateList(range.from, range.to)) {
       try {
         await runDate(date);
@@ -454,9 +449,7 @@ async function runLocalUsageJob(range: { from: string; to: string }, category: "
         failures.push(`${date}: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
-    // The run is recorded once every date is stored, so its warning takes effect in the same locked step. A run with a
-    // failed date is not recorded and leaves the warning as it is.
-    if (failures.length === 0) localUsageHealth.hotWarning = warning;
+    return failures.length === 0;
   });
   dashboardCache.clear();
   logHotLocal(coldRequestId, `summary succeeded=${dates.length - failures.length} failed=${failures.length} elapsed=${elapsedSeconds(startedAt)}`, scheduled);
@@ -697,7 +690,7 @@ async function buildUsage(url: URL, config: AppConfig) {
   // belong together: a refresh that sees the new run also sees its warning.
   const pricingWarningByHost = new Map<string, string | null>();
   await Promise.all(persistedHostIds.map(async (hostId) => {
-    const [{ hotRun, warning }, latest] = await Promise.all([readHotRunWithWarning(hostId, hotRunReadDependencies), usageStore.readLatestSnapshot(hostId, today)]);
+    const [{ hotRun, warning }, latest] = await Promise.all([hotRuns.read(hostId), usageStore.readLatestSnapshot(hostId, today)]);
     pricingWarningByHost.set(hostId, warning);
     hotRunByHost.set(hostId, hotRun);
     latestByHost.set(hostId, latest);
@@ -781,7 +774,7 @@ async function buildUsage(url: URL, config: AppConfig) {
     const healthy = ["ok", "online"].includes(status) && !error && !stale && included && (isLocal || complete);
     const warning = offlineUsageWarning({ local: isLocal, publisherStatus, error, included, generatedAt: lastRunAt, missingDates, today });
     // Usage priced from the offline cache is a warning, not an error, and leaves the host's status and health as they are.
-    const pricingWarning = (pricingWarningByHost.has(hostId) ? pricingWarningByHost.get(hostId) : isLocal ? localUsageHealth.hotWarning : state?.warning) || null;
+    const pricingWarning = (pricingWarningByHost.has(hostId) ? pricingWarningByHost.get(hostId) : isLocal ? hotRuns.localWarning() : state?.warning) || null;
     // A local host is healthy without full coverage, so its coverage gap must not be hidden behind the pricing warning.
     const severity: UsageSeverity = warning || (healthy && complete && pricingWarning) ? "warning" : healthy ? null : "error";
     return {

@@ -97,9 +97,9 @@ test("a pricing warning changes only with a stored hot run, and survives a resta
   });
 });
 
-test("a warning write that fails after the run is recorded lands when the run is retried", async () => {
+test("a warning write that fails after the run is recorded still takes effect, and is saved by the next write", async () => {
   const warning = "Pricing fetch failed; using cached pricing";
-  await withStore(async (store, { directory }) => {
+  await withStore(async (store, { directory, reopen }) => {
     await store.recordContact(checkIn({ status: "ok" }), null);
     const run = { publisherId: "p1", sequence: 2, generatedAt: "2026-09-13T12:02:00.000Z", warning };
     // The usage is stored and recorded, then a directory where the host file goes makes the warning write fail.
@@ -108,11 +108,13 @@ test("a warning write that fails after the run is recorded lands when the run is
       await mkdir(join(directory, "laptop.json"));
       return true;
     }));
-    assert.equal(store.get("laptop")!.warning, null);
+    // The run is recorded, so its warning shows at once: the agent does not resend a failed hot upload.
+    assert.equal(store.get("laptop")!.warning, warning);
     await rm(join(directory, "laptop.json"), { recursive: true });
     // The agent retries the same run; the usage store still holds it as the hot run.
     assert.equal(await store.storeHotRun("laptop", run, async () => true), "stored");
     assert.equal(store.get("laptop")!.warning, warning);
+    assert.equal((await reopen()).get("laptop")!.warning, warning, "the retry's write saves the warning");
   });
 });
 

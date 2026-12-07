@@ -42,3 +42,53 @@ export function readHotRunWithWarning<Run>(hostId: string, dependencies: HotRunR
   // A host with no record has no hot run committed under a lock, so there is nothing to wait for.
   return dependencies.remote.has(hostId) ? dependencies.remote.withHost(hostId, read) : read();
 }
+
+export type HotRunLedgerOptions<Run> = {
+  localHostId: string;
+  readHotRun: (hostId: string) => Promise<Run>;
+  remoteHosts: {
+    has: (hostId: string) => boolean;
+    withHost: <T>(hostId: string, work: () => Promise<T>) => Promise<T>;
+    get: (hostId: string) => { warning?: string | null } | null | undefined;
+  };
+};
+
+export type HotRunLedger<Run> = {
+  /**
+   * Commit a local hot run: `store` stores its dates and resolves whether every one was stored. If so the run's warning
+   * takes effect in the same locked step; a partly stored run leaves the warning as it is.
+   */
+  commitLocal: (warning: string | null, store: () => Promise<boolean>) => Promise<boolean>;
+  localWarning: () => string | null;
+  /** A host's recorded hot run and pricing warning, read under the lock they are committed under. */
+  read: (hostId: string) => Promise<{ hotRun: Run; warning: string | null }>;
+};
+
+/**
+ * The one place the local hot lock lives: local commits and every read go through it, so the server cannot pair a read
+ * with a different lock than the commit. Remote hosts use the host lock that `RemoteHostStore.storeHotRun` holds.
+ */
+export function createHotRunLedger<Run>(options: HotRunLedgerOptions<Run>): HotRunLedger<Run> {
+  const localLock = createSerialLock();
+  let localWarning: string | null = null;
+  const dependencies: HotRunReadDependencies<Run> = {
+    localHostId: options.localHostId,
+    readHotRun: options.readHotRun,
+    localLock,
+    localWarning: () => localWarning,
+    remote: {
+      has: (hostId) => options.remoteHosts.has(hostId),
+      withHost: (hostId, work) => options.remoteHosts.withHost(hostId, work),
+      warning: (hostId) => options.remoteHosts.get(hostId)?.warning ?? null,
+    },
+  };
+  return {
+    commitLocal: (warning, store) => localLock(async () => {
+      const recorded = await store();
+      if (recorded) localWarning = warning;
+      return recorded;
+    }),
+    localWarning: () => localWarning,
+    read: (hostId) => readHotRunWithWarning(hostId, dependencies),
+  };
+}
