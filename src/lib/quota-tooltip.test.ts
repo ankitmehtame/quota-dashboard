@@ -41,12 +41,14 @@ test("summary rings open the quota tooltip, draw exact arcs, and drop their text
 });
 
 test("scrolling the quota list keeps a focused ring's tooltip with its ring only while the ring is in view", () => {
-  const start = app.indexOf('$("#quota-grid").addEventListener("scroll"');
-  const scroll = app.slice(start, app.indexOf("updateQuotaMore()", start));
-  assert.match(scroll, /anchor === document\.activeElement && quotaAnchorInList\(active\.anchor\.getBoundingClientRect\(\), list\)\)\s*positionQuotaTooltip\(active\.anchor, active\.tooltip\)/);
-  assert.match(scroll, /else\s+closeActiveQuotaTooltip\(\)/);
+  const follow = app.slice(app.indexOf("function followQuotaTooltipOnScroll("), app.indexOf('$("#quota-grid").addEventListener("scroll"'));
+  assert.match(follow, /anchor === document\.activeElement && quotaAnchorInList\(anchor, list\) && quotaAnchorInList\(anchor, \{ top: 0, bottom: window\.innerHeight \}\)\)\s*positionQuotaTooltip\(active\.anchor, active\.tooltip\)/);
+  assert.match(follow, /else\s+closeActiveQuotaTooltip\(\)/);
   // The visible area starts below the sticky column titles when they show.
-  assert.match(scroll, /top: rect\.top \+ \(header && header\.offsetParent !== null \? header\.offsetHeight : 0\)/);
+  assert.match(follow, /top: rect\.top \+ \(header && header\.offsetParent !== null \? header\.offsetHeight : 0\)/);
+  // Both the list and the page scrolling move or close it.
+  assert.match(app, /\$\("#quota-grid"\)\.addEventListener\("scroll", \(\) => \{\s*followQuotaTooltipOnScroll\(\);/);
+  assert.match(app, /window\.addEventListener\("scroll", followQuotaTooltipOnScroll, \{ passive: true \}\)/);
   const inList = new Function(`${app.slice(app.indexOf("function quotaAnchorInList("), app.indexOf("function bindQuotaTooltipDismissal("))}; return quotaAnchorInList;`)();
   // A list whose top is 133 with 27px of column titles: the visible area starts at 160.
   const list = { top: 160, bottom: 460 };
@@ -64,6 +66,10 @@ test("scrolling the quota list keeps a focused ring's tooltip with its ring only
 test("focus keeps a quota tooltip open: the pointer leaving does not close it, and focus scrolling stops below the titles", () => {
   const bind = app.slice(app.indexOf("function bindQuotaTooltipTrigger("), app.indexOf("function bindQuotaTooltipDismissal("));
   assert.equal(bind.match(/addEventListener\("pointerleave",[^;]*?event\.pointerType !== "touch" && document\.activeElement !== anchor\)\s*hideSoon\(\)/g)?.length, 2);
+  // A close already scheduled when the anchor takes focus does not apply, and closing a hover-opened tooltip brings back
+  // the focused control's own.
+  assert.match(bind, /if \(document\.activeElement === anchor \|\| activeQuotaTooltip\?\.tooltip !== tooltip\)\s*return;/);
+  assert.match(bind, /quotaTooltipOpeners\.get\(focused\)\?\.\(\)/);
   // Shift+Tab onto a ring above the view stops below the sticky column titles, so the ring stays visible.
   assert.match(styles, /\.quota-grid \{[^}]*scroll-padding-top:\s*28px/);
   assert.match(styles, /@media \(max-width: 720px\)[\s\S]*?\.quota-grid \{[^}]*scroll-padding-top:\s*0/);

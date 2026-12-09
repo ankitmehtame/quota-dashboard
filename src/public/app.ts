@@ -274,7 +274,15 @@ function bindQuotaTooltipTrigger(anchor: HTMLElement, tooltip: HTMLElement, show
   };
   let hideTimer: number | undefined;
   const cancelHide = () => { if (hideTimer !== undefined) window.clearTimeout(hideTimer); hideTimer = undefined; };
-  const hide = () => { cancelHide(); if (activeQuotaTooltip?.tooltip === tooltip) closeActiveQuotaTooltip(); };
+  const hide = () => {
+    cancelHide();
+    // A close scheduled before the anchor took focus (Tab within the grace period) does not apply to it now.
+    if (document.activeElement === anchor || activeQuotaTooltip?.tooltip !== tooltip) return;
+    closeActiveQuotaTooltip();
+    // Hovering another control took over from a focused one; once the pointer leaves, the focused one shows again.
+    const focused = document.activeElement as HTMLElement | null;
+    if (focused) quotaTooltipOpeners.get(focused)?.();
+  };
   // A short grace period lets the pointer cross the gap and stay on the tooltip to read it (WCAG 1.4.13).
   const hideSoon = () => { cancelHide(); hideTimer = window.setTimeout(hide, 200); };
   anchor.addEventListener("pointerenter", (event) => { if (event.pointerType !== "touch") { cancelHide(); show(); } });
@@ -1230,22 +1238,26 @@ $("#quota-more").addEventListener("click", () => {
   // The button can disappear once the last rows are in view, so keyboard focus moves to the revealed row.
   target.querySelector<HTMLElement>("[data-toggle-row]")?.focus({ preventScroll: true });
 });
-$("#quota-grid").addEventListener("scroll", (event: Event) => {
-  // A ring's or tick's tooltip is fixed to the viewport, so it would stay behind while the list scrolls. While its
-  // ring or tick has focus (tabbing onto one out of view scrolls the list; a click or tap focuses it too) it follows
-  // the ring, but only as long as the ring is still in the list's visible area. Otherwise it closes.
+/** A ring's or tick's tooltip is fixed to the viewport, so it would stay behind when the list or the page scrolls. While
+ * its ring or tick has focus (tabbing onto one out of view scrolls the list; a click or tap focuses it too) it follows
+ * the ring, but only as long as the ring is in the list's visible area and in the window. Otherwise it closes. */
+function followQuotaTooltipOnScroll(): void {
   const active = activeQuotaTooltip;
-  if (active?.anchor.closest("#quota-grid")) {
-    // The visible area starts below the sticky column titles when they show, since a ring under them is hidden.
-    const grid = event.currentTarget as HTMLElement;
-    const rect = grid.getBoundingClientRect();
-    const header = grid.querySelector<HTMLElement>(".quota-columns");
-    const list = { top: rect.top + (header && header.offsetParent !== null ? header.offsetHeight : 0), bottom: rect.bottom };
-    if (active.anchor === document.activeElement && quotaAnchorInList(active.anchor.getBoundingClientRect(), list)) positionQuotaTooltip(active.anchor, active.tooltip);
-    else closeActiveQuotaTooltip();
-  }
+  if (!active?.anchor.closest("#quota-grid")) return;
+  // The visible area starts below the sticky column titles when they show, since a ring under them is hidden.
+  const grid = $("#quota-grid") as HTMLElement;
+  const rect = grid.getBoundingClientRect();
+  const header = grid.querySelector<HTMLElement>(".quota-columns");
+  const list = { top: rect.top + (header && header.offsetParent !== null ? header.offsetHeight : 0), bottom: rect.bottom };
+  const anchor = active.anchor.getBoundingClientRect();
+  if (active.anchor === document.activeElement && quotaAnchorInList(anchor, list) && quotaAnchorInList(anchor, { top: 0, bottom: window.innerHeight })) positionQuotaTooltip(active.anchor, active.tooltip);
+  else closeActiveQuotaTooltip();
+}
+$("#quota-grid").addEventListener("scroll", () => {
+  followQuotaTooltipOnScroll();
   updateQuotaMore();
 }, { passive: true });
+window.addEventListener("scroll", followQuotaTooltipOnScroll, { passive: true });
 window.addEventListener("resize", () => sizeQuotaPanel());
 // The top bar above the list can change height (it wraps on narrow screens), which moves the list.
 if (typeof ResizeObserver !== "undefined") new ResizeObserver(() => sizeQuotaPanel()).observe($(".topbar"));
