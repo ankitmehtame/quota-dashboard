@@ -313,7 +313,7 @@ test("Antigravity cards name every agy bucket and show no reset that is unknown 
   const groups = [...html.matchAll(/class="quota-subrow-name">([^<]*)</g)].map((match) => match[1]);
   assert.deepEqual(groups, ["Gemini Models", "Claude and GPT models"]);
   // Group rows' ticks have their own focus keys.
-  assert.ok(html.includes('data-focus-key="tick:antigravity:group:Gemini_20_Models:Gemini_20_Models_20__b7__20_Five_20_Hour_20_Limit~0"'));
+  assert.ok(html.includes('data-focus-key="tick:antigravity:group:Gemini_20_Models:Gemini_20_Models_20__b7__20_Five_20_Hour_20_Limit~18000~0"'));
   for (const text of ['data-icon="antigravity"', "var(--antigravity)"]) assert.ok(html.includes(text), `Missing ${text}`);
   // A 1970 date renders with its year followed by a comma; the bare digits can appear in the marker's raw position.
   assert.doesNotMatch(html, /Remaining|No balance reported|1970,/);
@@ -532,19 +532,19 @@ test("collapsed rows draw rings with a tick and tooltip, and the expanded row ad
   // Narrow screens hide the "resets" lead and keep the countdown.
   assert.match(summary, /<span class="quota-cell-sub"><span class="quota-cell-inline-reset">resets <\/span>3h 0m<\/span>/);
   // 2 of 5 hours and 5 of 7 days have passed.
-  assert.match(summary, /quota-now-tooltip" id="quota-ring-tip-codex_3a_5-hour_7e_0" role="tooltip" hidden><strong>5-hour<\/strong><span>42% used<\/span><span class="quota-tip-more" id="quota-ring-tip-codex_3a_5-hour_7e_0-more"><span>40% of window elapsed<\/span><span>Resets: /);
+  assert.match(summary, /quota-now-tooltip" id="quota-ring-tip-codex_3a_5-hour_7e_18000_7e_0" role="tooltip" hidden><strong>5-hour<\/strong><span>42% used<\/span><span class="quota-tip-more" id="quota-ring-tip-codex_3a_5-hour_7e_18000_7e_0-more"><span>40% of window elapsed<\/span><span>Resets: /);
   // Each ring has a focus key, so focus and an open tooltip survive the minute redraw. Its name is the tooltip's reading
   // and its description the tooltip's other lines, linked by id because the tooltip moves to <body> while shown, so a
   // screen reader hears each once.
-  assert.match(summary, /<button class="quota-ring" type="button" data-focus-key="ring:codex:weekly~0" aria-label="weekly: 91% used" aria-describedby="quota-ring-tip-codex_3a_weekly_7e_0-more">/);
-  assert.match(summary, /id="quota-ring-tip-codex_3a_weekly_7e_0-more"><span>71\.4% of window elapsed<\/span>/);
+  assert.match(summary, /<button class="quota-ring" type="button" data-focus-key="ring:codex:weekly~604800~0" aria-label="weekly: 91% used" aria-describedby="quota-ring-tip-codex_3a_weekly_7e_604800_7e_0-more">/);
+  assert.match(summary, /id="quota-ring-tip-codex_3a_weekly_7e_604800_7e_0-more"><span>71\.4% of window elapsed<\/span>/);
   assert.equal(summary.match(/<line class="quota-ring-tick"/g)?.length, 2);
   // Expanded, the rings stay and each window also gets a bar with the same tick. Neither changes colour however full.
   assert.equal(details.match(/<div class="bar/g)?.length, 2);
   assert.match(details, /<div class="bar"><span style="width:42%"><\/span><button class="quota-now-marker" style="left:40%/);
   // Each tick names its window, keeps focus across the redraw, and is described by its tooltip's lines.
-  assert.match(details, /<button class="quota-now-marker" style="left:40%" type="button" data-focus-key="tick:codex:detail:5-hour~0" aria-label="Time elapsed in 5-hour" aria-describedby="quota-tick-tip-codex_3a_detail_3a_5-hour_7e_0-more"><span class="quota-now-tooltip" id="quota-tick-tip-codex_3a_detail_3a_5-hour_7e_0" role="tooltip" hidden><strong>Time elapsed<\/strong><span class="quota-tip-more" id="quota-tick-tip-codex_3a_detail_3a_5-hour_7e_0-more"><span>40% of window elapsed/);
-  assert.match(details, /data-focus-key="tick:codex:detail:weekly~0" aria-label="Time elapsed in weekly"/);
+  assert.match(details, /<button class="quota-now-marker" style="left:40%" type="button" data-focus-key="tick:codex:detail:5-hour~18000~0" aria-label="Time elapsed in 5-hour" aria-describedby="quota-tick-tip-codex_3a_detail_3a_5-hour_7e_18000_7e_0-more"><span class="quota-now-tooltip" id="quota-tick-tip-codex_3a_detail_3a_5-hour_7e_18000_7e_0" role="tooltip" hidden><strong>Time elapsed<\/strong><span class="quota-tip-more" id="quota-tick-tip-codex_3a_detail_3a_5-hour_7e_18000_7e_0-more"><span>40% of window elapsed/);
+  assert.match(details, /data-focus-key="tick:codex:detail:weekly~604800~0" aria-label="Time elapsed in weekly"/);
   assert.match(details, /<div class="bar"><span style="width:91%">/);
   // A window without its length or start has a ring but no tick.
   const untimed = summaryOf(renderRow("codex", { windows: [{ name: "5-hour", usedPercent: 0, resetAt: "2026-12-03T15:00:00Z" }] }, {}, now));
@@ -620,7 +620,14 @@ test("rings and ticks keep distinct focus keys and tooltip ids when windows shar
   assert.deepEqual(keysOf([...groupA].reverse()), keysOf(groupA));
   // A lone surrogate in a label renders instead of throwing.
   const surrogate = renderRow("claude", { windows: [{ name: "Model \ud800", usedPercent: 10, windowSeconds: 604_800, resetAt: "2026-12-06T12:00:00Z" }] }, {}, now);
-  assert.match(surrogate, /data-focus-key="ring:claude:Model_20__d800_~0"/);
+  assert.match(surrogate, /data-focus-key="ring:claude:Model_20__d800_~604800~0"/);
+  // Same-named windows of different lengths, such as two Antigravity buckets, keep their keys when they swap places.
+  const sameName = [{ name: "G · Model A", group: "G", usedPercent: 20, windowSeconds: 18_000, resetAt: "2026-12-03T15:00:00Z" },
+    { name: "G · Model A", group: "G", usedPercent: 60, windowSeconds: 604_800, resetAt: "2026-12-06T12:00:00Z" }];
+  const tickKeys = (windows: unknown[]) => [...renderRow("antigravity", { windows }, {}, now).matchAll(/data-focus-key="(tick:[^"]*)"[^>]*><span class="quota-now-tooltip"[^>]*><strong>Time elapsed<\/strong><span class="quota-tip-more"[^>]*><span>([\d.]+)% of window elapsed/g)]
+    .map((match) => `${match[2]} = ${match[1]}`).sort();
+  assert.deepEqual(tickKeys([...sameName].reverse()), tickKeys(sameName));
+  assert.equal(tickKeys(sameName).length, 2);
   // Escaping never maps two ids to one.
   const ids = runInNewContext(`${renderer}\n[quotaTipId("tick", "Model A"), quotaTipId("tick", "Model_A"), quotaTipId("tick", "Model:A")];`, {});
   assert.equal(new Set(ids).size, 3);
@@ -694,7 +701,7 @@ test("OpenRouter without a spending limit shows this month's spend against what 
   const summary = summaryOf(renderRow("openrouter", key(0.6, 8.1), {}, now));
   assert.match(summary, /quota-row-note">\$8\.10 balance</);
   // $0.60 of $8.70 is 6.9%; Dec 3 12:00 is 8.06% of December.
-  assert.deepEqual(ringReadings(summary), ["6% $0.60 spent · $8.10 left"]);
+  assert.deepEqual(ringReadings(summary), ["6% $0.60 this month · $8.10 left"]);
   assert.match(summary, /data-focus-key="ring:openrouter:default:month"/);
   // The ring's name gives the share it shows and names the month once.
   assert.match(summary, /aria-label="Monthly spend: 6\.9% used · \$0\.60 spent this UTC month · \$8\.10 left"/);
@@ -710,7 +717,7 @@ test("OpenRouter without a spending limit shows this month's spend against what 
   const hotRow = renderRow("openrouter", key(14.6, 3.4), {}, Date.parse("2026-12-17T00:00:00Z"));
   const hot = summaryOf(hotRow);
   assert.match(hot, /<div class="quota-cell has-ring is-warning"><button class="quota-ring"/);
-  assert.match(ringReadings(hot)[0], /^81% \$14\.60 spent · out ~Dec 2[01]$/);
+  assert.match(ringReadings(hot)[0], /^81% \$14\.60 this month · out ~Dec 2[01]$/);
   const hotDetails = hotRow.slice(hot.length);
   assert.match(hotDetails, /<div class="quota-cell is-warning"><div class="quota-cell-reading"><span class="quota-cell-value">\$14\.60<\/span><span class="quota-cell-label" title="[^"]*runs out around Dec 2[01]"><span class="quota-cell-inline-reset">out ~Dec 2[01] · <\/span>\$3\.40 left</); // Dec 20 17:30 UTC, shown in local time
   // Below 900px the date moves under the bar, so a narrow label cannot cut it.
@@ -764,7 +771,7 @@ test("OpenRouter period readings from before the current period ask for a refres
   const monthDetails = renderRow("openrouter", key({ usage: 9, usage_monthly: 4, limit: 5, limit_reset: "monthly" }, "2026-11-30T23:50:00Z"), {}, now);
   assert.match(monthDetails, /remaining not reported · the last reading is from the previous period, refresh to update/);
   // A reading from this period is used as is.
-  assert.match(summaryOf(renderRow("openrouter", key({ usage: 9, usage_monthly: 9 }, "2026-12-01T00:10:00Z"), {}, now)), /quota-cell-label"[^>]*>\$9\.00 spent</);
+  assert.match(summaryOf(renderRow("openrouter", key({ usage: 9, usage_monthly: 9 }, "2026-12-01T00:10:00Z"), {}, now)), /quota-cell-label"[^>]*>\$9\.00 this month</);
 });
 
 test("an OpenRouter limit without a remaining amount uses its period's spend and never falls back to the balance", () => {
