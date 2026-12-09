@@ -35,6 +35,14 @@ test("summary rings open the quota tooltip, draw exact arcs, and drop their text
   // A ring's text drops under the ring whenever the cell cannot give it 72px beside it, at any screen width.
   assert.match(styles, /\.quota-cell\.has-ring\s*\{[^}]*flex-wrap:\s*wrap/);
   assert.match(styles, /\.quota-ring-text\s*\{[^}]*flex:\s*1 1 72px/);
-  // Ring text wraps onto a second line instead of cutting a warning.
+  // Ring text wraps instead of cutting a warning; a label may take three lines, enough for a long key limit.
+  assert.match(styles, /\.quota-cell\.has-ring \.quota-cell-label\s*\{[^}]*-webkit-line-clamp:\s*3/);
   assert.match(styles, /\.quota-cell\.has-ring \.quota-cell-label, \.quota-cell\.has-ring \.quota-cell-sub\s*\{[^}]*-webkit-line-clamp:\s*2[^}]*white-space:\s*normal/);
+});
+
+test("scrolling the quota list keeps a focused ring's tooltip with its ring and closes one opened by the pointer", () => {
+  const start = app.indexOf('$("#quota-grid").addEventListener("scroll"');
+  const scroll = app.slice(start, app.indexOf("updateQuotaMore()", start));
+  assert.match(scroll, /anchor === document\.activeElement\)\s*positionQuotaTooltip\(active\.anchor, active\.tooltip\)/);
+  assert.match(scroll, /else\s+closeActiveQuotaTooltip\(\)/);
 });
