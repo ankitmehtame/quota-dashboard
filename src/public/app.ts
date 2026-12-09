@@ -598,15 +598,17 @@ function upcomingReset(window: QuotaWindow | undefined, now: number): string | n
   return window?.resetAt && Date.parse(window.resetAt) > now ? window.resetAt : null;
 }
 
-/** An id part for each window that stays with the window when a refresh reorders them: its escaped name, and a count
- * among windows with the same name. Escaping leaves no ":" or "~" in the name, so parts never run together. */
+/** An id part for each window that stays with the window when a refresh reorders them: its escaped name, its length,
+ * and a count among windows with the same name and length. The length tells apart same-named windows such as two
+ * Antigravity buckets; only windows alike in both fall back to their order, since nothing else in the data separates
+ * them. Escaping leaves no ":" or "~" in the name, so parts never run together. */
 function windowIdParts(windows: QuotaWindow[]): string[] {
   const seen = new Map<string, number>();
   return windows.map((window) => {
-    const name = quotaIdPart(window.name || "");
-    const count = seen.get(name) ?? 0;
-    seen.set(name, count + 1);
-    return `${name}~${count}`;
+    const identity = `${quotaIdPart(window.name || "")}~${window.windowSeconds ?? "x"}`;
+    const count = seen.get(identity) ?? 0;
+    seen.set(identity, count + 1);
+    return `${identity}~${count}`;
   });
 }
 
@@ -852,7 +854,7 @@ function openRouterSummaryCells(quota: Quota, now: number, refreshedAt: string |
     // it moves to the line under the bar, where countdowns go.
     const out = month.runsOut === null ? "" : `out ~${shortDate(month.runsOut)}`;
     if (visual === "ring") return [{ column: "other", meter: true, html: quotaRingCell(month.percent, month.window, now, refreshedAt, { id: `${rowKey}:month`, title: "Monthly spend", used: `${ringUsed(month.percent)} · ${openRouterMonthSentence(month)}`,
-      label: `${remainingMoney(month.spent)} spent`, labelTitle: openRouterMonthSentence(month), sub: out || `${remainingMoney(month.balance)} left`, tone: out ? "warning" : "" }) }];
+      label: `${remainingMoney(month.spent)} this month`, labelTitle: openRouterMonthSentence(month), sub: out || `${remainingMoney(month.balance)} left`, tone: out ? "warning" : "" }) }];
     const label = out ? `<span class="quota-cell-inline-reset">${escapeHtml(out)} · </span>${escapeHtml(`${remainingMoney(month.balance)} left`)}` : escapeHtml(`this month · ${remainingMoney(month.balance)} left`);
     return [{ column: "other", meter: true, html: `<div class="quota-cell${out ? " is-warning" : ""}"><div class="quota-cell-reading"><span class="quota-cell-value">${escapeHtml(remainingMoney(month.spent))}</span><span class="quota-cell-label" title="${escapeHtml(openRouterMonthSentence(month))}">${label}</span></div>${quotaBar(month.percent, month.window, now, refreshedAt, `${rowKey}:month`)}${out ? `<span class="quota-cell-sub">${escapeHtml(out)}</span>` : ""}</div>` }];
   }
