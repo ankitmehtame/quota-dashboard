@@ -40,9 +40,18 @@ test("summary rings open the quota tooltip, draw exact arcs, and drop their text
   assert.match(styles, /\.quota-cell\.has-ring \.quota-cell-label, \.quota-cell\.has-ring \.quota-cell-sub\s*\{[^}]*-webkit-line-clamp:\s*2[^}]*white-space:\s*normal/);
 });
 
-test("scrolling the quota list keeps a focused ring's tooltip with its ring and closes one opened by the pointer", () => {
+test("scrolling the quota list keeps a focused ring's tooltip with its ring only while the ring is in view", () => {
   const start = app.indexOf('$("#quota-grid").addEventListener("scroll"');
   const scroll = app.slice(start, app.indexOf("updateQuotaMore()", start));
-  assert.match(scroll, /anchor === document\.activeElement\)\s*positionQuotaTooltip\(active\.anchor, active\.tooltip\)/);
+  assert.match(scroll, /anchor === document\.activeElement && quotaAnchorInList\(active\.anchor\.getBoundingClientRect\(\), list\)\)\s*positionQuotaTooltip\(active\.anchor, active\.tooltip\)/);
   assert.match(scroll, /else\s+closeActiveQuotaTooltip\(\)/);
+  const inList = new Function(`${app.slice(app.indexOf("function quotaAnchorInList("), app.indexOf("function bindQuotaTooltipDismissal("))}; return quotaAnchorInList;`)();
+  const list = { top: 133, bottom: 460 };
+  assert.equal(inList({ top: 200, bottom: 244 }, list), true);
+  // Scrolled above the list (under the header) or below it (over the "more" control): the tooltip closes.
+  assert.equal(inList({ top: 22, bottom: 66 }, list), false);
+  assert.equal(inList({ top: 536, bottom: 580 }, list), false);
+  // Half hidden at an edge: kept while its middle is inside.
+  assert.equal(inList({ top: 120, bottom: 164 }, list), true);
+  assert.equal(inList({ top: 100, bottom: 144 }, list), false);
 });

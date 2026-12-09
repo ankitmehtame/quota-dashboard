@@ -288,6 +288,13 @@ function bindQuotaTooltipTrigger(anchor: HTMLElement, tooltip: HTMLElement, show
   anchor.addEventListener("blur", () => { if (!tooltip.matches?.(":hover")) hide(); });
 }
 
+/** Whether a ring or tick is still in the quota list's visible area: its middle lies between the list's top and
+ * bottom edges. */
+function quotaAnchorInList(anchor: { top: number; bottom: number }, list: { top: number; bottom: number }): boolean {
+  const middle = (anchor.top + anchor.bottom) / 2;
+  return middle >= list.top && middle <= list.bottom;
+}
+
 function bindQuotaTooltipDismissal(): void {
   document.addEventListener("pointerdown", (event) => {
     if (activeQuotaTooltip && !activeQuotaTooltip.anchor.contains(event.target as Node) && !activeQuotaTooltip.tooltip.contains(event.target as Node)) closeActiveQuotaTooltip();
@@ -1221,12 +1228,14 @@ $("#quota-more").addEventListener("click", () => {
   // The button can disappear once the last rows are in view, so keyboard focus moves to the revealed row.
   target.querySelector<HTMLElement>("[data-toggle-row]")?.focus({ preventScroll: true });
 });
-$("#quota-grid").addEventListener("scroll", () => {
-  // A ring's or tick's tooltip is fixed to the viewport, so it would stay behind while the list scrolls. A focused one
-  // follows its anchor, since tabbing onto a ring out of view scrolls the list; one opened by the pointer closes.
+$("#quota-grid").addEventListener("scroll", (event: Event) => {
+  // A ring's or tick's tooltip is fixed to the viewport, so it would stay behind while the list scrolls. While its
+  // ring or tick has focus (tabbing onto one out of view scrolls the list; a click or tap focuses it too) it follows
+  // the ring, but only as long as the ring is still in the list's visible area. Otherwise it closes.
   const active = activeQuotaTooltip;
   if (active?.anchor.closest("#quota-grid")) {
-    if (active.anchor === document.activeElement) positionQuotaTooltip(active.anchor, active.tooltip);
+    const list = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    if (active.anchor === document.activeElement && quotaAnchorInList(active.anchor.getBoundingClientRect(), list)) positionQuotaTooltip(active.anchor, active.tooltip);
     else closeActiveQuotaTooltip();
   }
   updateQuotaMore();
