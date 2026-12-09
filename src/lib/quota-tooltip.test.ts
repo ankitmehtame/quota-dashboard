@@ -26,3 +26,11 @@ test("quota rerenders close active card tooltips without closing the header tool
   const body = render.slice(0, render.indexOf("function toggleQuotaRow("));
   assert.ok(body.indexOf("bindQuotaTooltips()") < body.indexOf(".focus({ preventScroll: true })"));
 });
+
+test("summary rings open the quota tooltip, draw exact arcs, and stack their text on the narrowest phones", () => {
+  const bind = app.slice(app.indexOf("function bindQuotaTooltips("), app.indexOf("function positionHostStatusPopover("));
+  assert.match(bind, /\.quota-ring/);
+  // Round caps would add half the stroke at each end, closing a 96% ring and inflating a 1% one.
+  assert.match(styles, /\.quota-ring-arc\s*\{[^}]*stroke-linecap:\s*butt/);
+  assert.match(styles, /@media \(max-width: 420px\)\s*\{\s*\.quota-cell\.has-ring\s*\{[^}]*flex-direction:\s*column/);
+});
