@@ -840,8 +840,10 @@ function openRouterSummaryCells(quota: Quota, now: number, refreshedAt: string |
     // Rounding must not show the whole limit as used while anything is left.
     const roundsToLimit = remaining > 0 && money(used) === money(limit.limitUsd);
     const usedText = roundsToLimit ? limit.limitUsd >= 0.01 ? `>${money(limit.limitUsd - 0.01)}` : "<$0.01" : remainingMoney(used);
-    const title = `${usedText} of ${remainingMoney(limit.limitUsd)} used${period ? ` · ${timeUntil(new Date(period.end).toISOString(), now)}` : reset === null && limit.reset === null ? " · all time" : ""}`;
-    if (visual === "ring") return [{ column, meter: true, html: quotaRingCell(percent, window, now, refreshedAt, { id: `${rowKey}:limit`, title: `Key limit${reset ? ` · ${reset} (UTC)` : ""}`, used: `${ringUsed(percent)} · ${title}`,
+    const usedOfLimit = `${usedText} of ${remainingMoney(limit.limitUsd)} used${!period && reset === null && limit.reset === null ? " · all time" : ""}`;
+    const title = `${usedOfLimit}${period ? ` · ${timeUntil(new Date(period.end).toISOString(), now)}` : ""}`;
+    // The ring's tooltip has its own reset line, so its reading leaves the reset out.
+    if (visual === "ring") return [{ column, meter: true, html: quotaRingCell(percent, window, now, refreshedAt, { id: `${rowKey}:limit`, title: `Key limit${reset ? ` · ${reset} (UTC)` : ""}`, used: `${ringUsed(percent)} · ${usedOfLimit}`,
       label: `${remainingMoney(remaining)} left of ${remainingMoney(limit.limitUsd)}`, labelTitle: title, sub: left, subLead: "resets" }) }];
     const html = `<div class="quota-cell"><div class="quota-cell-reading"><span class="quota-cell-value">${formatPercent(shown)}%</span><span class="quota-cell-label" title="${escapeHtml(title)}">${escapeHtml(`${remainingMoney(remaining)} left of ${remainingMoney(limit.limitUsd)}`)}${left ? `<span class="quota-cell-inline-reset"> · resets ${escapeHtml(left)}</span>` : ""}</span></div>${quotaBar(percent, window, now, refreshedAt, `${rowKey}:limit`)}${left ? `<span class="quota-cell-sub">${escapeHtml(left)}</span>` : ""}</div>`;
     return [{ column, meter: true, html }];
@@ -1220,8 +1222,13 @@ $("#quota-more").addEventListener("click", () => {
   target.querySelector<HTMLElement>("[data-toggle-row]")?.focus({ preventScroll: true });
 });
 $("#quota-grid").addEventListener("scroll", () => {
-  // A tick's tooltip is fixed to the viewport, so it would stay behind while the list scrolls.
-  if (activeQuotaTooltip?.anchor.closest("#quota-grid")) closeActiveQuotaTooltip();
+  // A ring's or tick's tooltip is fixed to the viewport, so it would stay behind while the list scrolls. A focused one
+  // follows its anchor, since tabbing onto a ring out of view scrolls the list; one opened by the pointer closes.
+  const active = activeQuotaTooltip;
+  if (active?.anchor.closest("#quota-grid")) {
+    if (active.anchor === document.activeElement) positionQuotaTooltip(active.anchor, active.tooltip);
+    else closeActiveQuotaTooltip();
+  }
   updateQuotaMore();
 }, { passive: true });
 window.addEventListener("resize", () => sizeQuotaPanel());

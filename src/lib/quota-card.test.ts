@@ -745,7 +745,11 @@ test("an OpenRouter spending limit with a reset is a quota window in its period'
   // Weeks start on Monday (UTC), so Thursday noon is 3.5 of 7 days in.
   assert.deepEqual(ringReadings(cells[1]), ["40% $15.00 left of $25.00 · resets 3d 12h"]);
   assert.match(cells[1], /<span>50% of window elapsed<\/span>/);
-  assert.match(cells[1], /aria-label="Key limit · weekly \(UTC\): 40% used · \$10\.00 of \$25\.00 used · resets in /);
+  // The reset is the tooltip's own line, so the reading does not repeat it.
+  assert.match(cells[1], /aria-label="Key limit · weekly \(UTC\): 40% used · \$10\.00 of \$25\.00 used"/);
+  assert.equal(cells[1].match(/<span>Resets: /g)?.length, 1);
+  const tooltip = cells[1].slice(cells[1].indexOf("quota-now-tooltip"), cells[1].indexOf("</button>"));
+  assert.doesNotMatch(tooltip, /resets in/);
   assert.doesNotMatch(html, /this month/);
 });
 
