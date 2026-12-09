@@ -87,6 +87,7 @@ test("shared quota and refresh tooltip triggers support hover, focus, touch clic
     document: { body, addEventListener(name: string, handler: (event: TooltipEvent) => void) { documentEvents.set(name, handler); } },
     activeQuotaTooltip: null,
     suppressQuotaTooltipFocus: false,
+    replacedQuotaTooltipAnchor: null,
     quotaTooltipOpeners: new WeakMap(),
     positionQuotaTooltip(anchor: unknown, target: unknown) { assert.equal(anchor, trigger); assert.equal(target, tooltip); },
     clearQuotaTooltip(target: unknown) { assert.equal(target, tooltip); },
@@ -169,9 +170,9 @@ test("a focused ring keeps its tooltip through a pending close and gets it back 
   const window = { setTimeout(handler: () => void) { timers.set(++nextTimer, handler); return nextTimer; }, clearTimeout(id: number) { timers.delete(id); } };
   const runTimers = () => { const due = [...timers.values()]; timers.clear(); for (const handler of due) handler(); };
   const document = { activeElement: null as unknown, body: { appendChild(child: Node) { child.parentElement = document.body; } }, addEventListener() {} };
-  runInNewContext(`${binding}\nbindQuotaTooltipTrigger(weekly, weeklyTip); bindQuotaTooltipTrigger(short, shortTip);`, {
+  const closeActive = runInNewContext(`${binding}\nbindQuotaTooltipTrigger(weekly, weeklyTip); bindQuotaTooltipTrigger(short, shortTip); closeActiveQuotaTooltip;`, {
     weekly, weeklyTip, short, shortTip, window, document,
-    activeQuotaTooltip: null, suppressQuotaTooltipFocus: false, quotaTooltipOpeners: new Map(),
+    activeQuotaTooltip: null, suppressQuotaTooltipFocus: false, replacedQuotaTooltipAnchor: null, quotaTooltipOpeners: new Map(),
     positionQuotaTooltip() {}, clearQuotaTooltip() {},
   });
   const mouse = { pointerType: "mouse" };
@@ -190,6 +191,14 @@ test("a focused ring keeps its tooltip through a pending close and gets it back 
   runTimers();
   assert.equal(shortTip.hidden, true);
   assert.equal(weeklyTip.hidden, false);
+  // A tooltip closed on purpose (Escape, or a scroll that hid its ring) stays closed after another ring's hover ends.
+  closeActive();
+  assert.equal(weeklyTip.hidden, true);
+  short.events.get("pointerenter")!(mouse);
+  short.events.get("pointerleave")!(mouse);
+  runTimers();
+  assert.equal(shortTip.hidden, true);
+  assert.equal(weeklyTip.hidden, true);
   // Without focus anywhere, a hover-opened tooltip just closes.
   document.activeElement = null;
   weekly.events.get("blur")!({});
