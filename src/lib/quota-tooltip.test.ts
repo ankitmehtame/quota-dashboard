@@ -60,3 +60,11 @@ test("scrolling the quota list keeps a focused ring's tooltip with its ring only
   assert.equal(inList({ top: 150, bottom: 194 }, list), true);
   assert.equal(inList({ top: 130, bottom: 174 }, list), false);
 });
+
+test("focus keeps a quota tooltip open: the pointer leaving does not close it, and focus scrolling stops below the titles", () => {
+  const bind = app.slice(app.indexOf("function bindQuotaTooltipTrigger("), app.indexOf("function bindQuotaTooltipDismissal("));
+  assert.equal(bind.match(/addEventListener\("pointerleave",[^;]*?event\.pointerType !== "touch" && document\.activeElement !== anchor\)\s*hideSoon\(\)/g)?.length, 2);
+  // Shift+Tab onto a ring above the view stops below the sticky column titles, so the ring stays visible.
+  assert.match(styles, /\.quota-grid \{[^}]*scroll-padding-top:\s*28px/);
+  assert.match(styles, /@media \(max-width: 720px\)[\s\S]*?\.quota-grid \{[^}]*scroll-padding-top:\s*0/);
+});
