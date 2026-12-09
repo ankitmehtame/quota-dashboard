@@ -598,6 +598,23 @@ function upcomingReset(window: QuotaWindow | undefined, now: number): string | n
   return window?.resetAt && Date.parse(window.resetAt) > now ? window.resetAt : null;
 }
 
+/** An id part for each window that stays with the window when a refresh reorders them: its encoded name, and a count
+ * among windows with the same name. Encoding leaves no ":" or "~" in the name, so parts never run together. */
+function windowIdParts(windows: QuotaWindow[]): string[] {
+  const seen = new Map<string, number>();
+  return windows.map((window) => {
+    const name = quotaIdPart(window.name || "");
+    const count = seen.get(name) ?? 0;
+    seen.set(name, count + 1);
+    return `${name}~${count}`;
+  });
+}
+
+/** Text made safe as one part of a meter id: it has no ":" or "~" left. */
+function quotaIdPart(text: string): string {
+  return encodeURIComponent(text).replaceAll("~", "%7E");
+}
+
 /** The id of a ring's or tick's tooltip, made from the meter's id within the grid. Each character outside letters,
  * digits and "-" becomes "_" and its hex code, so different meter ids never share a tooltip id. */
 function quotaTipId(kind: "ring" | "tick", id: string): string {
@@ -861,10 +878,10 @@ function quotaGroupRows(windows: QuotaWindow[], now: number, refreshedAt: string
   const groups = new Map<string, QuotaWindow[]>();
   for (const window of windows) groups.set(window.group ?? "", [...(groups.get(window.group ?? "") ?? []), window]);
   const overflow: QuotaWindow[] = [];
-  const rows = [...groups].map(([group, members], groupIndex) => {
-    // Groups and their windows are told apart by their order: two windows can share a name, and a group's name could
-    // match another meter id's fixed part, such as "detail".
-    const { placed, overflow: extra } = placeQuotaCells(members.map((window, index) => ({ column: quotaColumn(window), html: quotaWindowCell(window, now, refreshedAt, undefined, "bar", `${rowKey}:group${groupIndex}:${index}`), percent: window.usedPercent, window })));
+  const rows = [...groups].map(([group, members]) => {
+    // Ids follow the group and window, not their order, so focus stays put when a refresh reorders them.
+    const parts = windowIdParts(members);
+    const { placed, overflow: extra } = placeQuotaCells(members.map((window, index) => ({ column: quotaColumn(window), html: quotaWindowCell(window, now, refreshedAt, undefined, "bar", `${rowKey}:group:${quotaIdPart(group)}:${parts[index]}`), percent: window.usedPercent, window })));
     overflow.push(...extra.map((cell) => cell.window));
     return `<div class="quota-subrow"><div class="quota-subrow-name">${escapeHtml(group || "Other")}</div>${quotaCellsHtml(placed)}<div class="quota-subrow-end"></div></div>`;
   }).join("");
@@ -971,7 +988,9 @@ function quotaDetails(id: string, provider: Provider, quota: Quota, windows: Quo
       : "No key spending limit reported")}</span></div></div>${budget ? `<div class="quota-resets"><div class="quota-resets-title">Effective budget</div><div class="quota-foot"><span>${escapeHtml(`${budget.scope.replaceAll("_", " ")} · ${money(budget.limitUsd)} · ${budget.remainingUsd === null ? "remaining not reported" : `${remainingMoney(budget.remainingUsd)} remaining`}`)}</span></div></div>` : ""}${quota.byokWindows?.some((window) => window.name === "total") ? `<div class="quota-resets"><div class="quota-resets-title">BYOK usage · separate from credits</div>${quota.byokWindows.filter((window) => window.name === "total").map((window) => `<div class="quota-foot"><span>${escapeHtml(window.name)}: ${escapeHtml(window.valueLabel)}</span></div>`).join("")}</div>` : ""}`;
   }
   const groups = grouped ? quotaGroupRows(windows, now, refreshedAt, rowKey) : null;
-  const windowLines = id === "openrouter" ? "" : (groups ? groups.overflow : windows).map((window, index) => quotaDetailWindow(window, now, refreshedAt, id === "ollama" && window.name === "monthly", `${rowKey}:detail:${index}`)).join("");
+  const listed = id === "openrouter" ? [] : groups ? groups.overflow : windows;
+  const listedParts = windowIdParts(listed);
+  const windowLines = listed.map((window, index) => quotaDetailWindow(window, now, refreshedAt, id === "ollama" && window.name === "monthly", `${rowKey}:detail:${listedParts[index]}`)).join("");
   const error = quota?.error ? `<div class="quota-error">${escapeHtml(quota.error)}</div>` : "";
   // An OpenRouter key row is paused by its provider's cooldown, so that time is shown on each key's details.
   const cooldown = cooldownUntil && cooldownUntil > now ? `<div class="quota-foot">Retry after ${escapeHtml(formatRefreshTime(new Date(cooldownUntil).toISOString()))}</div>` : "";
@@ -988,7 +1007,7 @@ function quotaRow(key: string, id: string, provider: Provider, quota: Quota, pro
   const status = provider.status === "disabled" ? "off" : provider.status === "error" ? "error" : provider.configured ? "connected" : "setup needed";
   const cells = id === "openrouter" ? openRouterSummaryCells(quota, now, refreshedAt, "ring", key)
     : grouped ? groupedSummaryCells(windows, now, refreshedAt, "ring", key)
-      : windows.map((window, index) => ({ column: quotaColumn(window), html: quotaWindowCell(window, now, refreshedAt, undefined, "ring", `${key}:${index}`), percent: window.usedPercent }));
+      : windowIdParts(windows).map((part, index) => ({ column: quotaColumn(windows[index]), html: quotaWindowCell(windows[index], now, refreshedAt, undefined, "ring", `${key}:${part}`), percent: windows[index].usedPercent }));
   const message = quota?.error || (provider.configured ? "Not available" : "Configure credentials on server");
   const summaryCells = cells.length ? quotaCellsHtml(placeQuotaCells(cells).placed) : `<div class="quota-row-message${quota?.error ? " is-danger" : ""}">${escapeHtml(message)}</div>`;
   const resetCredits = activeResetCredits(quota, now);
