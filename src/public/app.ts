@@ -170,6 +170,8 @@ let activeChartTooltip: { anchor: HTMLElement; tooltip: HTMLElement } | null = n
 let activeQuotaTooltip: { anchor: HTMLElement; tooltip: HTMLElement } | null = null;
 // Set while a redraw puts focus back, so a tooltip the user had dismissed does not reopen by itself.
 let suppressQuotaTooltipFocus = false;
+/** A focused control whose open tooltip a hover on another control replaced; it comes back once that hover ends. */
+let replacedQuotaTooltipAnchor: HTMLElement | null = null;
 // Opens a bound tooltip without a pointer or focus event, so a redraw can bring back one the user was reading.
 const quotaTooltipOpeners = new WeakMap<HTMLElement, () => void>();
 let activeHostStatusPopover: { anchor: HTMLButtonElement; popover: HTMLElement } | null = null;
@@ -266,6 +268,9 @@ function closeActiveQuotaTooltip(): void {
 
 function bindQuotaTooltipTrigger(anchor: HTMLElement, tooltip: HTMLElement, showOnClick = true): void {
   const show = () => {
+    const previous = activeQuotaTooltip;
+    // Only a tooltip open on a focused control counts as replaced; one closed by Escape or a scroll stays closed.
+    replacedQuotaTooltipAnchor = previous && previous.tooltip !== tooltip && previous.anchor === document.activeElement ? previous.anchor : null;
     if (activeQuotaTooltip?.tooltip !== tooltip) closeActiveQuotaTooltip();
     if (tooltip.parentElement !== document.body) document.body.appendChild(tooltip);
     tooltip.hidden = false;
@@ -279,9 +284,10 @@ function bindQuotaTooltipTrigger(anchor: HTMLElement, tooltip: HTMLElement, show
     // A close scheduled before the anchor took focus (Tab within the grace period) does not apply to it now.
     if (document.activeElement === anchor || activeQuotaTooltip?.tooltip !== tooltip) return;
     closeActiveQuotaTooltip();
-    // Hovering another control took over from a focused one; once the pointer leaves, the focused one shows again.
-    const focused = document.activeElement as HTMLElement | null;
-    if (focused) quotaTooltipOpeners.get(focused)?.();
+    // This hover took over from a focused control's open tooltip; once the pointer leaves, that tooltip shows again.
+    const replaced = replacedQuotaTooltipAnchor;
+    replacedQuotaTooltipAnchor = null;
+    if (replaced && replaced === document.activeElement) quotaTooltipOpeners.get(replaced)?.();
   };
   // A short grace period lets the pointer cross the gap and stay on the tooltip to read it (WCAG 1.4.13).
   const hideSoon = () => { cancelHide(); hideTimer = window.setTimeout(hide, 200); };

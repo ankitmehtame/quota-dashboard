@@ -69,7 +69,7 @@ test("focus keeps a quota tooltip open: the pointer leaving does not close it, a
   // A close already scheduled when the anchor takes focus does not apply, and closing a hover-opened tooltip brings back
   // the focused control's own.
   assert.match(bind, /if \(document\.activeElement === anchor \|\| activeQuotaTooltip\?\.tooltip !== tooltip\)\s*return;/);
-  assert.match(bind, /quotaTooltipOpeners\.get\(focused\)\?\.\(\)/);
+  assert.match(bind, /if \(replaced && replaced === document\.activeElement\)\s*quotaTooltipOpeners\.get\(replaced\)\?\.\(\)/);
   // Shift+Tab onto a ring above the view stops below the sticky column titles, so the ring stays visible.
   assert.match(styles, /\.quota-grid \{[^}]*scroll-padding-top:\s*28px/);
   assert.match(styles, /@media \(max-width: 720px\)[\s\S]*?\.quota-grid \{[^}]*scroll-padding-top:\s*0/);
