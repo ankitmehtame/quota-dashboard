@@ -623,6 +623,27 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
 .quota-cell.is-empty::before { content: '—'; color: var(--faint); }
 .quota-row .bar { height: 6px; margin: 7px 0 0; }
 .quota-row .quota-now-marker { top: -4px; bottom: -4px; width: 2px; }
+/* A row's summary draws each window as a ring: the arc is the share used and the outer tick how far the window has run.
+   Its details draw the same windows as bars. */
+.quota-cell.has-ring { display: flex; align-items: center; gap: 9px; }
+.quota-ring { --ring-size: 44px; position: relative; flex: 0 0 auto; display: grid; place-items: center; width: var(--ring-size); height: var(--ring-size); padding: 0; border: 0; border-radius: 50%; background: none; cursor: pointer; }
+.quota-ring svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.quota-ring-track, .quota-ring-arc { fill: none; stroke-width: 5; }
+.quota-ring-track { stroke: var(--surface-inset); }
+.quota-ring-arc { stroke: var(--accent); stroke-linecap: round; }
+.quota-ring-tick { stroke: var(--text); stroke-width: 2; stroke-linecap: round; }
+.quota-ring-value { position: absolute; inset: 0; display: grid; place-items: center; color: var(--text); font-size: 11px; font-weight: 600; letter-spacing: -.02em; }
+.quota-ring.is-high .quota-ring-arc { stroke: var(--orange); }
+.quota-ring.is-high .quota-ring-value { color: var(--orange); }
+.quota-ring:hover .quota-ring-track { stroke: var(--line); }
+.quota-ring:focus-visible { outline: 2px solid var(--action); outline-offset: 1px; }
+.quota-ring-text { display: grid; gap: 2px; min-width: 0; line-height: 1.25; }
+.quota-cell.has-ring .quota-cell-label { overflow: hidden; color: var(--text); font-size: 13px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.quota-cell.has-ring .quota-cell-sub { display: block; margin: 0; color: var(--muted); font-size: 11.5px; }
+.quota-cell.has-ring.is-warning .quota-cell-label, .quota-cell.has-ring.is-warning .quota-cell-sub { color: var(--orange); }
+.bar.is-high > span { background: var(--orange); }
+.quota-row-details .bar { height: 8px; margin: 8px 0 6px; }
+.quota-detail-meters { display: grid; gap: 12px; }
 .quota-row-message { grid-column: short / actions; color: var(--muted); font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; }
 .quota-row-message.is-danger { color: var(--danger); }
 .quota-row-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; white-space: nowrap; }
@@ -698,6 +719,11 @@ button.quota-reset-chip.is-expiring:hover { border-color: var(--orange); color: 
   .quota-cell-label { font-size: 11px; }
   .quota-cell-sub { display: block; margin-top: 3px; color: var(--muted); font-size: 10px; }
   .quota-row .bar { margin-top: 4px; }
+  .quota-cell.has-ring { gap: 6px; }
+  .quota-ring { --ring-size: 38px; }
+  .quota-ring-value { font-size: 10px; }
+  .quota-cell.has-ring .quota-cell-label { font-size: 12px; }
+  .quota-cell.has-ring .quota-cell-sub { font-size: 10.5px; }
   .quota-row-details { display: block; margin-top: 10px; padding-top: 10px; }
   .quota-subrow { margin-bottom: 10px; }
   .quota-subrow-name { flex: 1 1 100%; padding-left: 0; }
