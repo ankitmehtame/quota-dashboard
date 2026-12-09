@@ -598,8 +598,8 @@ function upcomingReset(window: QuotaWindow | undefined, now: number): string | n
   return window?.resetAt && Date.parse(window.resetAt) > now ? window.resetAt : null;
 }
 
-/** An id part for each window that stays with the window when a refresh reorders them: its encoded name, and a count
- * among windows with the same name. Encoding leaves no ":" or "~" in the name, so parts never run together. */
+/** An id part for each window that stays with the window when a refresh reorders them: its escaped name, and a count
+ * among windows with the same name. Escaping leaves no ":" or "~" in the name, so parts never run together. */
 function windowIdParts(windows: QuotaWindow[]): string[] {
   const seen = new Map<string, number>();
   return windows.map((window) => {
@@ -610,15 +610,17 @@ function windowIdParts(windows: QuotaWindow[]): string[] {
   });
 }
 
-/** Text made safe as one part of a meter id: it has no ":" or "~" left. */
+/** Text made safe as one part of a meter id, or as an HTML id: each UTF-16 unit outside letters, digits and "-" becomes
+ * "_", its hex code and "_". No ":" or "~" is left, different texts stay different, and unlike encodeURIComponent this
+ * never throws, even on a lone surrogate in a provider's label. */
 function quotaIdPart(text: string): string {
-  return encodeURIComponent(text).replaceAll("~", "%7E");
+  return text.replace(/[^a-zA-Z0-9-]/g, (char) => `_${char.charCodeAt(0).toString(16)}_`);
 }
 
-/** The id of a ring's or tick's tooltip, made from the meter's id within the grid. Each character outside letters,
- * digits and "-" becomes "_" and its hex code, so different meter ids never share a tooltip id. */
+/** The id of a ring's or tick's tooltip, made from the meter's id within the grid, so different meter ids never share a
+ * tooltip id. */
 function quotaTipId(kind: "ring" | "tick", id: string): string {
-  return `quota-${kind}-tip-${id.replace(/[^a-zA-Z0-9-]/g, (char) => `_${char.charCodeAt(0).toString(16)}_`)}`;
+  return `quota-${kind}-tip-${quotaIdPart(id)}`;
 }
 
 /** A bar's elapsed-time tick. `id` names it within the grid, like a ring's: it is the focus key that keeps focus and an

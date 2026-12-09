@@ -313,7 +313,7 @@ test("Antigravity cards name every agy bucket and show no reset that is unknown 
   const groups = [...html.matchAll(/class="quota-subrow-name">([^<]*)</g)].map((match) => match[1]);
   assert.deepEqual(groups, ["Gemini Models", "Claude and GPT models"]);
   // Group rows' ticks have their own focus keys.
-  assert.ok(html.includes('data-focus-key="tick:antigravity:group:Gemini%20Models:Gemini%20Models%20%C2%B7%20Five%20Hour%20Limit~0"'));
+  assert.ok(html.includes('data-focus-key="tick:antigravity:group:Gemini_20_Models:Gemini_20_Models_20__b7__20_Five_20_Hour_20_Limit~0"'));
   for (const text of ['data-icon="antigravity"', "var(--antigravity)"]) assert.ok(html.includes(text), `Missing ${text}`);
   // A 1970 date renders with its year followed by a comma; the bare digits can appear in the marker's raw position.
   assert.doesNotMatch(html, /Remaining|No balance reported|1970,/);
@@ -618,6 +618,9 @@ test("rings and ticks keep distinct focus keys and tooltip ids when windows shar
     .map((match) => `${match[2]} = ${match[1]}`).sort();
   assert.deepEqual(keysOf([...groupB, ...groupA]), keysOf([...groupA, ...groupB]));
   assert.deepEqual(keysOf([...groupA].reverse()), keysOf(groupA));
+  // A lone surrogate in a label renders instead of throwing.
+  const surrogate = renderRow("claude", { windows: [{ name: "Model \ud800", usedPercent: 10, windowSeconds: 604_800, resetAt: "2026-12-06T12:00:00Z" }] }, {}, now);
+  assert.match(surrogate, /data-focus-key="ring:claude:Model_20__d800_~0"/);
   // Escaping never maps two ids to one.
   const ids = runInNewContext(`${renderer}\n[quotaTipId("tick", "Model A"), quotaTipId("tick", "Model_A"), quotaTipId("tick", "Model:A")];`, {});
   assert.equal(new Set(ids).size, 3);
