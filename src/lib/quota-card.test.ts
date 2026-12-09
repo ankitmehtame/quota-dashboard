@@ -313,7 +313,7 @@ test("Antigravity cards name every agy bucket and show no reset that is unknown 
   const groups = [...html.matchAll(/class="quota-subrow-name">([^<]*)</g)].map((match) => match[1]);
   assert.deepEqual(groups, ["Gemini Models", "Claude and GPT models"]);
   // Group rows' ticks have their own focus keys.
-  assert.ok(html.includes('data-focus-key="tick:antigravity:Gemini Models:1"'));
+  assert.ok(html.includes('data-focus-key="tick:antigravity:group0:1"'));
   for (const text of ['data-icon="antigravity"', "var(--antigravity)"]) assert.ok(html.includes(text), `Missing ${text}`);
   // A 1970 date renders with its year followed by a comma; the bare digits can appear in the marker's raw position.
   assert.doesNotMatch(html, /Remaining|No balance reported|1970,/);
@@ -601,6 +601,15 @@ test("rings and ticks keep distinct focus keys and tooltip ids when windows shar
   assert.equal(new Set(tips).size, tips.length, tips.join(", "));
   // Every description points at lines inside its own tooltip.
   for (const [, tip, more] of html.matchAll(/class="quota-now-tooltip" id="([^"]*)"[^>]*>.*?id="([^"]*)"/g)) assert.equal(more, `${tip}-more`);
+  // A group named like a meter id's fixed part does not collide with the detail lines.
+  const detailNamed = renderRow("antigravity", { windows: [
+    { name: "detail · Five Hour", group: "detail", usedPercent: 20, windowSeconds: 18_000, resetAt: "2026-12-03T15:00:00Z" },
+    { name: "detail · Daily", group: "detail", usedPercent: 40, windowSeconds: 86_400, resetAt: "2026-12-04T00:00:00Z" },
+    { name: "detail · Hourly", group: "detail", usedPercent: 60, windowSeconds: 3_600, resetAt: "2026-12-03T12:30:00Z" },
+  ] }, {}, now);
+  const detailKeys = [...detailNamed.matchAll(/data-focus-key="(tick:[^"]*)"/g)].map((match) => match[1]);
+  assert.ok(detailKeys.some((key) => key.includes(":detail:")), detailKeys.join(", "));
+  assert.equal(new Set(detailKeys).size, detailKeys.length, detailKeys.join(", "));
   // Escaping never maps two ids to one.
   const ids = runInNewContext(`${renderer}\n[quotaTipId("tick", "Model A"), quotaTipId("tick", "Model_A"), quotaTipId("tick", "Model:A")];`, {});
   assert.equal(new Set(ids).size, 3);

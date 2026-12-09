@@ -861,9 +861,10 @@ function quotaGroupRows(windows: QuotaWindow[], now: number, refreshedAt: string
   const groups = new Map<string, QuotaWindow[]>();
   for (const window of windows) groups.set(window.group ?? "", [...(groups.get(window.group ?? "") ?? []), window]);
   const overflow: QuotaWindow[] = [];
-  const rows = [...groups].map(([group, members]) => {
-    // A group's windows are told apart by their order, since two can share a name.
-    const { placed, overflow: extra } = placeQuotaCells(members.map((window, index) => ({ column: quotaColumn(window), html: quotaWindowCell(window, now, refreshedAt, undefined, "bar", `${rowKey}:${group}:${index}`), percent: window.usedPercent, window })));
+  const rows = [...groups].map(([group, members], groupIndex) => {
+    // Groups and their windows are told apart by their order: two windows can share a name, and a group's name could
+    // match another meter id's fixed part, such as "detail".
+    const { placed, overflow: extra } = placeQuotaCells(members.map((window, index) => ({ column: quotaColumn(window), html: quotaWindowCell(window, now, refreshedAt, undefined, "bar", `${rowKey}:group${groupIndex}:${index}`), percent: window.usedPercent, window })));
     overflow.push(...extra.map((cell) => cell.window));
     return `<div class="quota-subrow"><div class="quota-subrow-name">${escapeHtml(group || "Other")}</div>${quotaCellsHtml(placed)}<div class="quota-subrow-end"></div></div>`;
   }).join("");
