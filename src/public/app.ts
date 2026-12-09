@@ -557,10 +557,6 @@ type QuotaCell = { column: QuotaColumn; html: string; percent?: number | null; m
 /** How a cell draws its share: a ring in a row's summary, a horizontal bar in its expanded details. */
 type QuotaVisual = "ring" | "bar";
 
-/** At or above 80% used, a ring or bar turns orange. */
-function quotaHigh(percent: number): boolean {
-  return percent >= 80;
-}
 type QuotaStatusNote = { text: string; tone: "ok" | "warning" | "danger" | "muted" };
 
 function compactDuration(ms: number): string {
@@ -609,7 +605,7 @@ function quotaMarker(window: QuotaWindow, nowPosition: number | null, refreshedA
 }
 
 function quotaBar(percent: number, window: QuotaWindow, now: number, refreshedAt: string | undefined): string {
-  return `<div class="bar${quotaHigh(percent) ? " is-high" : ""}"><span style="width:${Math.min(Math.max(percent, 0), 100)}%"></span>${quotaMarker(window, quotaNowPosition(window, now), refreshedAt)}</div>`;
+  return `<div class="bar"><span style="width:${Math.min(Math.max(percent, 0), 100)}%"></span>${quotaMarker(window, quotaNowPosition(window, now), refreshedAt)}</div>`;
 }
 
 /** A ring for a row's summary: the arc is the share used, the outer tick how far the window has run, and the whole
@@ -634,7 +630,7 @@ function quotaRing(percent: number, window: QuotaWindow, now: number, refreshedA
   const reset = window.resetAt ? `<span>Resets: ${escapeHtml(formatRefreshTime(window.resetAt))}</span>` : "";
   const tooltip = `<span class="quota-now-tooltip"><strong>${escapeHtml(text.title)}</strong><span>${escapeHtml(text.used)}</span>${elapsed}${reset}<span>Snapshot: ${escapeHtml(formatRefreshTime(refreshedAt))}</span></span>`;
   const label = `${text.title}: ${text.used}${position === null ? "" : `, ${Math.floor(position)}% of window elapsed`}`;
-  return `<button class="quota-ring${quotaHigh(percent) ? " is-high" : ""}" type="button" aria-label="${escapeHtml(label)}"><svg width="${RING_SIZE}" height="${RING_SIZE}" viewBox="0 0 ${RING_SIZE} ${RING_SIZE}" aria-hidden="true"><circle class="quota-ring-track" cx="${middle}" cy="${middle}" r="${RING_RADIUS}"/>${arc}${tick}</svg><span class="quota-ring-value" aria-hidden="true">${Math.floor(shown)}</span>${tooltip}</button>`;
+  return `<button class="quota-ring" type="button" aria-label="${escapeHtml(label)}"><svg width="${RING_SIZE}" height="${RING_SIZE}" viewBox="0 0 ${RING_SIZE} ${RING_SIZE}" aria-hidden="true"><circle class="quota-ring-track" cx="${middle}" cy="${middle}" r="${RING_RADIUS}"/>${arc}${tick}</svg><span class="quota-ring-value" aria-hidden="true">${Math.floor(shown)}</span>${tooltip}</button>`;
 }
 
 /** A summary cell drawn as a ring, with its name over a second line (the countdown, group or run-out date). A countdown
