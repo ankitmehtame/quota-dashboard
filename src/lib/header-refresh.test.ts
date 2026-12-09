@@ -152,3 +152,51 @@ test("a quota redraw reopens a focused tooltip only if it was open", () => {
   assert.ok(render.indexOf("const tooltipWasOpen") < render.indexOf("closeActiveQuotaTooltip()"));
   assert.match(render, /suppressQuotaTooltipFocus = !tooltipWasOpen;[\s\S]*\.focus\(\{ preventScroll: true \}\)[\s\S]*finally \{\s*suppressQuotaTooltipFocus = false;\s*\}/);
 });
+
+test("a focused ring keeps its tooltip through a pending close and gets it back after another ring was hovered", () => {
+  const binding = app.slice(app.indexOf("function closeActiveQuotaTooltip("), app.indexOf("function bindQuotaTooltips("));
+  type Handler = (event: { pointerType?: string }) => void;
+  type Node = { hidden: boolean; parentElement?: unknown; addEventListener(name: string, handler: Handler): void; contains(target: object): boolean; matches(selector: string): boolean; appendChild(node: Node): void; events: Map<string, Handler> };
+  const node = (): Node => {
+    const events = new Map<string, Handler>();
+    return { hidden: true, events, addEventListener(name, handler) { events.set(name, handler); }, contains(target) { return target === this; }, matches() { return false; }, appendChild(child) { child.parentElement = this; } };
+  };
+  const [weekly, weeklyTip, short, shortTip] = [node(), node(), node(), node()];
+  weeklyTip.parentElement = weekly;
+  shortTip.parentElement = short;
+  const timers = new Map<number, () => void>();
+  let nextTimer = 0;
+  const window = { setTimeout(handler: () => void) { timers.set(++nextTimer, handler); return nextTimer; }, clearTimeout(id: number) { timers.delete(id); } };
+  const runTimers = () => { const due = [...timers.values()]; timers.clear(); for (const handler of due) handler(); };
+  const document = { activeElement: null as unknown, body: { appendChild(child: Node) { child.parentElement = document.body; } }, addEventListener() {} };
+  runInNewContext(`${binding}\nbindQuotaTooltipTrigger(weekly, weeklyTip); bindQuotaTooltipTrigger(short, shortTip);`, {
+    weekly, weeklyTip, short, shortTip, window, document,
+    activeQuotaTooltip: null, suppressQuotaTooltipFocus: false, quotaTooltipOpeners: new Map(),
+    positionQuotaTooltip() {}, clearQuotaTooltip() {},
+  });
+  const mouse = { pointerType: "mouse" };
+  // The pointer leaves the weekly ring, then Tab focuses it before the grace period ends: it keeps its tooltip.
+  weekly.events.get("pointerenter")!(mouse);
+  weekly.events.get("pointerleave")!(mouse);
+  document.activeElement = weekly;
+  weekly.events.get("focus")!({});
+  runTimers();
+  assert.equal(weeklyTip.hidden, false);
+  // Hovering the 5-hour ring takes over; when the pointer leaves it, the focused weekly ring's tooltip comes back.
+  short.events.get("pointerenter")!(mouse);
+  assert.equal(weeklyTip.hidden, true);
+  assert.equal(shortTip.hidden, false);
+  short.events.get("pointerleave")!(mouse);
+  runTimers();
+  assert.equal(shortTip.hidden, true);
+  assert.equal(weeklyTip.hidden, false);
+  // Without focus anywhere, a hover-opened tooltip just closes.
+  document.activeElement = null;
+  weekly.events.get("blur")!({});
+  assert.equal(weeklyTip.hidden, true);
+  short.events.get("pointerenter")!(mouse);
+  short.events.get("pointerleave")!(mouse);
+  runTimers();
+  assert.equal(shortTip.hidden, true);
+  assert.equal(weeklyTip.hidden, true);
+});
