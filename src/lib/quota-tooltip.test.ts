@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
 
 const app = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
 const styles = readFileSync(new URL("../public/styles.css", import.meta.url), "utf8");
@@ -74,4 +75,35 @@ test("focus keeps a quota tooltip open: the pointer leaving does not close it, a
   // Shift+Tab onto a ring above the view stops below the sticky column titles, so the ring stays visible.
   assert.match(styles, /\.quota-grid \{[^}]*scroll-padding-top:\s*28px/);
   assert.match(styles, /@media \(max-width: 720px\)[\s\S]*?\.quota-grid \{[^}]*scroll-padding-top:\s*0/);
+});
+
+test("a ring tooltip's bar keeps the provider's colour once moved to <body>, and the global span reset cannot hide it", () => {
+  const position = app.slice(app.indexOf("function positionQuotaTooltip("), app.indexOf("function closeActiveQuotaTooltip("));
+  const props = new Map<string, string>();
+  const style = { setProperty(name: string, value: string) { props.set(name, value); }, removeProperty(name: string) { props.delete(name); } };
+  const rect = { top: 300, bottom: 344, left: 100, width: 44, height: 44 };
+  const tooltip = { style, classList: { add() {}, remove() {} }, getBoundingClientRect: () => ({ ...rect, width: 200, height: 90 }) };
+  const anchor = { getBoundingClientRect: () => rect };
+  let accent = " #c96442";
+  const run = runInNewContext(`${position}; ({ position: positionQuotaTooltip, clear: clearQuotaTooltip });`, {
+    window: { innerWidth: 320, innerHeight: 640 }, getComputedStyle: (element: unknown) => ({ getPropertyValue: (name: string) => (element === anchor && name === "--accent" ? accent : "") }),
+  });
+  // Opening copies the ring's row colour onto the tooltip, which no longer sits inside the row.
+  run.position(anchor, tooltip);
+  assert.equal(props.get("--accent"), "#c96442");
+  // A colour changed in settings is picked up the next time it opens; an anchor outside a row leaves none behind.
+  accent = "#3b82f6";
+  run.position(anchor, tooltip);
+  assert.equal(props.get("--accent"), "#3b82f6");
+  accent = "";
+  run.position(anchor, tooltip);
+  assert.equal(props.has("--accent"), false);
+  accent = "#3b82f6";
+  run.position(anchor, tooltip);
+  run.clear(tooltip);
+  assert.equal(props.has("--accent"), false);
+  // The bar uses <b> and <i>, which the tooltip's span reset does not touch, and fills with the copied colour.
+  assert.match(styles, /\.quota-now-tooltip span \{[^}]*background: transparent !important/);
+  assert.match(styles, /\.quota-tip-bar-fill \{[^}]*background: var\(--accent, var\(--neutral\)\)/);
+  assert.match(styles, /\.quota-ring-tip\.is-positioned \{[^}]*width: min\(200px, calc\(100vw - 16px\)\)/);
 });

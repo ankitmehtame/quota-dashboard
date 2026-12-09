@@ -532,13 +532,18 @@ test("collapsed rows draw rings with a tick and tooltip, and the expanded row ad
   // Narrow screens hide the "resets" lead and keep the countdown.
   assert.match(summary, /<span class="quota-cell-sub"><span class="quota-cell-inline-reset">resets <\/span>3h 0m<\/span>/);
   // 2 of 5 hours and 5 of 7 days have passed.
-  assert.match(summary, /quota-now-tooltip" id="quota-ring-tip-codex_3a_5-hour_7e_short_7e_0" role="tooltip" hidden><strong>5-hour<\/strong><span>42% used<\/span><span class="quota-tip-more" id="quota-ring-tip-codex_3a_5-hour_7e_short_7e_0-more"><span>40% of window elapsed<\/span><span>Resets: /);
+  assert.match(summary, /quota-now-tooltip quota-ring-tip" id="quota-ring-tip-codex_3a_5-hour_7e_short_7e_0" role="tooltip" hidden><strong>5-hour<\/strong><span>42% used<\/span><b class="quota-tip-bar" aria-hidden="true"><i class="quota-tip-bar-fill" style="width:42%"><\/i><i class="quota-tip-bar-tick" style="left:40%"><\/i><\/b><span class="quota-tip-more" id="quota-ring-tip-codex_3a_5-hour_7e_short_7e_0-more"><span>40% of window elapsed<\/span><span>Resets: /);
   // Each ring has a focus key, so focus and an open tooltip survive the minute redraw. Its name is the tooltip's reading
   // and its description the tooltip's other lines, linked by id because the tooltip moves to <body> while shown, so a
   // screen reader hears each once.
   assert.match(summary, /<button class="quota-ring" type="button" data-focus-key="ring:codex:weekly~weekly~0" aria-label="weekly: 91% used" aria-describedby="quota-ring-tip-codex_3a_weekly_7e_weekly_7e_0-more">/);
   assert.match(summary, /id="quota-ring-tip-codex_3a_weekly_7e_weekly_7e_0-more"><span>71\.4% of window elapsed<\/span>/);
   assert.equal(summary.match(/<line class="quota-ring-tick"/g)?.length, 2);
+  // Each ring's tooltip also shows its window's bar: the share used and the elapsed tick, display-only and hidden from
+  // screen readers, which hear the same reading from the tooltip's text. No button sits inside the ring's button.
+  assert.match(summary, /<b class="quota-tip-bar" aria-hidden="true"><i class="quota-tip-bar-fill" style="width:91%"><\/i><i class="quota-tip-bar-tick" style="left:71\.4[^"]*%"><\/i><\/b>/);
+  assert.equal(summary.match(/class="quota-tip-bar"/g)?.length, 2);
+  for (const ring of summary.split('<button class="quota-ring"').slice(1)) assert.doesNotMatch(ring.slice(0, ring.indexOf("</button>")), /<button/);
   // Expanded, the rings stay and each window also gets a bar with the same tick. Neither changes colour however full.
   assert.equal(details.match(/<div class="bar/g)?.length, 2);
   assert.match(details, /<div class="bar"><span style="width:42%"><\/span><button class="quota-now-marker" style="left:40%/);
@@ -549,7 +554,8 @@ test("collapsed rows draw rings with a tick and tooltip, and the expanded row ad
   // A window without its length or start has a ring but no tick.
   const untimed = summaryOf(renderRow("codex", { windows: [{ name: "5-hour", usedPercent: 0, resetAt: "2026-12-03T15:00:00Z" }] }, {}, now));
   assert.match(untimed, /quota-ring-track/);
-  assert.doesNotMatch(untimed, /quota-ring-tick|quota-ring-arc|of window elapsed/);
+  assert.doesNotMatch(untimed, /quota-ring-tick|quota-ring-arc|of window elapsed|quota-tip-bar-tick/);
+  assert.match(untimed, /<b class="quota-tip-bar" aria-hidden="true"><i class="quota-tip-bar-fill" style="width:0%"><\/i><\/b>/);
 });
 
 test("a ring's tooltip and label follow its countdown and never read as full while anything is left", () => {
@@ -595,12 +601,12 @@ test("rings and ticks keep distinct focus keys and tooltip ids when windows shar
     { name: "Model_A", group: "G", usedPercent: 60, windowSeconds: 2_592_000, resetAt: "2026-12-20T12:00:00Z" },
   ] }, {}, now);
   const keys = [...html.matchAll(/data-focus-key="((?:ring|tick):[^"]*)"/g)].map((match) => match[1]);
-  const tips = [...html.matchAll(/class="quota-now-tooltip" id="([^"]*)"/g)].map((match) => match[1]);
+  const tips = [...html.matchAll(/class="quota-now-tooltip(?: quota-ring-tip)?" id="([^"]*)"/g)].map((match) => match[1]);
   assert.ok(keys.filter((key) => key.startsWith("tick:")).length >= 3);
   assert.equal(new Set(keys).size, keys.length, keys.join(", "));
   assert.equal(new Set(tips).size, tips.length, tips.join(", "));
   // Every description points at lines inside its own tooltip.
-  for (const [, tip, more] of html.matchAll(/class="quota-now-tooltip" id="([^"]*)"[^>]*>.*?id="([^"]*)"/g)) assert.equal(more, `${tip}-more`);
+  for (const [, tip, more] of html.matchAll(/class="quota-now-tooltip(?: quota-ring-tip)?" id="([^"]*)"[^>]*>.*?id="([^"]*)"/g)) assert.equal(more, `${tip}-more`);
   // A group named like a meter id's fixed part does not collide with the detail lines.
   const detailNamed = renderRow("antigravity", { windows: [
     { name: "detail · Five Hour", group: "detail", usedPercent: 20, windowSeconds: 18_000, resetAt: "2026-12-03T15:00:00Z" },
@@ -713,6 +719,8 @@ test("OpenRouter without a spending limit shows this month's spend against what 
   assert.equal(summary.match(/aria-label="[^"]*"/g)?.filter((label) => label.includes("UTC month")).every((label) => label.split("UTC month").length === 2), true);
   assert.match(summary, /class="quota-ring-arc"[^>]*stroke-dasharray="6\.9/);
   assert.match(summary, /<span>8\% of window elapsed<\/span>|<span>8% of window elapsed<\/span>/);
+  // Its tooltip shows the month's bar too.
+  assert.match(summary, /<i class="quota-tip-bar-fill" style="width:6\.89[^"]*%"><\/i><i class="quota-tip-bar-tick" style="left:8\.06[^"]*%"><\/i>/);
   // Expanded, the same reading is a bar with the month's tick.
   const details = renderRow("openrouter", key(0.6, 8.1), {}, now).slice(summary.length);
   assert.match(details, /<div class="quota-detail-meters"><div class="quota-cell"><div class="quota-cell-reading"><span class="quota-cell-value">\$0\.60<\/span><span class="quota-cell-label" title="\$0\.60 spent this UTC month · \$8\.10 left">this month · \$8\.10 left<\/span><\/div><div class="bar"><span style="width:6\.89/);
@@ -745,6 +753,7 @@ test("an OpenRouter spending limit with a reset is a quota window in its period'
   // Weeks start on Monday (UTC), so Thursday noon is 3.5 of 7 days in.
   assert.deepEqual(ringReadings(cells[1]), ["40% $15.00 left of $25.00 · resets 3d 12h"]);
   assert.match(cells[1], /<span>50% of window elapsed<\/span>/);
+  assert.match(cells[1], /<b class="quota-tip-bar" aria-hidden="true"><i class="quota-tip-bar-fill" style="width:40%"><\/i><i class="quota-tip-bar-tick" style="left:50%"><\/i><\/b>/);
   // The reset is the tooltip's own line, so the reading does not repeat it.
   assert.match(cells[1], /aria-label="Key limit · weekly \(UTC\): 40% used · \$10\.00 of \$25\.00 used"/);
   assert.equal(cells[1].match(/<span>Resets: /g)?.length, 1);
