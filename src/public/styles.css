@@ -233,6 +233,11 @@ dialog::backdrop { background: color-mix(in srgb, var(--bg) 72%, transparent); b
   white-space: normal;
   overflow-wrap: anywhere;
 }
+/* A ring's tooltip also shows its window's bar, so it is a little wider than a tick's. */
+.quota-ring-tip.is-positioned { width: min(200px, calc(100vw - 16px)); }
+.quota-tip-bar { position: relative; display: block; height: 6px; margin: 8px 0 3px; border-radius: 3px; background: var(--surface-inset); }
+.quota-tip-bar-fill { position: absolute; top: 0; bottom: 0; left: 0; display: block; max-width: 100%; border-radius: inherit; background: var(--accent, var(--neutral)); }
+.quota-tip-bar-tick { position: absolute; top: -3px; bottom: -3px; display: block; width: 2px; margin-left: -1px; border-radius: 2px; background: var(--text); box-shadow: 0 0 0 1px var(--surface-raised); }
 .agent-usage-tooltip.is-positioned { width: min(340px, calc(100vw - 16px)); padding: 12px; pointer-events: none; font: 13px var(--sans); text-align: left; }
 .agent-usage-tooltip .agent-tooltip-heading { display: flex; align-items: center; gap: 6px; margin: 0 0 10px; }
 .agent-usage-tooltip .agent-tooltip-heading strong { font: 500 13px var(--sans); color: var(--text); }

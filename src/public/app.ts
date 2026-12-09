@@ -229,6 +229,10 @@ function positionQuotaTooltip(anchor: HTMLElement, tooltip: HTMLElement): void {
   tooltip.classList.add("is-positioned");
   tooltip.style.position = "fixed";
   tooltip.style.visibility = "hidden";
+  // Moved to <body>, the tooltip no longer inherits its row's provider colour, which a ring tooltip's bar fills with.
+  const accent = getComputedStyle(anchor).getPropertyValue("--accent").trim();
+  if (accent) tooltip.style.setProperty("--accent", accent);
+  else tooltip.style.removeProperty("--accent");
 
   const anchorRect = anchor.getBoundingClientRect();
   const tooltipRect = tooltip.getBoundingClientRect();
@@ -255,6 +259,7 @@ function clearQuotaTooltip(tooltip: HTMLElement): void {
   tooltip.style.top = "";
   tooltip.style.bottom = "";
   tooltip.style.transform = "";
+  tooltip.style.removeProperty("--accent");
 }
 
 function closeActiveQuotaTooltip(): void {
@@ -660,6 +665,14 @@ function quotaMarker(window: QuotaWindow, nowPosition: number | null, refreshedA
   return `<button class="quota-now-marker" style="left:${nowPosition}%" type="button" data-focus-key="${escapeHtml(`tick:${id}`)}" aria-label="${escapeHtml(`Time elapsed in ${window.name || "this window"}`)}" aria-describedby="${escapeHtml(`${tipId}-more`)}"><span class="quota-now-tooltip" id="${escapeHtml(tipId)}" role="tooltip" hidden><strong>Time elapsed</strong><span class="quota-tip-more" id="${escapeHtml(`${tipId}-more`)}"><span>${elapsed}% of window elapsed</span><span>Resets: ${escapeHtml(formatRefreshTime(window.resetAt))}</span><span>Snapshot: ${escapeHtml(formatRefreshTime(refreshedAt))}</span></span></span></button>`;
 }
 
+/** A display-only copy of a window's bar for a ring's tooltip: the same fill and elapsed tick, with no button or tooltip
+ * of its own, since a button may not sit inside the ring's. It uses <b> and <i>, not <span>, because the tooltip resets
+ * every span's size and background. The tooltip's text already gives the reading, so screen readers skip it. */
+function quotaTipBar(percent: number, position: number | null): string {
+  const tick = position === null ? "" : `<i class="quota-tip-bar-tick" style="left:${position}%"></i>`;
+  return `<b class="quota-tip-bar" aria-hidden="true"><i class="quota-tip-bar-fill" style="width:${Math.min(Math.max(percent, 0), 100)}%"></i>${tick}</b>`;
+}
+
 function quotaBar(percent: number, window: QuotaWindow, now: number, refreshedAt: string | undefined, id: string): string {
   return `<div class="bar"><span style="width:${Math.min(Math.max(percent, 0), 100)}%"></span>${quotaMarker(window, quotaNowPosition(window, now), refreshedAt, id)}</div>`;
 }
@@ -689,7 +702,7 @@ function quotaRing(percent: number, window: QuotaWindow, now: number, refreshedA
   const reset = upcoming ? `<span>Resets: ${escapeHtml(formatRefreshTime(upcoming))}</span>` : "";
   // The ring's name is the tooltip's first two lines and its description the rest, so a screen reader hears each once.
   const tipId = quotaTipId("ring", text.id);
-  const tooltip = `<span class="quota-now-tooltip" id="${escapeHtml(tipId)}" role="tooltip" hidden><strong>${escapeHtml(text.title)}</strong><span>${escapeHtml(text.used)}</span><span class="quota-tip-more" id="${escapeHtml(`${tipId}-more`)}">${elapsed}${reset}<span>Snapshot: ${escapeHtml(formatRefreshTime(refreshedAt))}</span></span></span>`;
+  const tooltip = `<span class="quota-now-tooltip quota-ring-tip" id="${escapeHtml(tipId)}" role="tooltip" hidden><strong>${escapeHtml(text.title)}</strong><span>${escapeHtml(text.used)}</span>${quotaTipBar(shown, position)}<span class="quota-tip-more" id="${escapeHtml(`${tipId}-more`)}">${elapsed}${reset}<span>Snapshot: ${escapeHtml(formatRefreshTime(refreshedAt))}</span></span></span>`;
   return `<button class="quota-ring" type="button" data-focus-key="${escapeHtml(`ring:${text.id}`)}" aria-label="${escapeHtml(`${text.title}: ${text.used}`)}" aria-describedby="${escapeHtml(`${tipId}-more`)}"><svg width="${RING_SIZE}" height="${RING_SIZE}" viewBox="0 0 ${RING_SIZE} ${RING_SIZE}" aria-hidden="true"><circle class="quota-ring-track" cx="${middle}" cy="${middle}" r="${RING_RADIUS}"/>${arc}${tick}</svg><span class="quota-ring-value" aria-hidden="true">${Math.floor(shown)}</span>${tooltip}</button>`;
 }
 
