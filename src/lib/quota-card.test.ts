@@ -313,7 +313,7 @@ test("Antigravity cards name every agy bucket and show no reset that is unknown 
   const groups = [...html.matchAll(/class="quota-subrow-name">([^<]*)</g)].map((match) => match[1]);
   assert.deepEqual(groups, ["Gemini Models", "Claude and GPT models"]);
   // Group rows' ticks have their own focus keys.
-  assert.ok(html.includes('data-focus-key="tick:antigravity:group:Gemini_20_Models:Gemini_20_Models_20__b7__20_Five_20_Hour_20_Limit~18000~0"'));
+  assert.ok(html.includes('data-focus-key="tick:antigravity:group:Gemini_20_Models:Gemini_20_Models_20__b7__20_Five_20_Hour_20_Limit~short~0"'));
   for (const text of ['data-icon="antigravity"', "var(--antigravity)"]) assert.ok(html.includes(text), `Missing ${text}`);
   // A 1970 date renders with its year followed by a comma; the bare digits can appear in the marker's raw position.
   assert.doesNotMatch(html, /Remaining|No balance reported|1970,/);
@@ -532,19 +532,19 @@ test("collapsed rows draw rings with a tick and tooltip, and the expanded row ad
   // Narrow screens hide the "resets" lead and keep the countdown.
   assert.match(summary, /<span class="quota-cell-sub"><span class="quota-cell-inline-reset">resets <\/span>3h 0m<\/span>/);
   // 2 of 5 hours and 5 of 7 days have passed.
-  assert.match(summary, /quota-now-tooltip" id="quota-ring-tip-codex_3a_5-hour_7e_18000_7e_0" role="tooltip" hidden><strong>5-hour<\/strong><span>42% used<\/span><span class="quota-tip-more" id="quota-ring-tip-codex_3a_5-hour_7e_18000_7e_0-more"><span>40% of window elapsed<\/span><span>Resets: /);
+  assert.match(summary, /quota-now-tooltip" id="quota-ring-tip-codex_3a_5-hour_7e_short_7e_0" role="tooltip" hidden><strong>5-hour<\/strong><span>42% used<\/span><span class="quota-tip-more" id="quota-ring-tip-codex_3a_5-hour_7e_short_7e_0-more"><span>40% of window elapsed<\/span><span>Resets: /);
   // Each ring has a focus key, so focus and an open tooltip survive the minute redraw. Its name is the tooltip's reading
   // and its description the tooltip's other lines, linked by id because the tooltip moves to <body> while shown, so a
   // screen reader hears each once.
-  assert.match(summary, /<button class="quota-ring" type="button" data-focus-key="ring:codex:weekly~604800~0" aria-label="weekly: 91% used" aria-describedby="quota-ring-tip-codex_3a_weekly_7e_604800_7e_0-more">/);
-  assert.match(summary, /id="quota-ring-tip-codex_3a_weekly_7e_604800_7e_0-more"><span>71\.4% of window elapsed<\/span>/);
+  assert.match(summary, /<button class="quota-ring" type="button" data-focus-key="ring:codex:weekly~weekly~0" aria-label="weekly: 91% used" aria-describedby="quota-ring-tip-codex_3a_weekly_7e_weekly_7e_0-more">/);
+  assert.match(summary, /id="quota-ring-tip-codex_3a_weekly_7e_weekly_7e_0-more"><span>71\.4% of window elapsed<\/span>/);
   assert.equal(summary.match(/<line class="quota-ring-tick"/g)?.length, 2);
   // Expanded, the rings stay and each window also gets a bar with the same tick. Neither changes colour however full.
   assert.equal(details.match(/<div class="bar/g)?.length, 2);
   assert.match(details, /<div class="bar"><span style="width:42%"><\/span><button class="quota-now-marker" style="left:40%/);
   // Each tick names its window, keeps focus across the redraw, and is described by its tooltip's lines.
-  assert.match(details, /<button class="quota-now-marker" style="left:40%" type="button" data-focus-key="tick:codex:detail:5-hour~18000~0" aria-label="Time elapsed in 5-hour" aria-describedby="quota-tick-tip-codex_3a_detail_3a_5-hour_7e_18000_7e_0-more"><span class="quota-now-tooltip" id="quota-tick-tip-codex_3a_detail_3a_5-hour_7e_18000_7e_0" role="tooltip" hidden><strong>Time elapsed<\/strong><span class="quota-tip-more" id="quota-tick-tip-codex_3a_detail_3a_5-hour_7e_18000_7e_0-more"><span>40% of window elapsed/);
-  assert.match(details, /data-focus-key="tick:codex:detail:weekly~604800~0" aria-label="Time elapsed in weekly"/);
+  assert.match(details, /<button class="quota-now-marker" style="left:40%" type="button" data-focus-key="tick:codex:detail:5-hour~short~0" aria-label="Time elapsed in 5-hour" aria-describedby="quota-tick-tip-codex_3a_detail_3a_5-hour_7e_short_7e_0-more"><span class="quota-now-tooltip" id="quota-tick-tip-codex_3a_detail_3a_5-hour_7e_short_7e_0" role="tooltip" hidden><strong>Time elapsed<\/strong><span class="quota-tip-more" id="quota-tick-tip-codex_3a_detail_3a_5-hour_7e_short_7e_0-more"><span>40% of window elapsed/);
+  assert.match(details, /data-focus-key="tick:codex:detail:weekly~weekly~0" aria-label="Time elapsed in weekly"/);
   assert.match(details, /<div class="bar"><span style="width:91%">/);
   // A window without its length or start has a ring but no tick.
   const untimed = summaryOf(renderRow("codex", { windows: [{ name: "5-hour", usedPercent: 0, resetAt: "2026-12-03T15:00:00Z" }] }, {}, now));
@@ -620,7 +620,7 @@ test("rings and ticks keep distinct focus keys and tooltip ids when windows shar
   assert.deepEqual(keysOf([...groupA].reverse()), keysOf(groupA));
   // A lone surrogate in a label renders instead of throwing.
   const surrogate = renderRow("claude", { windows: [{ name: "Model \ud800", usedPercent: 10, windowSeconds: 604_800, resetAt: "2026-12-06T12:00:00Z" }] }, {}, now);
-  assert.match(surrogate, /data-focus-key="ring:claude:Model_20__d800_~604800~0"/);
+  assert.match(surrogate, /data-focus-key="ring:claude:Model_20__d800_~weekly~0"/);
   // Same-named windows of different lengths, such as two Antigravity buckets, keep their keys when they swap places.
   const sameName = [{ name: "G · Model A", group: "G", usedPercent: 20, windowSeconds: 18_000, resetAt: "2026-12-03T15:00:00Z" },
     { name: "G · Model A", group: "G", usedPercent: 60, windowSeconds: 604_800, resetAt: "2026-12-06T12:00:00Z" }];
@@ -628,6 +628,11 @@ test("rings and ticks keep distinct focus keys and tooltip ids when windows shar
     .map((match) => `${match[2]} = ${match[1]}`).sort();
   assert.deepEqual(tickKeys([...sameName].reverse()), tickKeys(sameName));
   assert.equal(tickKeys(sameName).length, 2);
+  // A billing month that runs 30 days and then 31 keeps its ring's key.
+  const monthKey = (days: number) => renderRow("ollama", { windows: [{ name: "monthly", usedPercent: 36, windowSeconds: days * 86_400,
+    resetAt: "2026-12-20T00:00:00Z" }] }, {}, now).match(/data-focus-key="(ring:[^"]*)"/)?.[1];
+  assert.equal(monthKey(31), monthKey(30));
+  assert.equal(monthKey(30), "ring:ollama:monthly~other~0");
   // Escaping never maps two ids to one.
   const ids = runInNewContext(`${renderer}\n[quotaTipId("tick", "Model A"), quotaTipId("tick", "Model_A"), quotaTipId("tick", "Model:A")];`, {});
   assert.equal(new Set(ids).size, 3);

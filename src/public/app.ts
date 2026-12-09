@@ -598,14 +598,15 @@ function upcomingReset(window: QuotaWindow | undefined, now: number): string | n
   return window?.resetAt && Date.parse(window.resetAt) > now ? window.resetAt : null;
 }
 
-/** An id part for each window that stays with the window when a refresh reorders them: its escaped name, its length,
- * and a count among windows with the same name and length. The length tells apart same-named windows such as two
- * Antigravity buckets; only windows alike in both fall back to their order, since nothing else in the data separates
+/** An id part for each window that stays with the window when a refresh reorders them: its escaped name, its column
+ * (short, weekly or other), and a count among windows alike in both. The column tells apart same-named windows such as
+ * a 5-hour and a weekly Antigravity bucket, and unlike the raw length it does not change when a billing month runs 30
+ * or 31 days. Only windows alike in name and column fall back to their order, since nothing else in the data separates
  * them. Escaping leaves no ":" or "~" in the name, so parts never run together. */
 function windowIdParts(windows: QuotaWindow[]): string[] {
   const seen = new Map<string, number>();
   return windows.map((window) => {
-    const identity = `${quotaIdPart(window.name || "")}~${window.windowSeconds ?? "x"}`;
+    const identity = `${quotaIdPart(window.name || "")}~${quotaColumn(window)}`;
     const count = seen.get(identity) ?? 0;
     seen.set(identity, count + 1);
     return `${identity}~${count}`;
