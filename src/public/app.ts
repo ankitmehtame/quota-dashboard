@@ -278,9 +278,11 @@ function bindQuotaTooltipTrigger(anchor: HTMLElement, tooltip: HTMLElement, show
   // A short grace period lets the pointer cross the gap and stay on the tooltip to read it (WCAG 1.4.13).
   const hideSoon = () => { cancelHide(); hideTimer = window.setTimeout(hide, 200); };
   anchor.addEventListener("pointerenter", (event) => { if (event.pointerType !== "touch") { cancelHide(); show(); } });
-  anchor.addEventListener("pointerleave", (event) => { if (event.pointerType !== "touch") hideSoon(); });
+  // While the anchor has focus (by Tab, a click or a tap) its tooltip stays when the pointer leaves; blurring, Escape or
+  // a press elsewhere closes it.
+  anchor.addEventListener("pointerleave", (event) => { if (event.pointerType !== "touch" && document.activeElement !== anchor) hideSoon(); });
   tooltip.addEventListener("pointerenter", (event) => { if (event.pointerType !== "touch") cancelHide(); });
-  tooltip.addEventListener("pointerleave", (event) => { if (event.pointerType !== "touch") hideSoon(); });
+  tooltip.addEventListener("pointerleave", (event) => { if (event.pointerType !== "touch" && document.activeElement !== anchor) hideSoon(); });
   if (showOnClick) anchor.addEventListener("click", show);
   quotaTooltipOpeners.set(anchor, show);
   anchor.addEventListener("focus", () => { if (!suppressQuotaTooltipFocus) show(); });
