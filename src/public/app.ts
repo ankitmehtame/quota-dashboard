@@ -269,8 +269,9 @@ function closeActiveQuotaTooltip(): void {
 function bindQuotaTooltipTrigger(anchor: HTMLElement, tooltip: HTMLElement, showOnClick = true): void {
   const show = () => {
     const previous = activeQuotaTooltip;
-    // Only a tooltip open on a focused control counts as replaced; one closed by Escape or a scroll stays closed.
-    replacedQuotaTooltipAnchor = previous && previous.tooltip !== tooltip && previous.anchor === document.activeElement ? previous.anchor : null;
+    // Only a tooltip open on a focused control counts as replaced; one closed by Escape or a scroll stays closed. The
+    // pointer coming back onto this same control keeps the record, so the replaced tooltip still returns afterwards.
+    if (previous?.tooltip !== tooltip) replacedQuotaTooltipAnchor = previous && previous.anchor === document.activeElement ? previous.anchor : null;
     if (activeQuotaTooltip?.tooltip !== tooltip) closeActiveQuotaTooltip();
     if (tooltip.parentElement !== document.body) document.body.appendChild(tooltip);
     tooltip.hidden = false;

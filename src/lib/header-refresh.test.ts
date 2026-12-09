@@ -191,6 +191,14 @@ test("a focused ring keeps its tooltip through a pending close and gets it back 
   runTimers();
   assert.equal(shortTip.hidden, true);
   assert.equal(weeklyTip.hidden, false);
+  // The pointer leaving and coming back onto the 5-hour ring within the grace period keeps that record.
+  short.events.get("pointerenter")!(mouse);
+  short.events.get("pointerleave")!(mouse);
+  short.events.get("pointerenter")!(mouse);
+  short.events.get("pointerleave")!(mouse);
+  runTimers();
+  assert.equal(shortTip.hidden, true);
+  assert.equal(weeklyTip.hidden, false);
   // A tooltip closed on purpose (Escape, or a scroll that hid its ring) stays closed after another ring's hover ends.
   closeActive();
   assert.equal(weeklyTip.hidden, true);
