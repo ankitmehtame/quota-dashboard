@@ -45,13 +45,18 @@ test("scrolling the quota list keeps a focused ring's tooltip with its ring only
   const scroll = app.slice(start, app.indexOf("updateQuotaMore()", start));
   assert.match(scroll, /anchor === document\.activeElement && quotaAnchorInList\(active\.anchor\.getBoundingClientRect\(\), list\)\)\s*positionQuotaTooltip\(active\.anchor, active\.tooltip\)/);
   assert.match(scroll, /else\s+closeActiveQuotaTooltip\(\)/);
+  // The visible area starts below the sticky column titles when they show.
+  assert.match(scroll, /top: rect\.top \+ \(header && header\.offsetParent !== null \? header\.offsetHeight : 0\)/);
   const inList = new Function(`${app.slice(app.indexOf("function quotaAnchorInList("), app.indexOf("function bindQuotaTooltipDismissal("))}; return quotaAnchorInList;`)();
-  const list = { top: 133, bottom: 460 };
+  // A list whose top is 133 with 27px of column titles: the visible area starts at 160.
+  const list = { top: 160, bottom: 460 };
   assert.equal(inList({ top: 200, bottom: 244 }, list), true);
-  // Scrolled above the list (under the header) or below it (over the "more" control): the tooltip closes.
+  // Scrolled above the list or below it (over the "more" control): the tooltip closes.
   assert.equal(inList({ top: 22, bottom: 66 }, list), false);
+  // Under the column titles, as in Opus's repro (ring 123-167, titles 133-160): closes too.
+  assert.equal(inList({ top: 123, bottom: 167 }, list), false);
   assert.equal(inList({ top: 536, bottom: 580 }, list), false);
   // Half hidden at an edge: kept while its middle is inside.
-  assert.equal(inList({ top: 120, bottom: 164 }, list), true);
-  assert.equal(inList({ top: 100, bottom: 144 }, list), false);
+  assert.equal(inList({ top: 150, bottom: 194 }, list), true);
+  assert.equal(inList({ top: 130, bottom: 174 }, list), false);
 });

@@ -1234,7 +1234,11 @@ $("#quota-grid").addEventListener("scroll", (event: Event) => {
   // the ring, but only as long as the ring is still in the list's visible area. Otherwise it closes.
   const active = activeQuotaTooltip;
   if (active?.anchor.closest("#quota-grid")) {
-    const list = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    // The visible area starts below the sticky column titles when they show, since a ring under them is hidden.
+    const grid = event.currentTarget as HTMLElement;
+    const rect = grid.getBoundingClientRect();
+    const header = grid.querySelector<HTMLElement>(".quota-columns");
+    const list = { top: rect.top + (header && header.offsetParent !== null ? header.offsetHeight : 0), bottom: rect.bottom };
     if (active.anchor === document.activeElement && quotaAnchorInList(active.anchor.getBoundingClientRect(), list)) positionQuotaTooltip(active.anchor, active.tooltip);
     else closeActiveQuotaTooltip();
   }
