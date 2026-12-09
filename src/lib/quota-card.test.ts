@@ -215,8 +215,9 @@ test("Codex renewal preserves stale data, quota resets, and credit expiration da
     assert.ok(html.includes(`quota-reset-expiry">Expires ${expiry}</span>`));
     // The renewal date only adds a line to the details; the summary and everything after it are unchanged.
     // Tick positions move between the two renders, so they are left out of the comparison.
-    const summary = (value: string) => value.slice(0, value.indexOf('<div class="quota-row-details"')).replace(/left:[\d.]+%/g, "");
-    const afterPlan = (value: string) => value.slice(value.indexOf('<div class="quota-error">'));
+    const withoutTicks = (value: string) => value.replace(/left:[\d.]+%|[xy][12]="[\d.]+"|[\d.]+% of window elapsed/g, "");
+    const summary = (value: string) => withoutTicks(value.slice(0, value.indexOf('<div class="quota-row-details"')));
+    const afterPlan = (value: string) => withoutTicks(value.slice(value.indexOf('<div class="quota-error">')));
     assert.equal(summary(html), summary(withoutRenewal));
     assert.equal(afterPlan(html), afterPlan(withoutRenewal));
   }
@@ -263,8 +264,8 @@ test("Claude cards render available reset grants in the existing usage limit res
     assert.match(html, /quota-reset-expiry">Expires /);
     assert.match(html, /Nov 17, 2099/);
     assert.match(html, /12\.5%/);
-    // The only extra button is the reset chip, which shows details on hover; nothing offers to redeem a reset.
-    assert.doesNotMatch(html, /<button(?! class="quota-(refresh|toggle|reset-chip))|redeem|quota-credit-balance/);
+    // The only extra buttons are the reset chip and the ring, which show details on hover; nothing offers to redeem a reset.
+    assert.doesNotMatch(html, /<button(?! class="quota-(refresh|toggle|reset-chip|ring))|redeem|quota-credit-balance/);
   }
   for (const resetCredits of [undefined, []]) assert.doesNotMatch(renderClaude({ resetCredits }), /Usage limit resets/);
 });
@@ -281,7 +282,7 @@ test("Grok cards name the weekly pool, show the product split, and do not invent
   // The product split is a detail: the collapsed summary shows only the weekly window.
   const summary = html.slice(0, html.indexOf('<div class="quota-row-details"'));
   assert.doesNotMatch(summary, /Cursor 2%/);
-  assert.match(summary, /quota-cell-value">3%<\/span><span class="quota-cell-label"[^>]*>weekly<span class="quota-cell-inline-reset"> · resets \d+d \d+h/);
+  assert.match(ringReadings(summary).join("\n"), /^3% weekly · resets \d+d \d+h/);
   assert.doesNotMatch(html, /No balance reported|quota-credit-balance|limit /);
 });
 
@@ -304,9 +305,8 @@ test("Antigravity cards name every agy bucket and show no reset that is unknown 
   const html = render({ windows });
   const summary = html.slice(0, html.indexOf('<div class="quota-row-details"'));
   // Collapsed, each column shows its most-used group.
-  assert.match(summary, /quota-cell-value">50%<\/span><span class="quota-cell-label"[^>]*>5h max<span class="quota-cell-group"> · Gemini Models<\/span>/);
-  assert.match(summary, /quota-cell-value">23%<\/span><span class="quota-cell-label"[^>]*>weekly max<span class="quota-cell-group"> · Gemini Models<\/span>/);
-  // The group survives a narrow label: it is in the title, and under the bar where the countdown goes on small screens.
+  assert.deepEqual(ringReadings(summary), ["50% 5h max · Gemini Models", "23% weekly max · Gemini Models"]);
+  // The group survives a narrow label: it is in the title, and on the ring's second line where the countdown goes.
   assert.match(summary, /class="quota-cell-label" title="Gemini Models · resets in [^"]*">5h max/);
   assert.equal(summary.match(/<span class="quota-cell-sub">Gemini Models<\/span>/g)?.length, 2);
   // Expanded, every group gets its own row with the same columns.
@@ -513,25 +513,52 @@ function renderRow(id: string, quota: Record<string, unknown>, extraState: Recor
 }
 
 const summaryOf = (html: string) => html.slice(0, html.indexOf('<div class="quota-row-details"'));
+/** Each summary ring's reading as "<share>% <label>", with " · <second line>" when it has one. */
+const ringReadings = (summary: string) => [...summary.matchAll(/quota-ring-value" aria-hidden="true">([^<]*)<\/span>.*?<span class="quota-cell-label"(?: title="[^"]*")?>(.*?)<\/span>(?:<span class="quota-cell-sub">((?:<span class="quota-cell-inline-reset">[^<]*<\/span>)?.*?)<\/span>)?/g)]
+  .map((match) => `${match[1]}% ${match[2]}${match[3] ? ` · ${match[3].replace(/<[^>]*>/g, "")}` : ""}`);
+
+test("collapsed rows draw rings with a tick and tooltip, and the expanded row adds a bar for each window", () => {
+  const now = Date.parse("2026-12-03T12:00:00Z");
+  const html = renderRow("codex", { windows: [
+    { name: "5-hour", usedPercent: 42, windowSeconds: 18_000, resetAt: "2026-12-03T15:00:00Z" },
+    { name: "weekly", usedPercent: 91, windowSeconds: 604_800, resetAt: "2026-12-05T12:00:00Z" },
+  ] }, {}, now);
+  const summary = summaryOf(html);
+  const details = html.slice(summary.length);
+  assert.doesNotMatch(summary, /class="bar/);
+  assert.deepEqual(ringReadings(summary), ["42% 5h · resets 3h 0m", "91% weekly · resets 2d 0h"]);
+  // Narrow screens hide the "resets" lead and keep the countdown.
+  assert.match(summary, /<span class="quota-cell-sub"><span class="quota-cell-inline-reset">resets <\/span>3h 0m<\/span>/);
+  // 2 of 5 hours and 5 of 7 days have passed.
+  assert.match(summary, /quota-now-tooltip"><strong>5-hour<\/strong><span>42% used<\/span><span>40% of window elapsed<\/span><span>Resets: /);
+  assert.match(summary, /<button class="quota-ring is-high" type="button" aria-label="weekly: 91% used, 71% of window elapsed">/);
+  assert.equal(summary.match(/<line class="quota-ring-tick"/g)?.length, 2);
+  // Expanded, the rings stay and each window also gets a bar with the same tick; 80% and above is orange in both.
+  assert.equal(details.match(/<div class="bar/g)?.length, 2);
+  assert.match(details, /<div class="bar"><span style="width:42%"><\/span><button class="quota-now-marker" style="left:40%/);
+  assert.match(details, /<div class="bar is-high"><span style="width:91%">/);
+  // A window without its length or start has a ring but no tick.
+  const untimed = summaryOf(renderRow("codex", { windows: [{ name: "5-hour", usedPercent: 0, resetAt: "2026-12-03T15:00:00Z" }] }, {}, now));
+  assert.match(untimed, /quota-ring-track/);
+  assert.doesNotMatch(untimed, /quota-ring-tick|quota-ring-arc|of window elapsed/);
+});
 
 test("rows place windows in the short, weekly and other columns and keep extra windows for the details", () => {
   const html = renderRow("claude", { windows: parseClaudeQuota({ five_hour: { utilization: 14 }, seven_day: { utilization: 16 },
     seven_day_sonnet: { utilization: 3 }, limits: [{ kind: "weekly_scoped", scope: { model: { display_name: "Fable" } }, percent: 0 }] }) });
-  const cells = [...summaryOf(html).matchAll(/<div class="quota-cell[^"]*"[^>]*>(?:<div class="quota-cell-reading"><span class="quota-cell-value">([^<]*)<\/span><span class="quota-cell-label"[^>]*>([^<]*))?/g)].map((match) => match[1] ? `${match[1]} ${match[2]}` : "empty");
   // The second weekly window goes to Other; a third has no free column and is listed only when expanded.
-  assert.deepEqual(cells, ["14% 5h", "16% weekly", "3% Sonnet wk"]);
+  assert.deepEqual(ringReadings(summaryOf(html)).map((reading) => reading.split(" · ")[0]), ["14% 5h", "16% weekly", "3% Sonnet wk"]);
   assert.match(html, /quota-window-name">Fable \(Weekly\)</);
   // The most-used window wins Other: a fully used Fable limit takes it from Sonnet at 3%.
   const full = renderRow("claude", { windows: parseClaudeQuota({ five_hour: { utilization: 14 }, seven_day: { utilization: 16 },
     seven_day_sonnet: { utilization: 3 }, limits: [{ kind: "weekly_scoped", scope: { model: { display_name: "Fable" } }, percent: 100 }] }) });
-  assert.match(summaryOf(full), /quota-cell-value">100%<\/span><span class="quota-cell-label"[^>]*>Fable wk/);
+  assert.ok(ringReadings(summaryOf(full)).includes("100% Fable wk"));
   assert.doesNotMatch(summaryOf(full), /Sonnet wk/);
   assert.match(full, /quota-window-name">Sonnet \(Weekly\)</);
   // The account-wide weekly limit, reported first, keeps Weekly however full the model limits are.
   const busy = summaryOf(renderRow("claude", { windows: parseClaudeQuota({ five_hour: { utilization: 14 }, seven_day: { utilization: 40 },
     seven_day_sonnet: { utilization: 50 }, limits: [{ kind: "weekly_scoped", scope: { model: { display_name: "Fable" } }, percent: 100 }] }) }));
-  assert.match(busy, /40%<\/span><span class="quota-cell-label"[^>]*>weekly</);
-  assert.match(busy, /100%<\/span><span class="quota-cell-label"[^>]*>Fable wk</);
+  assert.deepEqual(ringReadings(busy).slice(1), ["40% weekly", "100% Fable wk"]);
   // Equal use goes to the window reported first, including one displaced from another column.
   const tie = summaryOf(renderRow("codex", { windows: [
     { name: "A", usedPercent: 50, windowSeconds: 18_000 }, { name: "B", usedPercent: 25, windowSeconds: 18_000 }, { name: "C", usedPercent: 25, windowSeconds: 2_592_000 },
@@ -541,7 +568,7 @@ test("rows place windows in the short, weekly and other columns and keep extra w
   assert.equal(renderRow("grok", { windows: [{ name: "Weekly", usedPercent: 5, windowSeconds: 604_800 }] }).match(/quota-cell is-empty/g)?.length, 2);
   // A weekly length worked out from period timestamps can be a little short of seven days.
   const nearlyWeekly = summaryOf(renderRow("grok", { windows: [{ name: "Weekly", usedPercent: 5, windowSeconds: 604_799.983 }] }));
-  assert.match(nearlyWeekly, /<div class="quota-cell is-empty" aria-hidden="true"><\/div><div class="quota-cell">.*?>weekly</);
+  assert.match(nearlyWeekly, /<div class="quota-cell is-empty" aria-hidden="true"><\/div><div class="quota-cell has-ring">.*?>weekly</);
 });
 
 test("rows show their details only when expanded", () => {
@@ -584,20 +611,30 @@ test("OpenRouter without a spending limit shows this month's spend against what 
   const summary = summaryOf(renderRow("openrouter", key(0.6, 8.1), {}, now));
   assert.match(summary, /quota-row-note">\$8\.10 balance</);
   // $0.60 of $8.70 is 6.9%; Dec 3 12:00 is 8.06% of December.
-  assert.match(summary, /<div class="quota-cell"><div class="quota-cell-reading"><span class="quota-cell-value">\$0\.60<\/span><span class="quota-cell-label" title="\$0\.60 spent this UTC month · \$8\.10 left">this month · \$8\.10 left<\/span><\/div><div class="bar"><span style="width:6\.89/);
-  assert.match(summary, /class="quota-now-marker" style="left:8\.06/);
-  // Spending past the tick after the first three days projects a run-out date in warning text; the bar keeps its colour.
-  const hot = summaryOf(renderRow("openrouter", key(14.6, 3.4), {}, Date.parse("2026-12-17T00:00:00Z")));
-  assert.match(hot, /<div class="quota-cell is-warning"><div class="quota-cell-reading"><span class="quota-cell-value">\$14\.60<\/span><span class="quota-cell-label" title="[^"]*runs out around Dec 2[01]"><span class="quota-cell-inline-reset">out ~Dec 2[01] · <\/span>\$3\.40 left</); // Dec 20 17:30 UTC, shown in local time
+  assert.deepEqual(ringReadings(summary), ["6% $0.60 spent · $8.10 left"]);
+  assert.match(summary, /class="quota-ring-arc"[^>]*stroke-dasharray="6\.9/);
+  assert.match(summary, /<span>8\% of window elapsed<\/span>|<span>8% of window elapsed<\/span>/);
+  // Expanded, the same reading is a bar with the month's tick.
+  const details = renderRow("openrouter", key(0.6, 8.1), {}, now).slice(summary.length);
+  assert.match(details, /<div class="quota-detail-meters"><div class="quota-cell"><div class="quota-cell-reading"><span class="quota-cell-value">\$0\.60<\/span><span class="quota-cell-label" title="\$0\.60 spent this UTC month · \$8\.10 left">this month · \$8\.10 left<\/span><\/div><div class="bar"><span style="width:6\.89/);
+  assert.match(details, /class="quota-now-marker" style="left:8\.06/);
+  // Spending past the tick after the first three days projects a run-out date in warning text; the ring keeps its colour
+  // below 80% used.
+  const hotRow = renderRow("openrouter", key(14.6, 3.4), {}, Date.parse("2026-12-17T00:00:00Z"));
+  const hot = summaryOf(hotRow);
+  assert.match(hot, /<div class="quota-cell has-ring is-warning"><button class="quota-ring is-high"/);
+  assert.match(ringReadings(hot)[0], /^81% \$14\.60 spent · out ~Dec 2[01]$/);
+  const hotDetails = hotRow.slice(hot.length);
+  assert.match(hotDetails, /<div class="quota-cell is-warning"><div class="quota-cell-reading"><span class="quota-cell-value">\$14\.60<\/span><span class="quota-cell-label" title="[^"]*runs out around Dec 2[01]"><span class="quota-cell-inline-reset">out ~Dec 2[01] · <\/span>\$3\.40 left</); // Dec 20 17:30 UTC, shown in local time
   // Below 900px the date moves under the bar, so a narrow label cannot cut it.
-  assert.match(hot, /<span class="quota-cell-sub">out ~Dec 2[01]<\/span>/);
-  assert.match(hot, /<div class="bar"><span style="width:[\d.]+%"><\/span>/);
+  assert.match(hotDetails, /<span class="quota-cell-sub">out ~Dec 2[01]<\/span>/);
+  assert.match(hotDetails, /<div class="bar is-high"><span style="width:[\d.]+%"><\/span>/);
   // Too early in the month to project.
   assert.doesNotMatch(renderRow("openrouter", key(5, 1), {}, Date.parse("2026-12-02T00:00:00Z")), /is-warning|out ~/);
   // Without an account balance there is no budget to fill, so only the amount is shown.
   const noBalance = renderRow("openrouter", { openrouterKeys: [{ id: "default", label: "Default", configured: true, status: "ok", ...parseOpenRouterUsage({ data: { usage: 1, usage_monthly: 0.5 } }) }] }, {}, now);
   assert.match(summaryOf(noBalance), /quota-cell-value">\$0\.50<\/span><span class="quota-cell-label">this month</);
-  assert.doesNotMatch(summaryOf(noBalance), /class="bar"/);
+  assert.doesNotMatch(noBalance, /class="bar|quota-ring/);
 });
 
 test("an OpenRouter spending limit with a reset is a quota window in its period's column", () => {
@@ -607,8 +644,8 @@ test("an OpenRouter spending limit with a reset is a quota window in its period'
   const cells = html.split(/<div class="quota-cell(?=["\s])/).slice(1);
   assert.match(cells[0], /is-empty/);
   // Weeks start on Monday (UTC), so Thursday noon is 3.5 of 7 days in.
-  assert.match(cells[1], /40%<\/span><span class="quota-cell-label"[^>]*>\$15\.00 left of \$25\.00<span class="quota-cell-inline-reset"> · resets 3d 12h/);
-  assert.match(cells[1], /quota-now-marker" style="left:50%/);
+  assert.deepEqual(ringReadings(cells[1]), ["40% $15.00 left of $25.00 · resets 3d 12h"]);
+  assert.match(cells[1], /<span>50% of window elapsed<\/span>/);
   assert.doesNotMatch(html, /this month/);
 });
 
@@ -629,7 +666,7 @@ test("OpenRouter period readings from before the current period ask for a refres
   assert.match(month, /title="This reading is from the previous month \(UTC\); refresh to update"><div class="quota-cell-reading"><span class="quota-cell-value">Refresh<\/span><\/div>/);
   // The expanded row says so too.
   assert.match(renderRow("openrouter", key({ usage: 9, usage_monthly: 9 }, "2026-11-30T23:50:00Z"), {}, now), /the last reading is from the previous month · refresh to update/);
-  assert.doesNotMatch(month, /class="bar"/);
+  assert.doesNotMatch(month, /class="bar|quota-ring/);
   const day = summaryOf(renderRow("openrouter", key({ usage: 9, usage_daily: 4, limit: 5, limit_remaining: 1, limit_reset: "daily" }, "2026-11-30T23:50:00Z"), {}, now));
   assert.match(day, /This reading is from the previous day \(UTC\); refresh to update/);
   // The expanded limit line says its remaining amount is from the previous period.
@@ -639,21 +676,22 @@ test("OpenRouter period readings from before the current period ask for a refres
   const monthDetails = renderRow("openrouter", key({ usage: 9, usage_monthly: 4, limit: 5, limit_reset: "monthly" }, "2026-11-30T23:50:00Z"), {}, now);
   assert.match(monthDetails, /remaining not reported · the last reading is from the previous period, refresh to update/);
   // A reading from this period is used as is.
-  assert.match(summaryOf(renderRow("openrouter", key({ usage: 9, usage_monthly: 9 }, "2026-12-01T00:10:00Z"), {}, now)), /quota-cell-value">\$9\.00</);
+  assert.match(summaryOf(renderRow("openrouter", key({ usage: 9, usage_monthly: 9 }, "2026-12-01T00:10:00Z"), {}, now)), /quota-cell-label"[^>]*>\$9\.00 spent</);
 });
 
 test("an OpenRouter limit without a remaining amount uses its period's spend and never falls back to the balance", () => {
   const now = Date.parse("2026-12-03T12:00:00Z");
   const render = (data: Record<string, unknown>) => summaryOf(renderRow("openrouter", { openrouterKeys: [{ id: "default", label: "Default", configured: true, status: "ok", ...parseOpenRouterUsage({ data }), accountBalanceUsd: 100 }] }, {}, now));
   const monthly = render({ usage: 50, usage_monthly: 5, limit: 20, limit_reset: "monthly" });
-  assert.match(monthly, /25%<\/span><span class="quota-cell-label"[^>]*>\$15\.00 left of \$20\.00/);
+  assert.match(ringReadings(monthly)[0], /^25% \$15\.00 left of \$20\.00/);
   assert.doesNotMatch(monthly, /this month/);
   const unknown = render({ usage: 50, usage_monthly: 5, limit: 20, limit_reset: "fortnightly" });
   assert.match(unknown, /quota-cell-value">\$20\.00<\/span><span class="quota-cell-label">key limit</);
-  assert.doesNotMatch(unknown, /class="bar"|this month/);
+  assert.doesNotMatch(unknown, /class="bar|quota-ring|this month/);
   // Anything left keeps the reading under 100%.
   const nearly = render({ usage: 50, limit: 20, limit_remaining: 0.004 });
-  assert.match(nearly, /99\.9%<\/span><span class="quota-cell-label" title="[^"]*"><\$0\.01 left of \$20\.00/);
+  assert.deepEqual(ringReadings(nearly), ["99% <$0.01 left of $20.00"]);
+  assert.match(nearly, /<span>>\$19\.99 of \$20\.00 used<\/span>/);
 });
 
 test("grouped windows with no free column are listed in the expanded row", () => {
@@ -695,15 +733,15 @@ test("an inferred OpenRouter limit counts BYOK spend when the limit includes it,
   const now = Date.parse("2026-12-03T12:00:00Z");
   const render = (data: Record<string, unknown>) => summaryOf(renderRow("openrouter", { openrouterKeys: [{ id: "default", label: "Default", configured: true, status: "ok", ...parseOpenRouterUsage({ data }) }] }, {}, now));
   const base = { usage: 50, usage_monthly: 4, byok_usage: 20, byok_usage_monthly: 12, limit: 20, limit_reset: "monthly" };
-  assert.match(render({ ...base, include_byok_in_limit: true }), /80%<\/span><span class="quota-cell-label"[^>]*>\$4\.00 left of \$20\.00/);
-  assert.match(render({ ...base, include_byok_in_limit: false }), /20%<\/span><span class="quota-cell-label"[^>]*>\$16\.00 left of \$20\.00/);
+  assert.match(ringReadings(render({ ...base, include_byok_in_limit: true }))[0], /^80% \$4\.00 left of \$20\.00/);
+  assert.match(ringReadings(render({ ...base, include_byok_in_limit: false }))[0], /^20% \$16\.00 left of \$20\.00/);
   // Unknown BYOK spend in the period leaves the use unknown, so only the limit is shown.
   const unknownByok = render({ usage: 50, usage_monthly: 4, byok_usage: 20, limit: 20, limit_reset: "monthly", include_byok_in_limit: true });
   assert.match(unknownByok, /quota-cell-value">\$20\.00<\/span><span class="quota-cell-label">key limit</);
   assert.doesNotMatch(unknownByok, /left of/);
   const zero = render({ usage: 5, usage_monthly: 5, limit: 0, limit_reset: "monthly" });
   assert.match(zero, /quota-cell-value">\$0\.00<\/span><span class="quota-cell-label">key limit</);
-  assert.doesNotMatch(zero, /class="bar"|this month/);
+  assert.doesNotMatch(zero, /class="bar|quota-ring|this month/);
 });
 
 test("a nearly used OpenRouter limit's tooltip does not round up to the whole limit", () => {
@@ -732,8 +770,10 @@ test("OpenRouter rows sharing a balance use the same total, even when a repeated
   const key = (id: string, monthly: number, extra: Record<string, unknown> = {}) => ({ id, label: id, configured: true, status: "ok", fetchedAt: "2026-12-15T23:00:00Z",
     ...parseOpenRouterUsage({ data: { usage: monthly, usage_monthly: monthly } }), accountBalanceUsd: 40, ...extra });
   const html = renderRow("openrouter", { openrouterKeys: [key("default", 20), key("key-1", 35, { duplicateOf: "default" }), key("key-2", 5)] }, {}, now);
-  // $20 (first reading of the repeated key) + $5 = $25 on every row.
-  assert.equal(html.match(/\(\$25\.00 across the keys sharing the balance\)/g)?.length, 6);
+  // $20 (first reading of the repeated key) + $5 = $25 on every row, in the summary and the details alike.
+  const totals = html.match(/\(\$[\d.]+ across the keys sharing the balance\)/g) ?? [];
+  assert.ok(totals.length >= 6);
+  assert.deepEqual(new Set(totals), new Set(["($25.00 across the keys sharing the balance)"]));
   assert.doesNotMatch(html, /\$40\.00 across|\$60\.00 across/);
 });
 
@@ -762,9 +802,10 @@ test("OpenRouter rows sharing a balance project from one reading time", () => {
   const key = (id: string, fetchedAt: string) => ({ id, label: id, configured: true, status: "ok", fetchedAt,
     ...parseOpenRouterUsage({ data: { usage: 15, usage_monthly: 15 } }), accountBalanceUsd: 10 });
   const html = renderRow("openrouter", { openrouterKeys: [key("a", "2026-12-14T00:00:00Z"), key("b", "2026-12-15T12:00:00Z")] }, {}, now);
+  // Each row has the date under its ring and under its bar.
   const dates = [...html.matchAll(/<span class="quota-cell-sub">out ~([A-Za-z]+ \d+)<\/span>/g)].map((match) => match[1]);
-  assert.equal(dates.length, 2);
-  assert.equal(dates[0], dates[1]);
+  assert.equal(dates.length, 4);
+  assert.equal(new Set(dates).size, 1);
 });
 
 test("OpenRouter use stays unknown when the limit may cover BYOK and only lifetime BYOK spend is reported", () => {

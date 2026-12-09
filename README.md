@@ -105,8 +105,13 @@ window, and Other. Each window sits in the column that matches its length. When 
 windows want Short or Weekly, the one the provider reports first keeps it, so a
 provider's main limits stay in place. The others compete for Other with Other's own
 windows, and the most used wins, so a full model limit such as Claude's Fable limit is
-shown. A window left without a column is listed only when the row is expanded. Each bar has a tick for how much of
-its window has passed. A reset time that has already passed is not shown.
+shown. A window left without a column is listed only when the row is expanded.
+
+A collapsed row draws each window as a ring. The arc is the share used, the number in the middle is that share
+rounded down to a whole percent, and a tick on the ring marks how much of the window has passed. Hover, focus or
+tap a ring for the exact reading, the elapsed share, the reset time and when the reading was taken. Expanding a
+row keeps its rings and adds a bar for every window, with the same tick. Rings and bars turn orange at 80% used. A
+reset time that has already passed is not shown.
 
 Collapsed rows show only these windows. Expand a row with its chevron, or by clicking
 it, to see pacing, reset dates, plan and renewal, credit balances, errors and
