@@ -531,12 +531,12 @@ test("collapsed rows draw rings with a tick and tooltip, and the expanded row ad
   assert.match(summary, /<span class="quota-cell-sub"><span class="quota-cell-inline-reset">resets <\/span>3h 0m<\/span>/);
   // 2 of 5 hours and 5 of 7 days have passed.
   assert.match(summary, /quota-now-tooltip"><strong>5-hour<\/strong><span>42% used<\/span><span>40% of window elapsed<\/span><span>Resets: /);
-  assert.match(summary, /<button class="quota-ring is-high" type="button" aria-label="weekly: 91% used, 71% of window elapsed">/);
+  assert.match(summary, /<button class="quota-ring" type="button" aria-label="weekly: 91% used, 71% of window elapsed">/);
   assert.equal(summary.match(/<line class="quota-ring-tick"/g)?.length, 2);
-  // Expanded, the rings stay and each window also gets a bar with the same tick; 80% and above is orange in both.
+  // Expanded, the rings stay and each window also gets a bar with the same tick. Neither changes colour however full.
   assert.equal(details.match(/<div class="bar/g)?.length, 2);
   assert.match(details, /<div class="bar"><span style="width:42%"><\/span><button class="quota-now-marker" style="left:40%/);
-  assert.match(details, /<div class="bar is-high"><span style="width:91%">/);
+  assert.match(details, /<div class="bar"><span style="width:91%">/);
   // A window without its length or start has a ring but no tick.
   const untimed = summaryOf(renderRow("codex", { windows: [{ name: "5-hour", usedPercent: 0, resetAt: "2026-12-03T15:00:00Z" }] }, {}, now));
   assert.match(untimed, /quota-ring-track/);
@@ -618,17 +618,17 @@ test("OpenRouter without a spending limit shows this month's spend against what 
   const details = renderRow("openrouter", key(0.6, 8.1), {}, now).slice(summary.length);
   assert.match(details, /<div class="quota-detail-meters"><div class="quota-cell"><div class="quota-cell-reading"><span class="quota-cell-value">\$0\.60<\/span><span class="quota-cell-label" title="\$0\.60 spent this UTC month · \$8\.10 left">this month · \$8\.10 left<\/span><\/div><div class="bar"><span style="width:6\.89/);
   assert.match(details, /class="quota-now-marker" style="left:8\.06/);
-  // Spending past the tick after the first three days projects a run-out date in warning text; the ring keeps its colour
-  // below 80% used.
+  // Spending past the tick after the first three days projects a run-out date in warning text; the ring and bar keep
+  // their colour.
   const hotRow = renderRow("openrouter", key(14.6, 3.4), {}, Date.parse("2026-12-17T00:00:00Z"));
   const hot = summaryOf(hotRow);
-  assert.match(hot, /<div class="quota-cell has-ring is-warning"><button class="quota-ring is-high"/);
+  assert.match(hot, /<div class="quota-cell has-ring is-warning"><button class="quota-ring"/);
   assert.match(ringReadings(hot)[0], /^81% \$14\.60 spent · out ~Dec 2[01]$/);
   const hotDetails = hotRow.slice(hot.length);
   assert.match(hotDetails, /<div class="quota-cell is-warning"><div class="quota-cell-reading"><span class="quota-cell-value">\$14\.60<\/span><span class="quota-cell-label" title="[^"]*runs out around Dec 2[01]"><span class="quota-cell-inline-reset">out ~Dec 2[01] · <\/span>\$3\.40 left</); // Dec 20 17:30 UTC, shown in local time
   // Below 900px the date moves under the bar, so a narrow label cannot cut it.
   assert.match(hotDetails, /<span class="quota-cell-sub">out ~Dec 2[01]<\/span>/);
-  assert.match(hotDetails, /<div class="bar is-high"><span style="width:[\d.]+%"><\/span>/);
+  assert.match(hotDetails, /<div class="bar"><span style="width:[\d.]+%"><\/span>/);
   // Too early in the month to project.
   assert.doesNotMatch(renderRow("openrouter", key(5, 1), {}, Date.parse("2026-12-02T00:00:00Z")), /is-warning|out ~/);
   // Without an account balance there is no budget to fill, so only the amount is shown.
