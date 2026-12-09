@@ -27,10 +27,14 @@ test("quota rerenders close active card tooltips without closing the header tool
   assert.ok(body.indexOf("bindQuotaTooltips()") < body.indexOf(".focus({ preventScroll: true })"));
 });
 
-test("summary rings open the quota tooltip, draw exact arcs, and stack their text on the narrowest phones", () => {
+test("summary rings open the quota tooltip, draw exact arcs, and drop their text under the ring when a cell is narrow", () => {
   const bind = app.slice(app.indexOf("function bindQuotaTooltips("), app.indexOf("function positionHostStatusPopover("));
   assert.match(bind, /\.quota-ring/);
   // Round caps would add half the stroke at each end, closing a 96% ring and inflating a 1% one.
   assert.match(styles, /\.quota-ring-arc\s*\{[^}]*stroke-linecap:\s*butt/);
-  assert.match(styles, /@media \(max-width: 420px\)\s*\{\s*\.quota-cell\.has-ring\s*\{[^}]*flex-direction:\s*column/);
+  // A ring's text drops under the ring whenever the cell cannot give it 72px beside it, at any screen width.
+  assert.match(styles, /\.quota-cell\.has-ring\s*\{[^}]*flex-wrap:\s*wrap/);
+  assert.match(styles, /\.quota-ring-text\s*\{[^}]*flex:\s*1 1 72px/);
+  // Ring text wraps onto a second line instead of cutting a warning.
+  assert.match(styles, /\.quota-cell\.has-ring \.quota-cell-label, \.quota-cell\.has-ring \.quota-cell-sub\s*\{[^}]*-webkit-line-clamp:\s*2[^}]*white-space:\s*normal/);
 });
