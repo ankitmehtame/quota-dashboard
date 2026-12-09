@@ -530,8 +530,10 @@ test("collapsed rows draw rings with a tick and tooltip, and the expanded row ad
   // Narrow screens hide the "resets" lead and keep the countdown.
   assert.match(summary, /<span class="quota-cell-sub"><span class="quota-cell-inline-reset">resets <\/span>3h 0m<\/span>/);
   // 2 of 5 hours and 5 of 7 days have passed.
-  assert.match(summary, /quota-now-tooltip"><strong>5-hour<\/strong><span>42% used<\/span><span>40% of window elapsed<\/span><span>Resets: /);
-  assert.match(summary, /<button class="quota-ring" type="button" aria-label="weekly: 91% used, 71% of window elapsed">/);
+  assert.match(summary, /quota-now-tooltip" id="quota-ring-tip-codex_0" role="tooltip" hidden><strong>5-hour<\/strong><span>42% used<\/span><span>40% of window elapsed<\/span><span>Resets: /);
+  // Each ring has a focus key, so focus and an open tooltip survive the minute redraw, and names its tooltip, which moves
+  // to <body> while shown.
+  assert.match(summary, /<button class="quota-ring" type="button" data-focus-key="ring:codex:1" aria-label="weekly: 91% used, 71% of window elapsed" aria-describedby="quota-ring-tip-codex_1">/);
   assert.equal(summary.match(/<line class="quota-ring-tick"/g)?.length, 2);
   // Expanded, the rings stay and each window also gets a bar with the same tick. Neither changes colour however full.
   assert.equal(details.match(/<div class="bar/g)?.length, 2);
@@ -541,6 +543,33 @@ test("collapsed rows draw rings with a tick and tooltip, and the expanded row ad
   const untimed = summaryOf(renderRow("codex", { windows: [{ name: "5-hour", usedPercent: 0, resetAt: "2026-12-03T15:00:00Z" }] }, {}, now));
   assert.match(untimed, /quota-ring-track/);
   assert.doesNotMatch(untimed, /quota-ring-tick|quota-ring-arc|of window elapsed/);
+});
+
+test("a ring's tooltip and label follow its countdown and never read as full while anything is left", () => {
+  const now = Date.parse("2026-12-03T12:00:00Z");
+  // A cached reading whose window reset an hour ago: no countdown, no tick, and no past reset time in the tooltip.
+  const cached = summaryOf(renderRow("codex", { windows: [{ name: "5-hour", usedPercent: 42, windowSeconds: 18_000, resetAt: "2026-12-03T11:00:00Z" }] }, {}, now));
+  assert.deepEqual(ringReadings(cached), ["42% 5h"]);
+  assert.doesNotMatch(cached, /Resets:|quota-ring-tick/);
+  // 99.96% shows 99 in the ring and must not say 100% in the label or tooltip.
+  const nearly = summaryOf(renderRow("codex", { windows: [{ name: "5-hour", usedPercent: 99.96, windowSeconds: 18_000, resetAt: "2026-12-03T15:00:00Z" }] }, {}, now));
+  assert.match(nearly, /quota-ring-value" aria-hidden="true">99</);
+  assert.match(nearly, /aria-label="5-hour: 99\.9% used/);
+  assert.match(nearly, /<span>99\.9% used<\/span>/);
+  assert.doesNotMatch(nearly, /100% used/);
+  const full = summaryOf(renderRow("codex", { windows: [{ name: "5-hour", usedPercent: 100, windowSeconds: 18_000, resetAt: "2026-12-03T15:00:00Z" }] }, {}, now));
+  assert.match(full, /aria-label="5-hour: 100% used/);
+  // A grouped ring names its group once, and grouped rings have their own focus keys.
+  const grouped = summaryOf(renderRow("antigravity", { windows: [
+    { name: "Gemini Models · Five Hour Limit", group: "Gemini Models", usedPercent: 50, windowSeconds: 18_000 },
+    { name: "Gemini Models · Weekly Limit", group: "Gemini Models", usedPercent: 20, windowSeconds: 604_800 },
+  ] }, {}, now));
+  assert.match(grouped, /aria-label="Gemini Models · Five Hour Limit: 50% used"/);
+  assert.doesNotMatch(grouped, /Gemini Models · Gemini Models/);
+  assert.deepEqual([...grouped.matchAll(/data-focus-key="(ring:[^"]*)"/g)].map((match) => match[1]), ["ring:antigravity:short", "ring:antigravity:weekly"]);
+  // A group missing from the window's name is still named.
+  const unnamed = summaryOf(renderRow("antigravity", { windows: [{ name: "Five Hour Limit", group: "Gemini Models", usedPercent: 50, windowSeconds: 18_000 }] }, {}, now));
+  assert.match(unnamed, /aria-label="Gemini Models · Five Hour Limit: 50% used"/);
 });
 
 test("rows place windows in the short, weekly and other columns and keep extra windows for the details", () => {
@@ -612,6 +641,7 @@ test("OpenRouter without a spending limit shows this month's spend against what 
   assert.match(summary, /quota-row-note">\$8\.10 balance</);
   // $0.60 of $8.70 is 6.9%; Dec 3 12:00 is 8.06% of December.
   assert.deepEqual(ringReadings(summary), ["6% $0.60 spent · $8.10 left"]);
+  assert.match(summary, /data-focus-key="ring:openrouter:default:month"/);
   assert.match(summary, /class="quota-ring-arc"[^>]*stroke-dasharray="6\.9/);
   assert.match(summary, /<span>8\% of window elapsed<\/span>|<span>8% of window elapsed<\/span>/);
   // Expanded, the same reading is a bar with the month's tick.

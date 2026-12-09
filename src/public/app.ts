@@ -610,8 +610,9 @@ function quotaBar(percent: number, window: QuotaWindow, now: number, refreshedAt
 
 /** A ring for a row's summary: the arc is the share used, the outer tick how far the window has run, and the whole
  * percent sits in the middle, rounded down so a limit with anything left never reads as full. Hovering, focusing or
- * tapping it shows the exact reading. */
-function quotaRing(percent: number, window: QuotaWindow, now: number, refreshedAt: string | undefined, text: { title: string; used: string }): string {
+ * tapping it shows the exact reading. `id` names the ring within the grid: it is the focus key that keeps focus and an
+ * open tooltip across the minute redraw, and it links the ring to its tooltip, which moves to <body> while shown. */
+function quotaRing(percent: number, window: QuotaWindow, now: number, refreshedAt: string | undefined, text: { id: string; title: string; used: string }): string {
   const RING_SIZE = 44;
   const RING_RADIUS = 16;
   const shown = Math.min(Math.max(percent, 0), 100);
@@ -627,17 +628,26 @@ function quotaRing(percent: number, window: QuotaWindow, now: number, refreshedA
     tick = `<line class="quota-ring-tick" ${at(RING_RADIUS - 2.5, 1)} ${at(RING_RADIUS + 5, 2)}/>`;
   }
   const elapsed = position === null ? "" : `<span>${Math.floor(position * 10) / 10}% of window elapsed</span>`;
-  const reset = window.resetAt ? `<span>Resets: ${escapeHtml(formatRefreshTime(window.resetAt))}</span>` : "";
-  const tooltip = `<span class="quota-now-tooltip"><strong>${escapeHtml(text.title)}</strong><span>${escapeHtml(text.used)}</span>${elapsed}${reset}<span>Snapshot: ${escapeHtml(formatRefreshTime(refreshedAt))}</span></span>`;
+  // A reading whose window has since rolled over shows no reset, as its countdown and tick do not.
+  const upcoming = upcomingReset(window, now);
+  const reset = upcoming ? `<span>Resets: ${escapeHtml(formatRefreshTime(upcoming))}</span>` : "";
+  const tooltipId = `quota-ring-tip-${text.id.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+  const tooltip = `<span class="quota-now-tooltip" id="${escapeHtml(tooltipId)}" role="tooltip" hidden><strong>${escapeHtml(text.title)}</strong><span>${escapeHtml(text.used)}</span>${elapsed}${reset}<span>Snapshot: ${escapeHtml(formatRefreshTime(refreshedAt))}</span></span>`;
   const label = `${text.title}: ${text.used}${position === null ? "" : `, ${Math.floor(position)}% of window elapsed`}`;
-  return `<button class="quota-ring" type="button" aria-label="${escapeHtml(label)}"><svg width="${RING_SIZE}" height="${RING_SIZE}" viewBox="0 0 ${RING_SIZE} ${RING_SIZE}" aria-hidden="true"><circle class="quota-ring-track" cx="${middle}" cy="${middle}" r="${RING_RADIUS}"/>${arc}${tick}</svg><span class="quota-ring-value" aria-hidden="true">${Math.floor(shown)}</span>${tooltip}</button>`;
+  return `<button class="quota-ring" type="button" data-focus-key="${escapeHtml(`ring:${text.id}`)}" aria-label="${escapeHtml(label)}" aria-describedby="${escapeHtml(tooltipId)}"><svg width="${RING_SIZE}" height="${RING_SIZE}" viewBox="0 0 ${RING_SIZE} ${RING_SIZE}" aria-hidden="true"><circle class="quota-ring-track" cx="${middle}" cy="${middle}" r="${RING_RADIUS}"/>${arc}${tick}</svg><span class="quota-ring-value" aria-hidden="true">${Math.floor(shown)}</span>${tooltip}</button>`;
 }
 
 /** A summary cell drawn as a ring, with its name over a second line (the countdown, group or run-out date). A countdown
  * drops its "resets" lead on narrow screens, where the line has little room. */
-function quotaRingCell(percent: number, window: QuotaWindow, now: number, refreshedAt: string | undefined, text: { title: string; used: string; label: string; labelTitle?: string; sub?: string; subLead?: string; tone?: string }): string {
+function quotaRingCell(percent: number, window: QuotaWindow, now: number, refreshedAt: string | undefined, text: { id: string; title: string; used: string; label: string; labelTitle?: string; sub?: string; subLead?: string; tone?: string }): string {
   const lead = text.sub && text.subLead ? `<span class="quota-cell-inline-reset">${escapeHtml(text.subLead)} </span>` : "";
   return `<div class="quota-cell has-ring${text.tone ? ` is-${text.tone}` : ""}">${quotaRing(percent, window, now, refreshedAt, text)}<div class="quota-ring-text"><span class="quota-cell-label"${text.labelTitle ? ` title="${escapeHtml(text.labelTitle)}"` : ""}>${escapeHtml(text.label)}</span>${text.sub ? `<span class="quota-cell-sub">${lead}${escapeHtml(text.sub)}</span>` : ""}</div></div>`;
+}
+
+/** "N% used" for a ring's label and tooltip. Like the number in the ring, a window with anything left never reads as
+ * fully used, however the share rounds. */
+function ringUsed(percent: number): string {
+  return `${formatPercent(percent < 100 ? Math.min(percent, 99.9) : percent)}% used`;
 }
 
 function quotaTextCell(value: string, label = "", tone = "", title = ""): string {
@@ -647,7 +657,7 @@ function quotaTextCell(value: string, label = "", tone = "", title = ""): string
 /** A window's cell: used percent, short name and reset countdown, drawn as a ring in a row's summary or over a bar with
  * the elapsed-time tick in its details. A grouped summary names the group instead of the countdown, which its group row
  * shows. */
-function quotaWindowCell(window: QuotaWindow, now: number, refreshedAt: string | undefined, group?: string, visual: QuotaVisual = "bar"): string {
+function quotaWindowCell(window: QuotaWindow, now: number, refreshedAt: string | undefined, group?: string, visual: QuotaVisual = "bar", ringId = ""): string {
   const name = group ? `${windowShortName(window)} max` : windowShortName(window);
   const percent = window.usedPercent;
   if (percent == null) return window.valueLabel ? quotaTextCell(window.valueLabel, name) : `<div class="quota-cell is-unavailable"><div class="quota-cell-reading"><span class="quota-cell-label">${escapeHtml(name)} · Not available</span></div></div>`;
@@ -658,8 +668,13 @@ function quotaWindowCell(window: QuotaWindow, now: number, refreshedAt: string |
   const extra = group ? `<span class="quota-cell-group"> · ${escapeHtml(group)}</span>` : left ? `<span class="quota-cell-inline-reset"> · resets ${escapeHtml(left)}</span>` : "";
   const title = [group, reset ? timeUntil(reset, now) : ""].filter(Boolean).join(" · ");
   const sub = group || left;
-  if (visual === "ring") return quotaRingCell(percent, window, now, refreshedAt, { title: group ? `${group} · ${window.name || name}` : window.name || name, used: `${formatPercent(percent)}% used`,
-    label: name, labelTitle: title, sub: group || left, subLead: group ? "" : "resets" });
+  if (visual === "ring") {
+    // A grouped window's name usually starts with its group already.
+    const full = window.name || name;
+    const ringTitle = group && !full.startsWith(group) ? `${group} · ${full}` : full;
+    return quotaRingCell(percent, window, now, refreshedAt, { id: ringId || full, title: ringTitle, used: ringUsed(percent),
+      label: name, labelTitle: title, sub: group || left, subLead: group ? "" : "resets" });
+  }
   return `<div class="quota-cell"><div class="quota-cell-reading"><span class="quota-cell-value">${formatPercent(percent)}%</span><span class="quota-cell-label"${title ? ` title="${escapeHtml(title)}"` : ""}>${escapeHtml(name)}${extra}</span></div>${quotaBar(percent, window, now, refreshedAt)}${sub ? `<span class="quota-cell-sub">${escapeHtml(sub)}</span>` : ""}</div>`;
 }
 
@@ -687,14 +702,14 @@ function quotaCellsHtml(placed: Record<QuotaColumn, string | null>): string {
 }
 
 /** The summary for windows split into groups: the most-used window of each column, named after its group. */
-function groupedSummaryCells(windows: QuotaWindow[], now: number, refreshedAt: string | undefined, visual: QuotaVisual = "bar"): QuotaCell[] {
+function groupedSummaryCells(windows: QuotaWindow[], now: number, refreshedAt: string | undefined, visual: QuotaVisual = "bar", rowKey = ""): QuotaCell[] {
   const worst = new Map<QuotaColumn, QuotaWindow>();
   for (const window of windows) {
     const column = quotaColumn(window);
     const current = worst.get(column);
     if (!current || (window.usedPercent ?? -1) > (current.usedPercent ?? -1)) worst.set(column, window);
   }
-  return [...worst].map(([column, window]) => ({ column, html: quotaWindowCell(window, now, refreshedAt, window.group, visual) }));
+  return [...worst].map(([column, window]) => ({ column, html: quotaWindowCell(window, now, refreshedAt, window.group, visual, `${rowKey}:${column}`) }));
 }
 
 function utcPeriod(reset: "daily" | "weekly" | "monthly", now: number): { start: number; end: number } {
@@ -758,7 +773,7 @@ function openRouterMonthSentence(month: OpenRouterMonth): string {
 }
 
 /** An OpenRouter key's summary: its spending limit as a quota window, or else this month's spend, or else lifetime spend. */
-function openRouterSummaryCells(quota: Quota, now: number, refreshedAt: string | undefined, visual: QuotaVisual = "bar"): QuotaCell[] {
+function openRouterSummaryCells(quota: Quota, now: number, refreshedAt: string | undefined, visual: QuotaVisual = "bar", rowKey = ""): QuotaCell[] {
   const limit = quota?.spendingLimit;
   if (limit) {
     const reset = limit.reset === "daily" || limit.reset === "weekly" || limit.reset === "monthly" ? limit.reset : null;
@@ -789,7 +804,7 @@ function openRouterSummaryCells(quota: Quota, now: number, refreshedAt: string |
     const roundsToLimit = remaining > 0 && money(used) === money(limit.limitUsd);
     const usedText = roundsToLimit ? limit.limitUsd >= 0.01 ? `>${money(limit.limitUsd - 0.01)}` : "<$0.01" : remainingMoney(used);
     const title = `${usedText} of ${remainingMoney(limit.limitUsd)} used${period ? ` · ${timeUntil(new Date(period.end).toISOString(), now)}` : reset === null && limit.reset === null ? " · all time" : ""}`;
-    if (visual === "ring") return [{ column, meter: true, html: quotaRingCell(percent, window, now, refreshedAt, { title: `Key limit${reset ? ` · ${reset} (UTC)` : ""}`, used: title,
+    if (visual === "ring") return [{ column, meter: true, html: quotaRingCell(percent, window, now, refreshedAt, { id: `${rowKey}:limit`, title: `Key limit${reset ? ` · ${reset} (UTC)` : ""}`, used: title,
       label: `${remainingMoney(remaining)} left of ${remainingMoney(limit.limitUsd)}`, labelTitle: title, sub: left, subLead: "resets" }) }];
     const html = `<div class="quota-cell"><div class="quota-cell-reading"><span class="quota-cell-value">${formatPercent(shown)}%</span><span class="quota-cell-label" title="${escapeHtml(title)}">${escapeHtml(`${remainingMoney(remaining)} left of ${remainingMoney(limit.limitUsd)}`)}${left ? `<span class="quota-cell-inline-reset"> · resets ${escapeHtml(left)}</span>` : ""}</span></div>${quotaBar(percent, window, now, refreshedAt)}${left ? `<span class="quota-cell-sub">${escapeHtml(left)}</span>` : ""}</div>`;
     return [{ column, meter: true, html }];
@@ -802,7 +817,7 @@ function openRouterSummaryCells(quota: Quota, now: number, refreshedAt: string |
     // The run-out date leads the label on wide screens so a narrow column cuts the balance, not the date; below 900px
     // it moves to the line under the bar, where countdowns go.
     const out = month.runsOut === null ? "" : `out ~${shortDate(month.runsOut)}`;
-    if (visual === "ring") return [{ column: "other", meter: true, html: quotaRingCell(month.percent, month.window, now, refreshedAt, { title: "This UTC month", used: openRouterMonthSentence(month),
+    if (visual === "ring") return [{ column: "other", meter: true, html: quotaRingCell(month.percent, month.window, now, refreshedAt, { id: `${rowKey}:month`, title: "This UTC month", used: openRouterMonthSentence(month),
       label: `${remainingMoney(month.spent)} spent`, labelTitle: openRouterMonthSentence(month), sub: out || `${remainingMoney(month.balance)} left`, tone: out ? "warning" : "" }) }];
     const label = out ? `<span class="quota-cell-inline-reset">${escapeHtml(out)} · </span>${escapeHtml(`${remainingMoney(month.balance)} left`)}` : escapeHtml(`this month · ${remainingMoney(month.balance)} left`);
     return [{ column: "other", meter: true, html: `<div class="quota-cell${out ? " is-warning" : ""}"><div class="quota-cell-reading"><span class="quota-cell-value">${escapeHtml(remainingMoney(month.spent))}</span><span class="quota-cell-label" title="${escapeHtml(openRouterMonthSentence(month))}">${label}</span></div>${quotaBar(month.percent, month.window, now, refreshedAt)}${out ? `<span class="quota-cell-sub">${escapeHtml(out)}</span>` : ""}</div>` }];
@@ -954,9 +969,9 @@ function quotaRow(key: string, id: string, provider: Provider, quota: Quota, pro
   const windows = id === "openrouter" ? [] : quota?.windows ?? [];
   const grouped = windows.some((window) => window.group);
   const status = provider.status === "disabled" ? "off" : provider.status === "error" ? "error" : provider.configured ? "connected" : "setup needed";
-  const cells = id === "openrouter" ? openRouterSummaryCells(quota, now, refreshedAt, "ring")
-    : grouped ? groupedSummaryCells(windows, now, refreshedAt, "ring")
-      : windows.map((window) => ({ column: quotaColumn(window), html: quotaWindowCell(window, now, refreshedAt, undefined, "ring"), percent: window.usedPercent }));
+  const cells = id === "openrouter" ? openRouterSummaryCells(quota, now, refreshedAt, "ring", key)
+    : grouped ? groupedSummaryCells(windows, now, refreshedAt, "ring", key)
+      : windows.map((window, index) => ({ column: quotaColumn(window), html: quotaWindowCell(window, now, refreshedAt, undefined, "ring", `${key}:${index}`), percent: window.usedPercent }));
   const message = quota?.error || (provider.configured ? "Not available" : "Configure credentials on server");
   const summaryCells = cells.length ? quotaCellsHtml(placeQuotaCells(cells).placed) : `<div class="quota-row-message${quota?.error ? " is-danger" : ""}">${escapeHtml(message)}</div>`;
   const resetCredits = activeResetCredits(quota, now);
