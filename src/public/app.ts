@@ -598,9 +598,10 @@ function upcomingReset(window: QuotaWindow | undefined, now: number): string | n
   return window?.resetAt && Date.parse(window.resetAt) > now ? window.resetAt : null;
 }
 
-/** The id of a ring's or tick's tooltip, made from the meter's id within the grid. */
+/** The id of a ring's or tick's tooltip, made from the meter's id within the grid. Each character outside letters,
+ * digits and "-" becomes "_" and its hex code, so different meter ids never share a tooltip id. */
 function quotaTipId(kind: "ring" | "tick", id: string): string {
-  return `quota-${kind}-tip-${id.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+  return `quota-${kind}-tip-${id.replace(/[^a-zA-Z0-9-]/g, (char) => `_${char.charCodeAt(0).toString(16)}_`)}`;
 }
 
 /** A bar's elapsed-time tick. `id` names it within the grid, like a ring's: it is the focus key that keeps focus and an
@@ -861,7 +862,8 @@ function quotaGroupRows(windows: QuotaWindow[], now: number, refreshedAt: string
   for (const window of windows) groups.set(window.group ?? "", [...(groups.get(window.group ?? "") ?? []), window]);
   const overflow: QuotaWindow[] = [];
   const rows = [...groups].map(([group, members]) => {
-    const { placed, overflow: extra } = placeQuotaCells(members.map((window) => ({ column: quotaColumn(window), html: quotaWindowCell(window, now, refreshedAt, undefined, "bar", `${rowKey}:${group}:${window.name}`), percent: window.usedPercent, window })));
+    // A group's windows are told apart by their order, since two can share a name.
+    const { placed, overflow: extra } = placeQuotaCells(members.map((window, index) => ({ column: quotaColumn(window), html: quotaWindowCell(window, now, refreshedAt, undefined, "bar", `${rowKey}:${group}:${index}`), percent: window.usedPercent, window })));
     overflow.push(...extra.map((cell) => cell.window));
     return `<div class="quota-subrow"><div class="quota-subrow-name">${escapeHtml(group || "Other")}</div>${quotaCellsHtml(placed)}<div class="quota-subrow-end"></div></div>`;
   }).join("");

@@ -313,7 +313,7 @@ test("Antigravity cards name every agy bucket and show no reset that is unknown 
   const groups = [...html.matchAll(/class="quota-subrow-name">([^<]*)</g)].map((match) => match[1]);
   assert.deepEqual(groups, ["Gemini Models", "Claude and GPT models"]);
   // Group rows' ticks have their own focus keys.
-  assert.ok(html.includes('data-focus-key="tick:antigravity:Gemini Models:Gemini Models · Five Hour Limit"'));
+  assert.ok(html.includes('data-focus-key="tick:antigravity:Gemini Models:1"'));
   for (const text of ['data-icon="antigravity"', "var(--antigravity)"]) assert.ok(html.includes(text), `Missing ${text}`);
   // A 1970 date renders with its year followed by a comma; the bare digits can appear in the marker's raw position.
   assert.doesNotMatch(html, /Remaining|No balance reported|1970,/);
@@ -532,18 +532,18 @@ test("collapsed rows draw rings with a tick and tooltip, and the expanded row ad
   // Narrow screens hide the "resets" lead and keep the countdown.
   assert.match(summary, /<span class="quota-cell-sub"><span class="quota-cell-inline-reset">resets <\/span>3h 0m<\/span>/);
   // 2 of 5 hours and 5 of 7 days have passed.
-  assert.match(summary, /quota-now-tooltip" id="quota-ring-tip-codex_0" role="tooltip" hidden><strong>5-hour<\/strong><span>42% used<\/span><span class="quota-tip-more" id="quota-ring-tip-codex_0-more"><span>40% of window elapsed<\/span><span>Resets: /);
+  assert.match(summary, /quota-now-tooltip" id="quota-ring-tip-codex_3a_0" role="tooltip" hidden><strong>5-hour<\/strong><span>42% used<\/span><span class="quota-tip-more" id="quota-ring-tip-codex_3a_0-more"><span>40% of window elapsed<\/span><span>Resets: /);
   // Each ring has a focus key, so focus and an open tooltip survive the minute redraw. Its name is the tooltip's reading
   // and its description the tooltip's other lines, linked by id because the tooltip moves to <body> while shown, so a
   // screen reader hears each once.
-  assert.match(summary, /<button class="quota-ring" type="button" data-focus-key="ring:codex:1" aria-label="weekly: 91% used" aria-describedby="quota-ring-tip-codex_1-more">/);
-  assert.match(summary, /id="quota-ring-tip-codex_1-more"><span>71\.4% of window elapsed<\/span>/);
+  assert.match(summary, /<button class="quota-ring" type="button" data-focus-key="ring:codex:1" aria-label="weekly: 91% used" aria-describedby="quota-ring-tip-codex_3a_1-more">/);
+  assert.match(summary, /id="quota-ring-tip-codex_3a_1-more"><span>71\.4% of window elapsed<\/span>/);
   assert.equal(summary.match(/<line class="quota-ring-tick"/g)?.length, 2);
   // Expanded, the rings stay and each window also gets a bar with the same tick. Neither changes colour however full.
   assert.equal(details.match(/<div class="bar/g)?.length, 2);
   assert.match(details, /<div class="bar"><span style="width:42%"><\/span><button class="quota-now-marker" style="left:40%/);
   // Each tick names its window, keeps focus across the redraw, and is described by its tooltip's lines.
-  assert.match(details, /<button class="quota-now-marker" style="left:40%" type="button" data-focus-key="tick:codex:detail:0" aria-label="Time elapsed in 5-hour" aria-describedby="quota-tick-tip-codex_detail_0-more"><span class="quota-now-tooltip" id="quota-tick-tip-codex_detail_0" role="tooltip" hidden><strong>Time elapsed<\/strong><span class="quota-tip-more" id="quota-tick-tip-codex_detail_0-more"><span>40% of window elapsed/);
+  assert.match(details, /<button class="quota-now-marker" style="left:40%" type="button" data-focus-key="tick:codex:detail:0" aria-label="Time elapsed in 5-hour" aria-describedby="quota-tick-tip-codex_3a_detail_3a_0-more"><span class="quota-now-tooltip" id="quota-tick-tip-codex_3a_detail_3a_0" role="tooltip" hidden><strong>Time elapsed<\/strong><span class="quota-tip-more" id="quota-tick-tip-codex_3a_detail_3a_0-more"><span>40% of window elapsed/);
   assert.match(details, /data-focus-key="tick:codex:detail:1" aria-label="Time elapsed in weekly"/);
   assert.match(details, /<div class="bar"><span style="width:91%">/);
   // A window without its length or start has a ring but no tick.
@@ -584,6 +584,26 @@ test("a ring's tooltip and label follow its countdown and never read as full whi
   // A group missing from the window's name is still named.
   const unnamed = summaryOf(renderRow("antigravity", { windows: [{ name: "Five Hour Limit", group: "Gemini Models", usedPercent: 50, windowSeconds: 18_000 }] }, {}, now));
   assert.match(unnamed, /aria-label="Gemini Models · Five Hour Limit: 50% used"/);
+});
+
+test("rings and ticks keep distinct focus keys and tooltip ids when windows share a name", () => {
+  const now = Date.parse("2026-12-03T12:00:00Z");
+  // Two buckets in one group with the same display name, and names that differ only in punctuation.
+  const html = renderRow("antigravity", { windows: [
+    { name: "Model A", group: "G", usedPercent: 20, windowSeconds: 18_000, resetAt: "2026-12-03T15:00:00Z" },
+    { name: "Model A", group: "G", usedPercent: 40, windowSeconds: 604_800, resetAt: "2026-12-06T12:00:00Z" },
+    { name: "Model_A", group: "G", usedPercent: 60, windowSeconds: 2_592_000, resetAt: "2026-12-20T12:00:00Z" },
+  ] }, {}, now);
+  const keys = [...html.matchAll(/data-focus-key="((?:ring|tick):[^"]*)"/g)].map((match) => match[1]);
+  const tips = [...html.matchAll(/class="quota-now-tooltip" id="([^"]*)"/g)].map((match) => match[1]);
+  assert.ok(keys.filter((key) => key.startsWith("tick:")).length >= 3);
+  assert.equal(new Set(keys).size, keys.length, keys.join(", "));
+  assert.equal(new Set(tips).size, tips.length, tips.join(", "));
+  // Every description points at lines inside its own tooltip.
+  for (const [, tip, more] of html.matchAll(/class="quota-now-tooltip" id="([^"]*)"[^>]*>.*?id="([^"]*)"/g)) assert.equal(more, `${tip}-more`);
+  // Escaping never maps two ids to one.
+  const ids = runInNewContext(`${renderer}\n[quotaTipId("tick", "Model A"), quotaTipId("tick", "Model_A"), quotaTipId("tick", "Model:A")];`, {});
+  assert.equal(new Set(ids).size, 3);
 });
 
 test("rows place windows in the short, weekly and other columns and keep extra windows for the details", () => {
