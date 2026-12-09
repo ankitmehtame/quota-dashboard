@@ -625,7 +625,9 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
 .quota-row .quota-now-marker { top: -4px; bottom: -4px; width: 2px; }
 /* A row's summary draws each window as a ring: the arc is the share used and the outer tick how far the window has run.
    Its details draw the same windows as bars. */
-.quota-cell.has-ring { display: flex; align-items: center; gap: 9px; }
+/* The text sits beside the ring while it has room for its lines, and drops under the ring, at the cell's full width,
+   whenever the cell is too narrow for that: at any screen width, since the desktop grid's cells narrow too. */
+.quota-cell.has-ring { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 9px; }
 .quota-ring { --ring-size: 44px; position: relative; flex: 0 0 auto; display: grid; place-items: center; width: var(--ring-size); height: var(--ring-size); padding: 0; border: 0; border-radius: 50%; background: none; cursor: pointer; }
 .quota-ring svg { display: block; width: 100%; height: 100%; overflow: visible; }
 .quota-ring-track, .quota-ring-arc { fill: none; stroke-width: 5; }
@@ -638,9 +640,11 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
 .quota-ring:focus-visible { outline: 2px solid var(--action); outline-offset: 1px; }
 /* The lines a ring or tick is described by sit in one span; it adds no gap of its own. */
 .quota-now-tooltip .quota-tip-more { margin-top: 0; }
-.quota-ring-text { display: grid; gap: 2px; min-width: 0; line-height: 1.25; }
-.quota-cell.has-ring .quota-cell-label { overflow: hidden; color: var(--text); font-size: 13px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
-.quota-cell.has-ring .quota-cell-sub { display: block; margin: 0; color: var(--muted); font-size: 11.5px; }
+.quota-ring-text { display: grid; flex: 1 1 72px; gap: 2px; min-width: 0; line-height: 1.25; }
+/* A ring's two lines wrap onto a second line rather than cut a run-out date, a group or the month; only a third is cut. */
+.quota-cell.has-ring .quota-cell-label, .quota-cell.has-ring .quota-cell-sub { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; white-space: normal; overflow-wrap: break-word; }
+.quota-cell.has-ring .quota-cell-label { color: var(--text); font-size: 13px; font-weight: 500; }
+.quota-cell.has-ring .quota-cell-sub { margin: 0; color: var(--muted); font-size: 11.5px; }
 .quota-cell.has-ring.is-warning .quota-cell-label, .quota-cell.has-ring.is-warning .quota-cell-sub { color: var(--orange); }
 .quota-row-details .bar { height: 8px; margin: 8px 0 6px; }
 .quota-detail-meters { display: grid; gap: 12px; }
@@ -719,7 +723,7 @@ button.quota-reset-chip.is-expiring:hover { border-color: var(--orange); color: 
   .quota-cell-label { font-size: 11px; }
   .quota-cell-sub { display: block; margin-top: 3px; color: var(--muted); font-size: 10px; }
   .quota-row .bar { margin-top: 4px; }
-  .quota-cell.has-ring { gap: 6px; }
+  .quota-cell.has-ring { column-gap: 6px; }
   .quota-ring { --ring-size: 38px; }
   .quota-ring-value { font-size: 10px; }
   .quota-cell.has-ring .quota-cell-label { font-size: 12px; }
@@ -728,9 +732,4 @@ button.quota-reset-chip.is-expiring:hover { border-color: var(--orange); color: 
   .quota-subrow { margin-bottom: 10px; }
   .quota-subrow-name { flex: 1 1 100%; padding-left: 0; }
   .quota-subrow-end { display: none; }
-}
-/* The narrowest phones put each ring's text under it, so the name and a run-out date get the cell's full width. */
-@media (max-width: 420px) {
-  .quota-cell.has-ring { flex-direction: column; align-items: flex-start; gap: 4px; }
-  .quota-ring-text { width: 100%; }
 }
