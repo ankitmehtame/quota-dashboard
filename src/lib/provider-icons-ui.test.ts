@@ -5,7 +5,7 @@ import { runInNewContext } from "node:vm";
 
 const app = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
 const presentation = app.slice(app.indexOf("const escapeHtml ="), app.indexOf("const HOT_USAGE_POLL_INTERVAL_MS"));
-const behavior = app.slice(app.indexOf("function markFailedIcon("), app.indexOf("bindHeaderRefreshTooltip();", app.indexOf("function markFailedIcon(")));
+const behavior = app.slice(app.indexOf("function markFailedIcon("), app.indexOf("bindRefreshTooltip();", app.indexOf("function markFailedIcon(")));
 
 test("opening and visibility checks use only the server and update icons from the opening snapshot", async () => {
   const listeners = new Map<string, (event?: unknown) => void>();

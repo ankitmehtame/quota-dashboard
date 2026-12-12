@@ -5,7 +5,9 @@ import { runInNewContext } from "node:vm";
 
 const app = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
 const formatter = app.slice(app.indexOf("function formatHeaderRefresh("), app.indexOf("function renderHeaderRefresh("));
-const renderer = app.slice(app.indexOf("function formatRefreshTime("), app.indexOf("function bindHeaderRefreshTooltip("));
+const renderer = app.slice(app.indexOf("function formatRefreshTime("), app.indexOf("/** Refresh all's popup opens on mouse hover"));
+const styles = readFileSync(new URL("../public/styles.css", import.meta.url), "utf8");
+const html = readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
 const now = Date.parse("2026-10-09T12:00:00.000Z");
 const FixedDate = class extends Date { static now() { return now; } };
 
@@ -29,31 +31,119 @@ test("header refresh label formats completed time units and invalid timestamps",
   assert.equal(format(undefined), "Refreshed —");
 });
 
-test("header renderer prefers cache fetchedAt, falls back to serverNow, and clears invalid tooltip times", () => {
-  const label = { textContent: "" };
-  const tooltip = { textContent: "" };
+test("Refresh all's icon is green within the hour and yellow after it, and its popup says how long ago and when", () => {
+  const classes = new Set<string>();
+  const button = { classList: { toggle(name: string, on: boolean) { if (on) classes.add(name); else classes.delete(name); } } };
+  const tooltip = { innerHTML: "" };
+  const positioned: unknown[] = [];
   const state: { hour12: boolean; dashboard: { serverNow: string; cache?: { fetchedAt: string } } } = {
     hour12: false,
     dashboard: { serverNow: "2026-10-09T11:36:00.000Z" },
   };
-  const render = () => runInNewContext(`${renderer}\nrenderHeaderRefresh();`, {
+  const context = {
     Date: FixedDate,
-    state,
-    $: (selector: string) => selector === "#header-refresh-label" ? label : selector === "#header-refresh-tooltip" ? tooltip : {},
-  });
+    Intl: { DateTimeFormat: class { format() { return "Oct 9, 11:36"; } } },
+    state, escapeHtml: String, activeQuotaTooltip: null as { tooltip: unknown } | null,
+    positionQuotaTooltip: (...args: unknown[]) => positioned.push(args),
+    document: { getElementById: (id: string) => id === "refresh-button" ? button : id === "refresh-freshness" ? tooltip : null },
+  };
+  const render = runInNewContext(`const STALE_REFRESH_MS = 60 * 60_000;\n${renderer}\nrenderHeaderRefresh;`, context) as () => void;
 
+  // Falls back to the server's time when there is no cache time.
   render();
-  assert.equal(label.textContent, "Refreshed 24m ago");
-  assert.ok(tooltip.textContent);
+  assert.deepEqual([...classes], ["is-fresh"]);
+  assert.equal(tooltip.innerHTML, "<strong>Refreshed 24m ago</strong><span>Oct 9, 11:36</span>");
+  assert.equal(positioned.length, 0, "a closed popup is not moved");
 
+  // Prefers the cache time; exactly an hour is still fresh, and anything older is stale.
+  state.dashboard = { serverNow: "2026-10-09T11:36:00.000Z", cache: { fetchedAt: "2026-10-09T11:00:00.000Z" } };
+  render();
+  assert.deepEqual([...classes], ["is-fresh"]);
   state.dashboard = { serverNow: "2026-10-09T11:36:00.000Z", cache: { fetchedAt: "2026-10-09T10:55:00.000Z" } };
+  context.activeQuotaTooltip = { tooltip };
   render();
-  assert.equal(label.textContent, "Refreshed 1h 5m ago");
+  assert.deepEqual([...classes], ["is-stale"]);
+  assert.equal(tooltip.innerHTML, "<strong>Refreshed 1h 5m ago</strong><span>Oct 9, 11:36</span><span>Over an hour old</span>");
+  assert.deepEqual(positioned, [[button, tooltip]], "an open popup is placed again for its new text");
 
+  // An unknown time shows neither colour.
   state.dashboard = { serverNow: "invalid" };
   render();
-  assert.equal(label.textContent, "Refreshed —");
-  assert.equal(tooltip.textContent, "Refresh time unavailable");
+  assert.deepEqual([...classes], []);
+  assert.equal(tooltip.innerHTML, "<strong>Refresh time unavailable</strong>");
+});
+
+test("the header has no refreshed-time line; Refresh all carries the popup and colours only its icon", () => {
+  assert.doesNotMatch(html, /header-refresh/);
+  assert.match(html, /id="refresh-button"[^>]*aria-describedby="refresh-freshness"/);
+  assert.doesNotMatch(html, /id="refresh-button"[^>]*title=/);
+  assert.match(html, /<span class="quota-now-tooltip" id="refresh-freshness" role="tooltip" hidden>/);
+  assert.match(styles, /\.refresh-button\.is-fresh \.refresh-icon\s*\{\s*color:\s*var\(--fresh\)/);
+  assert.match(styles, /\.refresh-button\.is-stale \.refresh-icon\s*\{\s*color:\s*var\(--stale\)/);
+  assert.match(styles, /#refresh-button\s*\{[^}]*-webkit-touch-callout:\s*none/);
+});
+
+test("a long press on Refresh all opens its popup and does not refresh; a tap or a scroll does neither", () => {
+  const binding = app.slice(app.indexOf("function bindRefreshTooltip("), app.indexOf("function formatRenewalDate("));
+  type Handler = (event: Record<string, unknown>) => void;
+  const handlers = new Map<string, Handler>();
+  const button = { addEventListener(name: string, handler: Handler) { handlers.set(name, handler); } };
+  let opened = 0;
+  let pending: (() => void) | null = null;
+  let clock = 0;
+  const context = {
+    Date: { now: () => clock }, Math,
+    window: { setTimeout(handler: () => void) { pending = handler; return 1; }, clearTimeout() { pending = null; } },
+    document: { getElementById: () => button },
+    bindQuotaTooltipTrigger: (_anchor: unknown, _tooltip: unknown, showOnClick: boolean, focusVisibleOnly: boolean) => { assert.equal(showOnClick, false); assert.equal(focusVisibleOnly, true); },
+    quotaTooltipOpeners: { get: () => () => { opened += 1; } },
+  };
+  runInNewContext(`const REFRESH_LONG_PRESS_MS = 500;\n${binding}\nbindRefreshTooltip();`, context);
+  const event = (extra: Record<string, unknown> = {}) => {
+    const record = { prevented: false, stopped: false, preventDefault() { record.prevented = true; }, stopImmediatePropagation() { record.stopped = true; }, ...extra };
+    return record;
+  };
+  const touch = { pointerType: "touch", clientX: 10, clientY: 10 };
+
+  // A held touch opens the popup once its timer runs, and the click on release is swallowed.
+  handlers.get("pointerdown")!(event(touch));
+  (pending as (() => void) | null)?.();
+  assert.equal(opened, 1);
+  handlers.get("pointerup")!(event(touch));
+  const release = event();
+  handlers.get("click")!(release);
+  assert.ok(release.prevented && release.stopped);
+
+  // The next tap refreshes as usual.
+  handlers.get("pointerdown")!(event(touch));
+  handlers.get("pointerup")!(event(touch));
+  const tap = event();
+  handlers.get("click")!(tap);
+  assert.ok(!tap.prevented && !tap.stopped);
+  assert.equal(pending, null, "releasing early cancels the long press");
+
+  // A finger that moves to scroll cancels it.
+  handlers.get("pointerdown")!(event(touch));
+  handlers.get("pointermove")!(event({ ...touch, clientY: 40 }));
+  assert.equal(pending, null);
+
+  // Android's context menu for a long press opens the popup instead.
+  handlers.get("pointerdown")!(event(touch));
+  clock += 450;
+  const menu = event();
+  handlers.get("contextmenu")!(menu);
+  assert.ok(menu.prevented);
+  assert.equal(opened, 2);
+  const androidRelease = event();
+  handlers.get("click")!(androidRelease);
+  assert.ok(androidRelease.stopped);
+
+  // A mouse press never starts a long press, and a right click keeps the browser's menu.
+  handlers.get("pointerdown")!(event({ pointerType: "mouse", clientX: 0, clientY: 0 }));
+  assert.equal(pending, null);
+  const rightClick = event();
+  handlers.get("contextmenu")!(rightClick);
+  assert.ok(!rightClick.prevented);
 });
 
 test("shared quota and refresh tooltip triggers support hover, focus, touch clicks, and dismissal", () => {
@@ -149,7 +239,7 @@ test("a quota redraw brings back a hover-opened reset tooltip while the pointer 
 test("a quota redraw reopens a focused tooltip only if it was open", () => {
   const render = app.slice(app.indexOf("function renderQuotas("), app.indexOf("function toggleQuotaRow("));
   const bind = app.slice(app.indexOf("function bindQuotaTooltipTrigger("), app.indexOf("function bindQuotaTooltipDismissal("));
-  assert.match(bind, /addEventListener\("focus", \(\) => \{\s*if \(!suppressQuotaTooltipFocus\)\s*show\(\);\s*\}\)/);
+  assert.match(bind, /addEventListener\("focus", \(\) => \{\s*if \(!suppressQuotaTooltipFocus && \(!focusVisibleOnly \|\| anchor\.matches\(":focus-visible"\)\)\)\s*show\(\);\s*\}\)/);
   assert.ok(render.indexOf("const tooltipWasOpen") < render.indexOf("closeActiveQuotaTooltip()"));
   assert.match(render, /suppressQuotaTooltipFocus = !tooltipWasOpen;[\s\S]*\.focus\(\{ preventScroll: true \}\)[\s\S]*finally \{\s*suppressQuotaTooltipFocus = false;\s*\}/);
 });

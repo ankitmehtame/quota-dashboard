@@ -755,7 +755,7 @@ test("an OpenRouter spending limit with a reset is a quota window in its period'
   assert.match(cells[1], /<span>50% of window elapsed<\/span>/);
   assert.match(cells[1], /<b class="quota-tip-bar" aria-hidden="true"><i class="quota-tip-bar-fill" style="width:40%"><\/i><i class="quota-tip-bar-tick" style="left:50%"><\/i><\/b>/);
   // The reset is the tooltip's own line, so the reading does not repeat it.
-  assert.match(cells[1], /aria-label="Key limit · weekly \(UTC\): 40% used · \$10\.00 of \$25\.00 used"/);
+  assert.match(cells[1], /aria-label="Key limit · weekly \(UTC\): 40% used · \$10\.00 of \$25\.00 used · \$15\.00 left"/);
   assert.equal(cells[1].match(/<span>Resets: /g)?.length, 1);
   const tooltip = cells[1].slice(cells[1].indexOf("quota-now-tooltip"), cells[1].indexOf("</button>"));
   assert.doesNotMatch(tooltip, /resets in/);
@@ -804,7 +804,7 @@ test("an OpenRouter limit without a remaining amount uses its period's spend and
   // Anything left keeps the reading under 100%.
   const nearly = render({ usage: 50, limit: 20, limit_remaining: 0.004 });
   assert.deepEqual(ringReadings(nearly), ["99% <$0.01 left of $20.00"]);
-  assert.match(nearly, /<span>99\.9% used · >\$19\.99 of \$20\.00 used<\/span>/);
+  assert.match(nearly, /<span>99\.9% used · >\$19\.99 of \$20\.00 used · <\$0\.01 left<\/span>/);
 });
 
 test("grouped windows with no free column are listed in the expanded row", () => {

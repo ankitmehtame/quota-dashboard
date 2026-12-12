@@ -28,17 +28,32 @@ test("quota rerenders close active card tooltips without closing the header tool
   assert.ok(body.indexOf("bindQuotaTooltips()") < body.indexOf(".focus({ preventScroll: true })"));
 });
 
-test("summary rings open the quota tooltip, draw exact arcs, and drop their text under the ring when a cell is narrow", () => {
+test("summary rings open the quota tooltip, draw exact arcs, and keep their text on one line each beside the ring", () => {
   const bind = app.slice(app.indexOf("function bindQuotaTooltips("), app.indexOf("function positionHostStatusPopover("));
   assert.match(bind, /\.quota-ring/);
   // Round caps would add half the stroke at each end, closing a 96% ring and inflating a 1% one.
   assert.match(styles, /\.quota-ring-arc\s*\{[^}]*stroke-linecap:\s*butt/);
-  // A ring's text drops under the ring whenever the cell cannot give it 72px beside it, at any screen width.
-  assert.match(styles, /\.quota-cell\.has-ring\s*\{[^}]*flex-wrap:\s*wrap/);
-  assert.match(styles, /\.quota-ring-text\s*\{[^}]*flex:\s*1 1 72px/);
-  // Ring text wraps instead of cutting a warning; a label may take three lines, enough for a long key limit.
-  assert.match(styles, /\.quota-cell\.has-ring \.quota-cell-label\s*\{[^}]*-webkit-line-clamp:\s*3/);
-  assert.match(styles, /\.quota-cell\.has-ring \.quota-cell-label, \.quota-cell\.has-ring \.quota-cell-sub\s*\{[^}]*-webkit-line-clamp:\s*2[^}]*white-space:\s*normal/);
+  // The text never drops under the ring, however narrow the cell: a row stays one ring tall.
+  assert.match(styles, /\.quota-cell\.has-ring\s*\{[^}]*flex-wrap:\s*nowrap/);
+  assert.match(styles, /\.quota-ring-text\s*\{[^}]*flex:\s*1 1 0;[^}]*min-width:\s*0/);
+  // A line too long for the cell ends in an ellipsis instead of taking another; the tooltip has it in full.
+  assert.match(styles, /\.quota-cell\.has-ring \.quota-cell-label, \.quota-cell\.has-ring \.quota-cell-sub\s*\{[^}]*text-overflow:\s*ellipsis;\s*white-space:\s*nowrap/);
+  assert.doesNotMatch(styles, /\.quota-cell\.has-ring[^{]*\{[^}]*line-clamp/);
+});
+
+test("a quota list too long for its space ends just past a whole row, never through one", () => {
+  const source = app.slice(app.indexOf("function quotaWholeRowsHeight("), app.indexOf("/** Rows whose summary line"));
+  const height = runInNewContext(`${source}; quotaWholeRowsHeight;`, {}) as (grid: unknown, cap: number) => number;
+  // Rows 90px tall with 6px gaps start at 0, 96, 192 and 288.
+  const grid = (count: number, tall = 90) => ({ querySelectorAll: () => Array.from({ length: count }, (_, i) => ({ offsetTop: i === 0 ? 0 : tall + (i - 1) * 96 + 6, offsetHeight: i === 0 ? tall : 90 })) });
+  // Three whole rows and a 24px look at the fourth fit in 345px; the list stops there rather than at 345.
+  assert.equal(height(grid(5), 345), 288 + 24);
+  // Two rows fit when three and the look do not.
+  assert.equal(height(grid(5), 300), 192 + 24);
+  // A list that fits keeps the cap, and so does a first row taller than the cap (an open row's details).
+  assert.equal(height(grid(3), 345), 345);
+  assert.equal(height(grid(3, 400), 345), 345);
+  assert.equal(height(grid(0), 345), 345);
 });
 
 test("scrolling the quota list keeps a focused ring's tooltip with its ring only while the ring is in view", () => {
@@ -66,10 +81,12 @@ test("scrolling the quota list keeps a focused ring's tooltip with its ring only
 
 test("focus keeps a quota tooltip open: the pointer leaving does not close it, and focus scrolling stops below the titles", () => {
   const bind = app.slice(app.indexOf("function bindQuotaTooltipTrigger("), app.indexOf("function bindQuotaTooltipDismissal("));
-  assert.equal(bind.match(/addEventListener\("pointerleave",[^;]*?event\.pointerType !== "touch" && document\.activeElement !== anchor\)\s*hideSoon\(\)/g)?.length, 2);
+  assert.equal(bind.match(/addEventListener\("pointerleave",[^;]*?event\.pointerType !== "touch" && !holdsOpen\(\)\)\s*hideSoon\(\)/g)?.length, 2);
+  // Focus holds it open; for a control that opens it only on keyboard focus (Refresh all), only keyboard focus does.
+  assert.match(bind, /const holdsOpen = \(\) => document\.activeElement === anchor && \(!focusVisibleOnly \|\| anchor\.matches\(":focus-visible"\)\)/);
   // A close already scheduled when the anchor takes focus does not apply, and closing a hover-opened tooltip brings back
   // the focused control's own.
-  assert.match(bind, /if \(document\.activeElement === anchor \|\| activeQuotaTooltip\?\.tooltip !== tooltip\)\s*return;/);
+  assert.match(bind, /if \(holdsOpen\(\) \|\| activeQuotaTooltip\?\.tooltip !== tooltip\)\s*return;/);
   assert.match(bind, /if \(replaced && replaced === document\.activeElement\)\s*quotaTooltipOpeners\.get\(replaced\)\?\.\(\)/);
   assert.match(bind, /if \(previous\?\.tooltip !== tooltip\)\s*replacedQuotaTooltipAnchor =/);
   // Shift+Tab onto a ring above the view stops below the sticky column titles, so the ring stays visible.
