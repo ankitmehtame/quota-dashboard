@@ -185,6 +185,10 @@ let firstDashboardLoadPending = true;
 let activeRefreshButton: string | null = null;
 let completedRefreshButton: string | null = null;
 let refreshCompletionTimer: number | null = null;
+/** Quotas older than this turn the Refresh all icon yellow. */
+const STALE_REFRESH_MS = 60 * 60_000;
+/** How long a touch must rest on Refresh all to open its popup instead of refreshing. */
+const REFRESH_LONG_PRESS_MS = 500;
 
 function positionChartTooltip(anchor: HTMLElement, tooltip: HTMLElement): void {
   const margin = 8;
@@ -271,7 +275,10 @@ function closeActiveQuotaTooltip(): void {
   activeQuotaTooltip = null;
 }
 
-function bindQuotaTooltipTrigger(anchor: HTMLElement, tooltip: HTMLElement, showOnClick = true): void {
+/** `focusVisibleOnly`: focus opens the tooltip, and keeps it open after the pointer leaves, only when the browser shows
+ * a focus ring (keyboard focus), so clicking a button that does something else does not leave its tooltip up. */
+function bindQuotaTooltipTrigger(anchor: HTMLElement, tooltip: HTMLElement, showOnClick = true, focusVisibleOnly = false): void {
+  const holdsOpen = () => document.activeElement === anchor && (!focusVisibleOnly || anchor.matches(":focus-visible"));
   const show = () => {
     const previous = activeQuotaTooltip;
     // Only a tooltip open on a focused control counts as replaced; one closed by Escape or a scroll stays closed. The
@@ -288,7 +295,7 @@ function bindQuotaTooltipTrigger(anchor: HTMLElement, tooltip: HTMLElement, show
   const hide = () => {
     cancelHide();
     // A close scheduled before the anchor took focus (Tab within the grace period) does not apply to it now.
-    if (document.activeElement === anchor || activeQuotaTooltip?.tooltip !== tooltip) return;
+    if (holdsOpen() || activeQuotaTooltip?.tooltip !== tooltip) return;
     closeActiveQuotaTooltip();
     // This hover took over from a focused control's open tooltip; once the pointer leaves, that tooltip shows again.
     const replaced = replacedQuotaTooltipAnchor;
@@ -300,12 +307,12 @@ function bindQuotaTooltipTrigger(anchor: HTMLElement, tooltip: HTMLElement, show
   anchor.addEventListener("pointerenter", (event) => { if (event.pointerType !== "touch") { cancelHide(); show(); } });
   // While the anchor has focus (by Tab, a click or a tap) its tooltip stays when the pointer leaves; blurring, Escape or
   // a press elsewhere closes it.
-  anchor.addEventListener("pointerleave", (event) => { if (event.pointerType !== "touch" && document.activeElement !== anchor) hideSoon(); });
+  anchor.addEventListener("pointerleave", (event) => { if (event.pointerType !== "touch" && !holdsOpen()) hideSoon(); });
   tooltip.addEventListener("pointerenter", (event) => { if (event.pointerType !== "touch") cancelHide(); });
-  tooltip.addEventListener("pointerleave", (event) => { if (event.pointerType !== "touch" && document.activeElement !== anchor) hideSoon(); });
+  tooltip.addEventListener("pointerleave", (event) => { if (event.pointerType !== "touch" && !holdsOpen()) hideSoon(); });
   if (showOnClick) anchor.addEventListener("click", show);
   quotaTooltipOpeners.set(anchor, show);
-  anchor.addEventListener("focus", () => { if (!suppressQuotaTooltipFocus) show(); });
+  anchor.addEventListener("focus", () => { if (!suppressQuotaTooltipFocus && (!focusVisibleOnly || anchor.matches(":focus-visible"))) show(); });
   // Pressing on the tooltip's text moves focus off the chip; keep the tooltip while the pointer is on it.
   anchor.addEventListener("blur", () => { if (!tooltip.matches?.(":hover")) hide(); });
 }
@@ -547,19 +554,58 @@ function formatHeaderRefresh(iso: string | null | undefined): string {
   return `Refreshed ${hours}h ${minutes % 60}m ago`;
 }
 
+/** The Refresh all icon shows how old the quotas are: green within the hour, yellow after it. Its popup (hover, keyboard
+ * focus or a long press) says how long ago and at what time; screen readers hear it as the button's description. */
 function renderHeaderRefresh(): void {
-  const headerRefresh = $("#header-refresh") as HTMLElement | null;
-  if (!headerRefresh) return;
+  const button = document.getElementById("refresh-button");
+  const tooltip = document.getElementById("refresh-freshness");
+  if (!button || !tooltip) return;
   const refreshedAt = state.dashboard?.cache?.fetchedAt || state.dashboard?.serverNow;
   const timestamp = refreshedAt ? Date.parse(refreshedAt) : NaN;
-  $("#header-refresh-label").textContent = formatHeaderRefresh(refreshedAt);
-  $("#header-refresh-tooltip").textContent = Number.isFinite(timestamp) ? formatRefreshTime(refreshedAt) : "Refresh time unavailable";
+  const known = Number.isFinite(timestamp);
+  const stale = known && Date.now() - timestamp > STALE_REFRESH_MS;
+  button.classList.toggle("is-fresh", known && !stale);
+  button.classList.toggle("is-stale", stale);
+  tooltip.innerHTML = known
+    ? `<strong>${escapeHtml(formatHeaderRefresh(refreshedAt))}</strong><span>${escapeHtml(formatRefreshTime(refreshedAt))}</span>${stale ? "<span>Over an hour old</span>" : ""}`
+    : "<strong>Refresh time unavailable</strong>";
+  if (activeQuotaTooltip?.tooltip === tooltip) positionQuotaTooltip(button, tooltip);
 }
 
-function bindHeaderRefreshTooltip(): void {
-  const trigger = $("#header-refresh") as HTMLButtonElement;
-  const tooltip = $("#header-refresh-tooltip") as HTMLElement;
-  bindQuotaTooltipTrigger(trigger, tooltip);
+/** Refresh all's popup opens on mouse hover and keyboard focus like the quota tooltips, and on a touch screen on a long
+ * press, whose release then does not refresh. A click or tap refreshes and opens nothing. */
+function bindRefreshTooltip(): void {
+  const button = document.getElementById("refresh-button") as HTMLButtonElement;
+  const tooltip = document.getElementById("refresh-freshness") as HTMLElement;
+  bindQuotaTooltipTrigger(button, tooltip, false, true);
+  let timer: number | undefined;
+  let longPressed = false;
+  let touchStart: { x: number; y: number; at: number } | null = null;
+  const cancel = () => { if (timer !== undefined) window.clearTimeout(timer); timer = undefined; };
+  const open = () => { cancel(); longPressed = true; quotaTooltipOpeners.get(button)?.(); };
+  button.addEventListener("pointerdown", (event) => {
+    cancel();
+    longPressed = false;
+    touchStart = event.pointerType === "touch" ? { x: event.clientX, y: event.clientY, at: Date.now() } : null;
+    if (touchStart) timer = window.setTimeout(open, REFRESH_LONG_PRESS_MS);
+  });
+  // A finger that moves is scrolling, not pressing.
+  button.addEventListener("pointermove", (event) => { if (touchStart && Math.hypot(event.clientX - touchStart.x, event.clientY - touchStart.y) > 10) cancel(); });
+  button.addEventListener("pointerup", cancel);
+  button.addEventListener("pointercancel", cancel);
+  // Android reports a long press as a context menu, sometimes before the timer fires; the popup takes its place.
+  button.addEventListener("contextmenu", (event) => {
+    if (!touchStart || Date.now() - touchStart.at > 2_000) return;
+    event.preventDefault();
+    if (!longPressed) open();
+  });
+  // The release that ends a long press is not a tap. Capturing runs this before the refresh handler.
+  button.addEventListener("click", (event) => {
+    if (!longPressed) return;
+    longPressed = false;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }, true);
 }
 
 function formatRenewalDate(iso: string | null | undefined, includeTime = false): string | null {
@@ -879,8 +925,9 @@ function openRouterSummaryCells(quota: Quota, now: number, refreshedAt: string |
     const usedText = roundsToLimit ? limit.limitUsd >= 0.01 ? `>${money(limit.limitUsd - 0.01)}` : "<$0.01" : remainingMoney(used);
     const usedOfLimit = `${usedText} of ${remainingMoney(limit.limitUsd)} used${!period && reset === null && limit.reset === null ? " · all time" : ""}`;
     const title = `${usedOfLimit}${period ? ` · ${timeUntil(new Date(period.end).toISOString(), now)}` : ""}`;
-    // The ring's tooltip has its own reset line, so its reading leaves the reset out.
-    if (visual === "ring") return [{ column, meter: true, html: quotaRingCell(percent, window, now, refreshedAt, { id: `${rowKey}:limit`, title: `Key limit${reset ? ` · ${reset} (UTC)` : ""}`, used: `${ringUsed(percent)} · ${usedOfLimit}`,
+    // The ring's tooltip has its own reset line, so its reading leaves the reset out. It names what is left, since the
+    // cell's label saying so is often cut on a phone.
+    if (visual === "ring") return [{ column, meter: true, html: quotaRingCell(percent, window, now, refreshedAt, { id: `${rowKey}:limit`, title: `Key limit${reset ? ` · ${reset} (UTC)` : ""}`, used: `${ringUsed(percent)} · ${usedOfLimit} · ${remainingMoney(remaining)} left`,
       label: `${remainingMoney(remaining)} left of ${remainingMoney(limit.limitUsd)}`, labelTitle: title, sub: left, subLead: "resets" }) }];
     const html = `<div class="quota-cell"><div class="quota-cell-reading"><span class="quota-cell-value">${formatPercent(shown)}%</span><span class="quota-cell-label" title="${escapeHtml(title)}">${escapeHtml(`${remainingMoney(remaining)} left of ${remainingMoney(limit.limitUsd)}`)}${left ? `<span class="quota-cell-inline-reset"> · resets ${escapeHtml(left)}</span>` : ""}</span></div>${quotaBar(percent, window, now, refreshedAt, `${rowKey}:limit`)}${left ? `<span class="quota-cell-sub">${escapeHtml(left)}</span>` : ""}</div>`;
     return [{ column, meter: true, html }];
@@ -1149,11 +1196,27 @@ function sizeQuotaPanel(): void {
   const phone = window.matchMedia("(max-width: 720px)").matches;
   const top = grid.getBoundingClientRect().top + window.scrollY;
   // Room kept below the list for the Usage heading, totals and the top of the chart.
-  const reserve = phone ? 260 : 340;
+  const reserve = phone ? 185 : 340;
   let height = window.innerHeight - top - reserve;
   if (phone) height = Math.min(height, window.innerHeight * 0.45);
-  grid.style.maxHeight = `${Math.max(150, Math.floor(height))}px`;
+  grid.style.maxHeight = `${quotaWholeRowsHeight(grid, Math.max(150, Math.floor(height)))}px`;
   updateQuotaMore();
+}
+
+/** The list's height when its rows do not all fit in `cap`: as many whole rows as fit, then a short look at the next one
+ * under the fade, so no row is cut through its rings. The fade (styles.css) covers the look, the gap and part of the last
+ * row's bottom padding. A list that fits, or whose first row alone is taller than `cap`, keeps `cap`. */
+function quotaWholeRowsHeight(grid: HTMLElement, cap: number): number {
+  const PEEK = 24;
+  const rows = Array.from(grid.querySelectorAll<HTMLElement>(".quota-row"));
+  const last = rows[rows.length - 1];
+  if (!last || last.offsetTop + last.offsetHeight <= cap) return cap;
+  let height = 0;
+  for (const next of rows.slice(1)) {
+    if (next.offsetTop + PEEK > cap) break;
+    height = next.offsetTop + PEEK;
+  }
+  return height || cap;
 }
 
 /** Rows whose summary line is mostly below the visible part of the list; an open row's details do not count. */
@@ -1839,7 +1902,8 @@ function setRefreshStatus(message: string): void {
 }
 
 function defaultRefreshTitle(buttonId: string): string {
-  return buttonId === "refresh-button" ? "Force-refresh quotas and start usage refresh" : "Refresh usage";
+  // Refresh all's own popup says when the quotas were refreshed, so it has no title to overlap it while idle.
+  return buttonId === "refresh-button" ? "" : "Refresh usage";
 }
 
 function clearRefreshCompletion(): void {
@@ -2818,7 +2882,7 @@ document.addEventListener("error", (event) => {
 document.querySelectorAll<HTMLImageElement>("img[data-icon]").forEach((image) => { if (image.complete && !image.naturalWidth) markFailedIcon(image); });
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") void checkProviderIcons(); });
 void checkProviderIcons();
-bindHeaderRefreshTooltip();
+bindRefreshTooltip();
 bindQuotaTooltipDismissal();
 updateRangeControls();
 updateRepresentationControls(); renderClock(); setInterval(renderClock, 30_000); setInterval(() => { if (state.dashboard) renderQuotas(state.dashboard); }, 60_000);

@@ -18,6 +18,9 @@
   --neutral: #aeb8b2;
   --rose: #ed9dcc;
   --yellow: #e6d477;
+  /* Refresh all's icon: green while the quotas are under an hour old, yellow after. Not mint, which is provider data. */
+  --fresh: #93d88b;
+  --stale: var(--yellow);
   --teal: #66c9bf;
   --claude: #e8a285;
   --antigravity: #8ab4f8;
@@ -36,8 +39,6 @@ button { color: inherit; font: inherit; cursor: pointer; }
 .app-shell { max-width: 1280px; margin: auto; padding: 0 48px; }
 .topbar { position: sticky; top: 0; z-index: 30; height: 80px; display: flex; justify-content: space-between; align-items: center; background: var(--bg); border-bottom: 1px solid var(--line); }
 #top { scroll-margin-top: 80px; }
-.header-refresh { position: absolute; left: 0; right: 0; width: max-content; margin-inline: auto; padding: 0; border: 0; background: transparent; color: var(--muted); font: 11px var(--mono); white-space: nowrap; cursor: pointer; }
-.header-refresh:focus-visible { outline: 1px solid var(--action); outline-offset: 4px; }
 .brand { display: flex; gap: 11px; align-items: center; color: var(--text); text-decoration: none; font: 600 16px var(--display); letter-spacing: -.03em; }
 .brand-slash { color: var(--muted); margin: 0 2px; }
 .brand-mark { width: 25px; height: 22px; display: flex; align-items: end; gap: 3px; }
@@ -203,7 +204,7 @@ dialog::backdrop { background: color-mix(in srgb, var(--bg) 72%, transparent); b
 .source-icon .legend-key, .source-icon .tooltip-harness-dot, .detail-group h3 .source-icon .legend-key { margin: 0; }
 .detail-group h3 > .source-icon, .chart-tooltip .harness-row > .source-icon { margin-right: 6px; }
 .tooltip-harness-dot { display: inline-block; width: 7px; height: 7px; border-radius: 1px; margin-right: 6px; }
-@media (max-width: 560px) { .usage-section { margin-top: 51px; }.section-heading { align-items: start; gap: 15px; }.usage-heading { display: block; }.segmented { margin-top: 17px; width: fit-content; }.chart-card, .models-card { padding: 17px; }.status-strip { align-items: start; }footer { flex-wrap: wrap; }.footer-version { width: 100%; margin: 4px 0 0; } }
+@media (max-width: 560px) { .usage-section { margin-top: 24px; }.section-heading { align-items: start; gap: 15px; }.usage-heading { display: block; }.segmented { margin-top: 17px; width: fit-content; }.chart-card, .models-card { padding: 17px; }.status-strip { align-items: start; }footer { flex-wrap: wrap; }.footer-version { width: 100%; margin: 4px 0 0; } }
 @media (max-width: 560px) {
   .cold-date-row { grid-template-columns: 1fr; gap: 0; }
 }
@@ -292,6 +293,10 @@ dialog::backdrop { background: color-mix(in srgb, var(--bg) 72%, transparent); b
 .usage-refresh-button { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
 .usage-refresh-status { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
 .refresh-icon { flex-shrink: 0; }
+.refresh-button.is-fresh .refresh-icon { color: var(--fresh); }
+.refresh-button.is-stale .refresh-icon { color: var(--stale); }
+/* A long press opens the refresh time, so it must not select the label or open the phone's own menu. */
+#refresh-button { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
 .refresh-label { display: grid; }
 .refresh-label::after { content: 'Refresh all'; grid-area: 1 / 1; visibility: hidden; }
 .usage-refresh-button .refresh-label::after { content: 'Refresh usage'; }
@@ -384,7 +389,6 @@ body { font-size: 14px; font-variant-numeric: tabular-nums; }
 .app-shell { max-width: 1400px; padding-inline: 40px; }
 .topbar { height: 76px; gap: 24px; }
 .top-actions { gap: 20px; }
-.header-refresh { position: relative; inset: auto; margin: 0; font-size: 13px; }
 .brand { font-size: 18px; letter-spacing: -.025em; }
 .brand-slash { color: var(--muted); }
 .brand-mark span { background: var(--action); }
@@ -521,10 +525,9 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
 }
 @media (max-width: 760px) {
   .app-shell { padding-inline: 22px; }
-  .topbar { height: auto; min-height: 90px; padding-block: 14px; align-items: start; }
+  .topbar { height: auto; padding-block: 14px; align-items: start; }
   .topbar .brand { margin-top: 8px; }
   .top-actions { display: flex; flex-wrap: wrap; justify-content: end; gap: 8px; max-width: 280px; }
-  .header-refresh { order: 3; flex-basis: 100%; text-align: right; font-size: 12px; }
   .topbar-summary { display: none; }
   .usage-controls { gap: 12px; }
 }
@@ -535,9 +538,14 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
   .settings-button span { display: none; }
   .topbar .brand { font-size: 16px; gap: 8px; }
   .top-actions { max-width: 190px; }
-  .usage-heading { display: flex; }
-  .usage-controls { margin-top: 0; justify-content: start; width: 100%; }
-  .usage-refresh-button { order: 3; }
+  /* "Refresh usage" shares the heading's line and the period and grouping menus take the line below. The controls' box
+     steps aside (it has no role) so its children line up with the heading, and an empty item breaks the line. That item
+     is a line of its own, with a row gap on each side, so each gap is half the 16px wanted between the two lines. */
+  .usage-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+  .usage-controls { display: contents; }
+  .usage-heading::after { content: ''; order: 2; flex-basis: 100%; }
+  .usage-refresh-button { order: 1; margin-left: auto; }
+  .usage-heading .range-picker, .usage-heading .view-picker { order: 3; }
   .view-picker { margin-left: 0; }
   .view-picker-label { display: inline; }
   .range-picker-label { display: none; }
@@ -631,9 +639,9 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
 .quota-row .quota-now-marker { top: -4px; bottom: -4px; width: 2px; }
 /* A row's summary draws each window as a ring: the arc is the share used and the outer tick how far the window has run.
    Its details draw the same windows as bars. */
-/* The text sits beside the ring while it has room for its lines, and drops under the ring, at the cell's full width,
-   whenever the cell is too narrow for that: at any screen width, since the desktop grid's cells narrow too. */
-.quota-cell.has-ring { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 9px; }
+/* The text always sits beside the ring, and a line too long for the cell ends in an ellipsis rather than taking another
+   line: a row stays one ring tall, so more rows fit. Tapping the ring shows its full name and reading. */
+.quota-cell.has-ring { display: flex; flex-wrap: nowrap; align-items: center; gap: 4px 9px; }
 .quota-ring { --ring-size: 44px; position: relative; flex: 0 0 auto; display: grid; place-items: center; width: var(--ring-size); height: var(--ring-size); padding: 0; border: 0; border-radius: 50%; background: none; cursor: pointer; }
 .quota-ring svg { display: block; width: 100%; height: 100%; overflow: visible; }
 .quota-ring-track, .quota-ring-arc { fill: none; stroke-width: 5; }
@@ -646,11 +654,10 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
 .quota-ring:focus-visible { outline: 2px solid var(--action); outline-offset: 1px; }
 /* The lines a ring or tick is described by sit in one span; it adds no gap of its own. */
 .quota-now-tooltip .quota-tip-more { margin-top: 0; }
-.quota-ring-text { display: grid; flex: 1 1 72px; gap: 2px; min-width: 0; line-height: 1.25; }
-/* A ring's lines wrap rather than cut a run-out date, a group or the month. The label may take three lines, enough for
-   a key limit such as "$1,234.56 left of $2,000.00" at the narrowest text column; the second line takes two. */
-.quota-cell.has-ring .quota-cell-label, .quota-cell.has-ring .quota-cell-sub { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; white-space: normal; overflow-wrap: break-word; }
-.quota-cell.has-ring .quota-cell-label { -webkit-line-clamp: 3; line-clamp: 3; color: var(--text); font-size: 13px; font-weight: 500; }
+.quota-ring-text { display: grid; flex: 1 1 0; gap: 2px; min-width: 0; line-height: 1.25; }
+/* One line each. A cut label, group or run-out date is in full in the ring's tooltip (and the label's title). */
+.quota-cell.has-ring .quota-cell-label, .quota-cell.has-ring .quota-cell-sub { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.quota-cell.has-ring .quota-cell-label { color: var(--text); font-size: 13px; font-weight: 500; }
 .quota-cell.has-ring .quota-cell-sub { margin: 0; color: var(--muted); font-size: 11.5px; }
 .quota-cell.has-ring.is-warning .quota-cell-label, .quota-cell.has-ring.is-warning .quota-cell-sub { color: var(--orange); }
 .quota-row-details .bar { height: 8px; margin: 8px 0 6px; }
@@ -731,7 +738,8 @@ button.quota-reset-chip.is-expiring:hover { border-color: var(--orange); color: 
   .quota-cell-sub { display: block; margin-top: 3px; color: var(--muted); font-size: 10px; }
   .quota-row .bar { margin-top: 4px; }
   .quota-cell.has-ring { column-gap: 6px; }
-  .quota-ring { --ring-size: 38px; }
+  /* A third of a phone row is about 95px, so a smaller ring leaves the text beside it room for a name like "Fable wk". */
+  .quota-ring { --ring-size: 34px; }
   .quota-ring-value { font-size: 10px; }
   .quota-cell.has-ring .quota-cell-label { font-size: 12px; }
   .quota-cell.has-ring .quota-cell-sub { font-size: 10.5px; }

@@ -108,3 +108,12 @@ test("menu option focus stays inside the option and rows fit their menu", () => 
   assert.match(styles, /\.range-menu-items button\s*\{[^}]*width:\s*100%;[^}]*min-width:\s*0;[^}]*max-width:\s*100%/);
   assert.match(styles, /\.range-menu-items\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\)/);
 });
+
+test("on phones, Refresh usage shares the Usage heading's line and the menus take the next one", () => {
+  const styles = readFileSync(new URL("../public/styles.css", import.meta.url), "utf8");
+  const phone = styles.slice(styles.lastIndexOf("@media (max-width: 560px) {", styles.indexOf(".usage-controls { display: contents; }")));
+  assert.match(phone, /\.usage-controls \{ display: contents; \}/);
+  assert.match(phone, /\.usage-heading::after \{ content: ''; order: 2; flex-basis: 100%; \}/);
+  assert.match(phone, /\.usage-refresh-button \{ order: 1; margin-left: auto; \}/);
+  assert.match(phone, /\.usage-heading \.range-picker, \.usage-heading \.view-picker \{ order: 3; \}/);
+});

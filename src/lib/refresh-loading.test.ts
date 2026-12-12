@@ -42,6 +42,7 @@ function setup() {
     let completedRefreshButton = null;
     let refreshCompletionTimer = null;
     let hotUsagePoller = null;
+    let refreshFreshness = "";
     ${lifecycle}
     ({ beginRefresh, endRefresh, stopHotUsagePolling, startHotUsagePolling, pollHotUsage,
        evaluate: (usage) => evaluateHotUsagePoll(hotUsagePoller, usage) });
