@@ -204,7 +204,7 @@ dialog::backdrop { background: color-mix(in srgb, var(--bg) 72%, transparent); b
 .source-icon .legend-key, .source-icon .tooltip-harness-dot, .detail-group h3 .source-icon .legend-key { margin: 0; }
 .detail-group h3 > .source-icon, .chart-tooltip .harness-row > .source-icon { margin-right: 6px; }
 .tooltip-harness-dot { display: inline-block; width: 7px; height: 7px; border-radius: 1px; margin-right: 6px; }
-@media (max-width: 560px) { .usage-section { margin-top: 24px; }.section-heading { align-items: start; gap: 15px; }.usage-heading { display: block; }.segmented { margin-top: 17px; width: fit-content; }.chart-card, .models-card { padding: 17px; }.status-strip { align-items: start; }footer { flex-wrap: wrap; }.footer-version { width: 100%; margin: 4px 0 0; } }
+@media (max-width: 560px) { .section-heading { align-items: start; gap: 15px; }.usage-heading { display: block; }.segmented { margin-top: 17px; width: fit-content; }.chart-card, .models-card { padding: 17px; }.status-strip { align-items: start; }footer { flex-wrap: wrap; }.footer-version { width: 100%; margin: 4px 0 0; } }
 @media (max-width: 560px) {
   .cold-date-row { grid-template-columns: 1fr; gap: 0; }
 }
@@ -541,7 +541,11 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
   /* "Refresh usage" shares the heading's line and the period and grouping menus take the line below. The controls' box
      steps aside (it has no role) so its children line up with the heading, and an empty item breaks the line. That item
      is a line of its own, with a row gap on each side, so each gap is half the 16px wanted between the two lines. */
-  .usage-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+  /* After the base rule's 38px (it comes later than the first phone block, so the margin goes here). */
+  .usage-section { margin-top: 24px; }
+  /* Start, not the heading's space-between: the menus sit together on the left, so the Group by menu, which opens
+     rightwards from its button, stays on screen. */
+  .usage-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-start; gap: 8px 12px; }
   .usage-controls { display: contents; }
   .usage-heading::after { content: ''; order: 2; flex-basis: 100%; }
   .usage-refresh-button { order: 1; margin-left: auto; }

@@ -52,7 +52,7 @@ test("Refresh all's icon is green within the hour and yellow after it, and its p
   // Falls back to the server's time when there is no cache time.
   render();
   assert.deepEqual([...classes], ["is-fresh"]);
-  assert.equal(tooltip.innerHTML, "<strong>Refreshed 24m ago</strong><span>Oct 9, 11:36</span>");
+  assert.equal(tooltip.innerHTML, "<strong>Refreshed 24m ago</strong> <span>Oct 9, 11:36</span>");
   assert.equal(positioned.length, 0, "a closed popup is not moved");
 
   // Prefers the cache time; exactly an hour is still fresh, and anything older is stale.
@@ -63,7 +63,7 @@ test("Refresh all's icon is green within the hour and yellow after it, and its p
   context.activeQuotaTooltip = { tooltip };
   render();
   assert.deepEqual([...classes], ["is-stale"]);
-  assert.equal(tooltip.innerHTML, "<strong>Refreshed 1h 5m ago</strong><span>Oct 9, 11:36</span><span>Over an hour old</span>");
+  assert.equal(tooltip.innerHTML, "<strong>Refreshed 1h 5m ago</strong> <span>Oct 9, 11:36</span> <span>Over an hour old</span>");
   assert.deepEqual(positioned, [[button, tooltip]], "an open popup is placed again for its new text");
 
   // An unknown time shows neither colour.
@@ -85,64 +85,110 @@ test("the header has no refreshed-time line; Refresh all carries the popup and c
 
 test("a long press on Refresh all opens its popup and does not refresh; a tap or a scroll does neither", () => {
   const binding = app.slice(app.indexOf("function bindRefreshTooltip("), app.indexOf("function formatRenewalDate("));
-  type Handler = (event: Record<string, unknown>) => void;
-  const handlers = new Map<string, Handler>();
-  const button = { addEventListener(name: string, handler: Handler) { handlers.set(name, handler); } };
+  type Event = Record<string, unknown> & { stopped: boolean };
+  type Listener = { handler: (event: Event) => void; capture: boolean };
+  const listeners = new Map<string, Listener[]>();
+  const button = { addEventListener(name: string, handler: (event: Event) => void, capture = false) { listeners.set(name, [...(listeners.get(name) ?? []), { handler, capture }]); } };
+  const tooltip = {};
+  // Like the browser at the target: capturing listeners first, and stopImmediatePropagation skips the rest.
+  const fire = (name: string, event: Event) => {
+    const all = listeners.get(name) ?? [];
+    for (const { handler } of [...all.filter((entry) => entry.capture), ...all.filter((entry) => !entry.capture)]) {
+      handler(event);
+      if (event.stopped) break;
+    }
+  };
   let opened = 0;
+  let closed = 0;
   let pending: (() => void) | null = null;
   let clock = 0;
   const context = {
     Date: { now: () => clock }, Math,
     window: { setTimeout(handler: () => void) { pending = handler; return 1; }, clearTimeout() { pending = null; } },
-    document: { getElementById: () => button },
+    document: { getElementById: (id: string) => id === "refresh-freshness" ? tooltip : button },
     bindQuotaTooltipTrigger: (_anchor: unknown, _tooltip: unknown, showOnClick: boolean, focusVisibleOnly: boolean) => { assert.equal(showOnClick, false); assert.equal(focusVisibleOnly, true); },
-    quotaTooltipOpeners: { get: () => () => { opened += 1; } },
+    quotaTooltipOpeners: { get: () => () => { opened += 1; context.activeQuotaTooltip = { tooltip }; } },
+    activeQuotaTooltip: null as { tooltip: unknown } | null,
+    closeActiveQuotaTooltip: () => { closed += 1; context.activeQuotaTooltip = null; },
   };
   runInNewContext(`const REFRESH_LONG_PRESS_MS = 500;\n${binding}\nbindRefreshTooltip();`, context);
   const event = (extra: Record<string, unknown> = {}) => {
-    const record = { prevented: false, stopped: false, preventDefault() { record.prevented = true; }, stopImmediatePropagation() { record.stopped = true; }, ...extra };
+    const record: Event & { prevented: boolean } = { prevented: false, stopped: false, preventDefault() { record.prevented = true; }, stopImmediatePropagation() { record.stopped = true; }, ...extra };
     return record;
   };
   const touch = { pointerType: "touch", clientX: 10, clientY: 10 };
+  const runTimer = () => { const handler = pending; pending = null; handler?.(); };
 
-  // A held touch opens the popup once its timer runs, and the click on release is swallowed.
-  handlers.get("pointerdown")!(event(touch));
-  (pending as (() => void) | null)?.();
+  // A held touch opens the popup once its timer runs, and the click on release is swallowed, leaving the popup open.
+  fire("pointerdown", event(touch));
+  runTimer();
   assert.equal(opened, 1);
-  handlers.get("pointerup")!(event(touch));
-  const release = event();
-  handlers.get("click")!(release);
+  fire("pointerup", event(touch));
+  const release = event({ detail: 1 });
+  fire("click", release);
   assert.ok(release.prevented && release.stopped);
+  assert.equal(closed, 0);
 
-  // The next tap refreshes as usual.
-  handlers.get("pointerdown")!(event(touch));
-  handlers.get("pointerup")!(event(touch));
-  const tap = event();
-  handlers.get("click")!(tap);
+  // The next tap refreshes as usual, and refreshing closes the open popup.
+  fire("pointerdown", event(touch));
+  fire("pointerup", event(touch));
+  const tap = event({ detail: 1 });
+  fire("click", tap);
   assert.ok(!tap.prevented && !tap.stopped);
   assert.equal(pending, null, "releasing early cancels the long press");
+  assert.equal(closed, 1);
 
-  // A finger that moves to scroll cancels it.
-  handlers.get("pointerdown")!(event(touch));
-  handlers.get("pointermove")!(event({ ...touch, clientY: 40 }));
+  // A finger that moves to scroll cancels it, and a context menu after that is the browser's.
+  fire("pointerdown", event(touch));
+  fire("pointermove", event({ ...touch, clientY: 40 }));
   assert.equal(pending, null);
+  const afterScroll = event();
+  fire("contextmenu", afterScroll);
+  assert.ok(!afterScroll.prevented);
+  assert.equal(opened, 1);
 
-  // Android's context menu for a long press opens the popup instead.
-  handlers.get("pointerdown")!(event(touch));
+  // So is a context menu after the finger lifted.
+  fire("pointerdown", event(touch));
+  fire("pointerup", event(touch));
+  fire("click", event({ detail: 1 }));
+  const afterLift = event();
+  fire("contextmenu", afterLift);
+  assert.ok(!afterLift.prevented);
+
+  // Android's context menu for a long press opens the popup instead, even after Chrome cancels the touch for it.
+  fire("pointerdown", event(touch));
   clock += 450;
+  fire("pointercancel", event(touch));
   const menu = event();
-  handlers.get("contextmenu")!(menu);
+  fire("contextmenu", menu);
   assert.ok(menu.prevented);
   assert.equal(opened, 2);
-  const androidRelease = event();
-  handlers.get("click")!(androidRelease);
+  const androidRelease = event({ detail: 1 });
+  fire("click", androidRelease);
   assert.ok(androidRelease.stopped);
 
+  // A long press the browser then cancels leaves no click behind, so the next keyboard press still refreshes.
+  fire("pointerdown", event(touch));
+  runTimer();
+  assert.equal(opened, 3);
+  fire("pointercancel", event(touch));
+  const enter = event({ detail: 0 });
+  fire("click", enter);
+  assert.ok(!enter.prevented && !enter.stopped);
+
+  // A keyboard press refreshes even right after a long press whose release brought no click.
+  fire("pointerdown", event(touch));
+  runTimer();
+  fire("pointerup", event(touch));
+  const space = event({ detail: 0 });
+  fire("click", space);
+  assert.ok(!space.prevented && !space.stopped);
+
   // A mouse press never starts a long press, and a right click keeps the browser's menu.
-  handlers.get("pointerdown")!(event({ pointerType: "mouse", clientX: 0, clientY: 0 }));
+  fire("pointerdown", event({ pointerType: "mouse", clientX: 0, clientY: 0 }));
   assert.equal(pending, null);
   const rightClick = event();
-  handlers.get("contextmenu")!(rightClick);
+  fire("contextmenu", rightClick);
   assert.ok(!rightClick.prevented);
 });
 

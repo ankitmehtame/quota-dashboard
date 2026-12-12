@@ -566,8 +566,10 @@ function renderHeaderRefresh(): void {
   const stale = known && Date.now() - timestamp > STALE_REFRESH_MS;
   button.classList.toggle("is-fresh", known && !stale);
   button.classList.toggle("is-stale", stale);
+  // The parts are lines on screen only through CSS; the spaces between them (collapsed between the lines) keep the
+  // button's description from running them together while the popup is hidden.
   tooltip.innerHTML = known
-    ? `<strong>${escapeHtml(formatHeaderRefresh(refreshedAt))}</strong><span>${escapeHtml(formatRefreshTime(refreshedAt))}</span>${stale ? "<span>Over an hour old</span>" : ""}`
+    ? `<strong>${escapeHtml(formatHeaderRefresh(refreshedAt))}</strong> <span>${escapeHtml(formatRefreshTime(refreshedAt))}</span>${stale ? " <span>Over an hour old</span>" : ""}`
     : "<strong>Refresh time unavailable</strong>";
   if (activeQuotaTooltip?.tooltip === tooltip) positionQuotaTooltip(button, tooltip);
 }
@@ -589,23 +591,31 @@ function bindRefreshTooltip(): void {
     touchStart = event.pointerType === "touch" ? { x: event.clientX, y: event.clientY, at: Date.now() } : null;
     if (touchStart) timer = window.setTimeout(open, REFRESH_LONG_PRESS_MS);
   });
-  // A finger that moves is scrolling, not pressing.
-  button.addEventListener("pointermove", (event) => { if (touchStart && Math.hypot(event.clientX - touchStart.x, event.clientY - touchStart.y) > 10) cancel(); });
-  button.addEventListener("pointerup", cancel);
-  button.addEventListener("pointercancel", cancel);
+  // A finger that moves is scrolling, not pressing, and one that lifts has ended the press; neither is a long press
+  // when a context menu comes later.
+  button.addEventListener("pointermove", (event) => { if (touchStart && Math.hypot(event.clientX - touchStart.x, event.clientY - touchStart.y) > 10) { cancel(); touchStart = null; } });
+  button.addEventListener("pointerup", () => { cancel(); touchStart = null; });
+  // A cancelled touch is followed by no click, so nothing is left to swallow. Its start is kept: Chrome can cancel the
+  // touch as it recognizes the long press, just before the context menu that opens the popup.
+  button.addEventListener("pointercancel", () => { cancel(); longPressed = false; });
   // Android reports a long press as a context menu, sometimes before the timer fires; the popup takes its place.
   button.addEventListener("contextmenu", (event) => {
     if (!touchStart || Date.now() - touchStart.at > 2_000) return;
     event.preventDefault();
     if (!longPressed) open();
   });
-  // The release that ends a long press is not a tap. Capturing runs this before the refresh handler.
+  // The release that ends a long press is not a tap. Capturing runs this before the refresh handler. A keyboard press
+  // (a click with no pointer, detail 0) always refreshes, even if a long press left no click of its own behind.
   button.addEventListener("click", (event) => {
     if (!longPressed) return;
     longPressed = false;
+    if (event.detail === 0) return;
     event.preventDefault();
     event.stopImmediatePropagation();
   }, true);
+  // A click or key press that refreshes closes the popup: the button is disabled while it refreshes, so the pointer
+  // leaving or focus moving on would not close it.
+  button.addEventListener("click", () => { if (activeQuotaTooltip?.tooltip === tooltip) closeActiveQuotaTooltip(); });
 }
 
 function formatRenewalDate(iso: string | null | undefined, includeTime = false): string | null {

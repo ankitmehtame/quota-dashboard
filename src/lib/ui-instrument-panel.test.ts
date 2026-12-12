@@ -116,4 +116,14 @@ test("on phones, Refresh usage shares the Usage heading's line and the menus tak
   assert.match(phone, /\.usage-heading::after \{ content: ''; order: 2; flex-basis: 100%; \}/);
   assert.match(phone, /\.usage-refresh-button \{ order: 1; margin-left: auto; \}/);
   assert.match(phone, /\.usage-heading \.range-picker, \.usage-heading \.view-picker \{ order: 3; \}/);
+  // The menus sit together on the left, not spread by the section heading's space-between.
+  assert.match(phone, /\.usage-heading \{[^}]*justify-content: flex-start/);
+});
+
+test("the phone margin above Usage comes after the base rule, so it applies", () => {
+  const styles = readFileSync(new URL("../public/styles.css", import.meta.url), "utf8");
+  const base = styles.lastIndexOf(".usage-section { margin-top: 38px; }");
+  const phone = styles.lastIndexOf(".usage-section { margin-top: 24px; }");
+  assert.ok(base > 0 && phone > base);
+  assert.ok(styles.lastIndexOf("@media (max-width: 560px) {", phone) > base, "the phone rule is in a media block after the base rule");
 });
