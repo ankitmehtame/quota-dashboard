@@ -55,6 +55,9 @@ export type OpenRouterKeyResult = Pick<ProviderResult, "configured" | "status" |
   spendingLimit?: { limitUsd: number; remainingUsd: number | null; reset: "daily" | "weekly" | "monthly" | "unknown" | null; includesByok: boolean | null };
   effectiveBudget?: { scope: string; limitUsd: number; remainingUsd: number | null };
   accountBalanceUsd?: number;
+  /** Set on a key in OPENROUTER_CREDIT_KEYS while the balance is fetched, even when this key's own reading failed, so the
+   * browser can say which keys the balance covers. */
+  creditAccount?: true;
   /** The id of an earlier entry holding the same key, so the browser does not count its spend twice. */
   duplicateOf?: string;
 };
