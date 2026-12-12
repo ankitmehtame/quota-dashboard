@@ -189,6 +189,8 @@ let refreshCompletionTimer: number | null = null;
 const STALE_REFRESH_MS = 60 * 60_000;
 /** How long a touch must rest on Refresh all to open its popup instead of refreshing. */
 const REFRESH_LONG_PRESS_MS = 500;
+/** How long after a long press's touch ends its context menu still belongs to it (Windows sends it on release). */
+const REFRESH_LONG_PRESS_MENU_GRACE_MS = 1_000;
 
 function positionChartTooltip(anchor: HTMLElement, tooltip: HTMLElement): void {
   const margin = 8;
@@ -584,34 +586,42 @@ function bindRefreshTooltip(): void {
   bindQuotaTooltipTrigger(button, tooltip, false, true);
   let timer: number | undefined;
   let longPressed = false;
-  let touchStart: { x: number; y: number; at: number } | null = null;
+  // The touch that may become a long press: where it started, and when it ended (lifted or cancelled), if it has.
+  let touch: { x: number; y: number; endedAt: number | null } | null = null;
   const cancel = () => { if (timer !== undefined) window.clearTimeout(timer); timer = undefined; };
   const open = () => { cancel(); longPressed = true; quotaTooltipOpeners.get(button)?.(); };
+  const ended = () => { if (touch) touch.endedAt = Date.now(); };
   button.addEventListener("pointerdown", (event) => {
     cancel();
     longPressed = false;
-    touchStart = event.pointerType === "touch" ? { x: event.clientX, y: event.clientY, at: Date.now() } : null;
-    if (touchStart) timer = window.setTimeout(open, REFRESH_LONG_PRESS_MS);
+    touch = event.pointerType === "touch" ? { x: event.clientX, y: event.clientY, endedAt: null } : null;
+    if (touch) timer = window.setTimeout(open, REFRESH_LONG_PRESS_MS);
   });
   // A finger that moves is scrolling, not pressing, and one that lifts before the popup opened has ended a tap; neither
-  // is a long press when a context menu comes later. A finger lifting after a long press keeps its start: Windows sends
-  // the long press's context menu on release, and it must not open over the popup.
-  button.addEventListener("pointermove", (event) => { if (touchStart && Math.hypot(event.clientX - touchStart.x, event.clientY - touchStart.y) > 10) { cancel(); touchStart = null; } });
-  button.addEventListener("pointerup", () => { cancel(); if (!longPressed) touchStart = null; });
-  // A cancelled touch is followed by no click, so nothing is left to swallow. Its start is kept: Chrome can cancel the
-  // touch as it recognizes the long press, just before the context menu that opens the popup.
-  button.addEventListener("pointercancel", () => { cancel(); longPressed = false; });
-  // Android reports a long press as a context menu, sometimes before the timer fires; the popup takes its place.
+  // is a long press when a context menu comes later. A finger lifting after a long press keeps the touch for a moment:
+  // Windows sends the long press's context menu on release, and it must not open over the popup.
+  button.addEventListener("pointermove", (event) => { if (touch && touch.endedAt === null && Math.hypot(event.clientX - touch.x, event.clientY - touch.y) > 10) { cancel(); touch = null; } });
+  button.addEventListener("pointerup", () => { cancel(); if (longPressed) ended(); else touch = null; });
+  // A cancelled touch is followed by no click, so nothing is left to swallow. The touch is kept for a moment: Chrome
+  // can cancel it as it recognizes the long press, just before the context menu that opens the popup.
+  button.addEventListener("pointercancel", () => { cancel(); longPressed = false; ended(); });
+  // The context menu of a long press, while the finger is down (Android, sometimes before the timer fires) or as it
+  // ends (Windows, on release), opens the popup instead. It ends the gesture, so a later context menu, such as one
+  // asked for from the keyboard, is the browser's.
   button.addEventListener("contextmenu", (event) => {
-    if (!touchStart || Date.now() - touchStart.at > 2_000) return;
+    const current = touch;
+    touch = null;
+    if (!current || (current.endedAt !== null && Date.now() - current.endedAt > REFRESH_LONG_PRESS_MENU_GRACE_MS)) return;
     event.preventDefault();
     if (!longPressed) open();
   });
   // The release that ends a long press is not a tap. Capturing runs this before the refresh handler. A keyboard press
-  // (a click with no pointer, detail 0) always refreshes, even if a long press left no click of its own behind.
+  // (a click with no pointer, detail 0) always refreshes, even if a long press left no click of its own behind. Either
+  // way the gesture is over.
   button.addEventListener("click", (event) => {
     if (!longPressed) return;
     longPressed = false;
+    touch = null;
     if (event.detail === 0) return;
     event.preventDefault();
     event.stopImmediatePropagation();
