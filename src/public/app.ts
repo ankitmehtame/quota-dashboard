@@ -1,5 +1,5 @@
 type QuotaWindow = { name?: string; usedPercent?: number | null; usedValue?: number | null; limitValue?: number | null; requestCount?: number | null; windowStart?: string | null; windowEnd?: string | null; unit?: string | null; resetAt?: string | null; windowSeconds?: number | null; valueLabel?: string | null; balanceLabel?: string | null; spentLabel?: string | null; group?: string };
-type Provider = { id: string; name: string; shortName: string; accent: string; description: string; enabled: boolean; configured: boolean; status: string; rowTitle?: string };
+type Provider = { id: string; name: string; shortName: string; accent: string; description: string; enabled: boolean; configured: boolean; status: string };
 type OpenRouterKeyResult = { id: string; label: string; configured: boolean; status: string; error: string | null; fetchedAt: string; windows: QuotaWindow[]; accountBalanceUsd?: number; duplicateOf?: string; byokWindows?: QuotaWindow[]; effectiveBudget?: { scope: string; limitUsd: number; remainingUsd: number | null }; spendingLimit?: { limitUsd: number; remainingUsd: number | null; reset: "daily" | "weekly" | "monthly" | "unknown" | null; includesByok: boolean | null } };
 type PricingStatus = { missingPricing?: boolean };
 type ModelUsageItem = PricingStatus & { model: string; costUsd: number; totalTokens?: number };
@@ -1134,7 +1134,7 @@ function quotaRow(key: string, id: string, provider: Provider, quota: Quota, pro
   const resetCredits = activeResetCredits(quota, now);
   const expiring = resetCredits.some((credit) => expiringSoon(credit.expiresAt, now));
   const note = quotaStatusNote(id, status, quota, providerQuota?.cooldownUntil, now);
-  const expanded = state.quotaExpanded === key;
+  const expanded = sameQuotaRow(state.quotaExpanded, key);
   const detailsId = `quota-details-${key.replace(/[^a-z0-9_-]/gi, "-")}`;
   const toggle = `<button class="quota-toggle" type="button" data-toggle-row="${escapeHtml(key)}" data-focus-key="${escapeHtml(`toggle:${key}`)}" aria-expanded="${expanded}" aria-controls="${escapeHtml(detailsId)}" aria-label="${escapeHtml(`${expanded ? "Hide" : "Show"} ${provider.shortName} details`)}">${CHEVRON_ICON}</button>`;
   const actions = `<div class="quota-row-actions">${resetCreditsChip(resetCredits, now, key)}${quotaRefreshButton(key, id, provider, status, providerQuota?.cooldownUntil, now)}${toggle}</div>`;
@@ -1144,9 +1144,15 @@ function quotaRow(key: string, id: string, provider: Provider, quota: Quota, pro
   const balanceNote = id === "openrouter" && quota?.accountBalanceUsd !== undefined ? `${remainingMoney(quota.accountBalanceUsd)} balance` : "";
   // The title gives the full name, which a narrow column can cut (OpenRouter key labels in particular).
   const nameTitle = [provider.shortName, provider.description].filter(Boolean).join(" · ");
-  const name = `<div class="quota-row-name" title="${escapeHtml(nameTitle)}">${sourceIcon(id, 20)}<span class="quota-row-titles"><span class="quota-row-title">${escapeHtml(provider.rowTitle ?? provider.shortName)}</span>${balanceNote ? `<span class="quota-row-note">${escapeHtml(balanceNote)}</span>` : ""}${statusNote}</span></div>`;
+  const name = `<div class="quota-row-name" title="${escapeHtml(nameTitle)}">${sourceIcon(id, 20)}<span class="quota-row-titles"><span class="quota-row-title">${escapeHtml(provider.shortName)}</span>${balanceNote ? `<span class="quota-row-note">${escapeHtml(balanceNote)}</span>` : ""}${statusNote}</span></div>`;
   const classes = ["quota-row", expanded ? "is-expanded" : "", expiring ? "has-expiring-reset" : ""].filter(Boolean).join(" ");
   return `<article class="${classes}" data-row-key="${escapeHtml(key)}" data-tool="${escapeHtml(toolId(id))}" style="--tool-color:${toolColorValue(id)}"><div class="quota-row-summary">${name}${summaryCells}${actions}</div><div class="quota-row-details" id="${escapeHtml(detailsId)}"${expanded ? "" : " hidden"}>${quotaDetails(id, provider, quota, windows, grouped, now, refreshedAt, quota?.cooldownUntil ?? providerQuota?.cooldownUntil, key)}</div></article>`;
+}
+
+/** OpenRouter has one row however many keys it shows, keyed "openrouter" for several and "openrouter:<key>" for one, so
+ * its open details stay open when keys are added or removed. */
+function sameQuotaRow(expanded: string | null | undefined, key: string): boolean {
+  return expanded === key || (!!expanded && expanded.split(":")[0] === "openrouter" && key.split(":")[0] === "openrouter");
 }
 
 /** Two or more OpenRouter keys share one row. Each key is a ring (or its reading) headed by the key's label, so the
@@ -1169,14 +1175,15 @@ function openRouterKeysRow(provider: Provider, quota: Quota, keys: Array<{ entry
   const status = provider.status === "disabled" ? "off" : failed.length || provider.status === "error" ? "error" : provider.configured ? "connected" : "setup needed";
   const base = quotaStatusNote(key, status, quota, quota?.cooldownUntil, now);
   // An error names the failing key, or how many failed, since the row's name no longer says which key it is.
-  const note = failed.length && (!base || base.tone === "danger") ? { text: failed.length === 1 ? `Error · ${failed[0].entry.label}` : `Error · ${failed.length} keys`, tone: "danger" as const } : base;
-  // Keys on one account report the same balance, shown once; keys on several accounts list each.
-  const balances = [...new Set(keys.flatMap(({ entry }) => entry.accountBalanceUsd === undefined ? [] : [remainingMoney(entry.accountBalanceUsd)]))];
-  const balanceNote = balances.length ? `${balances.join(" · ")} ${balances.length === 1 ? "balance" : "balances"}` : "";
+  const note = failed.length && base?.tone === "danger" ? { text: failed.length === 1 ? `Error · ${failed[0].entry.label}` : `Error · ${failed.length} keys`, tone: "danger" as const } : base;
+  // The balance is the one account's, reported on each key in OPENROUTER_CREDIT_KEYS. When only some keys are on it,
+  // the note names them, as the row's name no longer does.
+  const covered = keys.filter(({ entry }) => entry.accountBalanceUsd !== undefined);
+  const balanceNote = covered.length ? `${remainingMoney(covered[0].entry.accountBalanceUsd as number)} balance${covered.length < keys.length ? ` · ${covered.map(({ entry }) => entry.label).join(", ")}` : ""}` : "";
   const statusNote = note ? `<span class="quota-row-status is-${note.tone}" title="${escapeHtml(note.text)}">${escapeHtml(note.text)}</span>` : "";
   const nameTitle = `${provider.shortName} · ${keys.map(({ entry }) => entry.label).join(", ")} · credit usage in USD`;
-  const name = `<div class="quota-row-name" title="${escapeHtml(nameTitle)}">${sourceIcon(key, 20)}<span class="quota-row-titles"><span class="quota-row-title">${escapeHtml(provider.shortName)}</span>${balanceNote ? `<span class="quota-row-note">${escapeHtml(balanceNote)}</span>` : ""}${statusNote}</span></div>`;
-  const expanded = state.quotaExpanded === key;
+  const name = `<div class="quota-row-name" title="${escapeHtml(nameTitle)}">${sourceIcon(key, 20)}<span class="quota-row-titles"><span class="quota-row-title">${escapeHtml(provider.shortName)}</span>${balanceNote ? `<span class="quota-row-note" title="${escapeHtml(balanceNote)}">${escapeHtml(balanceNote)}</span>` : ""}${statusNote}</span></div>`;
+  const expanded = sameQuotaRow(state.quotaExpanded, key);
   const detailsId = `quota-details-${key}`;
   const toggle = `<button class="quota-toggle" type="button" data-toggle-row="${key}" data-focus-key="toggle:${key}" aria-expanded="${expanded}" aria-controls="${detailsId}" aria-label="${escapeHtml(`${expanded ? "Hide" : "Show"} ${provider.shortName} details`)}">${CHEVRON_ICON}</button>`;
   const actions = `<div class="quota-row-actions">${quotaRefreshButton(key, key, provider, status, quota?.cooldownUntil, now)}${toggle}</div>`;
@@ -1244,7 +1251,7 @@ function renderQuotas(data: Dashboard): void {
 }
 
 function toggleQuotaRow(key: string): void {
-  state.quotaExpanded = state.quotaExpanded === key ? null : key;
+  state.quotaExpanded = sameQuotaRow(state.quotaExpanded, key) ? null : key;
   try {
     if (state.quotaExpanded) localStorage.setItem(quotaExpandedStorageKey, state.quotaExpanded);
     else localStorage.removeItem(quotaExpandedStorageKey);

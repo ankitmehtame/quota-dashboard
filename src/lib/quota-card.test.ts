@@ -389,7 +389,7 @@ test("server clock estimate drives markers and countdowns despite wall-clock ske
 
 function renderBadge(refresh: Record<string, unknown>, quota: Record<string, unknown>, status: string, configured = true, id = "claude"): string {
   return runInNewContext(`${icons}\n${renderer}\nquotaRows(id, provider, quota);`, {
-    id, quota, provider: { id, shortName: "Claude", description: "", accent: "orange", configured, status },
+    id, quota, provider: { id, shortName: id === "openrouter" ? "OpenRouter" : "Claude", description: "", accent: "orange", configured, status },
     state: { hour12: false, ...refresh }, escapeHtml: (value: unknown) => String(value ?? "").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;"),
   });
 }
@@ -433,7 +433,7 @@ test("several OpenRouter keys share one row that refreshes the whole provider an
   // A key in error keeps its place in the strip: a word there, the message in its title and in the details.
   assert.match(html, /class="quota-cell is-key-message is-danger" title="Second · HTTP 401"><span class="quota-cell-heading">Second<\/span>[^]*quota-cell-label">Error</);
   assert.match(html, /quota-error">HTTP 401</);
-  assert.match(html, /aria-label="Retry Claude quota \(error\)\. Paused until/);
+  assert.match(html, /aria-label="Retry OpenRouter quota \(error\)\. Paused until/);
   // Each key's details show when the provider's pause ends.
   assert.equal(html.match(/<div class="quota-foot">Retry after /g)?.length, 2);
 });
@@ -898,7 +898,7 @@ test("several OpenRouter keys are named on their cells, rings and detail section
   const entry = (id: string, label: string, data: Record<string, unknown> = { usage: 1 }) => ({ id, label, configured: true, status: "ok", fetchedAt: "2026-12-16T06:00:00Z", ...parseOpenRouterUsage({ data }), accountBalanceUsd: 8 });
   const html = renderRow("openrouter", { openrouterKeys: [entry("key-1", "Production analytics", { usage: 9, usage_daily: 1, limit: 5, limit_remaining: 4, limit_reset: "daily" }), entry("key-2", "Production backend", { usage: 3, usage_monthly: 3 })] }, {}, now);
   assert.match(html, /class="quota-row-name" title="openrouter · Production analytics, Production backend · credit usage in USD"/);
-  assert.match(html, /<span class="quota-row-title">openrouter<\/span><span class="quota-row-note">\$8\.00 balance<\/span>/);
+  assert.match(html, /<span class="quota-row-title">openrouter<\/span><span class="quota-row-note" title="\$8\.00 balance">\$8\.00 balance<\/span>/);
   assert.match(html, /<div class="quota-key-strip"><div class="quota-cell has-ring">[^]*<span class="quota-cell-heading">Production analytics<\/span>[^]*<span class="quota-cell-heading">Production backend<\/span>/);
   assert.match(html, /aria-label="Production analytics · Key limit · daily \(UTC\): 20% used/);
   assert.match(html, /data-focus-key="ring:openrouter:key-2:month"/);
@@ -906,6 +906,19 @@ test("several OpenRouter keys are named on their cells, rings and detail section
   assert.match(html, /data-toggle-row="openrouter"/);
   // A lone key keeps its own row with the provider in its name.
   assert.match(renderRow("openrouter", { openrouterKeys: [entry("default", "Default")] }), /<span class="quota-row-title">OpenRouter · Default<\/span>/);
+});
+
+test("several OpenRouter keys name the keys a partial balance covers, stay quiet while refreshing and keep their open details", () => {
+  const entry = (id: string, label: string, extra: Record<string, unknown> = {}) => ({ id, label, configured: true, status: "ok", ...parseOpenRouterUsage({ data: { usage: 1 } }), ...extra });
+  const keys = [entry("default", "Default", { accountBalanceUsd: 8 }), entry("key-1", "Home", { status: "error", error: "HTTP 401" })];
+  const html = renderRow("openrouter", { openrouterKeys: keys });
+  assert.match(html, /quota-row-note" title="\$8\.00 balance · Default">\$8\.00 balance · Default</);
+  assert.match(html, /quota-row-status is-danger" title="Error · Home"/);
+  // A refresh in flight silences the error note, as on every other row.
+  assert.doesNotMatch(renderRow("openrouter", { openrouterKeys: keys }, { quotaRefreshing: new Set(["openrouter"]) }), /quota-row-status/);
+  // Details opened while OpenRouter showed one key stay open once it shows several, and the other way round.
+  assert.match(renderRow("openrouter", { openrouterKeys: keys }, { quotaExpanded: "openrouter:default" }), /data-toggle-row="openrouter"[^>]*aria-expanded="true"/);
+  assert.match(renderRow("openrouter", { openrouterKeys: [keys[0]] }, { quotaExpanded: "openrouter" }), /aria-expanded="true"/);
 });
 
 test("an OpenRouter limit that may include BYOK is unknown while BYOK spend exists", () => {
