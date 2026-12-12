@@ -1176,10 +1176,11 @@ function openRouterKeysRow(provider: Provider, quota: Quota, keys: Array<{ entry
   const base = quotaStatusNote(key, status, quota, quota?.cooldownUntil, now);
   // An error names the failing key, or how many failed, since the row's name no longer says which key it is.
   const note = failed.length && base?.tone === "danger" ? { text: failed.length === 1 ? `Error · ${failed[0].entry.label}` : `Error · ${failed.length} keys`, tone: "danger" as const } : base;
-  // The balance is the one account's, reported on each key in OPENROUTER_CREDIT_KEYS. When only some keys are on it,
-  // the note names them, as the row's name no longer does.
+  // The balance is the one account's, reported on each key in OPENROUTER_CREDIT_KEYS. When a key that read without error
+  // has none, it is off the account, so the note names the keys that are on it. A failed key has no balance either way.
   const covered = keys.filter(({ entry }) => entry.accountBalanceUsd !== undefined);
-  const balanceNote = covered.length ? `${remainingMoney(covered[0].entry.accountBalanceUsd as number)} balance${covered.length < keys.length ? ` · ${covered.map(({ entry }) => entry.label).join(", ")}` : ""}` : "";
+  const partial = keys.some(({ entry }) => entry.accountBalanceUsd === undefined && entry.status !== "error");
+  const balanceNote = covered.length ? `${remainingMoney(covered[0].entry.accountBalanceUsd as number)} balance${partial ? ` · ${covered.map(({ entry }) => entry.label).join(", ")}` : ""}` : "";
   const statusNote = note ? `<span class="quota-row-status is-${note.tone}" title="${escapeHtml(note.text)}">${escapeHtml(note.text)}</span>` : "";
   const nameTitle = `${provider.shortName} · ${keys.map(({ entry }) => entry.label).join(", ")} · credit usage in USD`;
   const name = `<div class="quota-row-name" title="${escapeHtml(nameTitle)}">${sourceIcon(key, 20)}<span class="quota-row-titles"><span class="quota-row-title">${escapeHtml(provider.shortName)}</span>${balanceNote ? `<span class="quota-row-note" title="${escapeHtml(balanceNote)}">${escapeHtml(balanceNote)}</span>` : ""}${statusNote}</span></div>`;
@@ -1242,7 +1243,11 @@ function renderQuotas(data: Dashboard): void {
   bindQuotaTooltips();
   if (focusKey) {
     suppressQuotaTooltipFocus = !tooltipWasOpen;
-    try { grid.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(focusKey)}"]`)?.focus({ preventScroll: true }); } finally { suppressQuotaTooltipFocus = false; }
+    // OpenRouter's buttons are keyed "openrouter" or "openrouter:<key>" as its key count changes; either finds the one row.
+    const [control, row] = focusKey.split(":");
+    const target = grid.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(focusKey)}"]`)
+      ?? ((control === "refresh" || control === "toggle") && row === "openrouter" ? grid.querySelector<HTMLElement>(`[data-focus-key="${control}:openrouter"], [data-focus-key^="${control}:openrouter:"]`) : null);
+    try { target?.focus({ preventScroll: true }); } finally { suppressQuotaTooltipFocus = false; }
   }
   const pointedAnchor = pointedKey ? grid.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(pointedKey)}"]`) : null;
   if (pointedAnchor) quotaTooltipOpeners.get(pointedAnchor)?.();
