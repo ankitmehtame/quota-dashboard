@@ -8,7 +8,8 @@ const lifecycle = app.slice(app.indexOf("function setRefreshStatus("), app.index
 
 function setup() {
   const buttons = ["refresh-button", "usage-refresh-button"].map((id) => ({
-    id, title: "", disabled: false, refreshing: false, completed: false, attributes: new Map<string, string>(),
+    id, title: "", dataset: {} as Record<string, string>, disabled: false, refreshing: false, completed: false, attributes: new Map<string, string>(),
+    removeAttribute(name: string) { if (name === "title") this.title = ""; },
     classList: { toggle(name: string, value: boolean) {
       const button = buttons.find((button) => button.id === id)!;
       if (name === "is-refreshing") button.refreshing = value;
@@ -29,6 +30,7 @@ function setup() {
     },
     Date, Set, Map, AbortController, messages, showToast: (message: string) => messages.push(message),
     $: (selector: string) => selector === "#usage-refresh-status" ? status : { textContent: "" },
+    renderHeaderRefresh() {},
     HOT_USAGE_RETRY_GRACE_PERIOD_MS: 15_000,
     HOT_USAGE_POLL_TIMEOUT_MS: 120_000,
     HOT_USAGE_POLL_INTERVAL_MS: 5_000,
@@ -42,7 +44,6 @@ function setup() {
     let completedRefreshButton = null;
     let refreshCompletionTimer = null;
     let hotUsagePoller = null;
-    let refreshFreshness = "";
     ${lifecycle}
     ({ beginRefresh, endRefresh, stopHotUsagePolling, startHotUsagePolling, pollHotUsage,
        evaluate: (usage) => evaluateHotUsagePoll(hotUsagePoller, usage) });
@@ -67,7 +68,10 @@ for (const buttonId of ["refresh-button", "usage-refresh-button"]) {
     assert.equal(status.textContent, "Waiting for fresh usage from local…");
     assert.equal(clicked.refreshing, true);
     assert.ok(buttons.every((button) => !button.disabled), "waiting on hosts does not lock the buttons");
-    assert.equal(clicked.title, "Waiting for fresh usage from local… Click to refresh again.");
+    // Refresh all shows the status in its popup instead of a native title that would show beside it.
+    const shown = buttonId === "refresh-button" ? clicked.dataset.status : clicked.title;
+    assert.equal(shown, "Waiting for fresh usage from local… Click to refresh again.");
+    if (buttonId === "refresh-button") assert.equal(clicked.title, "");
     api.evaluate({ hosts: [{ ...host, generatedAt: "2026-10-21T12:01:00Z" }] });
     assert.ok(buttons.every((button) => !button.disabled && !button.refreshing));
     assert.equal(clicked.attributes.get("aria-busy"), "false");

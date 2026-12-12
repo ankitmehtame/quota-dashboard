@@ -568,9 +568,11 @@ function renderHeaderRefresh(): void {
   button.classList.toggle("is-stale", stale);
   // The parts are lines on screen only through CSS; the spaces between them (collapsed between the lines) keep the
   // button's description from running them together while the popup is hidden.
-  tooltip.innerHTML = known
+  // A refresh in progress, or one that is waiting on hosts or failed, adds its status (setRefreshButtonTitle).
+  const status = button.dataset.status;
+  tooltip.innerHTML = `${known
     ? `<strong>${escapeHtml(formatHeaderRefresh(refreshedAt))}</strong> <span>${escapeHtml(formatRefreshTime(refreshedAt))}</span>${stale ? " <span>Over an hour old</span>" : ""}`
-    : "<strong>Refresh time unavailable</strong>";
+    : "<strong>Refresh time unavailable</strong>"}${status ? ` <span>${escapeHtml(status)}</span>` : ""}`;
   if (activeQuotaTooltip?.tooltip === tooltip) positionQuotaTooltip(button, tooltip);
 }
 
@@ -591,10 +593,11 @@ function bindRefreshTooltip(): void {
     touchStart = event.pointerType === "touch" ? { x: event.clientX, y: event.clientY, at: Date.now() } : null;
     if (touchStart) timer = window.setTimeout(open, REFRESH_LONG_PRESS_MS);
   });
-  // A finger that moves is scrolling, not pressing, and one that lifts has ended the press; neither is a long press
-  // when a context menu comes later.
+  // A finger that moves is scrolling, not pressing, and one that lifts before the popup opened has ended a tap; neither
+  // is a long press when a context menu comes later. A finger lifting after a long press keeps its start: Windows sends
+  // the long press's context menu on release, and it must not open over the popup.
   button.addEventListener("pointermove", (event) => { if (touchStart && Math.hypot(event.clientX - touchStart.x, event.clientY - touchStart.y) > 10) { cancel(); touchStart = null; } });
-  button.addEventListener("pointerup", () => { cancel(); touchStart = null; });
+  button.addEventListener("pointerup", () => { cancel(); if (!longPressed) touchStart = null; });
   // A cancelled touch is followed by no click, so nothing is left to swallow. Its start is kept: Chrome can cancel the
   // touch as it recognizes the long press, just before the context menu that opens the popup.
   button.addEventListener("pointercancel", () => { cancel(); longPressed = false; });
@@ -1906,7 +1909,7 @@ function setRefreshStatus(message: string): void {
     refreshCompletionTimer = window.setTimeout(clearRefreshCompletion, 3_000);
   }
   document.querySelectorAll<HTMLButtonElement>("#refresh-button, #usage-refresh-button").forEach((button) => {
-    if (button.id === activeRefreshButton) button.title = message;
+    if (button.id === activeRefreshButton) setRefreshButtonTitle(button, message);
   });
   updateRefreshButtons();
 }
@@ -1916,11 +1919,24 @@ function defaultRefreshTitle(buttonId: string): string {
   return buttonId === "refresh-button" ? "" : "Refresh usage";
 }
 
+/** A refresh button's hover text. Refresh all has none, since a native tooltip would show beside its popup: its
+ * refresh status becomes a line of that popup instead. */
+function setRefreshButtonTitle(button: HTMLButtonElement, text: string): void {
+  if (button.id !== "refresh-button") {
+    button.title = text;
+    return;
+  }
+  button.removeAttribute("title");
+  if (text) button.dataset.status = text;
+  else delete button.dataset.status;
+  renderHeaderRefresh();
+}
+
 function clearRefreshCompletion(): void {
   if (refreshCompletionTimer !== null) window.clearTimeout(refreshCompletionTimer);
   refreshCompletionTimer = null;
   document.querySelectorAll<HTMLButtonElement>("#refresh-button, #usage-refresh-button").forEach((button) => {
-    if (button.id === completedRefreshButton) button.title = defaultRefreshTitle(button.id);
+    if (button.id === completedRefreshButton) setRefreshButtonTitle(button, defaultRefreshTitle(button.id));
   });
   completedRefreshButton = null;
   updateRefreshButtons();
@@ -2066,7 +2082,7 @@ function updateRefreshButtons(): void {
     const refreshing = busy && button.id === activeRefreshButton;
     const completed = !refreshing && button.id === completedRefreshButton;
     button.disabled = activeRefreshes > 0;
-    if (waiting && refreshing) button.title = `${($("#usage-refresh-status") as HTMLElement).textContent} Click to refresh again.`;
+    if (waiting && refreshing) setRefreshButtonTitle(button, `${($("#usage-refresh-status") as HTMLElement).textContent} Click to refresh again.`);
     button.classList.toggle("is-refreshing", refreshing);
     button.classList.toggle("is-refreshed", completed);
     button.setAttribute("aria-busy", String(refreshing));
@@ -2085,7 +2101,7 @@ function beginRefresh(buttonId: string): boolean {
   activeRefreshes += 1;
   clearRefreshCompletion();
   // The other button may still show the last refresh's status.
-  document.querySelectorAll<HTMLButtonElement>("#refresh-button, #usage-refresh-button").forEach((button) => { button.title = defaultRefreshTitle(button.id); });
+  document.querySelectorAll<HTMLButtonElement>("#refresh-button, #usage-refresh-button").forEach((button) => { setRefreshButtonTitle(button, defaultRefreshTitle(button.id)); });
   activeRefreshButton = buttonId;
   setRefreshStatus("Loading saved usage…");
   updateRefreshButtons();

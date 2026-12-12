@@ -33,7 +33,7 @@ test("header refresh label formats completed time units and invalid timestamps",
 
 test("Refresh all's icon is green within the hour and yellow after it, and its popup says how long ago and when", () => {
   const classes = new Set<string>();
-  const button = { classList: { toggle(name: string, on: boolean) { if (on) classes.add(name); else classes.delete(name); } } };
+  const button = { dataset: {} as Record<string, string>, classList: { toggle(name: string, on: boolean) { if (on) classes.add(name); else classes.delete(name); } } };
   const tooltip = { innerHTML: "" };
   const positioned: unknown[] = [];
   const state: { hour12: boolean; dashboard: { serverNow: string; cache?: { fetchedAt: string } } } = {
@@ -65,6 +65,12 @@ test("Refresh all's icon is green within the hour and yellow after it, and its p
   assert.deepEqual([...classes], ["is-stale"]);
   assert.equal(tooltip.innerHTML, "<strong>Refreshed 1h 5m ago</strong> <span>Oct 9, 11:36</span> <span>Over an hour old</span>");
   assert.deepEqual(positioned, [[button, tooltip]], "an open popup is placed again for its new text");
+
+  // A refresh's status (Refresh all has no native title) is the popup's last line.
+  button.dataset.status = "Usage refresh failed";
+  render();
+  assert.equal(tooltip.innerHTML, "<strong>Refreshed 1h 5m ago</strong> <span>Oct 9, 11:36</span> <span>Over an hour old</span> <span>Usage refresh failed</span>");
+  delete button.dataset.status;
 
   // An unknown time shows neither colour.
   state.dashboard = { serverNow: "invalid" };
@@ -124,6 +130,11 @@ test("a long press on Refresh all opens its popup and does not refresh; a tap or
   runTimer();
   assert.equal(opened, 1);
   fire("pointerup", event(touch));
+  // Windows sends the long press's context menu on release; it must not open the browser's menu over the popup.
+  const onRelease = event();
+  fire("contextmenu", onRelease);
+  assert.ok(onRelease.prevented);
+  assert.equal(opened, 1, "the popup is already open");
   const release = event({ detail: 1 });
   fire("click", release);
   assert.ok(release.prevented && release.stopped);
