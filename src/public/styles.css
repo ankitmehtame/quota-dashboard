@@ -664,6 +664,19 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
 .quota-cell.has-ring .quota-cell-label { color: var(--text); font-size: 13px; font-weight: 500; }
 .quota-cell.has-ring .quota-cell-sub { margin: 0; color: var(--muted); font-size: 11.5px; }
 .quota-cell.has-ring.is-warning .quota-cell-label, .quota-cell.has-ring.is-warning .quota-cell-sub { color: var(--orange); }
+/* Two or more OpenRouter keys share a row: each key's cell is headed by its label. The keys have a grid of their own
+   rather than the window columns, whose titles do not describe them: as many slots as fit (190px or wider, so a
+   reading like "$2.25 left of $2.50" is not cut), three on a desktop line and two on a phone's; the details list each
+   key in turn. */
+.quota-key-strip { grid-column: short / actions; display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px 22px; align-items: center; min-width: 0; }
+/* Three lines beside a ring (key, reading, reset) set tight so the row stays one ring tall, like the others. */
+.quota-key-strip .quota-ring-text { gap: 0; line-height: 1.15; }
+.quota-cell-heading { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 11.5px; font-weight: 600; letter-spacing: .01em; }
+.quota-cell.is-key-message .quota-cell-label { color: var(--muted); font-size: 13px; }
+.quota-cell.is-key-message.is-danger .quota-cell-label { color: var(--danger); }
+.quota-key-section { grid-column: 1 / -1; display: grid; grid-template-columns: subgrid; row-gap: 10px; }
+.quota-key-section + .quota-key-section { padding-top: 12px; border-top: 1px solid var(--line); }
+.quota-key-section-title { grid-column: name; min-width: 0; overflow-wrap: anywhere; font-size: 13px; font-weight: 600; }
 .quota-row-details .bar { height: 8px; margin: 8px 0 6px; }
 .quota-detail-meters { display: grid; gap: 12px; }
 .quota-row-message { grid-column: short / actions; color: var(--muted); font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; }
@@ -735,6 +748,9 @@ button.quota-reset-chip.is-expiring:hover { border-color: var(--orange); color: 
   .quota-row-actions { order: 1; gap: 6px; }
   .quota-row-summary > .quota-cell, .quota-subrow > .quota-cell { order: 3; flex: 0 0 calc((100% - 20px) / 3); }
   .quota-row-message { order: 3; flex: 1 1 100%; }
+  .quota-key-strip { order: 3; flex: 1 1 100%; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px 10px; }
+  .quota-key-section { display: block; }
+  .quota-key-section-title { margin-bottom: 8px; }
   .quota-cell.is-empty::before { content: none; }
   .quota-cell-reading { flex-direction: row-reverse; justify-content: space-between; gap: 4px; }
   .quota-cell-value { font-size: 13px; }

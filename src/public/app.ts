@@ -777,9 +777,9 @@ function quotaRing(percent: number, window: QuotaWindow, now: number, refreshedA
 
 /** A summary cell drawn as a ring, with its name over a second line (the countdown, group or run-out date). A countdown
  * drops its "resets" lead on narrow screens, where the line has little room. */
-function quotaRingCell(percent: number, window: QuotaWindow, now: number, refreshedAt: string | undefined, text: { id: string; title: string; used: string; label: string; labelTitle?: string; sub?: string; subLead?: string; tone?: string }): string {
+function quotaRingCell(percent: number, window: QuotaWindow, now: number, refreshedAt: string | undefined, text: { id: string; title: string; used: string; label: string; labelTitle?: string; sub?: string; subLead?: string; tone?: string; heading?: string }): string {
   const lead = text.sub && text.subLead ? `<span class="quota-cell-inline-reset">${escapeHtml(text.subLead)} </span>` : "";
-  return `<div class="quota-cell has-ring${text.tone ? ` is-${text.tone}` : ""}">${quotaRing(percent, window, now, refreshedAt, text)}<div class="quota-ring-text"><span class="quota-cell-label"${text.labelTitle ? ` title="${escapeHtml(text.labelTitle)}"` : ""}>${escapeHtml(text.label)}</span>${text.sub ? `<span class="quota-cell-sub">${lead}${escapeHtml(text.sub)}</span>` : ""}</div></div>`;
+  return `<div class="quota-cell has-ring${text.tone ? ` is-${text.tone}` : ""}">${quotaRing(percent, window, now, refreshedAt, text)}<div class="quota-ring-text">${quotaCellHeading(text.heading)}<span class="quota-cell-label"${text.labelTitle ? ` title="${escapeHtml(text.labelTitle)}"` : ""}>${escapeHtml(text.label)}</span>${text.sub ? `<span class="quota-cell-sub">${lead}${escapeHtml(text.sub)}</span>` : ""}</div></div>`;
 }
 
 /** A used share as text. Like the number in a ring, a window with anything left never reads as fully used, however the
@@ -793,8 +793,13 @@ function ringUsed(percent: number): string {
   return `${formatUsedPercent(percent)}% used`;
 }
 
-function quotaTextCell(value: string, label = "", tone = "", title = ""): string {
-  return `<div class="quota-cell${tone ? ` is-${tone}` : ""}"${title ? ` title="${escapeHtml(title)}"` : ""}><div class="quota-cell-reading"><span class="quota-cell-value">${escapeHtml(value)}</span>${label ? `<span class="quota-cell-label">${escapeHtml(label)}</span>` : ""}</div></div>`;
+/** A cell's first line naming what it reads, used where several OpenRouter keys share one row. */
+function quotaCellHeading(heading: string | undefined): string {
+  return heading ? `<span class="quota-cell-heading">${escapeHtml(heading)}</span>` : "";
+}
+
+function quotaTextCell(value: string, label = "", tone = "", title = "", heading = ""): string {
+  return `<div class="quota-cell${tone ? ` is-${tone}` : ""}"${title ? ` title="${escapeHtml(title)}"` : ""}>${quotaCellHeading(heading)}<div class="quota-cell-reading"><span class="quota-cell-value">${escapeHtml(value)}</span>${label ? `<span class="quota-cell-label">${escapeHtml(label)}</span>` : ""}</div></div>`;
 }
 
 /** A window's cell: used percent, short name and reset countdown, drawn as a ring in a row's summary or over a bar with
@@ -915,14 +920,16 @@ function openRouterMonthSentence(month: OpenRouterMonth): string {
   return `${remainingMoney(month.spent)} spent this UTC month${month.shared ? ` (${remainingMoney(month.pooled)} across the keys sharing the balance)` : ""} · ${remainingMoney(month.balance)} left${month.runsOut === null ? "" : ` · at this rate the balance runs out around ${shortDate(month.runsOut)}`}`;
 }
 
-/** An OpenRouter key's summary: its spending limit as a quota window, or else this month's spend, or else lifetime spend. */
-function openRouterSummaryCells(quota: Quota, now: number, refreshedAt: string | undefined, visual: QuotaVisual = "bar", rowKey = ""): QuotaCell[] {
+/** An OpenRouter key's summary: its spending limit as a quota window, or else this month's spend, or else lifetime spend.
+ * `heading` names the key on each cell and in each ring's tooltip, for a row that shows several keys. */
+function openRouterSummaryCells(quota: Quota, now: number, refreshedAt: string | undefined, visual: QuotaVisual = "bar", rowKey = "", heading = ""): QuotaCell[] {
+  const named = (title: string) => heading ? `${heading} · ${title}` : title;
   const limit = quota?.spendingLimit;
   if (limit) {
     const reset = limit.reset === "daily" || limit.reset === "weekly" || limit.reset === "monthly" ? limit.reset : null;
     const period = reset ? utcPeriod(reset, now) : null;
     const column: QuotaColumn = reset === "daily" ? "short" : reset === "weekly" ? "weekly" : "other";
-    if (period && readingPredates(quota, period.start)) return [{ column, html: quotaTextCell("Refresh", "", "", `This reading is from the previous ${reset === "daily" ? "day" : reset === "weekly" ? "week" : "month"} (UTC); refresh to update`) }];
+    if (period && readingPredates(quota, period.start)) return [{ column, html: quotaTextCell("Refresh", "", "", `This reading is from the previous ${reset === "daily" ? "day" : reset === "weekly" ? "week" : "month"} (UTC); refresh to update`, heading) }];
     // Without a reported remaining amount, the spend in the limit's own period is what counts against it, including
     // BYOK spend when the limit covers it. Unknown BYOK spend leaves the use unknown rather than assumed to be zero.
     const credit = openRouterPeriodWindow(quota, limit.reset)?.usedValue;
@@ -935,7 +942,7 @@ function openRouterSummaryCells(quota: Quota, now: number, refreshedAt: string |
     const periodSpend = credit == null || byok == null ? null : credit + byok;
     const used = limit.remainingUsd !== null ? Math.max(0, limit.limitUsd - limit.remainingUsd) : periodSpend;
     // A $0 limit allows no spend, so it has no share to show.
-    if (used === null || limit.limitUsd === 0) return [{ column, html: quotaTextCell(remainingMoney(limit.limitUsd), "key limit") }];
+    if (used === null || limit.limitUsd === 0) return [{ column, html: quotaTextCell(remainingMoney(limit.limitUsd), "key limit", "", "", heading) }];
     const remaining = limit.remainingUsd ?? limit.limitUsd - used;
     const percent = (used / limit.limitUsd) * 100;
     // A limit with anything left never reads as fully used.
@@ -950,26 +957,26 @@ function openRouterSummaryCells(quota: Quota, now: number, refreshedAt: string |
     const title = `${usedOfLimit}${period ? ` · ${timeUntil(new Date(period.end).toISOString(), now)}` : ""}`;
     // The ring's tooltip has its own reset line, so its reading leaves the reset out. It names what is left, since the
     // cell's label saying so is often cut on a phone.
-    if (visual === "ring") return [{ column, meter: true, html: quotaRingCell(percent, window, now, refreshedAt, { id: `${rowKey}:limit`, title: `Key limit${reset ? ` · ${reset} (UTC)` : ""}`, used: `${ringUsed(percent)} · ${usedOfLimit} · ${remainingMoney(remaining)} left`,
+    if (visual === "ring") return [{ column, meter: true, html: quotaRingCell(percent, window, now, refreshedAt, { id: `${rowKey}:limit`, title: named(`Key limit${reset ? ` · ${reset} (UTC)` : ""}`), heading, used: `${ringUsed(percent)} · ${usedOfLimit} · ${remainingMoney(remaining)} left`,
       label: `${remainingMoney(remaining)} left of ${remainingMoney(limit.limitUsd)}`, labelTitle: title, sub: left, subLead: "resets" }) }];
     const html = `<div class="quota-cell"><div class="quota-cell-reading"><span class="quota-cell-value">${formatPercent(shown)}%</span><span class="quota-cell-label" title="${escapeHtml(title)}">${escapeHtml(`${remainingMoney(remaining)} left of ${remainingMoney(limit.limitUsd)}`)}${left ? `<span class="quota-cell-inline-reset"> · resets ${escapeHtml(left)}</span>` : ""}</span></div>${quotaBar(percent, window, now, refreshedAt, `${rowKey}:limit`)}${left ? `<span class="quota-cell-sub">${escapeHtml(left)}</span>` : ""}</div>`;
     return [{ column, meter: true, html }];
   }
   const spent = openRouterPeriodWindow(quota, "monthly")?.usedValue;
   if (spent != null) {
-    if (readingPredates(quota, utcPeriod("monthly", now).start)) return [{ column: "other", html: quotaTextCell("Refresh", "", "", "This reading is from the previous month (UTC); refresh to update") }];
+    if (readingPredates(quota, utcPeriod("monthly", now).start)) return [{ column: "other", html: quotaTextCell("Refresh", "", "", "This reading is from the previous month (UTC); refresh to update", heading) }];
     const month = openRouterMonth(quota, now);
-    if (!month) return [{ column: "other", html: quotaTextCell(remainingMoney(spent), "this month") }];
+    if (!month) return [{ column: "other", html: quotaTextCell(remainingMoney(spent), "this month", "", "", heading) }];
     // The run-out date leads the label on wide screens so a narrow column cuts the balance, not the date; below 900px
     // it moves to the line under the bar, where countdowns go.
     const out = month.runsOut === null ? "" : `out ~${shortDate(month.runsOut)}`;
-    if (visual === "ring") return [{ column: "other", meter: true, html: quotaRingCell(month.percent, month.window, now, refreshedAt, { id: `${rowKey}:month`, title: "Monthly spend", used: `${ringUsed(month.percent)} · ${openRouterMonthSentence(month)}`,
+    if (visual === "ring") return [{ column: "other", meter: true, html: quotaRingCell(month.percent, month.window, now, refreshedAt, { id: `${rowKey}:month`, title: named("Monthly spend"), heading, used: `${ringUsed(month.percent)} · ${openRouterMonthSentence(month)}`,
       label: `${remainingMoney(month.spent)} this month`, labelTitle: openRouterMonthSentence(month), sub: out || `${remainingMoney(month.balance)} left`, tone: out ? "warning" : "" }) }];
     const label = out ? `<span class="quota-cell-inline-reset">${escapeHtml(out)} · </span>${escapeHtml(`${remainingMoney(month.balance)} left`)}` : escapeHtml(`this month · ${remainingMoney(month.balance)} left`);
     return [{ column: "other", meter: true, html: `<div class="quota-cell${out ? " is-warning" : ""}"><div class="quota-cell-reading"><span class="quota-cell-value">${escapeHtml(remainingMoney(month.spent))}</span><span class="quota-cell-label" title="${escapeHtml(openRouterMonthSentence(month))}">${label}</span></div>${quotaBar(month.percent, month.window, now, refreshedAt, `${rowKey}:month`)}${out ? `<span class="quota-cell-sub">${escapeHtml(out)}</span>` : ""}</div>` }];
   }
   const total = openRouterPeriodWindow(quota, null);
-  return total?.valueLabel ? [{ column: "other", html: quotaTextCell(total.valueLabel, "all time") }] : [];
+  return total?.valueLabel ? [{ column: "other", html: quotaTextCell(total.valueLabel, "all time", "", "", heading) }] : [];
 }
 
 /** The details line for one window: name, reading and reset, then pacing and any provider breakdown. */
@@ -1142,7 +1149,42 @@ function quotaRow(key: string, id: string, provider: Provider, quota: Quota, pro
   return `<article class="${classes}" data-row-key="${escapeHtml(key)}" data-tool="${escapeHtml(toolId(id))}" style="--tool-color:${toolColorValue(id)}"><div class="quota-row-summary">${name}${summaryCells}${actions}</div><div class="quota-row-details" id="${escapeHtml(detailsId)}"${expanded ? "" : " hidden"}>${quotaDetails(id, provider, quota, windows, grouped, now, refreshedAt, quota?.cooldownUntil ?? providerQuota?.cooldownUntil, key)}</div></article>`;
 }
 
-/** A provider's rows: one per OpenRouter key, otherwise one. */
+/** Two or more OpenRouter keys share one row. Each key is a ring (or its reading) headed by the key's label, so the
+ * keys take one line instead of a row each, laid out on a grid of their own rather than the window columns. The row has
+ * one refresh button, as the provider refreshes all its keys at once, and its details list each key in turn. */
+function openRouterKeysRow(provider: Provider, quota: Quota, keys: Array<{ entry: OpenRouterKeyResult; quota: Quota }>): string {
+  const key = "openrouter";
+  const now = estimatedServerNow();
+  const fallbackAt = state.dashboard?.cache?.fetchedAt;
+  const items = keys.map(({ entry, quota: keyQuota }) => {
+    const [cell] = openRouterSummaryCells(keyQuota, now, keyQuota?.fetchedAt || fallbackAt, "ring", `${key}:${entry.id}`, entry.label);
+    if (cell && entry.status !== "error") return cell.html;
+    // A key without a reading says why in a word; the full message is in its title and in the details.
+    const failed = entry.status === "error";
+    const word = failed ? "Error" : entry.configured ? "Not available" : "Setup needed";
+    const title = entry.error || (entry.configured ? "Not available" : "Configure credentials on server");
+    return `<div class="quota-cell is-key-message${failed ? " is-danger" : ""}" title="${escapeHtml(`${entry.label} · ${title}`)}">${quotaCellHeading(entry.label)}<div class="quota-cell-reading"><span class="quota-cell-label">${escapeHtml(word)}</span></div></div>`;
+  });
+  const failed = keys.filter(({ entry }) => entry.status === "error");
+  const status = provider.status === "disabled" ? "off" : failed.length || provider.status === "error" ? "error" : provider.configured ? "connected" : "setup needed";
+  const base = quotaStatusNote(key, status, quota, quota?.cooldownUntil, now);
+  // An error names the failing key, or how many failed, since the row's name no longer says which key it is.
+  const note = failed.length && (!base || base.tone === "danger") ? { text: failed.length === 1 ? `Error · ${failed[0].entry.label}` : `Error · ${failed.length} keys`, tone: "danger" as const } : base;
+  // Keys on one account report the same balance, shown once; keys on several accounts list each.
+  const balances = [...new Set(keys.flatMap(({ entry }) => entry.accountBalanceUsd === undefined ? [] : [remainingMoney(entry.accountBalanceUsd)]))];
+  const balanceNote = balances.length ? `${balances.join(" · ")} ${balances.length === 1 ? "balance" : "balances"}` : "";
+  const statusNote = note ? `<span class="quota-row-status is-${note.tone}" title="${escapeHtml(note.text)}">${escapeHtml(note.text)}</span>` : "";
+  const nameTitle = `${provider.shortName} · ${keys.map(({ entry }) => entry.label).join(", ")} · credit usage in USD`;
+  const name = `<div class="quota-row-name" title="${escapeHtml(nameTitle)}">${sourceIcon(key, 20)}<span class="quota-row-titles"><span class="quota-row-title">${escapeHtml(provider.shortName)}</span>${balanceNote ? `<span class="quota-row-note">${escapeHtml(balanceNote)}</span>` : ""}${statusNote}</span></div>`;
+  const expanded = state.quotaExpanded === key;
+  const detailsId = `quota-details-${key}`;
+  const toggle = `<button class="quota-toggle" type="button" data-toggle-row="${key}" data-focus-key="toggle:${key}" aria-expanded="${expanded}" aria-controls="${detailsId}" aria-label="${escapeHtml(`${expanded ? "Hide" : "Show"} ${provider.shortName} details`)}">${CHEVRON_ICON}</button>`;
+  const actions = `<div class="quota-row-actions">${quotaRefreshButton(key, key, provider, status, quota?.cooldownUntil, now)}${toggle}</div>`;
+  const sections = keys.map(({ entry, quota: keyQuota }) => `<section class="quota-key-section" aria-label="${escapeHtml(`Key ${entry.label}`)}"><div class="quota-key-section-title">${escapeHtml(entry.label)}</div>${quotaDetails(key, { ...provider, description: "" }, keyQuota, [], false, now, keyQuota?.fetchedAt || fallbackAt, keyQuota?.cooldownUntil ?? quota?.cooldownUntil, `${key}:${entry.id}`)}</section>`).join("");
+  return `<article class="quota-row has-key-strip${expanded ? " is-expanded" : ""}" data-row-key="${key}" data-tool="${escapeHtml(toolId(key))}" style="--tool-color:${toolColorValue(key)}"><div class="quota-row-summary">${name}<div class="quota-key-strip">${items.join("")}</div>${actions}</div><div class="quota-row-details" id="${detailsId}"${expanded ? "" : " hidden"}>${sections}</div></article>`;
+}
+
+/** A provider's row; two or more OpenRouter keys share one row. */
 function quotaRows(id: string, provider: Provider, quota: Quota): string {
   if (id === "openrouter" && quota?.openrouterKeys?.length) {
     // Keys with an account balance share it, so the month's run-out projection uses their combined spend. A key repeated
@@ -1161,12 +1203,12 @@ function quotaRows(id: string, provider: Provider, quota: Quota): string {
     // The latest of their reading times: the combined spend is known up to then.
     const latest = Math.max(...sharing.map((entry) => Date.parse(entry.fetchedAt ?? "")).filter(Number.isFinite));
     const sharedFetchedAt = Number.isFinite(latest) ? new Date(latest).toISOString() : undefined;
-    // With several keys, the visible name is the key's label so it gets both lines to tell keys apart; the full name
-    // stays in the title and in labels for assistive technology. A lone key keeps "OpenRouter · <label>", which fits.
-    const several = quota.openrouterKeys.length > 1;
-    return quota.openrouterKeys.map((entry) => quotaRow(`openrouter:${entry.id}`, id, { ...provider, shortName: `OpenRouter · ${entry.label}`, ...(several ? { rowTitle: entry.label } : {}),
-      description: `Key ${entry.label} · credit usage in USD`, configured: entry.configured, status: entry.status },
-    entry.accountBalanceUsd === undefined ? entry : { ...entry, sharedMonthlyUsd: pooled, sharedKeys: sharing.length, ...(sharedFetchedAt ? { sharedFetchedAt } : {}) }, quota)).join("");
+    const keys = quota.openrouterKeys.map((entry) => ({ entry, quota: entry.accountBalanceUsd === undefined ? entry as Quota
+      : { ...entry, sharedMonthlyUsd: pooled, sharedKeys: sharing.length, ...(sharedFetchedAt ? { sharedFetchedAt } : {}) } }));
+    if (keys.length > 1) return openRouterKeysRow(provider, quota, keys);
+    const [{ entry, quota: keyQuota }] = keys;
+    return quotaRow(`openrouter:${entry.id}`, id, { ...provider, shortName: `OpenRouter · ${entry.label}`,
+      description: `Key ${entry.label} · credit usage in USD`, configured: entry.configured, status: entry.status }, keyQuota, quota);
   }
   return quotaRow(id, id, provider, quota);
 }
