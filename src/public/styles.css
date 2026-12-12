@@ -630,7 +630,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
 /* Names wrap to a second line rather than cut the part that tells similar keys apart. */
 .quota-row-title { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow-wrap: break-word; line-height: 1.25; }
 .quota-row-titles { display: grid; min-width: 0; }
-.quota-row-note { color: var(--muted); font-size: 12px; font-weight: 400; white-space: nowrap; }
+.quota-row-note { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: 12px; font-weight: 400; white-space: nowrap; }
 .quota-cell { min-width: 0; }
 .quota-cell-reading { display: flex; align-items: baseline; gap: 8px; min-width: 0; overflow: hidden; white-space: nowrap; }
 /* The reading keeps its width; the label beside it is cut first. */
@@ -671,7 +671,8 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
 .quota-key-strip { grid-column: short / actions; display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px 22px; align-items: center; min-width: 0; }
 /* Three lines beside a ring (key, reading, reset) set tight so the row stays one ring tall, like the others. */
 .quota-key-strip .quota-ring-text { gap: 0; line-height: 1.15; }
-.quota-cell-heading { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 11.5px; font-weight: 600; letter-spacing: .01em; }
+/* A key's label wraps to a second line rather than cut the end that tells similar keys apart. */
+.quota-cell-heading { display: -webkit-box; min-width: 0; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow-wrap: anywhere; color: var(--muted); font-size: 11.5px; font-weight: 600; letter-spacing: .01em; }
 .quota-cell.is-key-message .quota-cell-label { color: var(--muted); font-size: 13px; }
 .quota-cell.is-key-message.is-danger .quota-cell-label { color: var(--danger); }
 .quota-key-section { grid-column: 1 / -1; display: grid; grid-template-columns: subgrid; row-gap: 10px; }
@@ -750,9 +751,12 @@ button.quota-reset-chip.is-expiring:hover { border-color: var(--orange); color: 
   .quota-row-message { order: 3; flex: 1 1 100%; }
   .quota-key-strip { order: 3; flex: 1 1 100%; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px 10px; }
   .quota-key-section { display: block; }
+  .quota-key-section + .quota-key-section { margin-top: 10px; }
   .quota-key-section-title { margin-bottom: 8px; }
   .quota-cell.is-empty::before { content: none; }
   .quota-cell-reading { flex-direction: row-reverse; justify-content: space-between; gap: 4px; }
+  /* A key's reading starts under its label, as on a desktop. */
+  .quota-key-strip .quota-cell-reading { flex-direction: row; justify-content: flex-start; }
   .quota-cell-value { font-size: 13px; }
   .quota-cell-label { font-size: 11px; }
   .quota-cell-sub { display: block; margin-top: 3px; color: var(--muted); font-size: 10px; }
