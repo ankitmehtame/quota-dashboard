@@ -117,7 +117,7 @@ test("a long press on Refresh all opens its popup and does not refresh; a tap or
     activeQuotaTooltip: null as { tooltip: unknown } | null,
     closeActiveQuotaTooltip: () => { closed += 1; context.activeQuotaTooltip = null; },
   };
-  runInNewContext(`const REFRESH_LONG_PRESS_MS = 500;\n${binding}\nbindRefreshTooltip();`, context);
+  runInNewContext(`const REFRESH_LONG_PRESS_MS = 500;\nconst REFRESH_LONG_PRESS_MENU_GRACE_MS = 1_000;\n${binding}\nbindRefreshTooltip();`, context);
   const event = (extra: Record<string, unknown> = {}) => {
     const record: Event & { prevented: boolean } = { prevented: false, stopped: false, preventDefault() { record.prevented = true; }, stopImmediatePropagation() { record.stopped = true; }, ...extra };
     return record;
@@ -194,6 +194,44 @@ test("a long press on Refresh all opens its popup and does not refresh; a tap or
   const space = event({ detail: 0 });
   fire("click", space);
   assert.ok(!space.prevented && !space.stopped);
+
+  // Windows sends the context menu on releasing a long press, however long it was held.
+  fire("pointerdown", event(touch));
+  runTimer();
+  const beforeLong = opened;
+  clock += 3_000;
+  fire("pointerup", event(touch));
+  const longHold = event();
+  fire("contextmenu", longHold);
+  assert.ok(longHold.prevented);
+  assert.equal(opened, beforeLong, "the popup is already open");
+
+  // Once the long press's release click is swallowed, the gesture is over: a context menu asked for from the keyboard
+  // is the browser's.
+  fire("pointerdown", event(touch));
+  runTimer();
+  fire("pointerup", event(touch));
+  fire("click", event({ detail: 1 }));
+  const keyboardMenu = event();
+  fire("contextmenu", keyboardMenu);
+  assert.ok(!keyboardMenu.prevented);
+
+  // So is one well after a long press ended with no click or context menu (the finger slid off), or after a cancel.
+  const opensBefore = opened;
+  fire("pointerdown", event(touch));
+  runTimer();
+  fire("pointerup", event(touch));
+  clock += 1_500;
+  const late = event();
+  fire("contextmenu", late);
+  assert.ok(!late.prevented);
+  fire("pointerdown", event(touch));
+  fire("pointercancel", event(touch));
+  clock += 1_500;
+  const lateAfterCancel = event();
+  fire("contextmenu", lateAfterCancel);
+  assert.ok(!lateAfterCancel.prevented);
+  assert.equal(opened, opensBefore + 1, "only the long press itself opened the popup");
 
   // A mouse press never starts a long press, and a right click keeps the browser's menu.
   fire("pointerdown", event({ pointerType: "mouse", clientX: 0, clientY: 0 }));
