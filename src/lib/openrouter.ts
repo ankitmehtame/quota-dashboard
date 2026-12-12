@@ -190,9 +190,10 @@ export async function fetchOpenRouter(): Promise<ProviderResult> {
     else firstBySecret.set(entry.key, entry.id);
   }
   const openrouterKeys = await Promise.all(entries.map(async (entry) => {
-    const result = await fetchKey(entry, creditIds.has(entry.id) ? balance : undefined);
+    const onAccount = Boolean(balance) && creditIds.has(entry.id);
+    const result = await fetchKey(entry, onAccount ? balance : undefined);
     const first = duplicateOf.get(entry.id);
-    return first ? { ...result, duplicateOf: first } : result;
+    return { ...result, ...(onAccount ? { creditAccount: true as const } : {}), ...(first ? { duplicateOf: first } : {}) };
   }));
   const successes = openrouterKeys.filter((entry) => entry.status === "ok").length;
   return {

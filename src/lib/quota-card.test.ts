@@ -915,6 +915,10 @@ test("several OpenRouter keys name the keys a partial balance covers, stay quiet
   // A failed key has no balance whether or not it is on the account, so it does not make the balance partial.
   assert.match(html, /quota-row-note" title="\$8\.00 balance">\$8\.00 balance</);
   assert.match(renderRow("openrouter", { openrouterKeys: [...keys, entry("key-2", "Guest")] }), /quota-row-note" title="\$8\.00 balance · Default">\$8\.00 balance · Default</);
+  // Once the server marks the keys on the account, a failed key's place is known either way.
+  const marked = (homeOnAccount: boolean) => renderRow("openrouter", { openrouterKeys: [{ ...keys[0], creditAccount: true }, { ...keys[1], ...(homeOnAccount ? { creditAccount: true } : {}) }] });
+  assert.match(marked(true), /quota-row-note" title="\$8\.00 balance">/);
+  assert.match(marked(false), /quota-row-note" title="\$8\.00 balance · Default">/);
   assert.match(html, /quota-row-status is-danger" title="Error · Home"/);
   // A refresh in flight silences the error note, as on every other row.
   assert.doesNotMatch(renderRow("openrouter", { openrouterKeys: keys }, { quotaRefreshing: new Set(["openrouter"]) }), /quota-row-status/);

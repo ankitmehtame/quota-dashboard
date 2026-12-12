@@ -1,6 +1,6 @@
 type QuotaWindow = { name?: string; usedPercent?: number | null; usedValue?: number | null; limitValue?: number | null; requestCount?: number | null; windowStart?: string | null; windowEnd?: string | null; unit?: string | null; resetAt?: string | null; windowSeconds?: number | null; valueLabel?: string | null; balanceLabel?: string | null; spentLabel?: string | null; group?: string };
 type Provider = { id: string; name: string; shortName: string; accent: string; description: string; enabled: boolean; configured: boolean; status: string };
-type OpenRouterKeyResult = { id: string; label: string; configured: boolean; status: string; error: string | null; fetchedAt: string; windows: QuotaWindow[]; accountBalanceUsd?: number; duplicateOf?: string; byokWindows?: QuotaWindow[]; effectiveBudget?: { scope: string; limitUsd: number; remainingUsd: number | null }; spendingLimit?: { limitUsd: number; remainingUsd: number | null; reset: "daily" | "weekly" | "monthly" | "unknown" | null; includesByok: boolean | null } };
+type OpenRouterKeyResult = { id: string; label: string; configured: boolean; status: string; error: string | null; fetchedAt: string; windows: QuotaWindow[]; accountBalanceUsd?: number; creditAccount?: true; duplicateOf?: string; byokWindows?: QuotaWindow[]; effectiveBudget?: { scope: string; limitUsd: number; remainingUsd: number | null }; spendingLimit?: { limitUsd: number; remainingUsd: number | null; reset: "daily" | "weekly" | "monthly" | "unknown" | null; includesByok: boolean | null } };
 type PricingStatus = { missingPricing?: boolean };
 type ModelUsageItem = PricingStatus & { model: string; costUsd: number; totalTokens?: number };
 type UsageModel = ModelUsageItem & { provider: string };
@@ -1176,11 +1176,14 @@ function openRouterKeysRow(provider: Provider, quota: Quota, keys: Array<{ entry
   const base = quotaStatusNote(key, status, quota, quota?.cooldownUntil, now);
   // An error names the failing key, or how many failed, since the row's name no longer says which key it is.
   const note = failed.length && base?.tone === "danger" ? { text: failed.length === 1 ? `Error · ${failed[0].entry.label}` : `Error · ${failed.length} keys`, tone: "danger" as const } : base;
-  // The balance is the one account's, reported on each key in OPENROUTER_CREDIT_KEYS. When a key that read without error
-  // has none, it is off the account, so the note names the keys that are on it. A failed key has no balance either way.
-  const covered = keys.filter(({ entry }) => entry.accountBalanceUsd !== undefined);
-  const partial = keys.some(({ entry }) => entry.accountBalanceUsd === undefined && entry.status !== "error");
-  const balanceNote = covered.length ? `${remainingMoney(covered[0].entry.accountBalanceUsd as number)} balance${partial ? ` · ${covered.map(({ entry }) => entry.label).join(", ")}` : ""}` : "";
+  // The balance is the one account's. When only some keys are on that account, the note names them. The server marks
+  // them (creditAccount), failed keys included; a reading cached before it did falls back to the keys carrying the
+  // balance, where a failed key, which carries none either way, is not taken as off the account.
+  const amount = keys.find(({ entry }) => entry.accountBalanceUsd !== undefined)?.entry.accountBalanceUsd;
+  const marked = keys.some(({ entry }) => entry.creditAccount);
+  const onAccount = keys.filter(({ entry }) => marked ? entry.creditAccount : entry.accountBalanceUsd !== undefined);
+  const partial = marked ? onAccount.length < keys.length : keys.some(({ entry }) => entry.accountBalanceUsd === undefined && entry.status !== "error");
+  const balanceNote = amount !== undefined ? `${remainingMoney(amount)} balance${partial ? ` · ${onAccount.map(({ entry }) => entry.label).join(", ")}` : ""}` : "";
   const statusNote = note ? `<span class="quota-row-status is-${note.tone}" title="${escapeHtml(note.text)}">${escapeHtml(note.text)}</span>` : "";
   const nameTitle = `${provider.shortName} · ${keys.map(({ entry }) => entry.label).join(", ")} · credit usage in USD`;
   const name = `<div class="quota-row-name" title="${escapeHtml(nameTitle)}">${sourceIcon(key, 20)}<span class="quota-row-titles"><span class="quota-row-title">${escapeHtml(provider.shortName)}</span>${balanceNote ? `<span class="quota-row-note" title="${escapeHtml(balanceNote)}">${escapeHtml(balanceNote)}</span>` : ""}${statusNote}</span></div>`;

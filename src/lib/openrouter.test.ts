@@ -213,6 +213,8 @@ test("account credits require explicit account association and failures never hi
     const success = await fetchOpenRouter();
     assert.equal(success.openrouterKeys![0].accountBalanceUsd, 7);
     assert.equal(success.openrouterKeys![1].accountBalanceUsd, undefined);
+    // Membership is marked whether or not the balance arrives, so the browser can name the keys it covers.
+    assert.deepEqual(success.openrouterKeys!.map((entry) => entry.creditAccount), [true, undefined]);
     assert.equal(creditsCalls, 1);
     for (const response of [
       () => new Response(null, { status: 403 }), () => new Response(null, { status: 500 }),
@@ -223,13 +225,16 @@ test("account credits require explicit account association and failures never hi
       const result = await fetchOpenRouter();
       assert.equal(result.status, "ok");
       assert.equal(result.openrouterKeys![0].accountBalanceUsd, undefined);
+      assert.equal(result.openrouterKeys![0].creditAccount, true);
       assert.equal(result.openrouterKeys![0].windows[0].usedValue, 100);
     }
     credits = () => Response.json({ data: { total_credits: 10, total_usage: 12 } });
     assert.equal((await fetchOpenRouter()).openrouterKeys![0].accountBalanceUsd, 0);
     delete process.env.OPENROUTER_MANAGEMENT_API_KEY;
     const previousCalls = creditsCalls;
-    assert.equal((await fetchOpenRouter()).openrouterKeys![0].accountBalanceUsd, undefined);
+    const unmanaged = await fetchOpenRouter();
+    assert.equal(unmanaged.openrouterKeys![0].accountBalanceUsd, undefined);
+    assert.equal(unmanaged.openrouterKeys![0].creditAccount, undefined);
     assert.equal(creditsCalls, previousCalls);
   } finally {
     mock.restoreAll();
