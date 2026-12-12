@@ -912,7 +912,9 @@ test("several OpenRouter keys name the keys a partial balance covers, stay quiet
   const entry = (id: string, label: string, extra: Record<string, unknown> = {}) => ({ id, label, configured: true, status: "ok", ...parseOpenRouterUsage({ data: { usage: 1 } }), ...extra });
   const keys = [entry("default", "Default", { accountBalanceUsd: 8 }), entry("key-1", "Home", { status: "error", error: "HTTP 401" })];
   const html = renderRow("openrouter", { openrouterKeys: keys });
-  assert.match(html, /quota-row-note" title="\$8\.00 balance · Default">\$8\.00 balance · Default</);
+  // A failed key has no balance whether or not it is on the account, so it does not make the balance partial.
+  assert.match(html, /quota-row-note" title="\$8\.00 balance">\$8\.00 balance</);
+  assert.match(renderRow("openrouter", { openrouterKeys: [...keys, entry("key-2", "Guest")] }), /quota-row-note" title="\$8\.00 balance · Default">\$8\.00 balance · Default</);
   assert.match(html, /quota-row-status is-danger" title="Error · Home"/);
   // A refresh in flight silences the error note, as on every other row.
   assert.doesNotMatch(renderRow("openrouter", { openrouterKeys: keys }, { quotaRefreshing: new Set(["openrouter"]) }), /quota-row-status/);

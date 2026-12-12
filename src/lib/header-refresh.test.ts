@@ -339,6 +339,13 @@ test("a quota redraw reopens a focused tooltip only if it was open", () => {
   assert.match(render, /suppressQuotaTooltipFocus = !tooltipWasOpen;[\s\S]*\.focus\(\{ preventScroll: true \}\)[\s\S]*finally \{\s*suppressQuotaTooltipFocus = false;\s*\}/);
 });
 
+test("a quota redraw keeps focus on OpenRouter's refresh or details button when its key count changes", () => {
+  const render = app.slice(app.indexOf("function renderQuotas("), app.indexOf("function toggleQuotaRow("));
+  // The exact key first, then the one OpenRouter row's control under its other key form.
+  assert.match(render, /querySelector\(`\[data-focus-key="\$\{CSS\.escape\(focusKey\)\}"\]`\)\s*\?\? \(\(control === "refresh" \|\| control === "toggle"\) && row === "openrouter"/);
+  assert.match(render, /\[data-focus-key="\$\{control\}:openrouter"\], \[data-focus-key\^="\$\{control\}:openrouter:"\]/);
+});
+
 test("a focused ring keeps its tooltip through a pending close and gets it back after another ring was hovered", () => {
   const binding = app.slice(app.indexOf("function closeActiveQuotaTooltip("), app.indexOf("function bindQuotaTooltips("));
   type Handler = (event: { pointerType?: string }) => void;
