@@ -328,7 +328,10 @@ function quotaAnchorInList(anchor: { top: number; bottom: number }, list: { top:
 
 function bindQuotaTooltipDismissal(): void {
   document.addEventListener("pointerdown", (event) => {
-    if (activeQuotaTooltip && !activeQuotaTooltip.anchor.contains(event.target as Node) && !activeQuotaTooltip.tooltip.contains(event.target as Node)) closeActiveQuotaTooltip();
+    // A press on the text beside an open ring counts as a press on the ring (the grid's click handler), so it stays open.
+    const target = event.target as Node;
+    const area = activeQuotaTooltip?.anchor.closest(".quota-cell.has-ring") ?? activeQuotaTooltip?.anchor;
+    if (activeQuotaTooltip && !area?.contains(target) && !activeQuotaTooltip.tooltip.contains(target)) closeActiveQuotaTooltip();
   });
   document.addEventListener("keydown", (event) => { if (event.key === "Escape") closeActiveQuotaTooltip(); });
 }
@@ -1391,6 +1394,12 @@ $("#quota-grid").addEventListener("click", (event: MouseEvent) => {
   if (ring) { ring.focus({ preventScroll: true }); quotaTooltipOpeners.get(ring)?.(); return; }
   const key = target.closest<HTMLElement>(".quota-row-summary")?.closest<HTMLElement>("[data-row-key]")?.dataset.rowKey;
   if (key) toggleQuotaRow(key);
+});
+// A press on the text beside a ring keeps focus where it is, so a ring already holding its tooltip open does not blur
+// and close it before the click above opens it again.
+$("#quota-grid").addEventListener("mousedown", (event: MouseEvent) => {
+  const target = element(event.target);
+  if (target.closest(".quota-cell.has-ring") && !target.closest("button, a, .quota-now-tooltip")) event.preventDefault();
 });
 $("#quota-more").addEventListener("click", () => {
   const grid = $("#quota-grid") as HTMLElement;

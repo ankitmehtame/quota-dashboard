@@ -262,6 +262,7 @@ test("shared quota and refresh tooltip triggers support hover, focus, touch clic
   const trigger = {
     addEventListener(name: string, handler: (event: TooltipEvent) => void) { triggerEvents.set(name, handler); },
     contains(target: object) { return target === this; },
+    closest() { return null; },
     appendChild(node: typeof tooltip) { node.parentElement = trigger; },
   };
   tooltip.parentElement = trigger;
