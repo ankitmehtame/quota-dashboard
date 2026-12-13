@@ -318,6 +318,50 @@ test("a long press on Refresh all opens its popup and does not refresh; a tap or
   assert.ok(!rightClick.prevented);
 });
 
+test("the keyboard scrolls an open refresh popup that is taller than the screen, and nothing else", () => {
+  const binding = app.slice(app.indexOf("function bindRefreshTooltip("), app.indexOf("function formatRenewalDate("));
+  const listeners = new Map<string, Array<(event: Record<string, unknown>) => void>>();
+  const button = { addEventListener(name: string, handler: (event: Record<string, unknown>) => void) { listeners.set(name, [...(listeners.get(name) ?? []), handler]); } };
+  const tooltip = { scrollTop: 0, scrollHeight: 600, clientHeight: 300 };
+  const context = {
+    Date, Math,
+    window: { setTimeout() { return 1; }, clearTimeout() {} },
+    document: { getElementById: (id: string) => id === "usage-refresh-freshness" ? tooltip : button },
+    bindQuotaTooltipTrigger() {}, quotaTooltipOpeners: { get: () => undefined }, closeActiveQuotaTooltip() {},
+    activeQuotaTooltip: null as { tooltip: unknown } | null,
+  };
+  runInNewContext(`const REFRESH_LONG_PRESS_MS = 500;\nconst REFRESH_LONG_PRESS_MENU_GRACE_MS = 1_000;\n${binding}\nbindRefreshTooltip("usage-refresh-button", "usage-refresh-freshness");`, context);
+  const press = (key: string, extra: Record<string, unknown> = {}) => {
+    const event = { key, prevented: false, preventDefault() { event.prevented = true; }, ...extra };
+    for (const handler of listeners.get("keydown") ?? []) handler(event);
+    return event.prevented;
+  };
+
+  // A closed popup leaves the keys to the page.
+  assert.equal(press("PageDown"), false);
+  assert.equal(tooltip.scrollTop, 0);
+
+  context.activeQuotaTooltip = { tooltip };
+  assert.equal(press("ArrowDown"), true);
+  assert.equal(tooltip.scrollTop, 40);
+  assert.equal(press("PageDown"), true);
+  assert.equal(tooltip.scrollTop, 300);
+  assert.equal(press("ArrowUp"), true);
+  assert.equal(tooltip.scrollTop, 260);
+  assert.equal(press("End"), true);
+  assert.equal(tooltip.scrollTop, 860, "the browser clamps it to the end");
+  tooltip.scrollTop = 300;
+  assert.equal(press("Home"), true);
+  assert.equal(tooltip.scrollTop, -300, "the browser clamps it to the start");
+  tooltip.scrollTop = 0;
+  // Other keys, modified keys, and a popup that fits are left alone.
+  assert.equal(press("Enter"), false);
+  assert.equal(press("PageDown", { ctrlKey: true }), false);
+  tooltip.scrollHeight = 300;
+  assert.equal(press("PageDown"), false);
+  assert.equal(tooltip.scrollTop, 0);
+});
+
 test("shared quota and refresh tooltip triggers support hover, focus, touch clicks, and dismissal", () => {
   const binding = app.slice(app.indexOf("function closeActiveQuotaTooltip("), app.indexOf("function bindQuotaTooltips("));
   type TooltipEvent = { pointerType?: string; target?: object; key?: string };
