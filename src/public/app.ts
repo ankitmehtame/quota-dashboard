@@ -1386,6 +1386,9 @@ $("#quota-grid").addEventListener("click", (event: MouseEvent) => {
   if (toggle?.dataset.toggleRow) { toggleQuotaRow(toggle.dataset.toggleRow); return; }
   // Clicking anywhere else on a row's summary opens it, except on its tick markers and other controls.
   if (target.closest("button, a, .quota-now-tooltip")) return;
+  // The text and gap beside a ring belong to it: a tap there opens the ring's tooltip, as a tap on the ring does.
+  const ring = target.closest(".quota-cell.has-ring")?.querySelector<HTMLButtonElement>(".quota-ring");
+  if (ring) { ring.focus({ preventScroll: true }); quotaTooltipOpeners.get(ring)?.(); return; }
   const key = target.closest<HTMLElement>(".quota-row-summary")?.closest<HTMLElement>("[data-row-key]")?.dataset.rowKey;
   if (key) toggleQuotaRow(key);
 });

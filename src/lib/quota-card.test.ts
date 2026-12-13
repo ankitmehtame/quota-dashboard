@@ -927,6 +927,23 @@ test("several OpenRouter keys name the keys a partial balance covers, stay quiet
   assert.match(renderRow("openrouter", { openrouterKeys: [keys[0]] }, { quotaExpanded: "openrouter" }), /aria-expanded="true"/);
 });
 
+test("a row's name and icon sit in its summary with no control or ring, so a tap on them opens the row", () => {
+  const entry = (id: string, label: string) => ({ id, label, configured: true, status: "ok", ...parseOpenRouterUsage({ data: { usage: 1 } }) });
+  const rows = [
+    renderRow("claude", { windows: [{ name: "Session", usedPercent: 40, windowSeconds: 18_000, resetsAt: Date.now() + 3_600_000 }] }),
+    renderRow("openrouter", { openrouterKeys: [entry("default", "Default"), entry("key-1", "Home")] }),
+  ];
+  for (const html of rows) {
+    const summary = summaryOf(html);
+    const start = summary.indexOf('<div class="quota-row-name"');
+    assert.ok(start > summary.indexOf('<div class="quota-row-summary">'));
+    // The click handler skips buttons, links and ring cells; the name holds none of them.
+    const name = summary.slice(start, summary.indexOf('<span class="quota-row-titles">', start));
+    assert.match(name, /source-icon|legend-key/);
+    assert.doesNotMatch(summary.slice(start, summary.indexOf("</div>", start)), /<button|<a |has-ring/);
+  }
+});
+
 test("an OpenRouter limit that may include BYOK is unknown while BYOK spend exists", () => {
   const render = (data: Record<string, unknown>) => summaryOf(renderRow("openrouter", { openrouterKeys: [{ id: "default", label: "Default", configured: true, status: "ok", ...parseOpenRouterUsage({ data }) }] }, {}, Date.parse("2026-12-03T12:00:00Z")));
   assert.match(render({ usage: 50, usage_monthly: 4, byok_usage: 20, byok_usage_monthly: 12, limit: 20, limit_reset: "monthly" }), /quota-cell-value">\$20\.00<\/span><span class="quota-cell-label">key limit</);
