@@ -25,7 +25,8 @@ test("opening and visibility checks use only the server and update icons from th
     listeners.set(name, listener);
     if (name === "error") assert.equal(capture, true);
   } };
-  const context = { document, HTMLImageElement: Image, escapeHtml: String, fetch: async (url: string, init: RequestInit) => {
+  let resyncs = 0;
+  const context = { document, HTMLImageElement: Image, escapeHtml: String, resyncServerClock: () => { resyncs += 1; }, fetch: async (url: string, init: RequestInit) => {
     assert.equal(init.method, "POST");
     calls.push(url);
     return { ok: true, json: async () => ({ icons: { openai: "a".repeat(64) } }) };
@@ -39,9 +40,12 @@ test("opening and visibility checks use only the server and update icons from th
   document.visibilityState = "hidden";
   listeners.get("visibilitychange")!();
   assert.equal(calls.length, count);
+  assert.equal(resyncs, 0);
   document.visibilityState = "visible";
   listeners.get("visibilitychange")!();
   assert.equal(calls.length, count + 1);
+  // Coming back into view also checks whether a sleep left the server clock estimate behind.
+  assert.equal(resyncs, 1);
 });
 
 test("offline opening and invalid revision data leave local fallbacks available without UI errors", async () => {

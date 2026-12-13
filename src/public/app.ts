@@ -15,7 +15,7 @@ type Usage = PricingStatus & { totalCostUsd: number; totalTokens?: number; from?
 type Dashboard = { version: string; providerOrder: string[]; providers: Record<string, Provider>; quotas: Record<string, { windows?: QuotaWindow[]; openrouterKeys?: OpenRouterKeyResult[]; accountBalanceUsd?: number; sharedMonthlyUsd?: number; sharedKeys?: number; sharedFetchedAt?: string; byokWindows?: QuotaWindow[]; effectiveBudget?: OpenRouterKeyResult["effectiveBudget"]; spendingLimit?: OpenRouterKeyResult["spendingLimit"]; creditBalance?: { includedUsd: number; purchasedUsd: number | null }; planType?: string; subscriptionActiveUntil?: string | null; resetCredits?: Array<{ id: string; title: string; description?: string | null; expiresAt?: string | null }>; fetchedAt?: string; error?: string | null; status?: string; errorKind?: string; cooldownUntil?: number; stale?: boolean; cached?: boolean }>; usage: Usage; serverNow: string; cache?: { fetchedAt?: string } };
 type UsageResponse = { version: string; apiVersion: number; serverNow: string; timezone: string; from: string; to: string; usage: Usage };
 type ProvidersResponse = { providerOrder: string[]; providers: Record<string, Provider>; usageSources: Record<string, UsageSourceConfig>; usageSourceLabels?: Record<string, string>; remoteTriggerPort?: number };
-type AppState = { days: number; range: string; modelsRange: "today" | "selected"; representation: ChartRepresentation; dashboard: Dashboard | null; hostSelections: Map<string, boolean>; sourceSelections: Map<string, boolean>; chartScrollLeft: number; serverClock?: { time: number; monotonic: number }; quotaRefreshing: Set<string>; quotaRefreshed: Set<string>; quotaGridRefreshing: boolean; quotaExpanded?: string | null };
+type AppState = { days: number; range: string; modelsRange: "today" | "selected"; representation: ChartRepresentation; dashboard: Dashboard | null; hostSelections: Map<string, boolean>; sourceSelections: Map<string, boolean>; chartScrollLeft: number; serverClock?: { time: number; monotonic: number; wall: number }; quotaRefreshing: Set<string>; quotaRefreshed: Set<string>; quotaGridRefreshing: boolean; quotaExpanded?: string | null };
 const timeFormatStorageKey = "quota-dashboard.time-format";
 const storedTimeFormat = localStorage.getItem(timeFormatStorageKey);
 const quotaExpandedStorageKey = "quota-dashboard.expanded-quota-row";
@@ -557,12 +557,29 @@ function relativeTime(iso: string | null | undefined): string {
 
 function sampleServerClock(iso: unknown): void {
   const time = typeof iso === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(iso) ? Date.parse(iso) : NaN;
-  state.serverClock = Number.isFinite(time) ? { time, monotonic: performance.now() } : undefined;
+  state.serverClock = Number.isFinite(time) ? { time, monotonic: performance.now(), wall: Date.now() } : undefined;
 }
 
 function estimatedServerNow(): number {
   const anchor = state.serverClock;
   return anchor ? anchor.time + Math.max(0, performance.now() - anchor.monotonic) : Date.now();
+}
+
+/** Whether the browser's clock and the monotonic clock have parted by over a minute since the server's time was
+ * sampled. Some browsers stop performance.now() while the computer sleeps, which leaves the estimate behind by the
+ * whole sleep; a browser clock that was changed looks the same, and only the server can tell the two apart. */
+function serverClockDrifted(): boolean {
+  const anchor = state.serverClock;
+  return Boolean(anchor) && Math.abs((Date.now() - anchor!.wall) - (performance.now() - anchor!.monotonic)) > 60_000;
+}
+
+/** After a sleep, asks the server again (a quiet usage load samples its clock), so Refresh usage cannot stay green on a
+ * stalled estimate. A refresh in progress samples it anyway, and one ask per drift is enough, even if it fails. */
+function resyncServerClock(): void {
+  const anchor = state.serverClock;
+  if (!anchor || !serverClockDrifted() || !state.dashboard || hotUsagePoller || activeRefreshes > 0) return;
+  anchor.wall = Date.now() - (performance.now() - anchor.monotonic);
+  void loadUsage(true);
 }
 
 function timeUntil(iso: string | null | undefined, now = estimatedServerNow()): string {
@@ -2106,6 +2123,7 @@ function renderStatus(data: Dashboard): void {
 }
 
 function renderClock(): void {
+  resyncServerClock();
   renderRefreshFreshness();
 }
 
@@ -3152,7 +3170,7 @@ document.addEventListener("error", (event) => {
   if (event.target instanceof HTMLImageElement && event.target.matches("img[data-icon]")) markFailedIcon(event.target);
 }, true);
 document.querySelectorAll<HTMLImageElement>("img[data-icon]").forEach((image) => { if (image.complete && !image.naturalWidth) markFailedIcon(image); });
-document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") void checkProviderIcons(); });
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") { void checkProviderIcons(); resyncServerClock(); } });
 void checkProviderIcons();
 bindRefreshTooltip("refresh-button", "refresh-freshness");
 bindRefreshTooltip("usage-refresh-button", "usage-refresh-freshness");
