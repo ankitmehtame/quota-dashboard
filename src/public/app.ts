@@ -816,30 +816,49 @@ function quotaRing(percent: number, window: QuotaWindow, now: number, refreshedA
  * elapsed, as the ring's arc and tick show them. Null when the window's start or reset is unknown or has passed. */
 function quotaPace(percent: number, position: number | null): QuotaPace | null {
   if (position === null || !Number.isFinite(percent)) return null;
-  const gap = percent - position;
+  // In tenths of a point, as the tooltip prints the readings, so a float error like 45.1 - 40.1 = 5.000000000000004
+  // cannot tip a gap of exactly five points off pace.
+  const gap = Math.round((percent - position) * 10) / 10;
   return gap > PACE_TOLERANCE ? "ahead" : gap < -PACE_TOLERANCE ? "under" : "on";
 }
 
 /** A small pill at the start of a ring's second line showing its pace: orange when ahead, green otherwise. Hovering,
- * focusing or tapping it shows what the pace means and the readings it comes from. */
-function quotaPacePill(percent: number, window: QuotaWindow, now: number, id: string): string {
-  const position = quotaNowPosition(window, now);
-  const pace = quotaPace(percent, position);
-  if (pace === null || position === null) return "";
-  const { title, detail } = PACE_TEXT[pace];
+ * focusing or tapping it shows what the pace means and the readings it comes from. `title` names the ring's window, so
+ * the pills in one row have different names. */
+function quotaPacePill(percent: number, window: QuotaWindow, now: number, refreshedAt: string | undefined, id: string, title: string): string {
+  // A window that has reset since the reading shows no pace, as its ring shows no tick.
+  if (!upcomingReset(window, now)) return "";
+  // The share used was read at the snapshot, so it is set against the share elapsed then: an old reading must not drift
+  // towards under pace while it waits for a refresh.
+  const read = Date.parse(refreshedAt ?? "");
+  const position = quotaNowPosition(window, Number.isFinite(read) ? Math.min(read, now) : now);
+  if (position === null) return "";
+  // The pace is worked out from the readings the tooltip prints, so the two never disagree at the boundary.
+  const used = Number(formatUsedPercent(percent));
+  const elapsed = Math.floor(position * 10) / 10;
+  const pace = quotaPace(used, elapsed);
+  if (pace === null) return "";
+  const text = PACE_TEXT[pace];
   const tipId = quotaTipId("pace", id);
-  const readings = `${formatUsedPercent(percent)}% used · ${Math.floor(position * 10) / 10}% of window elapsed`;
   const icon = `<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${PACE_ICON_PATHS[pace]}</svg>`;
+  const snapshot = refreshedAt ? `<span>Snapshot: ${escapeHtml(formatRefreshTime(refreshedAt))}</span>` : "";
   // The tooltip repeats the pill's icon and colour beside its title, so it reads as the key to the pill. It carries the
-  // pace class itself because it moves to <body> while shown.
-  const tooltip = `<span class="quota-now-tooltip quota-pace-tip is-${pace}" id="${escapeHtml(tipId)}" role="tooltip" hidden><strong><i class="quota-pace-tip-icon">${icon}</i>${title}</strong><span>${detail}</span><span>${escapeHtml(readings)}</span></span>`;
-  return `<button class="quota-pace is-${pace}" type="button" data-focus-key="${escapeHtml(`pace:${id}`)}" aria-label="${title}" aria-describedby="${escapeHtml(tipId)}">${icon}${tooltip}</button>`;
+  // pace class itself because it moves to <body> while shown. The pill's name is the window and the title, and its
+  // description the tooltip's other lines, so a screen reader hears each once.
+  const tooltip = `<span class="quota-now-tooltip quota-pace-tip is-${pace}" id="${escapeHtml(tipId)}" role="tooltip" hidden><strong><i class="quota-pace-tip-icon">${icon}</i>${text.title}</strong><span class="quota-tip-more" id="${escapeHtml(`${tipId}-more`)}"><span>${text.detail}</span><span>${formatPercent(used)}% used · ${formatPercent(elapsed)}% of window elapsed</span>${snapshot}</span></span>`;
+  return `<button class="quota-pace is-${pace}" type="button" data-focus-key="${escapeHtml(`pace:${id}`)}" aria-label="${escapeHtml(`${title}: ${text.title}`)}" aria-describedby="${escapeHtml(`${tipId}-more`)}">${icon}${tooltip}</button>`;
+}
+
+/** The control to focus after a redraw when the focused one is gone: a pace pill that went with its window's reset hands
+ * focus to its ring, which stays. */
+function quotaFocusFallbackKey(focusKey: string): string | null {
+  return focusKey.startsWith("pace:") ? `ring:${focusKey.slice("pace:".length)}` : null;
 }
 
 /** A summary cell drawn as a ring, with its name over a second line: the pace pill, when the window's timing is known,
  * then the countdown, group or run-out date. */
 function quotaRingCell(percent: number, window: QuotaWindow, now: number, refreshedAt: string | undefined, text: { id: string; title: string; used: string; label: string; labelTitle?: string; sub?: string; tone?: string; heading?: string }): string {
-  const pace = quotaPacePill(percent, window, now, text.id);
+  const pace = quotaPacePill(percent, window, now, refreshedAt, text.id, text.title);
   const sub = pace || text.sub ? `<span class="quota-cell-sub${pace ? " has-pace" : ""}">${pace}${text.sub ? `<span class="quota-cell-sub-text">${escapeHtml(text.sub)}</span>` : ""}</span>` : "";
   return `<div class="quota-cell has-ring${text.tone ? ` is-${text.tone}` : ""}">${quotaRing(percent, window, now, refreshedAt, text)}<div class="quota-ring-text">${quotaCellHeading(text.heading)}<span class="quota-cell-label"${text.labelTitle ? ` title="${escapeHtml(text.labelTitle)}"` : ""}>${escapeHtml(text.label)}</span>${sub}</div></div>`;
 }
@@ -1310,8 +1329,10 @@ function renderQuotas(data: Dashboard): void {
     suppressQuotaTooltipFocus = !tooltipWasOpen;
     // OpenRouter's buttons are keyed "openrouter" or "openrouter:<key>" as its key count changes; either finds the one row.
     const [control, row] = focusKey.split(":");
+    const fallbackKey = quotaFocusFallbackKey(focusKey);
     const target = grid.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(focusKey)}"]`)
-      ?? ((control === "refresh" || control === "toggle") && row === "openrouter" ? grid.querySelector<HTMLElement>(`[data-focus-key="${control}:openrouter"], [data-focus-key^="${control}:openrouter:"]`) : null);
+      ?? ((control === "refresh" || control === "toggle") && row === "openrouter" ? grid.querySelector<HTMLElement>(`[data-focus-key="${control}:openrouter"], [data-focus-key^="${control}:openrouter:"]`) : null)
+      ?? (fallbackKey ? grid.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(fallbackKey)}"]`) : null);
     try { target?.focus({ preventScroll: true }); } finally { suppressQuotaTooltipFocus = false; }
   }
   const pointedAnchor = pointedKey ? grid.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(pointedKey)}"]`) : null;
