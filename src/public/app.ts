@@ -627,7 +627,8 @@ function renderHeaderRefresh(): void {
 
 /** Refresh usage's icon and popup work like Refresh all's. Usage comes from several hosts, each with its own latest hot
  * run: the newest of the active hosts' runs sets the colour and the headline, and each host gets a line of its own,
- * newest first, with how long ago and when its run was, and why it may be behind. */
+ * newest first, with how long ago and when its run was, and why it may be behind. A run stamped more than a minute
+ * ahead (a host with a fast clock, which the server also counts as stale) is not taken as the newest. */
 function renderUsageRefresh(): void {
   const button = document.getElementById("usage-refresh-button");
   const tooltip = document.getElementById("usage-refresh-freshness");
@@ -635,7 +636,8 @@ function renderUsageRefresh(): void {
   const runAt = (host: UsageHost) => host.generatedAt ? Date.parse(host.generatedAt) : NaN;
   const hosts = (state.dashboard?.usage?.hosts || []).filter((host) => host.active !== false)
     .sort((a, b) => (Number.isFinite(runAt(b)) ? runAt(b) : -Infinity) - (Number.isFinite(runAt(a)) ? runAt(a) : -Infinity) || a.hostId.localeCompare(b.hostId));
-  const newest = hosts.find((host) => Number.isFinite(runAt(host)));
+  const ahead = (host: UsageHost) => runAt(host) > Date.now() + 60_000;
+  const newest = hosts.find((host) => Number.isFinite(runAt(host)) && !ahead(host));
   const refreshedAt = newest?.generatedAt;
   const known = Boolean(newest);
   const stale = known && Date.now() - runAt(newest!) > STALE_REFRESH_MS;
@@ -643,7 +645,9 @@ function renderUsageRefresh(): void {
   button.classList.toggle("is-stale", stale);
   const hostLine = (host: UsageHost) => {
     const when = Number.isFinite(runAt(host)) ? `${formatRefreshAge(host.generatedAt)} · ${formatRefreshTime(host.generatedAt)}` : "no run yet";
-    const note = host.error ? "error" : host.unreachable ? "not reachable" : host.status === "offline" ? "offline" : host.stale && Number.isFinite(runAt(host)) ? "behind" : "";
+    // Age by the same hour as the icon, so a host's line never calls it old while the icon is green for it.
+    const note = host.error ? "error" : host.unreachable ? "not reachable" : host.status === "offline" ? "offline"
+      : !Number.isFinite(runAt(host)) ? "" : ahead(host) ? "clock ahead" : Date.now() - runAt(host) > STALE_REFRESH_MS ? "over an hour old" : "";
     return ` <span>${escapeHtml(`${host.hostId}: ${when}${note ? ` · ${note}` : ""}`)}</span>`;
   };
   const status = button.dataset.status;

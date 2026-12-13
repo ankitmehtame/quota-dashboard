@@ -94,6 +94,8 @@ test("Refresh usage carries its own popup like Refresh all, with no native title
   assert.doesNotMatch(html, /id="usage-refresh-button"[^>]*title=/);
   assert.match(html, /<span class="quota-now-tooltip" id="usage-refresh-freshness" role="tooltip" hidden>/);
   assert.match(app, /bindRefreshTooltip\("usage-refresh-button", "usage-refresh-freshness"\);/);
+  // A popup with many hosts scrolls instead of running off the screen.
+  assert.match(styles, /#usage-refresh-freshness\.is-positioned\s*\{[^}]*max-height:\s*calc\(100vh - 16px\);[^}]*overflow-y:\s*auto/);
 });
 
 test("Refresh usage's icon follows the newest active host's run, and its popup lists every active host", () => {
@@ -116,19 +118,44 @@ test("Refresh usage's icon follows the newest active host's run, and its popup l
   assert.equal(tooltip.innerHTML, "<strong>Refresh time unavailable</strong>");
 
   // The newest run sets the colour and headline even when another host is far behind; hosts are listed newest first
-  // with why they may be behind, and inactive hosts (imports) are left out.
+  // with why they may be behind, and inactive hosts (imports) are left out. Age notes use the icon's hour, not the
+  // server's shorter stale window.
   state.dashboard = { usage: { hosts: [
     { hostId: "laptop", generatedAt: "2026-10-09T09:00:00.000Z", status: "offline", stale: true },
-    { hostId: "ubclient", generatedAt: "2026-10-09T11:36:00.000Z", status: "ok" },
+    { hostId: "ubclient", generatedAt: "2026-10-09T11:36:00.000Z", status: "ok", stale: true },
     { hostId: "cursor-import", generatedAt: null, status: "ok", active: false },
     { hostId: "vps", generatedAt: null, status: "unknown", stale: true },
-    { hostId: "nas", generatedAt: "2026-10-09T10:00:00.000Z", status: "error", error: "boom" },
+    { hostId: "nas", generatedAt: "2026-10-09T10:00:00.000Z", status: "error", error: "boom", unreachable: true },
+    { hostId: "pi", generatedAt: "2026-10-09T10:30:00.000Z", status: "offline", unreachable: true },
+    { hostId: "mini", generatedAt: "2026-10-09T10:15:00.000Z", status: "ok" },
   ] } };
   render();
   assert.deepEqual([...classes], ["is-fresh"]);
   assert.equal(tooltip.innerHTML, "<strong>Refreshed 24m ago</strong> <span>11:36</span>"
-    + " <span>ubclient: 24m ago · 11:36</span> <span>nas: 2h 0m ago · 10:00 · error</span>"
+    + " <span>ubclient: 24m ago · 11:36</span> <span>pi: 1h 30m ago · 10:30 · not reachable</span>"
+    + " <span>mini: 1h 45m ago · 10:15 · over an hour old</span> <span>nas: 2h 0m ago · 10:00 · error</span>"
     + " <span>laptop: 3h 0m ago · 09:00 · offline</span> <span>vps: no run yet</span>");
+
+  // A run stamped more than a minute ahead is not the newest: it cannot keep the icon green for usage over an hour
+  // old. A minute ahead is clock noise and still counts.
+  state.dashboard = { usage: { hosts: [
+    { hostId: "fast", generatedAt: "2026-10-09T14:00:00.000Z", status: "ok", stale: true },
+    { hostId: "local", generatedAt: "2026-10-09T10:00:00.000Z", status: "ok", stale: true },
+  ] } };
+  render();
+  assert.deepEqual([...classes], ["is-stale"]);
+  assert.equal(tooltip.innerHTML, "<strong>Refreshed 2h 0m ago</strong> <span>10:00</span> <span>Over an hour old</span>"
+    + " <span>fast: just now · 14:00 · clock ahead</span> <span>local: 2h 0m ago · 10:00 · over an hour old</span>");
+  state.dashboard = { usage: { hosts: [{ hostId: "local", generatedAt: "2026-10-09T12:01:00.000Z", status: "ok" }] } };
+  render();
+  assert.deepEqual([...classes], ["is-fresh"]);
+  assert.equal(tooltip.innerHTML, "<strong>Refreshed just now</strong> <span>12:01</span> <span>local: just now · 12:01</span>");
+
+  // With only a run stamped ahead there is no known time.
+  state.dashboard = { usage: { hosts: [{ hostId: "fast", generatedAt: "2026-10-09T14:00:00.000Z", status: "ok" }] } };
+  render();
+  assert.deepEqual([...classes], []);
+  assert.equal(tooltip.innerHTML, "<strong>Refresh time unavailable</strong> <span>fast: just now · 14:00 · clock ahead</span>");
 
   // When even the newest run is over an hour old the icon turns yellow; a refresh's status is the last line.
   state.dashboard = { usage: { hosts: [{ hostId: "laptop", generatedAt: "2026-10-09T10:55:00.000Z", status: "ok", stale: true }] } };
@@ -136,7 +163,7 @@ test("Refresh usage's icon follows the newest active host's run, and its popup l
   render();
   assert.deepEqual([...classes], ["is-stale"]);
   assert.equal(tooltip.innerHTML, "<strong>Refreshed 1h 5m ago</strong> <span>10:55</span> <span>Over an hour old</span>"
-    + " <span>laptop: 1h 5m ago · 10:55 · behind</span> <span>Waiting for fresh usage from laptop…</span>");
+    + " <span>laptop: 1h 5m ago · 10:55 · over an hour old</span> <span>Waiting for fresh usage from laptop…</span>");
 });
 
 test("a long press on Refresh all opens its popup and does not refresh; a tap or a scroll does neither", () => {

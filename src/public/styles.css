@@ -308,8 +308,9 @@ dialog::backdrop { background: color-mix(in srgb, var(--bg) 72%, transparent); b
 .refresh-button.is-stale .refresh-icon, .usage-refresh-button.is-stale .refresh-icon { color: var(--stale); }
 /* A long press opens the refresh time, so it must not select the label or open the phone's own menu. */
 #refresh-button, #usage-refresh-button { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
-/* Room for a line per usage host ("host: 1h 5m ago · Oct 9, 11:36"). */
-#usage-refresh-freshness.is-positioned { width: min(260px, calc(100vw - 16px)); }
+/* Room for a line per usage host ("host: 1h 5m ago · Oct 9, 11:36"). Many hosts scroll inside the popup instead of
+   running off the screen; it stays open while the pointer is on it. */
+#usage-refresh-freshness.is-positioned { width: min(260px, calc(100vw - 16px)); max-height: calc(100vh - 16px); overflow-y: auto; }
 .refresh-label { display: grid; }
 .refresh-label::after { content: 'Refresh all'; grid-area: 1 / 1; visibility: hidden; }
 .usage-refresh-button .refresh-label::after { content: 'Refresh usage'; }
