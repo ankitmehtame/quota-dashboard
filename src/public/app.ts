@@ -1004,7 +1004,10 @@ function openRouterMonth(quota: Quota, now: number): OpenRouterMonth | null {
   const elapsed = snapshot - period.start;
   const rate = elapsed > 0 ? pooled / elapsed : 0;
   const ahead = percent > (elapsed / (period.end - period.start)) * 100;
-  const runsOut = elapsed >= MONTH_PROJECTION_GRACE_MS && ahead && rate > 0 ? snapshot + Math.max(0, balance) / rate : null;
+  const projected = elapsed >= MONTH_PROJECTION_GRACE_MS && ahead && rate > 0 ? snapshot + Math.max(0, balance) / rate : null;
+  // A share that float error tips a hair over the elapsed share projects a run-out on the reset itself, which is not one
+  // before it. The error moves the projection by far less than a millisecond, so any real run-out before the reset counts.
+  const runsOut = projected !== null && projected < period.end - 1 ? projected : null;
   return { spent, pooled, balance, shared: (quota?.sharedKeys ?? 1) > 1, percent, window, runsOut };
 }
 
@@ -1064,8 +1067,7 @@ function openRouterSummaryCells(quota: Quota, now: number, refreshedAt: string |
     const out = month.runsOut === null ? "" : `out ~${shortDate(month.runsOut)}`;
     if (visual === "ring") return [{ column: "other", meter: true, html: quotaRingCell(month.percent, month.window, now, refreshedAt, { id: `${rowKey}:month`, title: named("Monthly spend"), heading,
       // Rows sharing a balance read their pooled spend at one time, so their paces agree as their run-out dates do.
-      // A run-out on the reset itself, which float error in an exact share can project, is not one before it.
-      readAt: quota?.sharedFetchedAt, runsOut: month.runsOut !== null && month.runsOut < Date.parse(month.window.resetAt ?? "") - 60_000, used: `${ringUsed(month.percent)} · ${openRouterMonthSentence(month)}`,
+      readAt: quota?.sharedFetchedAt, runsOut: month.runsOut !== null, used: `${ringUsed(month.percent)} · ${openRouterMonthSentence(month)}`,
       label: `${remainingMoney(month.spent)} this month`, labelTitle: openRouterMonthSentence(month), sub: out || `${remainingMoney(month.balance)} left`, tone: out ? "warning" : "" }) }];
     const label = out ? `<span class="quota-cell-inline-reset">${escapeHtml(out)} · </span>${escapeHtml(`${remainingMoney(month.balance)} left`)}` : escapeHtml(`this month · ${remainingMoney(month.balance)} left`);
     return [{ column: "other", meter: true, html: `<div class="quota-cell${out ? " is-warning" : ""}"><div class="quota-cell-reading"><span class="quota-cell-value">${escapeHtml(remainingMoney(month.spent))}</span><span class="quota-cell-label" title="${escapeHtml(openRouterMonthSentence(month))}">${label}</span></div>${quotaBar(month.percent, month.window, now, refreshedAt, `${rowKey}:month`)}${out ? `<span class="quota-cell-sub">${escapeHtml(out)}</span>` : ""}</div>` }];
