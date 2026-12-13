@@ -241,6 +241,11 @@ dialog::backdrop { background: color-mix(in srgb, var(--bg) 72%, transparent); b
 /* A ring's tooltip also shows its window's bar, so it is a little wider than a tick's. */
 .quota-ring-tip.is-positioned { width: min(200px, calc(100vw - 16px)); }
 .quota-pace-tip.is-positioned { width: min(220px, calc(100vw - 16px)); }
+.quota-pace-tip { --pace: var(--fresh); }
+.quota-pace-tip.is-ahead { --pace: var(--orange); }
+.quota-pace-tip strong { display: flex; align-items: center; gap: 6px; }
+.quota-pace-tip-icon { display: inline-flex; align-items: center; justify-content: center; height: 14px; padding: 0 6px; border-radius: 999px; background: color-mix(in srgb, var(--pace) 18%, transparent); color: var(--pace); }
+.quota-pace-tip-icon svg { display: block; }
 .quota-tip-bar { position: relative; display: block; height: 6px; margin: 8px 0 3px; border-radius: 3px; background: var(--surface-inset); }
 .quota-tip-bar-fill { position: absolute; top: 0; bottom: 0; left: 0; display: block; max-width: 100%; border-radius: inherit; background: var(--accent, var(--neutral)); }
 .quota-tip-bar-tick { position: absolute; top: -3px; bottom: -3px; display: block; width: 2px; margin-left: -1px; border-radius: 2px; background: var(--text); box-shadow: 0 0 0 1px var(--surface-raised); }

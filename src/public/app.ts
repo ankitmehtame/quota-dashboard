@@ -829,8 +829,10 @@ function quotaPacePill(percent: number, window: QuotaWindow, now: number, id: st
   const { title, detail } = PACE_TEXT[pace];
   const tipId = quotaTipId("pace", id);
   const readings = `${formatUsedPercent(percent)}% used · ${Math.floor(position * 10) / 10}% of window elapsed`;
-  const tooltip = `<span class="quota-now-tooltip quota-pace-tip" id="${escapeHtml(tipId)}" role="tooltip" hidden><strong>${title}</strong><span>${detail}</span><span>${escapeHtml(readings)}</span></span>`;
   const icon = `<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${PACE_ICON_PATHS[pace]}</svg>`;
+  // The tooltip repeats the pill's icon and colour beside its title, so it reads as the key to the pill. It carries the
+  // pace class itself because it moves to <body> while shown.
+  const tooltip = `<span class="quota-now-tooltip quota-pace-tip is-${pace}" id="${escapeHtml(tipId)}" role="tooltip" hidden><strong><i class="quota-pace-tip-icon">${icon}</i>${title}</strong><span>${detail}</span><span>${escapeHtml(readings)}</span></span>`;
   return `<button class="quota-pace is-${pace}" type="button" data-focus-key="${escapeHtml(`pace:${id}`)}" aria-label="${title}" aria-describedby="${escapeHtml(tipId)}">${icon}${tooltip}</button>`;
 }
 
