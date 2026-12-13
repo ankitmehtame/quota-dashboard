@@ -34,6 +34,10 @@ test("a tap on the text beside a ring opens the ring's tooltip instead of the ro
   assert.ok(ring > 0);
   assert.match(click.slice(ring), /quotaTooltipOpeners\.get\(ring\)[\s\S]*return;/);
   assert.ok(ring < click.indexOf("toggleQuotaRow(key)"));
+  // A press on that text neither dismisses an open tooltip nor takes focus from its ring, so it does not flicker.
+  const dismissal = app.slice(app.indexOf("function bindQuotaTooltipDismissal("), app.indexOf("function bindQuotaTooltips("));
+  assert.match(dismissal, /anchor\.closest\("\.quota-cell\.has-ring"\)[\s\S]*area\?\.contains\(target\)/);
+  assert.match(app, /\$\("#quota-grid"\)\.addEventListener\("mousedown"[\s\S]{0,200}closest\("\.quota-cell\.has-ring"\)[^;]*\)\s*event\.preventDefault\(\)/);
   // Anything else on the summary, such as the provider's name and icon, still opens the row.
   assert.match(click, /closest\("\.quota-row-summary"\)[^\n]*dataset\.rowKey;\s*if \(key\)\s*toggleQuotaRow\(key\);/);
 });
