@@ -1922,8 +1922,10 @@ function openUsageDetails(bucket: UsageBucket | undefined, representation: Concr
   $("#day-details-title").textContent = representation === "day" ? label : `${representation === "week" ? "Week" : "Month"} · ${label}`;
   $("#day-details-summary").innerHTML = `<span><strong>${spend(bucket.costUsd, bucket.missingPricing)}</strong> total${bucket.missingPricing ? " · Pricing unavailable for some models" : ""}</span><span><strong>${formatTokens(bucket.totalTokens)}</strong> tokens</span>`;
   // Sort providers by spend, highest first, like the models inside each one; token count breaks ties.
-  // Compare whole cents, as shown, so float noise in a summed cost cannot skip the tiebreak.
-  const cents = (value: number): number => Math.round(value * 100);
+  // Compare the cents money() shows, rounded the same way, so float noise in a summed cost
+  // or a half-cent total cannot order two providers against what their headings say.
+  const centsFormat = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2, useGrouping: false });
+  const cents = (value: number): number => Math.round(Number(centsFormat.format(value)) * 100);
   const groups = (bucket.byModel || []).map((group) => ({ group, costUsd: group.models.reduce((total, model) => total + model.costUsd, 0), totalTokens: group.models.reduce((total, model) => total + (model.totalTokens || 0), 0), missingPricing: group.models.some((model) => model.missingPricing) }))
     .sort((a, b) => cents(b.costUsd) - cents(a.costUsd) || b.totalTokens - a.totalTokens);
   const modelDetails = groups.map(({ group, costUsd: groupCost, totalTokens: groupTokens, missingPricing: groupMissing }) => { const sortedModels = [...group.models].sort((a, b) => b.costUsd - a.costUsd); const providerName = usageSourceName(group.provider); return `<section class="detail-group"><h3><span class="detail-group-name">${sourceIcon(group.provider)}<span class="detail-group-label" title="${escapeHtml(providerName)}">${escapeHtml(providerName)}</span></span><span class="detail-group-total">${spend(groupCost, groupMissing)} · ${formatTokens(groupTokens)} tokens</span></h3>${sortedModels.map((model) => `<div class="detail-model"><span>${escapeHtml(model.model)}</span><span>${modelSpend(model)} · ${formatTokens(model.totalTokens)} tokens</span></div>`).join("")}</section>`; }).join("");
