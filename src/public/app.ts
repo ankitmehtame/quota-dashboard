@@ -312,6 +312,9 @@ function bindQuotaTooltipTrigger(anchor: HTMLElement, tooltip: HTMLElement, show
   anchor.addEventListener("pointerleave", (event) => { if (event.pointerType !== "touch" && !holdsOpen()) hideSoon(); });
   tooltip.addEventListener("pointerenter", (event) => { if (event.pointerType !== "touch") cancelHide(); });
   tooltip.addEventListener("pointerleave", (event) => { if (event.pointerType !== "touch" && !holdsOpen()) hideSoon(); });
+  // A press on the text beside a ring counts as a press on the ring, so a hover's pending close does not cut in before
+  // its click opens the tooltip again.
+  anchor.closest(".quota-cell.has-ring")?.addEventListener("pointerdown", cancelHide);
   if (showOnClick) anchor.addEventListener("click", show);
   quotaTooltipOpeners.set(anchor, show);
   anchor.addEventListener("focus", () => { if (!suppressQuotaTooltipFocus && (!focusVisibleOnly || anchor.matches(":focus-visible"))) show(); });
@@ -1395,11 +1398,13 @@ $("#quota-grid").addEventListener("click", (event: MouseEvent) => {
   const key = target.closest<HTMLElement>(".quota-row-summary")?.closest<HTMLElement>("[data-row-key]")?.dataset.rowKey;
   if (key) toggleQuotaRow(key);
 });
-// A press on the text beside a ring keeps focus where it is, so a ring already holding its tooltip open does not blur
-// and close it before the click above opens it again.
+// A press on the text beside a ring that holds its tooltip open by focus keeps the focus there, so the ring does not blur
+// and close the tooltip before the click above opens it again. Otherwise the press keeps its default, so the text can
+// still be selected.
 $("#quota-grid").addEventListener("mousedown", (event: MouseEvent) => {
   const target = element(event.target);
-  if (target.closest(".quota-cell.has-ring") && !target.closest("button, a, .quota-now-tooltip")) event.preventDefault();
+  const ring = target.closest(".quota-cell.has-ring")?.querySelector(".quota-ring");
+  if (ring && ring === document.activeElement && !target.closest("button, a, .quota-now-tooltip")) event.preventDefault();
 });
 $("#quota-more").addEventListener("click", () => {
   const grid = $("#quota-grid") as HTMLElement;
