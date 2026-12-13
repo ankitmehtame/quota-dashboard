@@ -306,10 +306,10 @@ test("Antigravity cards name every agy bucket and show no reset that is unknown 
   });
   const html = render({ windows });
   const summary = html.slice(0, html.indexOf('<div class="quota-row-details"'));
-  // Collapsed, each column shows its most-used group.
-  assert.deepEqual(ringReadings(summary), ["50% 5h max · Gemini Models", "23% weekly max · Gemini Models"]);
+  // Collapsed, Gemini's windows take the first two columns and Claude and GPT's weekly window takes Other.
+  assert.deepEqual(ringReadings(summary), ["50% 5h · Gemini Models", "23% weekly · Gemini Models", "0% weekly · Claude and GPT models"]);
   // The group survives a narrow label: it is in the title, and on the ring's second line where the countdown goes.
-  assert.match(summary, /class="quota-cell-label" title="Gemini Models · resets in [^"]*">5h max/);
+  assert.match(summary, /class="quota-cell-label" title="Gemini Models · resets in [^"]*">5h</);
   assert.equal(summary.match(/<span class="quota-cell-sub-text">Gemini Models<\/span>/g)?.length, 2);
   // Expanded, every group gets its own row with the same columns.
   const groups = [...html.matchAll(/class="quota-subrow-name">([^<]*)</g)].map((match) => match[1]);
@@ -324,6 +324,14 @@ test("Antigravity cards name every agy bucket and show no reset that is unknown 
   // The 5-hour cell comes before the weekly one in each group row.
   const gemini = html.slice(html.indexOf('quota-subrow-name">Gemini Models'));
   assert.ok(gemini.indexOf(">5h<") < gemini.indexOf(">weekly<"));
+  // Claude and GPT's 5-hour window stays out of the summary however much of it is used, and Gemini keeps its columns.
+  const busy = [...windows, { ...windows[0], name: "Claude and GPT models · Five Hour Limit", group: "Claude and GPT models", usedPercent: 90 }];
+  const busyHtml = render({ windows: busy });
+  const busySummary = busyHtml.slice(0, busyHtml.indexOf('<div class="quota-row-details"'));
+  assert.deepEqual(ringReadings(busySummary), ["50% 5h · Gemini Models", "23% weekly · Gemini Models", "0% weekly · Claude and GPT models"]);
+  // Without a Gemini group, each column falls back to its most-used group.
+  const renamed = render({ windows: busy.map((window) => window.group === "Gemini Models" ? { ...window, group: "Other Models", name: window.name.replace("Gemini Models", "Other Models") } : window) });
+  assert.deepEqual(ringReadings(renamed.slice(0, renamed.indexOf('<div class="quota-row-details"'))), ["90% 5h max · Claude and GPT models", "23% weekly max · Other Models"]);
   // A cached reading whose 5-hour reset has since passed keeps its bar but not its countdown.
   const cached = render({ windows: windows.map((window) => window.windowSeconds === 18_000 ? { ...window, resetAt: iso(-hour), windowEnd: iso(-hour) } : window) });
   assert.ok(cached.includes("50%"));

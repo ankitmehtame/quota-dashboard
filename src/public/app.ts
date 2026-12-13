@@ -1011,8 +1011,8 @@ function quotaTextCell(value: string, label = "", tone = "", title = "", heading
 /** A window's cell: used percent, short name and reset countdown, drawn as a ring in a row's summary or over a bar with
  * the elapsed-time tick in its details. A grouped summary names the group instead of the countdown, which its group row
  * shows. */
-function quotaWindowCell(window: QuotaWindow, now: number, refreshedAt: string | undefined, group?: string, visual: QuotaVisual = "bar", meterId = ""): string {
-  const name = group ? `${windowShortName(window)} max` : windowShortName(window);
+function quotaWindowCell(window: QuotaWindow, now: number, refreshedAt: string | undefined, group?: string, visual: QuotaVisual = "bar", meterId = "", groupMax = true): string {
+  const name = group && groupMax ? `${windowShortName(window)} max` : windowShortName(window);
   const percent = window.usedPercent;
   if (percent == null) return window.valueLabel ? quotaTextCell(window.valueLabel, name) : `<div class="quota-cell is-unavailable"><div class="quota-cell-reading"><span class="quota-cell-label">${escapeHtml(name)} · Not available</span></div></div>`;
   const reset = upcomingReset(window, now);
@@ -1064,6 +1064,23 @@ function groupedSummaryCells(windows: QuotaWindow[], now: number, refreshedAt: s
     if (!current || (window.usedPercent ?? -1) > (current.usedPercent ?? -1)) worst.set(column, window);
   }
   return [...worst].map(([column, window]) => ({ column, html: quotaWindowCell(window, now, refreshedAt, window.group, visual, `${rowKey}:${column}`) }));
+}
+
+/** Antigravity's summary in fixed places instead of the most-used group per column: Gemini's 5-hour and weekly windows,
+ * then the other group's (Claude and GPT) weekly window under Other. The other group's 5-hour window is listed only when
+ * the row is expanded. Null when no group names Gemini, so a renamed group falls back to the grouped summary. */
+function antigravitySummaryCells(windows: QuotaWindow[], now: number, refreshedAt: string | undefined, rowKey: string): QuotaCell[] | null {
+  const isGemini = (window: QuotaWindow) => /gemini/i.test(window.group ?? "");
+  const gemini = windows.filter(isGemini);
+  if (!gemini.length) return null;
+  const others = windows.filter((window) => window.group && !isGemini(window));
+  const slots: [QuotaColumn, QuotaWindow | undefined][] = [
+    ["short", gemini.find((window) => quotaColumn(window) === "short")],
+    ["weekly", gemini.find((window) => quotaColumn(window) === "weekly")],
+    ["other", others.find((window) => quotaColumn(window) === "weekly")],
+  ];
+  return slots.flatMap(([column, window]) => window
+    ? [{ column, html: quotaWindowCell(window, now, refreshedAt, window.group, "ring", `${rowKey}:${column}`, false) }] : []);
 }
 
 function utcPeriod(reset: "daily" | "weekly" | "monthly", now: number): { start: number; end: number } {
@@ -1338,7 +1355,7 @@ function quotaRow(key: string, id: string, provider: Provider, quota: Quota, pro
   const grouped = windows.some((window) => window.group);
   const status = provider.status === "disabled" ? "off" : provider.status === "error" ? "error" : provider.configured ? "connected" : "setup needed";
   const cells = id === "openrouter" ? openRouterSummaryCells(quota, now, refreshedAt, "ring", key)
-    : grouped ? groupedSummaryCells(windows, now, refreshedAt, "ring", key)
+    : grouped ? (id === "antigravity" ? antigravitySummaryCells(windows, now, refreshedAt, key) : null) ?? groupedSummaryCells(windows, now, refreshedAt, "ring", key)
       : windowIdParts(windows).map((part, index) => ({ column: quotaColumn(windows[index]), html: quotaWindowCell(windows[index], now, refreshedAt, undefined, "ring", `${key}:${part}`), percent: windows[index].usedPercent }));
   const message = quota?.error || (provider.configured ? "Not available" : "Configure credentials on server");
   const summaryCells = cells.length ? quotaCellsHtml(placeQuotaCells(cells).placed) : `<div class="quota-row-message${quota?.error ? " is-danger" : ""}">${escapeHtml(message)}</div>`;
