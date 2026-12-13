@@ -281,7 +281,11 @@ function closeActiveQuotaTooltip(): void {
  * a focus ring (keyboard focus), so clicking a button that does something else does not leave its tooltip up. */
 function bindQuotaTooltipTrigger(anchor: HTMLElement, tooltip: HTMLElement, showOnClick = true, focusVisibleOnly = false): void {
   const holdsOpen = () => document.activeElement === anchor && (!focusVisibleOnly || anchor.matches(":focus-visible"));
+  // Set by a press in the ring's cell until the click that follows it, or the close the release schedules.
+  let pressedInCell = false;
   const show = () => {
+    cancelHide();
+    pressedInCell = false;
     const previous = activeQuotaTooltip;
     // Only a tooltip open on a focused control counts as replaced; one closed by Escape or a scroll stays closed. The
     // pointer coming back onto this same control keeps the record, so the replaced tooltip still returns afterwards.
@@ -296,6 +300,7 @@ function bindQuotaTooltipTrigger(anchor: HTMLElement, tooltip: HTMLElement, show
   const cancelHide = () => { if (hideTimer !== undefined) window.clearTimeout(hideTimer); hideTimer = undefined; };
   const hide = () => {
     cancelHide();
+    pressedInCell = false;
     // A close scheduled before the anchor took focus (Tab within the grace period) does not apply to it now.
     if (holdsOpen() || activeQuotaTooltip?.tooltip !== tooltip) return;
     closeActiveQuotaTooltip();
@@ -312,14 +317,21 @@ function bindQuotaTooltipTrigger(anchor: HTMLElement, tooltip: HTMLElement, show
   anchor.addEventListener("pointerleave", (event) => { if (event.pointerType !== "touch" && !holdsOpen()) hideSoon(); });
   tooltip.addEventListener("pointerenter", (event) => { if (event.pointerType !== "touch") cancelHide(); });
   tooltip.addEventListener("pointerleave", (event) => { if (event.pointerType !== "touch" && !holdsOpen()) hideSoon(); });
-  // A press on the text beside a ring counts as a press on the ring, so a hover's pending close does not cut in before
-  // its click opens the tooltip again.
-  anchor.closest(".quota-cell.has-ring")?.addEventListener("pointerdown", cancelHide);
+  // A press on the text beside a ring counts as a press on the ring: a hover's pending close does not cut in, and focus
+  // leaving the ring for the text does not close the tooltip, before the click opens it again. A release that brings no
+  // click into the cell, such as a drag out of it, closes the tooltip after the usual grace period unless the ring holds it.
+  anchor.closest(".quota-cell.has-ring")?.addEventListener("pointerdown", () => {
+    cancelHide();
+    pressedInCell = true;
+    const released = () => { document.removeEventListener("pointerup", released); document.removeEventListener("pointercancel", released); hideSoon(); };
+    document.addEventListener("pointerup", released);
+    document.addEventListener("pointercancel", released);
+  });
   if (showOnClick) anchor.addEventListener("click", show);
   quotaTooltipOpeners.set(anchor, show);
   anchor.addEventListener("focus", () => { if (!suppressQuotaTooltipFocus && (!focusVisibleOnly || anchor.matches(":focus-visible"))) show(); });
   // Pressing on the tooltip's text moves focus off the chip; keep the tooltip while the pointer is on it.
-  anchor.addEventListener("blur", () => { if (!tooltip.matches?.(":hover")) hide(); });
+  anchor.addEventListener("blur", () => { if (!pressedInCell && !tooltip.matches?.(":hover")) hide(); });
 }
 
 /** Whether a ring or tick is still in the quota list's visible area: its middle lies between the list's top and
@@ -1397,14 +1409,6 @@ $("#quota-grid").addEventListener("click", (event: MouseEvent) => {
   if (ring) { ring.focus({ preventScroll: true }); quotaTooltipOpeners.get(ring)?.(); return; }
   const key = target.closest<HTMLElement>(".quota-row-summary")?.closest<HTMLElement>("[data-row-key]")?.dataset.rowKey;
   if (key) toggleQuotaRow(key);
-});
-// A press on the text beside a ring that holds its tooltip open by focus keeps the focus there, so the ring does not blur
-// and close the tooltip before the click above opens it again. Otherwise the press keeps its default, so the text can
-// still be selected.
-$("#quota-grid").addEventListener("mousedown", (event: MouseEvent) => {
-  const target = element(event.target);
-  const ring = target.closest(".quota-cell.has-ring")?.querySelector(".quota-ring");
-  if (ring && ring === document.activeElement && !target.closest("button, a, .quota-now-tooltip")) event.preventDefault();
 });
 $("#quota-more").addEventListener("click", () => {
   const grid = $("#quota-grid") as HTMLElement;

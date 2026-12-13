@@ -37,15 +37,71 @@ test("a tap on the text beside a ring opens the ring's tooltip instead of the ro
   // A press on that text neither dismisses an open tooltip nor takes focus from its ring, so it does not flicker.
   const dismissal = app.slice(app.indexOf("function bindQuotaTooltipDismissal("), app.indexOf("function bindQuotaTooltips("));
   assert.match(dismissal, /anchor\.closest\("\.quota-cell\.has-ring"\)[\s\S]*area\?\.contains\(target\)/);
-  // Only while the cell's ring holds focus, so the text can otherwise still be selected.
-  const mousedown = app.slice(app.indexOf('$("#quota-grid").addEventListener("mousedown"'), app.indexOf('$("#quota-more").addEventListener("click"'));
-  assert.match(mousedown, /closest\("\.quota-cell\.has-ring"\)\?\.querySelector\("\.quota-ring"\)/);
-  assert.match(mousedown, /ring === document\.activeElement[^;]*\)\s*event\.preventDefault\(\)/);
-  // A press anywhere in the cell also cancels a hover's pending close.
-  const bind = app.slice(app.indexOf("function bindQuotaTooltipTrigger("), app.indexOf("function bindQuotaTooltipDismissal("));
-  assert.match(bind, /anchor\.closest\("\.quota-cell\.has-ring"\)\?\.addEventListener\("pointerdown", cancelHide\)/);
+  // No press in the list is cancelled, so the text beside a ring can always be selected.
+  assert.doesNotMatch(app, /\$\("#quota-grid"\)\.addEventListener\("mousedown"/);
   // Anything else on the summary, such as the provider's name and icon, still opens the row.
   assert.match(click, /closest\("\.quota-row-summary"\)[^\n]*dataset\.rowKey;\s*if \(key\)\s*toggleQuotaRow\(key\);/);
+});
+
+test("a press on a ring's text keeps its tooltip until the click, and a release without one closes it", () => {
+  const binding = app.slice(app.indexOf("function closeActiveQuotaTooltip("), app.indexOf("function bindQuotaTooltips("));
+  type Handler = (event: { pointerType?: string }) => void;
+  const events = () => new Map<string, Handler>();
+  const cell = { events: events(), addEventListener(name: string, handler: Handler) { this.events.set(name, handler); } };
+  const node = () => ({ hidden: true, parentElement: undefined as unknown, events: events(), addEventListener(name: string, handler: Handler) { this.events.set(name, handler); }, contains(target: object) { return target === this; }, closest(selector: string) { return selector === ".quota-cell.has-ring" ? cell : null; }, matches() { return false; }, appendChild(child: { parentElement?: unknown }) { child.parentElement = this; } });
+  const [ring, tip] = [node(), node()];
+  tip.parentElement = ring;
+  const timers = new Map<number, () => void>();
+  let nextTimer = 0;
+  const window = { setTimeout(handler: () => void) { timers.set(++nextTimer, handler); return nextTimer; }, clearTimeout(id: number) { timers.delete(id); } };
+  const runTimers = () => { const due = [...timers.values()]; timers.clear(); for (const handler of due) handler(); };
+  const documentEvents = new Map<string, Handler>();
+  const document = { activeElement: null as unknown, body: { appendChild(child: { parentElement?: unknown }) { child.parentElement = document.body; } },
+    addEventListener(name: string, handler: Handler) { documentEvents.set(name, handler); }, removeEventListener(name: string) { documentEvents.delete(name); } };
+  runInNewContext(`${binding}\nbindQuotaTooltipTrigger(ring, tip);`, {
+    ring, tip, window, document, activeQuotaTooltip: null, suppressQuotaTooltipFocus: false, replacedQuotaTooltipAnchor: null,
+    quotaTooltipOpeners: new Map(), positionQuotaTooltip() {}, clearQuotaTooltip() {},
+  });
+  const mouse = { pointerType: "mouse" };
+  const release = () => documentEvents.get("pointerup")!(mouse);
+  // A focused ring's tooltip survives the press on its text taking focus away; the click focuses the ring again.
+  document.activeElement = ring;
+  ring.events.get("focus")!({});
+  cell.events.get("pointerdown")!(mouse);
+  document.activeElement = null;
+  ring.events.get("blur")!({});
+  assert.equal(tip.hidden, false);
+  release();
+  document.activeElement = ring;
+  ring.events.get("focus")!({});
+  runTimers();
+  assert.equal(tip.hidden, false);
+  assert.equal(documentEvents.size, 0);
+  // A held press on the text cancels a hover's pending close, and the click opens the tooltip again.
+  document.activeElement = null;
+  ring.events.get("blur")!({});
+  assert.equal(tip.hidden, true);
+  ring.events.get("pointerenter")!(mouse);
+  ring.events.get("pointerleave")!(mouse);
+  cell.events.get("pointerdown")!(mouse);
+  runTimers();
+  assert.equal(tip.hidden, false);
+  release();
+  ring.events.get("click")!({});
+  runTimers();
+  assert.equal(tip.hidden, false);
+  // A drag out of the cell brings no click, so the release closes the tooltip after the grace period.
+  cell.events.get("pointerdown")!(mouse);
+  release();
+  assert.equal(tip.hidden, false);
+  runTimers();
+  assert.equal(tip.hidden, true);
+  // The press is over, so a later blur closes the tooltip at once again.
+  document.activeElement = ring;
+  ring.events.get("focus")!({});
+  document.activeElement = null;
+  ring.events.get("blur")!({});
+  assert.equal(tip.hidden, true);
 });
 
 test("summary rings open the quota tooltip, draw exact arcs, and keep their text on one line each beside the ring", () => {
