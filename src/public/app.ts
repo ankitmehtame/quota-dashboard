@@ -839,20 +839,23 @@ function quotaPacePill(percent: number, window: QuotaWindow, now: number, refres
   const read = Date.parse(refreshedAt ?? "");
   const position = quotaNowPosition(window, Number.isFinite(read) ? Math.min(read, now) : now);
   if (position === null) return "";
-  // The pace is worked out from the readings the tooltip prints, so the two never disagree at the boundary.
+  // The pace is worked out from the readings the tooltip prints, so the two never disagree at the boundary. A run-out
+  // projection is the exception: it sets the pace itself, and the tooltip then gives that as the reason.
   const used = Number(formatUsedPercent(percent));
   const elapsed = elapsedTenths(position);
   // A balance projected to run out before the reset is ahead of pace however small the gap, as its run-out warning says.
   const pace = runsOut ? "ahead" : quotaPace(used, elapsed);
   if (pace === null) return "";
   const text = PACE_TEXT[pace];
+  // When the projection sets the pace, the readings alone may not show why, so the tooltip says so.
+  const detail = runsOut ? "At this rate the balance runs out before the reset" : text.detail;
   const tipId = quotaTipId("pace", id);
   const icon = `<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${PACE_ICON_PATHS[pace]}</svg>`;
   const snapshot = refreshedAt ? `<span>Snapshot: ${escapeHtml(formatRefreshTime(refreshedAt))}</span>` : "";
   // The tooltip repeats the pill's icon and colour beside its title, so it reads as the key to the pill. It carries the
   // pace class itself because it moves to <body> while shown. The pill's name is the window and the title, and its
   // description the tooltip's other lines, so a screen reader hears each once.
-  const tooltip = `<span class="quota-now-tooltip quota-pace-tip is-${pace}" id="${escapeHtml(tipId)}" role="tooltip" hidden><strong><i class="quota-pace-tip-icon">${icon}</i>${text.title}</strong><span class="quota-tip-more" id="${escapeHtml(`${tipId}-more`)}"><span>${text.detail}</span><span>${formatPercent(used)}% used · ${formatPercent(elapsed)}% of window elapsed${refreshedAt ? " at the snapshot" : ""}</span>${snapshot}</span></span>`;
+  const tooltip = `<span class="quota-now-tooltip quota-pace-tip is-${pace}" id="${escapeHtml(tipId)}" role="tooltip" hidden><strong><i class="quota-pace-tip-icon">${icon}</i>${text.title}</strong><span class="quota-tip-more" id="${escapeHtml(`${tipId}-more`)}"><span>${detail}</span><span>${formatPercent(used)}% used · ${formatPercent(elapsed)}% of window elapsed${refreshedAt ? " at the snapshot" : ""}</span>${snapshot}</span></span>`;
   return `<button class="quota-pace is-${pace}" type="button" data-focus-key="${escapeHtml(`pace:${id}`)}" aria-label="${escapeHtml(`${title}: ${text.title}`)}" aria-describedby="${escapeHtml(`${tipId}-more`)}">${icon}${tooltip}</button>`;
 }
 
