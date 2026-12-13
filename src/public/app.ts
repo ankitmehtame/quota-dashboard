@@ -320,10 +320,15 @@ function bindQuotaTooltipTrigger(anchor: HTMLElement, tooltip: HTMLElement, show
   // A press on the text beside a ring counts as a press on the ring: a hover's pending close does not cut in, and focus
   // leaving the ring for the text does not close the tooltip, before the click opens it again. A release that brings no
   // click into the cell, such as a drag out of it, closes the tooltip after the usual grace period unless the ring holds it.
+  // A release on the tooltip leaves it to the tooltip's own pointerleave, as after a hover.
   anchor.closest(".quota-cell.has-ring")?.addEventListener("pointerdown", () => {
     cancelHide();
     pressedInCell = true;
-    const released = () => { document.removeEventListener("pointerup", released); document.removeEventListener("pointercancel", released); hideSoon(); };
+    const released = () => {
+      document.removeEventListener("pointerup", released);
+      document.removeEventListener("pointercancel", released);
+      if (!tooltip.matches?.(":hover")) hideSoon();
+    };
     document.addEventListener("pointerup", released);
     document.addEventListener("pointercancel", released);
   });
