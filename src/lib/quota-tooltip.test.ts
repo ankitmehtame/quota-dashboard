@@ -190,16 +190,21 @@ test("focus keeps a quota tooltip open: the pointer leaving does not close it, a
   assert.match(styles, /@media \(max-width: 720px\)[\s\S]*?\.quota-grid \{[^}]*scroll-padding-top:\s*0/);
 });
 
-test("a tooltip too tall for either side of its anchor is cut to the larger side and never covers the anchor", () => {
+test("a scrolling tooltip too tall for either side of its anchor is cut to the larger side and never covers the anchor", () => {
   const position = app.slice(app.indexOf("function positionQuotaTooltip("), app.indexOf("function closeActiveQuotaTooltip("));
   const style: Record<string, unknown> = { setProperty() {}, removeProperty() {} };
   let natural = 500;
-  // The tooltip measures at its natural height, or at its cap once one is set.
-  const tooltip = { style, classList: { add() {}, remove() {} }, getBoundingClientRect: () => ({ width: 200, height: style.maxHeight ? Math.min(natural, parseFloat(String(style.maxHeight))) : natural }) };
+  let overflowY = "auto";
+  // The tooltip measures at its natural height, or at its cap once one is set. Clearing the cap scrolls it to the top,
+  // as a browser does once it no longer overflows.
+  const tooltip = {
+    style, scrollTop: 0, classList: { add() {}, remove() {} },
+    getBoundingClientRect: () => { if (!style.maxHeight) tooltip.scrollTop = 0; return { width: 200, height: style.maxHeight ? Math.min(natural, parseFloat(String(style.maxHeight))) : natural }; },
+  };
   let rect = { top: 120, bottom: 150, left: 100, width: 80, height: 30 };
   const anchor = { getBoundingClientRect: () => rect };
   const run = runInNewContext(`${position}; ({ position: positionQuotaTooltip, clear: clearQuotaTooltip });`, {
-    window: { innerWidth: 850, innerHeight: 353 }, getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    window: { innerWidth: 850, innerHeight: 353 }, getComputedStyle: (element: unknown) => ({ getPropertyValue: () => "", overflowY: element === tooltip ? overflowY : "visible" }),
   });
   // 102px above and 185px below a button near the top of a 353px screen: a 500px popup goes below, cut to 185px.
   run.position(anchor, tooltip);
@@ -210,6 +215,16 @@ test("a tooltip too tall for either side of its anchor is cut to the larger side
   run.position(anchor, tooltip);
   assert.equal(style.maxHeight, "232px");
   assert.equal(style.top, "8px");
+  // Placing it again (the periodic redraw) keeps where it was scrolled to.
+  tooltip.scrollTop = 200;
+  run.position(anchor, tooltip);
+  assert.equal(tooltip.scrollTop, 200);
+  // A tooltip that cannot scroll, such as a ring's reset details, is never cut: it keeps every line on the screen.
+  overflowY = "visible";
+  run.position(anchor, tooltip);
+  assert.equal(style.maxHeight, "");
+  assert.equal(style.top, "8px", "as before: pinned to the top of the screen");
+  overflowY = "auto";
   // A tooltip that fits keeps its own height, even after a cut one; closing it clears the cut.
   natural = 90;
   run.position(anchor, tooltip);
