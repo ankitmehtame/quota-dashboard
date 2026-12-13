@@ -284,7 +284,7 @@ test("Grok cards name the weekly pool, show the product split, and do not invent
   // The product split is a detail: the collapsed summary shows only the weekly window.
   const summary = html.slice(0, html.indexOf('<div class="quota-row-details"'));
   assert.doesNotMatch(summary, /Cursor 2%/);
-  assert.match(ringReadings(summary).join("\n"), /^3% weekly · resets \d+d \d+h/);
+  assert.match(ringReadings(summary).join("\n"), /^3% weekly · \d+d \d+h/);
   assert.doesNotMatch(html, /No balance reported|quota-credit-balance|limit /);
 });
 
@@ -310,7 +310,7 @@ test("Antigravity cards name every agy bucket and show no reset that is unknown 
   assert.deepEqual(ringReadings(summary), ["50% 5h max · Gemini Models", "23% weekly max · Gemini Models"]);
   // The group survives a narrow label: it is in the title, and on the ring's second line where the countdown goes.
   assert.match(summary, /class="quota-cell-label" title="Gemini Models · resets in [^"]*">5h max/);
-  assert.equal(summary.match(/<span class="quota-cell-sub">Gemini Models<\/span>/g)?.length, 2);
+  assert.equal(summary.match(/<span class="quota-cell-sub-text">Gemini Models<\/span>/g)?.length, 2);
   // Expanded, every group gets its own row with the same columns.
   const groups = [...html.matchAll(/class="quota-subrow-name">([^<]*)</g)].map((match) => match[1]);
   assert.deepEqual(groups, ["Gemini Models", "Claude and GPT models"]);
@@ -518,9 +518,13 @@ function renderRow(id: string, quota: Record<string, unknown>, extraState: Recor
 }
 
 const summaryOf = (html: string) => html.slice(0, html.indexOf('<div class="quota-row-details"'));
-/** Each summary ring's reading as "<share>% <label>", with " · <second line>" when it has one. */
-const ringReadings = (summary: string) => [...summary.matchAll(/quota-ring-value" aria-hidden="true">([^<]*)<\/span>.*?<span class="quota-cell-label"(?: title="[^"]*")?>(.*?)<\/span>(?:<span class="quota-cell-sub">((?:<span class="quota-cell-inline-reset">[^<]*<\/span>)?.*?)<\/span>)?/g)]
-  .map((match) => `${match[1]}% ${match[2]}${match[3] ? ` · ${match[3].replace(/<[^>]*>/g, "")}` : ""}`);
+/** Each summary ring's reading as "<share>% <label>", with " · <second line>" when it has one. The pace pill before the
+ * second line is left out; `ringPaces` reads it. */
+const ringReadings = (summary: string) => [...summary.matchAll(/quota-ring-value" aria-hidden="true">([^<]*)<\/span>.*?<span class="quota-cell-label"(?: title="[^"]*")?>(.*?)<\/span>(?:<span class="quota-cell-sub[^"]*">(?:<button class="quota-pace[^"]*".*?<\/button>)?(?:<span class="quota-cell-sub-text">([^<]*)<\/span>)?<\/span>)?/g)]
+  .map((match) => `${match[1]}% ${match[2]}${match[3] ? ` · ${match[3]}` : ""}`);
+/** Each summary ring's pace ("ahead", "on" or "under"), or "none" when it shows no pace pill. */
+const ringPaces = (summary: string) => summary.split('<button class="quota-ring"').slice(1)
+  .map((cell) => cell.match(/<button class="quota-pace is-(\w+)"/)?.[1] ?? "none");
 
 test("collapsed rows draw rings with a tick and tooltip, and the expanded row adds a bar for each window", () => {
   const now = Date.parse("2026-12-03T12:00:00Z");
@@ -531,9 +535,11 @@ test("collapsed rows draw rings with a tick and tooltip, and the expanded row ad
   const summary = summaryOf(html);
   const details = html.slice(summary.length);
   assert.doesNotMatch(summary, /class="bar/);
-  assert.deepEqual(ringReadings(summary), ["42% 5h · resets 3h 0m", "91% weekly · resets 2d 0h"]);
-  // Narrow screens hide the "resets" lead and keep the countdown.
-  assert.match(summary, /<span class="quota-cell-sub"><span class="quota-cell-inline-reset">resets <\/span>3h 0m<\/span>/);
+  // The second line is the countdown alone, after the pace pill.
+  assert.deepEqual(ringReadings(summary), ["42% 5h · 3h 0m", "91% weekly · 2d 0h"]);
+  assert.doesNotMatch(summary, /quota-cell-inline-reset|resets 3h/);
+  // 42% used with 40% elapsed is on pace; 91% used with 71.4% elapsed is ahead.
+  assert.deepEqual(ringPaces(summary), ["on", "ahead"]);
   // 2 of 5 hours and 5 of 7 days have passed.
   assert.match(summary, /quota-now-tooltip quota-ring-tip" id="quota-ring-tip-codex_3a_5-hour_7e_short_7e_0" role="tooltip" hidden><strong>5-hour<\/strong><span>42% used<\/span><b class="quota-tip-bar" aria-hidden="true"><i class="quota-tip-bar-fill" style="width:42%"><\/i><i class="quota-tip-bar-tick" style="left:40%"><\/i><\/b><span class="quota-tip-more" id="quota-ring-tip-codex_3a_5-hour_7e_short_7e_0-more"><span>40% of window elapsed<\/span><span>Resets: /);
   // Each ring has a focus key, so focus and an open tooltip survive the minute redraw. Its name is the tooltip's reading
@@ -559,6 +565,23 @@ test("collapsed rows draw rings with a tick and tooltip, and the expanded row ad
   assert.match(untimed, /quota-ring-track/);
   assert.doesNotMatch(untimed, /quota-ring-tick|quota-ring-arc|of window elapsed|quota-tip-bar-tick/);
   assert.match(untimed, /<b class="quota-tip-bar" aria-hidden="true"><i class="quota-tip-bar-fill" style="width:0%"><\/i><\/b>/);
+});
+
+test("each ring shows its pace as a pill with a tooltip, within five points of the elapsed share counting as on pace", () => {
+  const now = Date.parse("2026-12-03T12:00:00Z");
+  // Two of five hours (40%) have passed in each window.
+  const ring = (usedPercent: number) => ({ name: "5-hour", usedPercent, windowSeconds: 18_000, resetAt: "2026-12-03T15:00:00Z" });
+  const paceOf = (usedPercent: number) => ringPaces(summaryOf(renderRow("codex", { windows: [ring(usedPercent)] }, {}, now)))[0];
+  assert.deepEqual([46, 45.5, 45, 40, 35, 34.5, 34].map(paceOf), ["ahead", "ahead", "on", "on", "on", "under", "under"]);
+  const summary = summaryOf(renderRow("codex", { windows: [ring(63)] }, {}, now));
+  // The pill is a button of its own beside the ring, named for its pace, with a focus key that keeps focus and an open
+  // tooltip across the minute redraw, and described by a tooltip that says what the pace means and what it is read from.
+  assert.match(summary, /<span class="quota-cell-sub has-pace"><button class="quota-pace is-ahead" type="button" data-focus-key="pace:codex:5-hour~short~0" aria-label="Ahead of pace" aria-describedby="quota-pace-tip-codex_3a_5-hour_7e_short_7e_0"><svg [^>]*aria-hidden="true">/);
+  assert.match(summary, /<span class="quota-now-tooltip quota-pace-tip" id="quota-pace-tip-codex_3a_5-hour_7e_short_7e_0" role="tooltip" hidden><strong>Ahead of pace<\/strong><span>Spending faster than the window elapses<\/span><span>63% used · 40% of window elapsed<\/span><\/span><\/button><span class="quota-cell-sub-text">3h 0m<\/span><\/span>/);
+  assert.match(summaryOf(renderRow("codex", { windows: [ring(20)] }, {}, now)), /<strong>Under pace<\/strong><span>Headroom left for the rest of the window<\/span><span>20% used · 40% of window elapsed<\/span>/);
+  // A window whose length or start is unknown, or whose reset has passed, has no pace.
+  assert.deepEqual(ringPaces(summaryOf(renderRow("codex", { windows: [{ name: "5-hour", usedPercent: 63, resetAt: "2026-12-03T15:00:00Z" }] }, {}, now))), ["none"]);
+  assert.deepEqual(ringPaces(summaryOf(renderRow("codex", { windows: [{ ...ring(63), resetAt: "2026-12-03T11:00:00Z" }] }, {}, now))), ["none"]);
 });
 
 test("a ring's tooltip and label follow its countdown and never read as full while anything is left", () => {
@@ -754,7 +777,7 @@ test("an OpenRouter spending limit with a reset is a quota window in its period'
   const cells = html.split(/<div class="quota-cell(?=["\s])/).slice(1);
   assert.match(cells[0], /is-empty/);
   // Weeks start on Monday (UTC), so Thursday noon is 3.5 of 7 days in.
-  assert.deepEqual(ringReadings(cells[1]), ["40% $15.00 left of $25.00 · resets 3d 12h"]);
+  assert.deepEqual(ringReadings(cells[1]), ["40% $15.00 left of $25.00 · 3d 12h"]);
   assert.match(cells[1], /<span>50% of window elapsed<\/span>/);
   assert.match(cells[1], /<b class="quota-tip-bar" aria-hidden="true"><i class="quota-tip-bar-fill" style="width:40%"><\/i><i class="quota-tip-bar-tick" style="left:50%"><\/i><\/b>/);
   // The reset is the tooltip's own line, so the reading does not repeat it.
@@ -958,7 +981,7 @@ test("OpenRouter rows sharing a balance project from one reading time", () => {
     ...parseOpenRouterUsage({ data: { usage: 15, usage_monthly: 15 } }), accountBalanceUsd: 10 });
   const html = renderRow("openrouter", { openrouterKeys: [key("a", "2026-12-14T00:00:00Z"), key("b", "2026-12-15T12:00:00Z")] }, {}, now);
   // Each row has the date under its ring and under its bar.
-  const dates = [...html.matchAll(/<span class="quota-cell-sub">out ~([A-Za-z]+ \d+)<\/span>/g)].map((match) => match[1]);
+  const dates = [...html.matchAll(/<span class="quota-cell-sub(?:-text)?">out ~([A-Za-z]+ \d+)<\/span>/g)].map((match) => match[1]);
   assert.equal(dates.length, 4);
   assert.equal(new Set(dates).size, 1);
 });

@@ -155,6 +155,20 @@ const QUOTA_COLUMN_TITLES: Record<QuotaColumn, string> = { short: "Short window"
 const RESET_EXPIRY_WARNING_MS = 72 * 3_600_000;
 /** A month-to-date spend rate is too noisy to project from before this much of the month has passed. */
 const MONTH_PROJECTION_GRACE_MS = 3 * 86_400_000;
+/** How far a window's use may run from its elapsed share, in percentage points, and still count as on pace. */
+const PACE_TOLERANCE = 5;
+type QuotaPace = "ahead" | "on" | "under";
+const PACE_TEXT: Record<QuotaPace, { title: string; detail: string }> = {
+  ahead: { title: "Ahead of pace", detail: "Spending faster than the window elapses" },
+  on: { title: "On pace", detail: "Spending in step with the window" },
+  under: { title: "Under pace", detail: "Headroom left for the rest of the window" },
+};
+// Lucide's trending-up, gauge and trending-down, as T3 Code uses for the same three states.
+const PACE_ICON_PATHS: Record<QuotaPace, string> = {
+  ahead: `<path d="M16 7h6v6"/><path d="m22 7-8.5 8.5-5-5L2 17"/>`,
+  on: `<path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/>`,
+  under: `<path d="M16 17h6v-6"/><path d="m22 17-8.5-8.5-5 5L2 7"/>`,
+};
 const REFRESH_ICON = `<svg class="refresh-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 6.1A8 8 0 0 1 20 12M4 12a8 8 0 0 0 13.9 5.9"/></svg>`;
 const CHEVRON_ICON = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>`;
 
@@ -357,7 +371,7 @@ function bindQuotaTooltipDismissal(): void {
 }
 
 function bindQuotaTooltips(): void {
-  document.querySelectorAll<HTMLElement>(".quota-now-marker, .quota-ring, .quota-reset-chip").forEach((marker) => {
+  document.querySelectorAll<HTMLElement>(".quota-now-marker, .quota-ring, .quota-reset-chip, .quota-pace").forEach((marker) => {
     const tooltip = marker.querySelector<HTMLElement>(".quota-now-tooltip");
     if (tooltip) bindQuotaTooltipTrigger(marker, tooltip);
   });
@@ -743,7 +757,7 @@ function quotaIdPart(text: string): string {
 
 /** The id of a ring's or tick's tooltip, made from the meter's id within the grid, so different meter ids never share a
  * tooltip id. */
-function quotaTipId(kind: "ring" | "tick", id: string): string {
+function quotaTipId(kind: "ring" | "tick" | "pace", id: string): string {
   return `quota-${kind}-tip-${quotaIdPart(id)}`;
 }
 
@@ -798,11 +812,34 @@ function quotaRing(percent: number, window: QuotaWindow, now: number, refreshedA
   return `<button class="quota-ring" type="button" data-focus-key="${escapeHtml(`ring:${text.id}`)}" aria-label="${escapeHtml(`${text.title}: ${text.used}`)}" aria-describedby="${escapeHtml(`${tipId}-more`)}"><svg width="${RING_SIZE}" height="${RING_SIZE}" viewBox="0 0 ${RING_SIZE} ${RING_SIZE}" aria-hidden="true"><circle class="quota-ring-track" cx="${middle}" cy="${middle}" r="${RING_RADIUS}"/>${arc}${tick}</svg><span class="quota-ring-value" aria-hidden="true">${Math.floor(shown)}</span>${tooltip}</button>`;
 }
 
-/** A summary cell drawn as a ring, with its name over a second line (the countdown, group or run-out date). A countdown
- * drops its "resets" lead on narrow screens, where the line has little room. */
-function quotaRingCell(percent: number, window: QuotaWindow, now: number, refreshedAt: string | undefined, text: { id: string; title: string; used: string; label: string; labelTitle?: string; sub?: string; subLead?: string; tone?: string; heading?: string }): string {
-  const lead = text.sub && text.subLead ? `<span class="quota-cell-inline-reset">${escapeHtml(text.subLead)} </span>` : "";
-  return `<div class="quota-cell has-ring${text.tone ? ` is-${text.tone}` : ""}">${quotaRing(percent, window, now, refreshedAt, text)}<div class="quota-ring-text">${quotaCellHeading(text.heading)}<span class="quota-cell-label"${text.labelTitle ? ` title="${escapeHtml(text.labelTitle)}"` : ""}>${escapeHtml(text.label)}</span>${text.sub ? `<span class="quota-cell-sub">${lead}${escapeHtml(text.sub)}</span>` : ""}</div></div>`;
+/** Whether a window is being used faster or slower than it runs: the share used against the share of the window
+ * elapsed, as the ring's arc and tick show them. Null when the window's start or reset is unknown or has passed. */
+function quotaPace(percent: number, position: number | null): QuotaPace | null {
+  if (position === null || !Number.isFinite(percent)) return null;
+  const gap = percent - position;
+  return gap > PACE_TOLERANCE ? "ahead" : gap < -PACE_TOLERANCE ? "under" : "on";
+}
+
+/** A small pill at the start of a ring's second line showing its pace: orange when ahead, green otherwise. Hovering,
+ * focusing or tapping it shows what the pace means and the readings it comes from. */
+function quotaPacePill(percent: number, window: QuotaWindow, now: number, id: string): string {
+  const position = quotaNowPosition(window, now);
+  const pace = quotaPace(percent, position);
+  if (pace === null || position === null) return "";
+  const { title, detail } = PACE_TEXT[pace];
+  const tipId = quotaTipId("pace", id);
+  const readings = `${formatUsedPercent(percent)}% used · ${Math.floor(position * 10) / 10}% of window elapsed`;
+  const tooltip = `<span class="quota-now-tooltip quota-pace-tip" id="${escapeHtml(tipId)}" role="tooltip" hidden><strong>${title}</strong><span>${detail}</span><span>${escapeHtml(readings)}</span></span>`;
+  const icon = `<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${PACE_ICON_PATHS[pace]}</svg>`;
+  return `<button class="quota-pace is-${pace}" type="button" data-focus-key="${escapeHtml(`pace:${id}`)}" aria-label="${title}" aria-describedby="${escapeHtml(tipId)}">${icon}${tooltip}</button>`;
+}
+
+/** A summary cell drawn as a ring, with its name over a second line: the pace pill, when the window's timing is known,
+ * then the countdown, group or run-out date. */
+function quotaRingCell(percent: number, window: QuotaWindow, now: number, refreshedAt: string | undefined, text: { id: string; title: string; used: string; label: string; labelTitle?: string; sub?: string; tone?: string; heading?: string }): string {
+  const pace = quotaPacePill(percent, window, now, text.id);
+  const sub = pace || text.sub ? `<span class="quota-cell-sub${pace ? " has-pace" : ""}">${pace}${text.sub ? `<span class="quota-cell-sub-text">${escapeHtml(text.sub)}</span>` : ""}</span>` : "";
+  return `<div class="quota-cell has-ring${text.tone ? ` is-${text.tone}` : ""}">${quotaRing(percent, window, now, refreshedAt, text)}<div class="quota-ring-text">${quotaCellHeading(text.heading)}<span class="quota-cell-label"${text.labelTitle ? ` title="${escapeHtml(text.labelTitle)}"` : ""}>${escapeHtml(text.label)}</span>${sub}</div></div>`;
 }
 
 /** A used share as text. Like the number in a ring, a window with anything left never reads as fully used, however the
@@ -844,7 +881,7 @@ function quotaWindowCell(window: QuotaWindow, now: number, refreshedAt: string |
     const full = window.name || name;
     const ringTitle = group && !full.startsWith(group) ? `${group} · ${full}` : full;
     return quotaRingCell(percent, window, now, refreshedAt, { id: meterId || full, title: ringTitle, used: ringUsed(percent),
-      label: name, labelTitle: title, sub: group || left, subLead: group ? "" : "resets" });
+      label: name, labelTitle: title, sub: group || left });
   }
   return `<div class="quota-cell"><div class="quota-cell-reading"><span class="quota-cell-value">${formatUsedPercent(percent)}%</span><span class="quota-cell-label"${title ? ` title="${escapeHtml(title)}"` : ""}>${escapeHtml(name)}${extra}</span></div>${quotaBar(percent, window, now, refreshedAt, meterId || window.name || name)}${sub ? `<span class="quota-cell-sub">${escapeHtml(sub)}</span>` : ""}</div>`;
 }
@@ -981,7 +1018,7 @@ function openRouterSummaryCells(quota: Quota, now: number, refreshedAt: string |
     // The ring's tooltip has its own reset line, so its reading leaves the reset out. It names what is left, since the
     // cell's label saying so is often cut on a phone.
     if (visual === "ring") return [{ column, meter: true, html: quotaRingCell(percent, window, now, refreshedAt, { id: `${rowKey}:limit`, title: named(`Key limit${reset ? ` · ${reset} (UTC)` : ""}`), heading, used: `${ringUsed(percent)} · ${usedOfLimit} · ${remainingMoney(remaining)} left`,
-      label: `${remainingMoney(remaining)} left of ${remainingMoney(limit.limitUsd)}`, labelTitle: title, sub: left, subLead: "resets" }) }];
+      label: `${remainingMoney(remaining)} left of ${remainingMoney(limit.limitUsd)}`, labelTitle: title, sub: left }) }];
     const html = `<div class="quota-cell"><div class="quota-cell-reading"><span class="quota-cell-value">${formatPercent(shown)}%</span><span class="quota-cell-label" title="${escapeHtml(title)}">${escapeHtml(`${remainingMoney(remaining)} left of ${remainingMoney(limit.limitUsd)}`)}${left ? `<span class="quota-cell-inline-reset"> · resets ${escapeHtml(left)}</span>` : ""}</span></div>${quotaBar(percent, window, now, refreshedAt, `${rowKey}:limit`)}${left ? `<span class="quota-cell-sub">${escapeHtml(left)}</span>` : ""}</div>`;
     return [{ column, meter: true, html }];
   }
