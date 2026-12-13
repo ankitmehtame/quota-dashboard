@@ -254,21 +254,26 @@ function positionQuotaTooltip(anchor: HTMLElement, tooltip: HTMLElement): void {
   if (accent) tooltip.style.setProperty("--accent", accent);
   else tooltip.style.removeProperty("--accent");
 
+  // Clearing the cap to measure the tooltip's full height would drop its scroll position; a redraw keeps it.
+  const scrollTop = tooltip.scrollTop;
   tooltip.style.maxHeight = "";
   const anchorRect = anchor.getBoundingClientRect();
   const tooltipRect = tooltip.getBoundingClientRect();
   const maxLeft = Math.max(margin, window.innerWidth - tooltipRect.width - margin);
   const centeredLeft = anchorRect.left + (anchorRect.width - tooltipRect.width) / 2;
   const left = Math.min(Math.max(centeredLeft, margin), maxLeft);
-  // A tooltip that fits neither above nor below its anchor (Refresh usage with many hosts) is cut to the larger side,
-  // where it scrolls, so it never covers the anchor: a click on a covered button would land on the tooltip instead.
+  // A scrolling tooltip that fits neither above nor below its anchor (Refresh usage with many hosts) is cut to the
+  // larger side, so it never covers the anchor: a click on a covered button would land on the tooltip instead. One
+  // that cannot scroll (a ring's reset details) is never cut, which would hide its last lines, and keeps the screen.
   const roomAbove = anchorRect.top - gap - margin;
   const roomBelow = window.innerHeight - anchorRect.bottom - gap - margin;
   let height = tooltipRect.height;
-  if (height > roomAbove && height > roomBelow) {
+  const scrolls = /^(auto|scroll)$/.test(getComputedStyle(tooltip).overflowY);
+  if (scrolls && height > roomAbove && height > roomBelow) {
     height = Math.max(0, Math.floor(Math.max(roomAbove, roomBelow)));
     tooltip.style.maxHeight = `${height}px`;
   }
+  if (scrollTop) tooltip.scrollTop = scrollTop;
   const aboveTop = anchorRect.top - height - gap;
   const belowTop = anchorRect.bottom + gap;
   const maxTop = Math.max(margin, window.innerHeight - height - margin);
