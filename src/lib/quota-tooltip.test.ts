@@ -37,7 +37,13 @@ test("a tap on the text beside a ring opens the ring's tooltip instead of the ro
   // A press on that text neither dismisses an open tooltip nor takes focus from its ring, so it does not flicker.
   const dismissal = app.slice(app.indexOf("function bindQuotaTooltipDismissal("), app.indexOf("function bindQuotaTooltips("));
   assert.match(dismissal, /anchor\.closest\("\.quota-cell\.has-ring"\)[\s\S]*area\?\.contains\(target\)/);
-  assert.match(app, /\$\("#quota-grid"\)\.addEventListener\("mousedown"[\s\S]{0,200}closest\("\.quota-cell\.has-ring"\)[^;]*\)\s*event\.preventDefault\(\)/);
+  // Only while the cell's ring holds focus, so the text can otherwise still be selected.
+  const mousedown = app.slice(app.indexOf('$("#quota-grid").addEventListener("mousedown"'), app.indexOf('$("#quota-more").addEventListener("click"'));
+  assert.match(mousedown, /closest\("\.quota-cell\.has-ring"\)\?\.querySelector\("\.quota-ring"\)/);
+  assert.match(mousedown, /ring === document\.activeElement[^;]*\)\s*event\.preventDefault\(\)/);
+  // A press anywhere in the cell also cancels a hover's pending close.
+  const bind = app.slice(app.indexOf("function bindQuotaTooltipTrigger("), app.indexOf("function bindQuotaTooltipDismissal("));
+  assert.match(bind, /anchor\.closest\("\.quota-cell\.has-ring"\)\?\.addEventListener\("pointerdown", cancelHide\)/);
   // Anything else on the summary, such as the provider's name and icon, still opens the row.
   assert.match(click, /closest\("\.quota-row-summary"\)[^\n]*dataset\.rowKey;\s*if \(key\)\s*toggleQuotaRow\(key\);/);
 });

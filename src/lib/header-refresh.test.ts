@@ -350,10 +350,10 @@ test("a quota redraw keeps focus on OpenRouter's refresh or details button when 
 test("a focused ring keeps its tooltip through a pending close and gets it back after another ring was hovered", () => {
   const binding = app.slice(app.indexOf("function closeActiveQuotaTooltip("), app.indexOf("function bindQuotaTooltips("));
   type Handler = (event: { pointerType?: string }) => void;
-  type Node = { hidden: boolean; parentElement?: unknown; addEventListener(name: string, handler: Handler): void; contains(target: object): boolean; matches(selector: string): boolean; appendChild(node: Node): void; events: Map<string, Handler> };
+  type Node = { hidden: boolean; parentElement?: unknown; addEventListener(name: string, handler: Handler): void; contains(target: object): boolean; closest(selector: string): null; matches(selector: string): boolean; appendChild(node: Node): void; events: Map<string, Handler> };
   const node = (): Node => {
     const events = new Map<string, Handler>();
-    return { hidden: true, events, addEventListener(name, handler) { events.set(name, handler); }, contains(target) { return target === this; }, matches() { return false; }, appendChild(child) { child.parentElement = this; } };
+    return { hidden: true, events, addEventListener(name, handler) { events.set(name, handler); }, contains(target) { return target === this; }, closest() { return null; }, matches() { return false; }, appendChild(child) { child.parentElement = this; } };
   };
   const [weekly, weeklyTip, short, shortTip] = [node(), node(), node(), node()];
   weeklyTip.parentElement = weekly;
