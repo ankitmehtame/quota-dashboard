@@ -109,9 +109,25 @@ shown. A window left without a column is listed only when the row is expanded.
 
 A collapsed row draws each window as a ring. The arc is the share used, the number in the middle is that share
 rounded down to a whole percent, and a tick on the ring marks how much of the window has passed. Hover, focus or
-tap a ring for the exact reading, the elapsed share, the reset time and when the reading was taken. Expanding a
+tap a ring for the exact reading, the elapsed share, when the window ends and when the reading was taken. Expanding a
 row keeps its rings and adds a bar for every window, with the same tick. Rings and bars keep the provider's colour;
 a warning, such as an OpenRouter run-out date, shows in the text. A reset time that has already passed is not shown.
+
+A pill beside each ring and bar shows the window's pace: the share used against the share of the window that had
+passed when the reading was taken. More than 5 points over is ahead of pace (orange, trending up), more than 5 under
+is under pace (green, trending down), and anything between is on pace (green, gauge). The pill sits before a ring's
+countdown, before a bar cell's value, and at the start of a detail line's pacing row. Hover, focus or tap it for the
+readings and when the window ends, and for where the window is heading on a straight line from its start through the
+reading:
+
+- Ahead of pace: how long before the reset the limit is reached, and at about what time, or "Limit reached" when it
+  already is.
+- Under pace: about how many points will be left unused at the reset.
+- On pace: no projection.
+
+OpenRouter's monthly spend counts as ahead of pace whenever the account balance is projected to run out before the
+month ends, and its pill gives that run-out, as the cell's "out ~" date does. In the first three days of a month the
+spend rate is too noisy to project from, so neither gives a date.
 
 Collapsed rows show only these windows. Expand a row with its chevron, or by clicking
 it, to see pacing, reset dates, plan and renewal, credit balances, errors and
