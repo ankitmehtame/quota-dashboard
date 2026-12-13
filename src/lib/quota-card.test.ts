@@ -387,36 +387,54 @@ test("server clock estimate drives markers and countdowns despite wall-clock ske
   }
 });
 
-test("a sleep that stalls the monotonic clock asks the server for its time again, once", () => {
+test("a sleep that stalls the monotonic clock asks the server for its time again until it answers", async () => {
   const clock = app.slice(app.indexOf("function sampleServerClock("), app.indexOf("function timeUntil("));
   let wall = Date.parse("2026-10-16T12:00:00Z");
   let monotonic = 100;
-  const loads: boolean[] = [];
+  type Answer = { ok: boolean; serverNow?: unknown } | Error;
+  const asks: Array<{ url: string; signal: unknown; answer: (answer: Answer) => void }> = [];
+  let renders = 0;
   const context = {
     state: { dashboard: {} as object | null } as Record<string, unknown>, performance: { now: () => monotonic },
     Date: class extends Date { static now() { return wall; } },
-    hotUsagePoller: null as object | null, activeRefreshes: 0,
-    loadUsage: (silent: boolean) => { loads.push(silent); return Promise.resolve(null); },
+    hotUsagePoller: null as object | null, activeRefreshes: 0, USAGE_REQUEST_TIMEOUT_MS: 20_000,
+    AbortSignal: { timeout: (ms: number) => ({ timeout: ms }) },
+    usageQuery: () => "range=today",
+    renderRefreshFreshness: () => { renders += 1; },
+    fetch: (url: string, init: { signal: unknown }) => new Promise((resolve, reject) => asks.push({ url, signal: init.signal, answer: (answer) => {
+      if (answer instanceof Error) reject(answer);
+      else resolve({ ok: answer.ok, json: async () => ({ serverNow: answer.serverNow, usage: { totalCostUsd: 99 } }) });
+    } })),
   };
   const run = (code: string) => runInNewContext(`${clock}\n${code}`, context);
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
   run('sampleServerClock("2026-10-16T12:00:00Z");');
   // Both clocks moving together is no drift.
   wall += 30_000; monotonic += 30_000;
   run("resyncServerClock();");
-  assert.deepEqual(loads, []);
-  // Eight hours asleep: the browser's clock moved on and the monotonic one barely did. The estimate is stale, and a
-  // quiet usage load asks the server again.
+  assert.equal(asks.length, 0);
+  // Eight hours asleep: the browser's clock moved on and the monotonic one barely did. The estimate is stale, and the
+  // server is asked for its time within the usual deadline.
   wall += 8 * 3_600_000; monotonic += 30_000;
   assert.equal(run("serverClockDrifted();"), true);
   assert.equal(run("estimatedServerNow();"), Date.parse("2026-10-16T12:01:00Z"));
   run("resyncServerClock();");
-  assert.deepEqual(loads, [true]);
-  // Asked once: the next tick, before an answer, does not ask again.
+  assert.equal(asks.length, 1);
+  assert.equal(asks[0].url, "/api/v1/usage?range=today");
+  assert.deepEqual(asks[0].signal, { timeout: 20_000 });
+  // One ask at a time: the next tick, before an answer, does not ask again.
   wall += 30_000; monotonic += 30_000;
   run("resyncServerClock();");
-  assert.deepEqual(loads, [true]);
+  assert.equal(asks.length, 1);
+  // A failed ask (an error, or a bad status) leaves the stalled sample, so the next tick asks again.
+  asks[0].answer(new Error("offline"));
+  await settle();
+  assert.equal(run("serverClockDrifted();"), true);
+  run("resyncServerClock();");
+  assert.equal(asks.length, 2);
+  asks[1].answer({ ok: false });
+  await settle();
   // A refresh in progress, or no dashboard yet, leaves it alone; the refresh samples the clock itself.
-  wall += 3_600_000;
   context.activeRefreshes = 1;
   run("resyncServerClock();");
   context.activeRefreshes = 0;
@@ -425,13 +443,27 @@ test("a sleep that stalls the monotonic clock asks the server for its time again
   context.hotUsagePoller = null;
   context.state.dashboard = null;
   run("resyncServerClock();");
-  assert.deepEqual(loads, [true]);
+  assert.equal(asks.length, 2);
   context.state.dashboard = {};
+  // An answer takes only the server's time (the usage it carries is left alone) and redraws the refresh popups.
   run("resyncServerClock();");
-  assert.deepEqual(loads, [true, true]);
-  // The answer's sample starts a fresh baseline.
-  run('sampleServerClock("2026-10-16T21:02:00Z");');
+  asks[2].answer({ ok: true, serverNow: "2026-10-16T20:02:00Z" });
+  await settle();
+  assert.equal(run("estimatedServerNow();"), Date.parse("2026-10-16T20:02:00Z"));
   assert.equal(run("serverClockDrifted();"), false);
+  assert.deepEqual(context.state.dashboard, {});
+  assert.equal(renders, 1);
+  run("resyncServerClock();");
+  assert.equal(asks.length, 3);
+  // A sample taken meanwhile (another load) is newer than a late answer, which is then dropped.
+  wall += 3_600_000;
+  run("resyncServerClock();");
+  assert.equal(asks.length, 4);
+  run('sampleServerClock("2026-10-16T21:03:00Z");');
+  asks[3].answer({ ok: true, serverNow: "2026-10-16T21:02:00Z" });
+  await settle();
+  assert.equal(run("estimatedServerNow();"), Date.parse("2026-10-16T21:03:00Z"));
+  assert.equal(renders, 1);
 });
 
 test("the clock tick and a page coming back into view check for a stalled clock", () => {

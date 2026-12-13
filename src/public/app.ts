@@ -15,7 +15,7 @@ type Usage = PricingStatus & { totalCostUsd: number; totalTokens?: number; from?
 type Dashboard = { version: string; providerOrder: string[]; providers: Record<string, Provider>; quotas: Record<string, { windows?: QuotaWindow[]; openrouterKeys?: OpenRouterKeyResult[]; accountBalanceUsd?: number; sharedMonthlyUsd?: number; sharedKeys?: number; sharedFetchedAt?: string; byokWindows?: QuotaWindow[]; effectiveBudget?: OpenRouterKeyResult["effectiveBudget"]; spendingLimit?: OpenRouterKeyResult["spendingLimit"]; creditBalance?: { includedUsd: number; purchasedUsd: number | null }; planType?: string; subscriptionActiveUntil?: string | null; resetCredits?: Array<{ id: string; title: string; description?: string | null; expiresAt?: string | null }>; fetchedAt?: string; error?: string | null; status?: string; errorKind?: string; cooldownUntil?: number; stale?: boolean; cached?: boolean }>; usage: Usage; serverNow: string; cache?: { fetchedAt?: string } };
 type UsageResponse = { version: string; apiVersion: number; serverNow: string; timezone: string; from: string; to: string; usage: Usage };
 type ProvidersResponse = { providerOrder: string[]; providers: Record<string, Provider>; usageSources: Record<string, UsageSourceConfig>; usageSourceLabels?: Record<string, string>; remoteTriggerPort?: number };
-type AppState = { days: number; range: string; modelsRange: "today" | "selected"; representation: ChartRepresentation; dashboard: Dashboard | null; hostSelections: Map<string, boolean>; sourceSelections: Map<string, boolean>; chartScrollLeft: number; serverClock?: { time: number; monotonic: number; wall: number }; quotaRefreshing: Set<string>; quotaRefreshed: Set<string>; quotaGridRefreshing: boolean; quotaExpanded?: string | null };
+type AppState = { days: number; range: string; modelsRange: "today" | "selected"; representation: ChartRepresentation; dashboard: Dashboard | null; hostSelections: Map<string, boolean>; sourceSelections: Map<string, boolean>; chartScrollLeft: number; serverClock?: { time: number; monotonic: number; wall: number; resyncing?: boolean }; quotaRefreshing: Set<string>; quotaRefreshed: Set<string>; quotaGridRefreshing: boolean; quotaExpanded?: string | null };
 const timeFormatStorageKey = "quota-dashboard.time-format";
 const storedTimeFormat = localStorage.getItem(timeFormatStorageKey);
 const quotaExpandedStorageKey = "quota-dashboard.expanded-quota-row";
@@ -573,13 +573,24 @@ function serverClockDrifted(): boolean {
   return Boolean(anchor) && Math.abs((Date.now() - anchor!.wall) - (performance.now() - anchor!.monotonic)) > 60_000;
 }
 
-/** After a sleep, asks the server again (a quiet usage load samples its clock), so Refresh usage cannot stay green on a
- * stalled estimate. A refresh in progress samples it anyway, and one ask per drift is enough, even if it fails. */
+/** After a sleep, asks the server for its time again, so Refresh usage cannot stay green on a stalled estimate. The
+ * usage endpoint carries the server's time; only that is taken from the answer, so a late answer cannot replace usage
+ * for a period chosen since, and a sample newer than the stalled one wins. A refresh in progress samples the clock
+ * anyway. One ask at a time, within the usual usage deadline; a failure (often a network still waking) leaves the
+ * stalled sample, so the next tick asks again. */
 function resyncServerClock(): void {
   const anchor = state.serverClock;
-  if (!anchor || !serverClockDrifted() || !state.dashboard || hotUsagePoller || activeRefreshes > 0) return;
-  anchor.wall = Date.now() - (performance.now() - anchor.monotonic);
-  void loadUsage(true);
+  if (!anchor || anchor.resyncing || !serverClockDrifted() || !state.dashboard || hotUsagePoller || activeRefreshes > 0) return;
+  anchor.resyncing = true;
+  void fetch(`/api/v1/usage?${usageQuery()}`, { signal: AbortSignal.timeout(USAGE_REQUEST_TIMEOUT_MS) })
+    .then((response) => response.ok ? response.json() as Promise<{ serverNow?: unknown }> : null)
+    .then((data) => {
+      if (!data || state.serverClock !== anchor) return;
+      sampleServerClock(data.serverNow);
+      renderRefreshFreshness();
+    })
+    .catch(() => undefined)
+    .finally(() => { anchor.resyncing = false; });
 }
 
 function timeUntil(iso: string | null | undefined, now = estimatedServerNow()): string {
