@@ -873,6 +873,10 @@ test("OpenRouter's bars show pace pills apart from their rings, and the month's 
   // $54 at 15.5 days is $3.48 a day, so the $46 left lasts 13.2 more days, to about 16:53 UTC on Dec 29: 2d 7h before the reset.
   assert.match(lines[0], /^Balance runs out ~2d 7h before the reset \(~[A-Z][a-z]{2}, Dec \d+, \d\d:\d\d\)$/);
   assert.doesNotMatch(html, /Reaches the limit/);
+  // Drawn after that run-out from the same snapshot, both lines say it in the past.
+  const after = renderRow("openrouter", quota, {}, Date.parse("2026-12-30T12:00:00Z"));
+  assert.equal(after.match(/<span>At the snapshot's rate the balance ran out before the reset<\/span><span>54% used · [\d.]+% of window elapsed at the snapshot<\/span><span>Balance ran out ~2d 7h before the reset \(~[^<]+\), at the snapshot's pace<\/span>/g)?.length, 2);
+  assert.doesNotMatch(after, /balance runs out before the reset|Balance runs out ~/);
   // An empty balance has already run out, which the pill says instead of projecting a run-out at the snapshot.
   const empty = renderRow("openrouter", { openrouterKeys: [{ ...quota.openrouterKeys[0], accountBalanceUsd: 0 }] }, {}, now);
   assert.equal(empty.match(/<span>The balance is used up<\/span><span>100% used · [\d.]+% of window elapsed at the snapshot<\/span><span>Balance used up at the snapshot<\/span><span>Window ends: /g)?.length, 2);
