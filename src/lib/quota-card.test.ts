@@ -834,6 +834,10 @@ test("each bar shows its pace as a pill with ids of its own, before a cell's val
   // A bar's pill and tick go together at the reset, so either hands focus to its row's details toggle.
   const fallback = (key: string, row?: string) => runInNewContext(`${renderer}\nquotaFocusFallbackKey(key, row);`, { key, row });
   assert.equal(fallback("bar-pace:codex:detail:5-hour~short~0", "codex"), "toggle:codex");
+  // Drawn after the reset, the bar's pill and tick are gone and the toggle the fallback names is there.
+  const reset = renderRow("codex", { windows: [{ name: "5-hour", usedPercent: 63, windowSeconds: 18_000, resetAt: "2026-12-03T15:00:00Z" }] }, {}, Date.parse("2026-12-03T15:00:30Z"));
+  assert.doesNotMatch(reset, /data-focus-key="(?:bar-pace|tick):codex:detail:5-hour~short~0"/);
+  assert.match(reset, /data-focus-key="toggle:codex"/);
   assert.equal(fallback("tick:openrouter:a:month", "openrouter"), "toggle:openrouter");
   assert.equal(fallback("bar-pace:codex:detail:5-hour~short~0"), null);
   // A grouped row's bar cells carry the pill just before the value, the two kept together for a narrow screen's
@@ -871,8 +875,16 @@ test("OpenRouter's bars show pace pills apart from their rings, and the month's 
   assert.doesNotMatch(html, /Reaches the limit/);
   // An empty balance has already run out, which the pill says instead of projecting a run-out at the snapshot.
   const empty = renderRow("openrouter", { openrouterKeys: [{ ...quota.openrouterKeys[0], accountBalanceUsd: 0 }] }, {}, now);
-  assert.equal(empty.match(/<span>Balance used up at the snapshot<\/span><span>Window ends: /g)?.length, 2);
-  assert.doesNotMatch(empty, /Balance runs out ~|Balance ran out/);
+  assert.equal(empty.match(/<span>The balance is used up<\/span><span>100% used · [\d.]+% of window elapsed at the snapshot<\/span><span>Balance used up at the snapshot<\/span><span>Window ends: /g)?.length, 2);
+  assert.doesNotMatch(empty, /Balance runs out ~|Balance ran out|runs out before the reset<\/span>|points unused/);
+  // A used-up balance is a reading, not a projection, so it is said in the month's first days too.
+  const third = Date.parse("2026-12-03T12:00:00Z");
+  const emptyEarly = renderRow("openrouter", { openrouterKeys: [{ ...quota.openrouterKeys[0], fetchedAt: new Date(third).toISOString(), ...parseOpenRouterUsage({ data: { usage: 1, usage_monthly: 1 } }), accountBalanceUsd: 0 }] }, {}, third);
+  assert.deepEqual(ringPaces(summaryOf(emptyEarly)), ["ahead"]);
+  assert.equal(emptyEarly.match(/<span>Balance used up at the snapshot<\/span>/g)?.length, 2);
+  // A month with no spend and no balance has nothing to pace, so it has no pill.
+  const nothing = renderRow("openrouter", { openrouterKeys: [{ ...quota.openrouterKeys[0], ...parseOpenRouterUsage({ data: { usage: 0, usage_monthly: 0 } }), accountBalanceUsd: 0 }] }, {}, now);
+  assert.doesNotMatch(nothing, /quota-pace|points unused/);
   // A run-out in the month's last half-minute reads as a minute before the reset, not "~0m": $500.01 spent with $499.99
   // left halfway through December runs out under a minute before it.
   const close = renderRow("openrouter", { openrouterKeys: [{ ...quota.openrouterKeys[0], ...parseOpenRouterUsage({ data: { usage: 500.01, usage_monthly: 500.01 } }), accountBalanceUsd: 499.99 }] }, {}, now);
@@ -885,7 +897,6 @@ test("OpenRouter's bars show pace pills apart from their rings, and the month's 
   assert.match(young, /<span>Spending faster than the window elapses<\/span><span>83\.3% used · [\d.]+% of window elapsed at the snapshot<\/span><span>Window ends: /);
   // An under-paced young month gives no projection either: $1 spent with $99 left by Dec 3 noon (8.1% of the month) is
   // under pace, but the spend rate is as noisy to project points unused from as a run-out.
-  const third = Date.parse("2026-12-03T12:00:00Z");
   const quiet = renderRow("openrouter", { openrouterKeys: [{ ...quota.openrouterKeys[0], fetchedAt: new Date(third).toISOString(), ...parseOpenRouterUsage({ data: { usage: 1, usage_monthly: 1 } }), accountBalanceUsd: 99 }] }, {}, third);
   assert.deepEqual(ringPaces(summaryOf(quiet)), ["under"]);
   assert.equal(quiet.match(/quota-pace is-under/g)?.length, 2);
