@@ -1726,9 +1726,9 @@ function openModelDetails(model: UsageModel, usage: Usage, emptyKnown = true): v
   $("#model-details-dialog").showModal();
 }
 
-function bindModelDetailsDialog(): void {
-  const dialog = $("#model-details-dialog") as HTMLDialogElement;
-  $("#close-model-details").addEventListener("click", () => dialog.close());
+// Close a modal when a press both starts and ends on its backdrop, so a text
+// selection dragged out of the dialog does not dismiss it.
+function closeOnBackdropClick(dialog: HTMLDialogElement): void {
   const outsideDialog = (event: MouseEvent): boolean => {
     const bounds = dialog.getBoundingClientRect();
     return event.target === dialog && (event.clientX < bounds.left || event.clientX > bounds.right || event.clientY < bounds.top || event.clientY > bounds.bottom);
@@ -1739,6 +1739,12 @@ function bindModelDetailsDialog(): void {
     if (backdropPointerDown && outsideDialog(event)) dialog.close();
     backdropPointerDown = false;
   });
+}
+
+function bindModelDetailsDialog(): void {
+  const dialog = $("#model-details-dialog") as HTMLDialogElement;
+  $("#close-model-details").addEventListener("click", () => dialog.close());
+  closeOnBackdropClick(dialog);
   dialog.addEventListener("close", () => {
     const identity = activeModelDetails;
     activeModelDetails = null;
@@ -1915,7 +1921,10 @@ function openUsageDetails(bucket: UsageBucket | undefined, representation: Concr
   const label = usageBucketLabel(bucket, representation);
   $("#day-details-title").textContent = representation === "day" ? label : `${representation === "week" ? "Week" : "Month"} · ${label}`;
   $("#day-details-summary").innerHTML = `<span><strong>${spend(bucket.costUsd, bucket.missingPricing)}</strong> total${bucket.missingPricing ? " · Pricing unavailable for some models" : ""}</span><span><strong>${formatTokens(bucket.totalTokens)}</strong> tokens</span>`;
-  const modelDetails = (bucket.byModel || []).map((group) => { const sortedModels = [...group.models].sort((a, b) => b.costUsd - a.costUsd); const providerName = usageSourceName(group.provider); return `<section class="detail-group"><h3>${sourceIcon(group.provider)}${escapeHtml(providerName)}</h3>${sortedModels.map((model) => `<div class="detail-model"><span>${escapeHtml(model.model)}</span><span>${modelSpend(model)} · ${formatTokens(model.totalTokens)} tokens</span></div>`).join("")}</section>`; }).join("");
+  // Sort providers by spend, highest first, like the models inside each one; token count breaks ties.
+  const groups = (bucket.byModel || []).map((group) => ({ group, costUsd: group.models.reduce((total, model) => total + model.costUsd, 0), totalTokens: group.models.reduce((total, model) => total + (model.totalTokens || 0), 0), missingPricing: group.models.some((model) => model.missingPricing) }))
+    .sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens);
+  const modelDetails = groups.map(({ group, costUsd: groupCost, totalTokens: groupTokens, missingPricing: groupMissing }) => { const sortedModels = [...group.models].sort((a, b) => b.costUsd - a.costUsd); const providerName = usageSourceName(group.provider); return `<section class="detail-group"><h3><span class="detail-group-name">${sourceIcon(group.provider)}${escapeHtml(providerName)}</span><span class="detail-group-total">${spend(groupCost, groupMissing)} · ${formatTokens(groupTokens)} tokens</span></h3>${sortedModels.map((model) => `<div class="detail-model"><span>${escapeHtml(model.model)}</span><span>${modelSpend(model)} · ${formatTokens(model.totalTokens)} tokens</span></div>`).join("")}</section>`; }).join("");
   const dailyDetails = representation === "day" ? "" : `<section class="detail-group detail-days"><h3>By day</h3>${bucket.days.map((day) => `<div class="detail-model"><span>${escapeHtml(day.date)}</span><span>${spend(day.costUsd, day.missingPricing)} · ${formatTokens(day.totalTokens)} tokens</span></div>`).join("")}</section>`;
   $("#day-details-content").innerHTML = modelDetails + dailyDetails || `<p class="quota-empty">No usage details available.</p>`;
   $("#day-details-dialog").showModal();
@@ -2872,6 +2881,7 @@ $("#usage-refresh-button").addEventListener("click", async () => {
 });
 bindSettingsDialog();
 $("#close-day-details").addEventListener("click", () => $("#day-details-dialog").close());
+closeOnBackdropClick($("#day-details-dialog") as HTMLDialogElement);
 $("#day-details-dialog").addEventListener("close", () => { $("#usage-chart").classList.remove("suppress-tooltips"); const trigger = activeDetailsTrigger; activeDetailsTrigger = null; if (trigger?.isConnected) trigger.focus(); else (document.activeElement as HTMLElement | null)?.blur?.(); });
 bindModelDetailsDialog();
 function updateRangeControls(): void {

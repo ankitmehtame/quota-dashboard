@@ -193,6 +193,9 @@ dialog::backdrop { background: color-mix(in srgb, var(--bg) 72%, transparent); b
 .chart-legend button.chart-legend-item .icon-fallback { visibility: hidden; }
 .chart-legend .legend-key { flex-shrink: 0; margin: 0; }
 .detail-group h3 .legend-key { margin: 0 6px 0 0; }
+.detail-group h3 { display: flex; justify-content: space-between; align-items: baseline; gap: 14px; }
+.detail-group-name { display: inline-flex; align-items: center; min-width: 0; }
+.detail-group-total { flex-shrink: 0; color: var(--text); font: 500 10px var(--mono); text-transform: none; }
 .setting-row .provider-name { display: flex; align-items: center; gap: 6px; }
 .model-provider > .legend-key, .setting-row .provider-name > .legend-key { margin: 0; flex-shrink: 0; }
 .source-icon, .chart-topline .source-icon, .chart-tooltip .source-icon { display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; flex: 0 0 14px; margin: 0; vertical-align: middle; }
@@ -202,7 +205,7 @@ dialog::backdrop { background: color-mix(in srgb, var(--bg) 72%, transparent); b
 .source-icon.icon-failed img { display: none; }
 .source-icon.icon-failed .icon-fallback, .chart-topline .source-icon.icon-failed .icon-fallback, .chart-tooltip .source-icon.icon-failed .icon-fallback { display: inline-flex; align-items: center; justify-content: center; }
 .source-icon .legend-key, .source-icon .tooltip-harness-dot, .detail-group h3 .source-icon .legend-key { margin: 0; }
-.detail-group h3 > .source-icon, .chart-tooltip .harness-row > .source-icon { margin-right: 6px; }
+.detail-group h3 > .source-icon, .detail-group-name > .source-icon, .chart-tooltip .harness-row > .source-icon { margin-right: 6px; }
 .tooltip-harness-dot { display: inline-block; width: 7px; height: 7px; border-radius: 1px; margin-right: 6px; }
 @media (max-width: 560px) { .section-heading { align-items: start; gap: 15px; }.usage-heading { display: block; }.segmented { margin-top: 17px; width: fit-content; }.chart-card, .models-card { padding: 17px; }.status-strip { align-items: start; }footer { flex-wrap: wrap; }.footer-version { width: 100%; margin: 4px 0 0; } }
 @media (max-width: 560px) {
