@@ -141,6 +141,8 @@ test("summary rings open the quota tooltip, draw exact arcs, and keep their text
   // A bar's pill sits above the bar's tick (z-index 2), whose press area reaches into the lines beside the bar.
   assert.match(styles, /\.quota-now-marker\s*\{[^}]*z-index:\s*2;/);
   assert.match(styles, /\.quota-cell-paced \.quota-pace, \.quota-pacing\.has-pace \.quota-pace\s*\{\s*z-index:\s*3;\s*\}/);
+  // The sticky column titles stay above it as rows scroll under them.
+  assert.match(styles, /\.quota-columns\s*\{[^}]*position:\s*sticky;[^}]*z-index:\s*4;/);
   assert.match(styles, /\.quota-cell-label\s*\{[^}]*min-width:\s*0;\s*overflow:\s*hidden;\s*text-overflow:\s*ellipsis/);
   // Below 375px the pill drops to its coloured icon so countdowns still fit beside it.
   assert.match(styles, /@media \(max-width: 374px\) \{\s*\.quota-pace, \.quota-pace:hover \{ padding: 0; border: 0; background: none; \}/);
