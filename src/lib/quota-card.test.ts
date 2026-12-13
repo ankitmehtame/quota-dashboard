@@ -329,9 +329,29 @@ test("Antigravity cards name every agy bucket and show no reset that is unknown 
   const busyHtml = render({ windows: busy });
   const busySummary = busyHtml.slice(0, busyHtml.indexOf('<div class="quota-row-details"'));
   assert.deepEqual(ringReadings(busySummary), ["50% 5h · Gemini Models", "23% weekly · Gemini Models", "0% weekly · Claude and GPT models"]);
-  // Without a Gemini group, each column falls back to its most-used group.
-  const renamed = render({ windows: busy.map((window) => window.group === "Gemini Models" ? { ...window, group: "Other Models", name: window.name.replace("Gemini Models", "Other Models") } : window) });
-  assert.deepEqual(ringReadings(renamed.slice(0, renamed.indexOf('<div class="quota-row-details"'))), ["90% 5h max · Claude and GPT models", "23% weekly max · Other Models"]);
+  // Any other shape of groups falls back to the most-used group per column, so no window the fixed places cannot show
+  // is hidden from the collapsed row.
+  const collapsed = (list: unknown[]) => { const out = render({ windows: list }); return ringReadings(out.slice(0, out.indexOf('<div class="quota-row-details"'))); };
+  const regroup = (window: any, group: string) => ({ ...window, group, name: window.name.replace(window.group, group) });
+  // No group names Gemini.
+  assert.deepEqual(collapsed(busy.map((window) => window.group === "Gemini Models" ? regroup(window, "Other Models") : window)),
+    ["90% 5h max · Claude and GPT models", "23% weekly max · Other Models"]);
+  // A third group, even one more used than Claude and GPT, does not take Other.
+  assert.deepEqual(collapsed([...busy, regroup({ ...busy[1], usedPercent: 95 }, "Image Models")]),
+    ["90% 5h max · Claude and GPT models", "95% weekly max · Image Models"]);
+  // Two Gemini groups.
+  assert.deepEqual(collapsed([...busy, regroup({ ...busy[1], usedPercent: 99 }, "Gemini Pro")]),
+    ["90% 5h max · Claude and GPT models", "99% weekly max · Gemini Pro"]);
+  // A window without a group, which shows its countdown instead of a group.
+  const ungrouped = collapsed([...busy, { ...busy[1], group: undefined, name: "Weekly", usedPercent: 60 }]);
+  assert.equal(ungrouped[0], "90% 5h max · Claude and GPT models");
+  assert.match(ungrouped[1], /^60% weekly · \d+d \d+h$/);
+  // A Gemini window outside the 5-hour and weekly columns.
+  assert.deepEqual(collapsed([...busy, { ...busy[1], name: "Gemini Models · Monthly Limit", windowSeconds: 30 * 86_400, usedPercent: 70 }]),
+    ["90% 5h max · Claude and GPT models", "23% weekly max · Gemini Models", "70% monthly max · Gemini Models"]);
+  // A shown window missing: no Gemini 5-hour or weekly window, and no Claude and GPT weekly window.
+  assert.deepEqual(collapsed(busy.filter((window) => window.group === "Gemini Models")), ["50% 5h max · Gemini Models", "23% weekly max · Gemini Models"]);
+  assert.deepEqual(collapsed(busy.filter((window) => window.group !== "Gemini Models")), ["90% 5h max · Claude and GPT models", "0% weekly max · Claude and GPT models"]);
   // A cached reading whose 5-hour reset has since passed keeps its bar but not its countdown.
   const cached = render({ windows: windows.map((window) => window.windowSeconds === 18_000 ? { ...window, resetAt: iso(-hour), windowEnd: iso(-hour) } : window) });
   assert.ok(cached.includes("50%"));
