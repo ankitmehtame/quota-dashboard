@@ -587,6 +587,12 @@ test("each ring shows its pace as a pill with a tooltip, within five points of t
   // seconds is 40.1% elapsed, and 45.1% used is five points over it.
   const tenths = { name: "5-hour", usedPercent: 45.1, windowSeconds: 1_000, resetAt: new Date(now + 599_000).toISOString() };
   assert.deepEqual(ringPaces(summaryOf(renderRow("codex", { windows: [tenths] }, {}, now))), ["on"]);
+  // An elapsed share that is a whole tenth shows as that tenth, though floating point gives 59 of 1,000 seconds as
+  // 5.8999…%: 10.9% used is then exactly five points over, so on pace, in the pill, the ring and the tick alike.
+  const whole = summaryOf(renderRow("codex", { windows: [{ name: "5-hour", usedPercent: 10.9, windowSeconds: 1_000, resetAt: new Date(now + 941_000).toISOString() }] }, {}, now));
+  assert.deepEqual(ringPaces(whole), ["on"]);
+  assert.match(whole, /<span>10\.9% used · 5\.9% of window elapsed<\/span>/);
+  assert.match(whole, /quota-ring-tip[^>]*>.*?<span>5\.9% of window elapsed<\/span>/);
   // A pill that goes with its window's reset hands focus to the ring after the redraw; other controls have no fallback.
   const fallback = (key: string) => runInNewContext(`${renderer}\nquotaFocusFallbackKey(key);`, { key });
   assert.equal(fallback("pace:codex:5-hour~short~0"), "ring:codex:5-hour~short~0");
@@ -595,7 +601,9 @@ test("each ring shows its pace as a pill with a tooltip, within five points of t
   // 41% used is ahead of pace though only a point over the 40% elapsed by noon. The tooltip gives the reading's time.
   const old = summaryOf(renderRow("codex", { fetchedAt: "2026-12-03T11:45:00Z", windows: [ring(41)] }, {}, now));
   assert.deepEqual(ringPaces(old), ["ahead"]);
-  assert.match(old, /<span>41% used · 35% of window elapsed<\/span><span>Snapshot: [^<]+<\/span><\/span><\/span><\/button>/);
+  // The readings say they are the snapshot's, since the ring's own tooltip gives the share elapsed now.
+  assert.match(old, /<span>41% used · 35% of window elapsed at the snapshot<\/span><span>Snapshot: [^<]+<\/span><\/span><\/span><\/button>/);
+  assert.match(old, /quota-ring-tip[^>]*>.*?<span>40% of window elapsed<\/span>/);
   // A window whose length or start is unknown, or whose reset has passed, has no pace.
   assert.deepEqual(ringPaces(summaryOf(renderRow("codex", { windows: [{ name: "5-hour", usedPercent: 63, resetAt: "2026-12-03T15:00:00Z" }] }, {}, now))), ["none"]);
   assert.deepEqual(ringPaces(summaryOf(renderRow("codex", { windows: [{ ...ring(63), resetAt: "2026-12-03T11:00:00Z" }] }, {}, now))), ["none"]);
@@ -992,6 +1000,19 @@ test("an OpenRouter limit that may include BYOK is unknown while BYOK spend exis
   assert.match(render({ usage: 50, usage_monthly: 4, limit: 20, limit_reset: "monthly" }), /\$16\.00 left of \$20\.00/);
 });
 
+test("an OpenRouter balance projected to run out before the month ends is ahead of pace within five points", () => {
+  // Halfway through December with $54 spent and $46 left: 54% used against 50% elapsed is within five points, but at
+  // this rate the balance runs out before the month ends, so the pill agrees with the cell's run-out warning.
+  const now = Date.parse("2026-12-16T12:00:00Z");
+  const quota = { openrouterKeys: [{ id: "a", label: "a", configured: true, status: "ok", fetchedAt: new Date(now).toISOString(),
+    ...parseOpenRouterUsage({ data: { usage: 54, usage_monthly: 54 } }), accountBalanceUsd: 46 }] };
+  const summary = summaryOf(renderRow("openrouter", quota, {}, now));
+  assert.match(summary, /quota-cell has-ring is-warning/);
+  assert.match(summary, /out ~Dec/);
+  assert.deepEqual(ringPaces(summary), ["ahead"]);
+  assert.match(summary, /<span>54% used · 50% of window elapsed at the snapshot<\/span>/);
+});
+
 test("OpenRouter rows sharing a balance project from one reading time", () => {
   const now = Date.parse("2026-12-16T00:00:00Z");
   const key = (id: string, fetchedAt: string) => ({ id, label: id, configured: true, status: "ok", fetchedAt,
@@ -1002,7 +1023,7 @@ test("OpenRouter rows sharing a balance project from one reading time", () => {
   assert.equal(dates.length, 4);
   assert.equal(new Set(dates).size, 1);
   // Their pace pills agree too, both set against the share of the month elapsed at the shared reading time.
-  const elapsed = [...summaryOf(html).matchAll(/quota-pace-tip[^"]*"[^>]*>.*?<span>([\d.]+% used · [\d.]+% of window elapsed)<\/span>/g)].map((match) => match[1]);
+  const elapsed = [...summaryOf(html).matchAll(/quota-pace-tip[^"]*"[^>]*>.*?<span>([\d.]+% used · [\d.]+% of window elapsed at the snapshot)<\/span>/g)].map((match) => match[1]);
   assert.equal(elapsed.length, 2);
   assert.equal(new Set(elapsed).size, 1);
   assert.equal(new Set(ringPaces(summaryOf(html))).size, 1);

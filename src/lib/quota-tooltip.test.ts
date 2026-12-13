@@ -132,6 +132,8 @@ test("summary rings open the quota tooltip, draw exact arcs, and keep their text
   // cell, and its text cuts itself.
   assert.match(styles, /\.quota-cell\.has-ring \.quota-cell-sub\.has-pace\s*\{[^}]*min-width:\s*0;\s*overflow:\s*visible/);
   assert.match(styles, /\.quota-cell-sub\.has-pace \.quota-cell-sub-text\s*\{[^}]*min-width:\s*0;\s*overflow:\s*hidden;\s*text-overflow:\s*ellipsis/);
+  // Below 375px the pill drops to its coloured icon so countdowns still fit beside it.
+  assert.match(styles, /@media \(max-width: 374px\) \{\s*\.quota-pace, \.quota-pace:hover \{ padding: 0; border: 0; background: none; \}/);
   assert.doesNotMatch(styles, /\.quota-cell\.has-ring[^{]*\{[^}]*line-clamp/);
 });
 
