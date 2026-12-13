@@ -676,14 +676,16 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
 .quota-cell.has-ring.is-warning .quota-cell-label, .quota-cell.has-ring.is-warning .quota-cell-sub { color: var(--orange); }
 /* A ring's pace: a small pill before its countdown, orange when the window is being used faster than it runs, green
    otherwise. Not the ring's colour, which tells the providers apart. */
-/* The line shows overflow so the pill's focus ring and enlarged tap area are not cut; its text is cut on its own. */
-.quota-cell.has-ring .quota-cell-sub.has-pace { display: flex; align-items: center; gap: 5px; overflow: visible; }
+/* The line shows overflow so the pill's focus ring and enlarged tap area are not cut; its text is cut on its own. A grid
+   item that shows overflow is as wide as its content unless its minimum width is reset, so the text would not be cut. */
+.quota-cell.has-ring .quota-cell-sub.has-pace { display: flex; align-items: center; gap: 5px; min-width: 0; overflow: visible; }
 .quota-cell-sub.has-pace .quota-cell-sub-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .quota-pace { --pace: var(--fresh); flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; height: 14px; padding: 0 6px; border: 1px solid transparent; border-radius: 999px; background: color-mix(in srgb, var(--pace) 18%, transparent); color: var(--pace); cursor: default; }
 .quota-pace.is-ahead { --pace: var(--orange); }
-/* The pill is 14px tall; a press up to 5px above or below it, or 3px beside it, still lands on it (24px tall or more). */
+/* The pill is 14px tall; a press up to 5px above or below it, or 3px beside it, still lands on it (24px tall or more).
+   The inset counts from inside the pill's 1px border. */
 .quota-pace { position: relative; }
-.quota-pace::before { content: ''; position: absolute; inset: -5px -3px; }
+.quota-pace::before { content: ''; position: absolute; inset: -6px -4px; }
 .quota-pace:hover { border-color: color-mix(in srgb, var(--pace) 55%, transparent); }
 .quota-pace:focus-visible { outline: 2px solid var(--action); outline-offset: 1px; }
 .quota-pace svg { display: block; }

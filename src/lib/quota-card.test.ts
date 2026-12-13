@@ -1001,6 +1001,11 @@ test("OpenRouter rows sharing a balance project from one reading time", () => {
   const dates = [...html.matchAll(/<span class="quota-cell-sub(?:-text)?">out ~([A-Za-z]+ \d+)<\/span>/g)].map((match) => match[1]);
   assert.equal(dates.length, 4);
   assert.equal(new Set(dates).size, 1);
+  // Their pace pills agree too, both set against the share of the month elapsed at the shared reading time.
+  const elapsed = [...summaryOf(html).matchAll(/quota-pace-tip[^"]*"[^>]*>.*?<span>([\d.]+% used · [\d.]+% of window elapsed)<\/span>/g)].map((match) => match[1]);
+  assert.equal(elapsed.length, 2);
+  assert.equal(new Set(elapsed).size, 1);
+  assert.equal(new Set(ringPaces(summaryOf(html))).size, 1);
 });
 
 test("OpenRouter use stays unknown when the limit may cover BYOK and only lifetime BYOK spend is reported", () => {
