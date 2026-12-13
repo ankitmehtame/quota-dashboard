@@ -387,6 +387,58 @@ test("server clock estimate drives markers and countdowns despite wall-clock ske
   }
 });
 
+test("a sleep that stalls the monotonic clock asks the server for its time again, once", () => {
+  const clock = app.slice(app.indexOf("function sampleServerClock("), app.indexOf("function timeUntil("));
+  let wall = Date.parse("2026-10-16T12:00:00Z");
+  let monotonic = 100;
+  const loads: boolean[] = [];
+  const context = {
+    state: { dashboard: {} as object | null } as Record<string, unknown>, performance: { now: () => monotonic },
+    Date: class extends Date { static now() { return wall; } },
+    hotUsagePoller: null as object | null, activeRefreshes: 0,
+    loadUsage: (silent: boolean) => { loads.push(silent); return Promise.resolve(null); },
+  };
+  const run = (code: string) => runInNewContext(`${clock}\n${code}`, context);
+  run('sampleServerClock("2026-10-16T12:00:00Z");');
+  // Both clocks moving together is no drift.
+  wall += 30_000; monotonic += 30_000;
+  run("resyncServerClock();");
+  assert.deepEqual(loads, []);
+  // Eight hours asleep: the browser's clock moved on and the monotonic one barely did. The estimate is stale, and a
+  // quiet usage load asks the server again.
+  wall += 8 * 3_600_000; monotonic += 30_000;
+  assert.equal(run("serverClockDrifted();"), true);
+  assert.equal(run("estimatedServerNow();"), Date.parse("2026-10-16T12:01:00Z"));
+  run("resyncServerClock();");
+  assert.deepEqual(loads, [true]);
+  // Asked once: the next tick, before an answer, does not ask again.
+  wall += 30_000; monotonic += 30_000;
+  run("resyncServerClock();");
+  assert.deepEqual(loads, [true]);
+  // A refresh in progress, or no dashboard yet, leaves it alone; the refresh samples the clock itself.
+  wall += 3_600_000;
+  context.activeRefreshes = 1;
+  run("resyncServerClock();");
+  context.activeRefreshes = 0;
+  context.hotUsagePoller = {};
+  run("resyncServerClock();");
+  context.hotUsagePoller = null;
+  context.state.dashboard = null;
+  run("resyncServerClock();");
+  assert.deepEqual(loads, [true]);
+  context.state.dashboard = {};
+  run("resyncServerClock();");
+  assert.deepEqual(loads, [true, true]);
+  // The answer's sample starts a fresh baseline.
+  run('sampleServerClock("2026-10-16T21:02:00Z");');
+  assert.equal(run("serverClockDrifted();"), false);
+});
+
+test("the clock tick and a page coming back into view check for a stalled clock", () => {
+  assert.match(app, /function renderClock\(\) \{\s*resyncServerClock\(\);/);
+  assert.match(app, /addEventListener\("visibilitychange", \(\) => \{ if \(document\.visibilityState === "visible"\) \{\s*void checkProviderIcons\(\);\s*resyncServerClock\(\);/);
+});
+
 function renderBadge(refresh: Record<string, unknown>, quota: Record<string, unknown>, status: string, configured = true, id = "claude"): string {
   return runInNewContext(`${icons}\n${renderer}\nquotaRows(id, provider, quota);`, {
     id, quota, provider: { id, shortName: id === "openrouter" ? "OpenRouter" : "Claude", description: "", accent: "orange", configured, status },
