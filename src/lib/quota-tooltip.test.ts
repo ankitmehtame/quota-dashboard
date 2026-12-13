@@ -50,6 +50,8 @@ test("a press on a ring's text keeps its tooltip until the click, and a release 
   const cell = { events: events(), addEventListener(name: string, handler: Handler) { this.events.set(name, handler); } };
   const node = () => ({ hidden: true, parentElement: undefined as unknown, events: events(), addEventListener(name: string, handler: Handler) { this.events.set(name, handler); }, contains(target: object) { return target === this; }, closest(selector: string) { return selector === ".quota-cell.has-ring" ? cell : null; }, matches() { return false; }, appendChild(child: { parentElement?: unknown }) { child.parentElement = this; } });
   const [ring, tip] = [node(), node()];
+  let onTip = false;
+  tip.matches = () => onTip;
   tip.parentElement = ring;
   const timers = new Map<number, () => void>();
   let nextTimer = 0;
@@ -94,6 +96,18 @@ test("a press on a ring's text keeps its tooltip until the click, and a release 
   cell.events.get("pointerdown")!(mouse);
   release();
   assert.equal(tip.hidden, false);
+  runTimers();
+  assert.equal(tip.hidden, true);
+  // A press dragged onto the open tooltip and released there leaves it open until the pointer leaves it.
+  ring.events.get("pointerenter")!(mouse);
+  cell.events.get("pointerdown")!(mouse);
+  onTip = true;
+  tip.events.get("pointerenter")!(mouse);
+  release();
+  runTimers();
+  assert.equal(tip.hidden, false);
+  onTip = false;
+  tip.events.get("pointerleave")!(mouse);
   runTimers();
   assert.equal(tip.hidden, true);
   // The press is over, so a later blur closes the tooltip at once again.
