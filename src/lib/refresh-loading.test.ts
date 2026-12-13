@@ -31,6 +31,7 @@ function setup() {
     Date, Set, Map, AbortController, messages, showToast: (message: string) => messages.push(message),
     $: (selector: string) => selector === "#usage-refresh-status" ? status : { textContent: "" },
     renderHeaderRefresh() {},
+    renderUsageRefresh() {},
     HOT_USAGE_RETRY_GRACE_PERIOD_MS: 15_000,
     HOT_USAGE_POLL_TIMEOUT_MS: 120_000,
     HOT_USAGE_POLL_INTERVAL_MS: 5_000,
@@ -68,10 +69,9 @@ for (const buttonId of ["refresh-button", "usage-refresh-button"]) {
     assert.equal(status.textContent, "Waiting for fresh usage from local…");
     assert.equal(clicked.refreshing, true);
     assert.ok(buttons.every((button) => !button.disabled), "waiting on hosts does not lock the buttons");
-    // Refresh all shows the status in its popup instead of a native title that would show beside it.
-    const shown = buttonId === "refresh-button" ? clicked.dataset.status : clicked.title;
-    assert.equal(shown, "Waiting for fresh usage from local… Click to refresh again.");
-    if (buttonId === "refresh-button") assert.equal(clicked.title, "");
+    // Each button shows the status in its popup instead of a native title that would show beside it.
+    assert.equal(clicked.dataset.status, "Waiting for fresh usage from local… Click to refresh again.");
+    assert.equal(clicked.title, "");
     api.evaluate({ hosts: [{ ...host, generatedAt: "2026-10-21T12:01:00Z" }] });
     assert.ok(buttons.every((button) => !button.disabled && !button.refreshing));
     assert.equal(clicked.attributes.get("aria-busy"), "false");
@@ -101,7 +101,7 @@ test("a click while hosts are awaited starts the refresh over", () => {
   assert.equal(buttons[0].refreshing, true);
   assert.equal(buttons[1].refreshing, false);
   assert.equal(api.beginRefresh("usage-refresh-button"), false, "no second refresh while one is being started");
-  assert.equal(buttons[1].title, "Refresh usage", "the button left behind does not keep the old waiting title");
+  assert.equal(buttons[1].dataset.status, undefined, "the button left behind does not keep the old waiting status");
 });
 
 test("starting over cancels a poll still waiting for its answer", async () => {

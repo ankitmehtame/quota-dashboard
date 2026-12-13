@@ -581,16 +581,26 @@ function formatRefreshTime(iso: string | null | undefined): string {
 }
 
 function formatHeaderRefresh(iso: string | null | undefined): string {
-  if (!iso) return "Refreshed —";
-  const timestamp = Date.parse(iso);
-  if (!Number.isFinite(timestamp)) return "Refreshed —";
+  return `Refreshed ${formatRefreshAge(iso)}`;
+}
+
+/** How long ago a time was, as "just now", "24m ago", "1h 5m ago" or "2d 4h ago", and "—" when it is not a time. */
+function formatRefreshAge(iso: string | null | undefined): string {
+  const timestamp = iso ? Date.parse(iso) : NaN;
+  if (!Number.isFinite(timestamp)) return "—";
   const minutes = Math.floor(Math.max(0, Date.now() - timestamp) / 60_000);
-  if (minutes === 0) return "Refreshed just now";
-  if (minutes < 60) return `Refreshed ${minutes}m ago`;
+  if (minutes === 0) return "just now";
+  if (minutes < 60) return `${minutes}m ago`;
   const hours = Math.floor(minutes / 60);
   const days = Math.floor(hours / 24);
-  if (days > 0) return `Refreshed ${days}d ${hours % 24}h ago`;
-  return `Refreshed ${hours}h ${minutes % 60}m ago`;
+  if (days > 0) return `${days}d ${hours % 24}h ago`;
+  return `${hours}h ${minutes % 60}m ago`;
+}
+
+/** Both refresh buttons' icon colours and popups. */
+function renderRefreshFreshness(): void {
+  renderHeaderRefresh();
+  renderUsageRefresh();
 }
 
 /** The Refresh all icon shows how old the quotas are: green within the hour, yellow after it. Its popup (hover, keyboard
@@ -615,11 +625,39 @@ function renderHeaderRefresh(): void {
   if (activeQuotaTooltip?.tooltip === tooltip) positionQuotaTooltip(button, tooltip);
 }
 
-/** Refresh all's popup opens on mouse hover and keyboard focus like the quota tooltips, and on a touch screen on a long
- * press, whose release then does not refresh. A click or tap refreshes and opens nothing. */
-function bindRefreshTooltip(): void {
-  const button = document.getElementById("refresh-button") as HTMLButtonElement;
-  const tooltip = document.getElementById("refresh-freshness") as HTMLElement;
+/** Refresh usage's icon and popup work like Refresh all's. Usage comes from several hosts, each with its own latest hot
+ * run: the newest of the active hosts' runs sets the colour and the headline, and each host gets a line of its own,
+ * newest first, with how long ago and when its run was, and why it may be behind. */
+function renderUsageRefresh(): void {
+  const button = document.getElementById("usage-refresh-button");
+  const tooltip = document.getElementById("usage-refresh-freshness");
+  if (!button || !tooltip) return;
+  const runAt = (host: UsageHost) => host.generatedAt ? Date.parse(host.generatedAt) : NaN;
+  const hosts = (state.dashboard?.usage?.hosts || []).filter((host) => host.active !== false)
+    .sort((a, b) => (Number.isFinite(runAt(b)) ? runAt(b) : -Infinity) - (Number.isFinite(runAt(a)) ? runAt(a) : -Infinity) || a.hostId.localeCompare(b.hostId));
+  const newest = hosts.find((host) => Number.isFinite(runAt(host)));
+  const refreshedAt = newest?.generatedAt;
+  const known = Boolean(newest);
+  const stale = known && Date.now() - runAt(newest!) > STALE_REFRESH_MS;
+  button.classList.toggle("is-fresh", known && !stale);
+  button.classList.toggle("is-stale", stale);
+  const hostLine = (host: UsageHost) => {
+    const when = Number.isFinite(runAt(host)) ? `${formatRefreshAge(host.generatedAt)} · ${formatRefreshTime(host.generatedAt)}` : "no run yet";
+    const note = host.error ? "error" : host.unreachable ? "not reachable" : host.status === "offline" ? "offline" : host.stale && Number.isFinite(runAt(host)) ? "behind" : "";
+    return ` <span>${escapeHtml(`${host.hostId}: ${when}${note ? ` · ${note}` : ""}`)}</span>`;
+  };
+  const status = button.dataset.status;
+  tooltip.innerHTML = `${known
+    ? `<strong>${escapeHtml(formatHeaderRefresh(refreshedAt))}</strong> <span>${escapeHtml(formatRefreshTime(refreshedAt))}</span>${stale ? " <span>Over an hour old</span>" : ""}`
+    : "<strong>Refresh time unavailable</strong>"}${hosts.map(hostLine).join("")}${status ? ` <span>${escapeHtml(status)}</span>` : ""}`;
+  if (activeQuotaTooltip?.tooltip === tooltip) positionQuotaTooltip(button, tooltip);
+}
+
+/** A refresh button's popup opens on mouse hover and keyboard focus like the quota tooltips, and on a touch screen on a
+ * long press, whose release then does not refresh. A click or tap refreshes and opens nothing. */
+function bindRefreshTooltip(buttonId: string, tooltipId: string): void {
+  const button = document.getElementById(buttonId) as HTMLButtonElement;
+  const tooltip = document.getElementById(tooltipId) as HTMLElement;
   bindQuotaTooltipTrigger(button, tooltip, false, true);
   let timer: number | undefined;
   let longPressed = false;
@@ -2029,13 +2067,13 @@ function renderStatus(data: Dashboard): void {
   $("#account-summary").textContent = accountSummary;
   // The top bar cuts the summary off with an ellipsis on narrow desktops; the full text stays on hover.
   $("#account-summary").title = accountSummary;
-  renderHeaderRefresh();
+  renderRefreshFreshness();
   $("#app-version").textContent = `Build ${data.version}`;
   $("#app-version").setAttribute("title", `Build ${data.version}`);
 }
 
 function renderClock(): void {
-  renderHeaderRefresh();
+  renderRefreshFreshness();
 }
 
 function usageQuery(): string {
@@ -2096,29 +2134,21 @@ function setRefreshStatus(message: string): void {
   updateRefreshButtons();
 }
 
-function defaultRefreshTitle(buttonId: string): string {
-  // Refresh all's own popup says when the quotas were refreshed, so it has no title to overlap it while idle.
-  return buttonId === "refresh-button" ? "" : "Refresh usage";
-}
-
-/** A refresh button's hover text. Refresh all has none, since a native tooltip would show beside its popup: its
- * refresh status becomes a line of that popup instead. */
+/** A refresh button's status. Neither button has a native tooltip, since it would show beside the button's popup: the
+ * status becomes a line of that popup instead. */
 function setRefreshButtonTitle(button: HTMLButtonElement, text: string): void {
-  if (button.id !== "refresh-button") {
-    button.title = text;
-    return;
-  }
   button.removeAttribute("title");
   if (text) button.dataset.status = text;
   else delete button.dataset.status;
-  renderHeaderRefresh();
+  if (button.id === "refresh-button") renderHeaderRefresh();
+  else renderUsageRefresh();
 }
 
 function clearRefreshCompletion(): void {
   if (refreshCompletionTimer !== null) window.clearTimeout(refreshCompletionTimer);
   refreshCompletionTimer = null;
   document.querySelectorAll<HTMLButtonElement>("#refresh-button, #usage-refresh-button").forEach((button) => {
-    if (button.id === completedRefreshButton) setRefreshButtonTitle(button, defaultRefreshTitle(button.id));
+    if (button.id === completedRefreshButton) setRefreshButtonTitle(button, "");
   });
   completedRefreshButton = null;
   updateRefreshButtons();
@@ -2283,7 +2313,7 @@ function beginRefresh(buttonId: string): boolean {
   activeRefreshes += 1;
   clearRefreshCompletion();
   // The other button may still show the last refresh's status.
-  document.querySelectorAll<HTMLButtonElement>("#refresh-button, #usage-refresh-button").forEach((button) => { setRefreshButtonTitle(button, defaultRefreshTitle(button.id)); });
+  document.querySelectorAll<HTMLButtonElement>("#refresh-button, #usage-refresh-button").forEach((button) => { setRefreshButtonTitle(button, ""); });
   activeRefreshButton = buttonId;
   setRefreshStatus("Loading saved usage…");
   updateRefreshButtons();
@@ -3091,7 +3121,8 @@ document.addEventListener("error", (event) => {
 document.querySelectorAll<HTMLImageElement>("img[data-icon]").forEach((image) => { if (image.complete && !image.naturalWidth) markFailedIcon(image); });
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") void checkProviderIcons(); });
 void checkProviderIcons();
-bindRefreshTooltip();
+bindRefreshTooltip("refresh-button", "refresh-freshness");
+bindRefreshTooltip("usage-refresh-button", "usage-refresh-freshness");
 bindQuotaTooltipDismissal();
 updateRangeControls();
 updateRepresentationControls(); renderClock(); setInterval(renderClock, 30_000); setInterval(() => { if (state.dashboard) renderQuotas(state.dashboard); }, 60_000);

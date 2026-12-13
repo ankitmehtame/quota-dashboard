@@ -5,7 +5,7 @@ import { runInNewContext } from "node:vm";
 
 const app = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
 const formatter = app.slice(app.indexOf("function formatHeaderRefresh("), app.indexOf("function renderHeaderRefresh("));
-const renderer = app.slice(app.indexOf("function formatRefreshTime("), app.indexOf("/** Refresh all's popup opens on mouse hover"));
+const renderer = app.slice(app.indexOf("function formatRefreshTime("), app.indexOf("/** A refresh button's popup opens on mouse hover"));
 const styles = readFileSync(new URL("../public/styles.css", import.meta.url), "utf8");
 const html = readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
 const now = Date.parse("2026-10-09T12:00:00.000Z");
@@ -84,9 +84,59 @@ test("the header has no refreshed-time line; Refresh all carries the popup and c
   assert.match(html, /id="refresh-button"[^>]*aria-describedby="refresh-freshness"/);
   assert.doesNotMatch(html, /id="refresh-button"[^>]*title=/);
   assert.match(html, /<span class="quota-now-tooltip" id="refresh-freshness" role="tooltip" hidden>/);
-  assert.match(styles, /\.refresh-button\.is-fresh \.refresh-icon\s*\{\s*color:\s*var\(--fresh\)/);
-  assert.match(styles, /\.refresh-button\.is-stale \.refresh-icon\s*\{\s*color:\s*var\(--stale\)/);
-  assert.match(styles, /#refresh-button\s*\{[^}]*-webkit-touch-callout:\s*none/);
+  assert.match(styles, /\.refresh-button\.is-fresh \.refresh-icon, \.usage-refresh-button\.is-fresh \.refresh-icon\s*\{\s*color:\s*var\(--fresh\)/);
+  assert.match(styles, /\.refresh-button\.is-stale \.refresh-icon, \.usage-refresh-button\.is-stale \.refresh-icon\s*\{\s*color:\s*var\(--stale\)/);
+  assert.match(styles, /#refresh-button, #usage-refresh-button\s*\{[^}]*-webkit-touch-callout:\s*none/);
+});
+
+test("Refresh usage carries its own popup like Refresh all, with no native title", () => {
+  assert.match(html, /id="usage-refresh-button"[^>]*aria-describedby="usage-refresh-freshness"/);
+  assert.doesNotMatch(html, /id="usage-refresh-button"[^>]*title=/);
+  assert.match(html, /<span class="quota-now-tooltip" id="usage-refresh-freshness" role="tooltip" hidden>/);
+  assert.match(app, /bindRefreshTooltip\("usage-refresh-button", "usage-refresh-freshness"\);/);
+});
+
+test("Refresh usage's icon follows the newest active host's run, and its popup lists every active host", () => {
+  const classes = new Set<string>();
+  const button = { dataset: {} as Record<string, string>, classList: { toggle(name: string, on: boolean) { if (on) classes.add(name); else classes.delete(name); } } };
+  const tooltip = { innerHTML: "" };
+  type Host = { hostId: string; generatedAt?: string | null; status: string; active?: boolean; stale?: boolean; error?: string | null; unreachable?: boolean };
+  const state: { hour12: boolean; dashboard: { usage: { hosts: Host[] } } | null } = { hour12: false, dashboard: { usage: { hosts: [] } } };
+  const context = {
+    Date: FixedDate, Number,
+    Intl: { DateTimeFormat: class { format(date: Date) { return date.toISOString().slice(11, 16); } } },
+    state, escapeHtml: String, activeQuotaTooltip: null, positionQuotaTooltip() {},
+    document: { getElementById: (id: string) => id === "usage-refresh-button" ? button : id === "usage-refresh-freshness" ? tooltip : null },
+  };
+  const render = runInNewContext(`const STALE_REFRESH_MS = 60 * 60_000;\n${renderer}\nrenderUsageRefresh;`, context) as () => void;
+
+  // No hosts: no colour and no time.
+  render();
+  assert.deepEqual([...classes], []);
+  assert.equal(tooltip.innerHTML, "<strong>Refresh time unavailable</strong>");
+
+  // The newest run sets the colour and headline even when another host is far behind; hosts are listed newest first
+  // with why they may be behind, and inactive hosts (imports) are left out.
+  state.dashboard = { usage: { hosts: [
+    { hostId: "laptop", generatedAt: "2026-10-09T09:00:00.000Z", status: "offline", stale: true },
+    { hostId: "ubclient", generatedAt: "2026-10-09T11:36:00.000Z", status: "ok" },
+    { hostId: "cursor-import", generatedAt: null, status: "ok", active: false },
+    { hostId: "vps", generatedAt: null, status: "unknown", stale: true },
+    { hostId: "nas", generatedAt: "2026-10-09T10:00:00.000Z", status: "error", error: "boom" },
+  ] } };
+  render();
+  assert.deepEqual([...classes], ["is-fresh"]);
+  assert.equal(tooltip.innerHTML, "<strong>Refreshed 24m ago</strong> <span>11:36</span>"
+    + " <span>ubclient: 24m ago · 11:36</span> <span>nas: 2h 0m ago · 10:00 · error</span>"
+    + " <span>laptop: 3h 0m ago · 09:00 · offline</span> <span>vps: no run yet</span>");
+
+  // When even the newest run is over an hour old the icon turns yellow; a refresh's status is the last line.
+  state.dashboard = { usage: { hosts: [{ hostId: "laptop", generatedAt: "2026-10-09T10:55:00.000Z", status: "ok", stale: true }] } };
+  button.dataset.status = "Waiting for fresh usage from laptop…";
+  render();
+  assert.deepEqual([...classes], ["is-stale"]);
+  assert.equal(tooltip.innerHTML, "<strong>Refreshed 1h 5m ago</strong> <span>10:55</span> <span>Over an hour old</span>"
+    + " <span>laptop: 1h 5m ago · 10:55 · behind</span> <span>Waiting for fresh usage from laptop…</span>");
 });
 
 test("a long press on Refresh all opens its popup and does not refresh; a tap or a scroll does neither", () => {
@@ -117,7 +167,7 @@ test("a long press on Refresh all opens its popup and does not refresh; a tap or
     activeQuotaTooltip: null as { tooltip: unknown } | null,
     closeActiveQuotaTooltip: () => { closed += 1; context.activeQuotaTooltip = null; },
   };
-  runInNewContext(`const REFRESH_LONG_PRESS_MS = 500;\nconst REFRESH_LONG_PRESS_MENU_GRACE_MS = 1_000;\n${binding}\nbindRefreshTooltip();`, context);
+  runInNewContext(`const REFRESH_LONG_PRESS_MS = 500;\nconst REFRESH_LONG_PRESS_MENU_GRACE_MS = 1_000;\n${binding}\nbindRefreshTooltip("refresh-button", "refresh-freshness");`, context);
   const event = (extra: Record<string, unknown> = {}) => {
     const record: Event & { prevented: boolean } = { prevented: false, stopped: false, preventDefault() { record.prevented = true; }, stopImmediatePropagation() { record.stopped = true; }, ...extra };
     return record;
