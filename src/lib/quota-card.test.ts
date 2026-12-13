@@ -1018,12 +1018,19 @@ test("an OpenRouter balance projected to run out before the month ends is ahead 
   assert.deepEqual(ringPaces(evenSummary), ["ahead"]);
   assert.match(evenSummary, /<span>At this rate the balance runs out before the reset<\/span><span>50% used · 50% of window elapsed at the snapshot<\/span>/);
   // An exact share that float error puts a hair over the elapsed share projects a run-out on the reset itself, not before
-  // it: a quarter through December with $2.68 spent and $8.04 left. The pill then follows the five-point rule.
+  // it: a quarter through December with $2.68 spent and $8.04 left. The cell then gives no run-out date or warning, and
+  // the pill follows the five-point rule.
   const quarter = Date.parse("2026-12-08T18:00:00Z");
   const exact = { openrouterKeys: [{ ...quota.openrouterKeys[0], fetchedAt: new Date(quarter).toISOString(), ...parseOpenRouterUsage({ data: { usage: 2.68, usage_monthly: 2.68 } }), accountBalanceUsd: 8.04 }] };
   const exactSummary = summaryOf(renderRow("openrouter", exact, {}, quarter));
   assert.deepEqual(ringPaces(exactSummary), ["on"]);
-  assert.doesNotMatch(exactSummary, /runs out before the reset/);
+  assert.doesNotMatch(exactSummary, /runs out before the reset|out ~|runs out around|is-warning/);
+  // A real run-out just before the reset still counts: halfway through December with $500.01 spent and $499.99 left,
+  // the balance runs out under a minute before the month ends, as the cell's warning says (its date is local time).
+  const close = { openrouterKeys: [{ ...quota.openrouterKeys[0], ...parseOpenRouterUsage({ data: { usage: 500.01, usage_monthly: 500.01 } }), accountBalanceUsd: 499.99 }] };
+  const closeSummary = summaryOf(renderRow("openrouter", close, {}, now));
+  assert.match(closeSummary, /quota-cell has-ring is-warning[^]*out ~/);
+  assert.deepEqual(ringPaces(closeSummary), ["ahead"]);
 });
 
 test("OpenRouter rows sharing a balance project from one reading time", () => {
