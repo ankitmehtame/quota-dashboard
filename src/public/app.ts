@@ -254,14 +254,24 @@ function positionQuotaTooltip(anchor: HTMLElement, tooltip: HTMLElement): void {
   if (accent) tooltip.style.setProperty("--accent", accent);
   else tooltip.style.removeProperty("--accent");
 
+  tooltip.style.maxHeight = "";
   const anchorRect = anchor.getBoundingClientRect();
   const tooltipRect = tooltip.getBoundingClientRect();
   const maxLeft = Math.max(margin, window.innerWidth - tooltipRect.width - margin);
   const centeredLeft = anchorRect.left + (anchorRect.width - tooltipRect.width) / 2;
   const left = Math.min(Math.max(centeredLeft, margin), maxLeft);
-  const aboveTop = anchorRect.top - tooltipRect.height - gap;
+  // A tooltip that fits neither above nor below its anchor (Refresh usage with many hosts) is cut to the larger side,
+  // where it scrolls, so it never covers the anchor: a click on a covered button would land on the tooltip instead.
+  const roomAbove = anchorRect.top - gap - margin;
+  const roomBelow = window.innerHeight - anchorRect.bottom - gap - margin;
+  let height = tooltipRect.height;
+  if (height > roomAbove && height > roomBelow) {
+    height = Math.max(0, Math.floor(Math.max(roomAbove, roomBelow)));
+    tooltip.style.maxHeight = `${height}px`;
+  }
+  const aboveTop = anchorRect.top - height - gap;
   const belowTop = anchorRect.bottom + gap;
-  const maxTop = Math.max(margin, window.innerHeight - tooltipRect.height - margin);
+  const maxTop = Math.max(margin, window.innerHeight - height - margin);
   const top = aboveTop >= margin ? aboveTop : belowTop <= maxTop ? belowTop : maxTop;
 
   tooltip.style.left = `${Math.round(left)}px`;
@@ -275,6 +285,7 @@ function clearQuotaTooltip(tooltip: HTMLElement): void {
   tooltip.classList.remove("is-positioned");
   tooltip.style.position = "";
   tooltip.style.visibility = "";
+  tooltip.style.maxHeight = "";
   tooltip.style.left = "";
   tooltip.style.top = "";
   tooltip.style.bottom = "";
@@ -580,15 +591,15 @@ function formatRefreshTime(iso: string | null | undefined): string {
   return iso ? new Intl.DateTimeFormat([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: state.hour12 }).format(new Date(iso)) : "unknown";
 }
 
-function formatHeaderRefresh(iso: string | null | undefined): string {
-  return `Refreshed ${formatRefreshAge(iso)}`;
+function formatHeaderRefresh(iso: string | null | undefined, now = Date.now()): string {
+  return `Refreshed ${formatRefreshAge(iso, now)}`;
 }
 
 /** How long ago a time was, as "just now", "24m ago", "1h 5m ago" or "2d 4h ago", and "—" when it is not a time. */
-function formatRefreshAge(iso: string | null | undefined): string {
+function formatRefreshAge(iso: string | null | undefined, now = Date.now()): string {
   const timestamp = iso ? Date.parse(iso) : NaN;
   if (!Number.isFinite(timestamp)) return "—";
-  const minutes = Math.floor(Math.max(0, Date.now() - timestamp) / 60_000);
+  const minutes = Math.floor(Math.max(0, now - timestamp) / 60_000);
   if (minutes === 0) return "just now";
   if (minutes < 60) return `${minutes}m ago`;
   const hours = Math.floor(minutes / 60);
@@ -628,7 +639,8 @@ function renderHeaderRefresh(): void {
 /** Refresh usage's icon and popup work like Refresh all's. Usage comes from several hosts, each with its own latest hot
  * run: the newest of the active hosts' runs sets the colour and the headline, and each host gets a line of its own,
  * newest first, with how long ago and when its run was, and why it may be behind. A run stamped more than a minute
- * ahead (a host with a fast clock, which the server also counts as stale) is not taken as the newest. */
+ * ahead (a host with a fast clock, which the server also counts as stale) is not taken as the newest. Ages are
+ * measured on the server's clock, which the hosts' run times are judged by, not the browser's. */
 function renderUsageRefresh(): void {
   const button = document.getElementById("usage-refresh-button");
   const tooltip = document.getElementById("usage-refresh-freshness");
@@ -636,23 +648,24 @@ function renderUsageRefresh(): void {
   const runAt = (host: UsageHost) => host.generatedAt ? Date.parse(host.generatedAt) : NaN;
   const hosts = (state.dashboard?.usage?.hosts || []).filter((host) => host.active !== false)
     .sort((a, b) => (Number.isFinite(runAt(b)) ? runAt(b) : -Infinity) - (Number.isFinite(runAt(a)) ? runAt(a) : -Infinity) || a.hostId.localeCompare(b.hostId));
-  const ahead = (host: UsageHost) => runAt(host) > Date.now() + 60_000;
+  const now = estimatedServerNow();
+  const ahead = (host: UsageHost) => runAt(host) > now + 60_000;
   const newest = hosts.find((host) => Number.isFinite(runAt(host)) && !ahead(host));
   const refreshedAt = newest?.generatedAt;
   const known = Boolean(newest);
-  const stale = known && Date.now() - runAt(newest!) > STALE_REFRESH_MS;
+  const stale = known && now - runAt(newest!) > STALE_REFRESH_MS;
   button.classList.toggle("is-fresh", known && !stale);
   button.classList.toggle("is-stale", stale);
   const hostLine = (host: UsageHost) => {
-    const when = Number.isFinite(runAt(host)) ? `${formatRefreshAge(host.generatedAt)} · ${formatRefreshTime(host.generatedAt)}` : "no run yet";
+    const when = Number.isFinite(runAt(host)) ? `${formatRefreshAge(host.generatedAt, now)} · ${formatRefreshTime(host.generatedAt)}` : "no run yet";
     // Age by the same hour as the icon, so a host's line never calls it old while the icon is green for it.
     const note = host.error ? "error" : host.unreachable ? "not reachable" : host.status === "offline" ? "offline"
-      : !Number.isFinite(runAt(host)) ? "" : ahead(host) ? "clock ahead" : Date.now() - runAt(host) > STALE_REFRESH_MS ? "over an hour old" : "";
+      : !Number.isFinite(runAt(host)) ? "" : ahead(host) ? "clock ahead" : now - runAt(host) > STALE_REFRESH_MS ? "over an hour old" : "";
     return ` <span>${escapeHtml(`${host.hostId}: ${when}${note ? ` · ${note}` : ""}`)}</span>`;
   };
   const status = button.dataset.status;
   tooltip.innerHTML = `${known
-    ? `<strong>${escapeHtml(formatHeaderRefresh(refreshedAt))}</strong> <span>${escapeHtml(formatRefreshTime(refreshedAt))}</span>${stale ? " <span>Over an hour old</span>" : ""}`
+    ? `<strong>${escapeHtml(formatHeaderRefresh(refreshedAt, now))}</strong> <span>${escapeHtml(formatRefreshTime(refreshedAt))}</span>${stale ? " <span>Over an hour old</span>" : ""}`
     : "<strong>Refresh time unavailable</strong>"}${hosts.map(hostLine).join("")}${status ? ` <span>${escapeHtml(status)}</span>` : ""}`;
   if (activeQuotaTooltip?.tooltip === tooltip) positionQuotaTooltip(button, tooltip);
 }
