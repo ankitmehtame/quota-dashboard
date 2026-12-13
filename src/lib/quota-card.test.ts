@@ -574,12 +574,28 @@ test("each ring shows its pace as a pill with a tooltip, within five points of t
   const paceOf = (usedPercent: number) => ringPaces(summaryOf(renderRow("codex", { windows: [ring(usedPercent)] }, {}, now)))[0];
   assert.deepEqual([46, 45.5, 45, 40, 35, 34.5, 34].map(paceOf), ["ahead", "ahead", "on", "on", "on", "under", "under"]);
   const summary = summaryOf(renderRow("codex", { windows: [ring(63)] }, {}, now));
-  // The pill is a button of its own beside the ring, named for its pace, with a focus key that keeps focus and an open
-  // tooltip across the minute redraw, and described by a tooltip that says what the pace means and what it is read from.
-  assert.match(summary, /<span class="quota-cell-sub has-pace"><button class="quota-pace is-ahead" type="button" data-focus-key="pace:codex:5-hour~short~0" aria-label="Ahead of pace" aria-describedby="quota-pace-tip-codex_3a_5-hour_7e_short_7e_0"><svg [^>]*aria-hidden="true">/);
+  // The pill is a button of its own beside the ring, named for its window and pace, with a focus key that keeps focus
+  // and an open tooltip across the minute redraw. It is described by the tooltip's lines after the title, which say
+  // what the pace means and what it is read from, so a screen reader hears the title once.
+  assert.match(summary, /<span class="quota-cell-sub has-pace"><button class="quota-pace is-ahead" type="button" data-focus-key="pace:codex:5-hour~short~0" aria-label="5-hour: Ahead of pace" aria-describedby="quota-pace-tip-codex_3a_5-hour_7e_short_7e_0-more"><svg [^>]*aria-hidden="true">/);
   // The tooltip's title repeats the pill's icon, in the pill's colour, which the tooltip carries as it moves to <body>.
-  assert.match(summary, /<span class="quota-now-tooltip quota-pace-tip is-ahead" id="quota-pace-tip-codex_3a_5-hour_7e_short_7e_0" role="tooltip" hidden><strong><i class="quota-pace-tip-icon"><svg [^>]*aria-hidden="true"><path d="M16 7h6v6"\/><path d="m22 7-8\.5 8\.5-5-5L2 17"\/><\/svg><\/i>Ahead of pace<\/strong><span>Spending faster than the window elapses<\/span><span>63% used · 40% of window elapsed<\/span><\/span><\/button><span class="quota-cell-sub-text">3h 0m<\/span><\/span>/);
-  assert.match(summaryOf(renderRow("codex", { windows: [ring(20)] }, {}, now)), /quota-pace-tip is-under"[^>]*><strong><i class="quota-pace-tip-icon"><svg [^>]*><path d="M16 17h6v-6"\/>.*?<\/i>Under pace<\/strong><span>Headroom left for the rest of the window<\/span><span>20% used · 40% of window elapsed<\/span>/);
+  assert.match(summary, /<span class="quota-now-tooltip quota-pace-tip is-ahead" id="quota-pace-tip-codex_3a_5-hour_7e_short_7e_0" role="tooltip" hidden><strong><i class="quota-pace-tip-icon"><svg [^>]*aria-hidden="true"><path d="M16 7h6v6"\/><path d="m22 7-8\.5 8\.5-5-5L2 17"\/><\/svg><\/i>Ahead of pace<\/strong><span class="quota-tip-more" id="quota-pace-tip-codex_3a_5-hour_7e_short_7e_0-more"><span>Spending faster than the window elapses<\/span><span>63% used · 40% of window elapsed<\/span><\/span><\/span><\/button><span class="quota-cell-sub-text">3h 0m<\/span><\/span>/);
+  assert.match(summaryOf(renderRow("codex", { windows: [ring(20)] }, {}, now)), /quota-pace-tip is-under"[^>]*><strong><i class="quota-pace-tip-icon"><svg [^>]*><path d="M16 17h6v-6"\/>.*?<\/i>Under pace<\/strong><span class="quota-tip-more" id="[^"]*"><span>Headroom left for the rest of the window<\/span><span>20% used · 40% of window elapsed<\/span>/);
+  // The pace uses the readings the tooltip prints: 45.04% used rounds to 45%, exactly 5 points over 40%, so on pace.
+  assert.deepEqual([45.04, 45.06].map(paceOf), ["on", "ahead"]);
+  // A gap of exactly five points stays on pace even where float subtraction gives 5.000000000000004: 401 of 1,000
+  // seconds is 40.1% elapsed, and 45.1% used is five points over it.
+  const tenths = { name: "5-hour", usedPercent: 45.1, windowSeconds: 1_000, resetAt: new Date(now + 599_000).toISOString() };
+  assert.deepEqual(ringPaces(summaryOf(renderRow("codex", { windows: [tenths] }, {}, now))), ["on"]);
+  // A pill that goes with its window's reset hands focus to the ring after the redraw; other controls have no fallback.
+  const fallback = (key: string) => runInNewContext(`${renderer}\nquotaFocusFallbackKey(key);`, { key });
+  assert.equal(fallback("pace:codex:5-hour~short~0"), "ring:codex:5-hour~short~0");
+  assert.equal(fallback("ring:codex:5-hour~short~0"), null);
+  // The share used is set against the share elapsed when it was read. Read at 11:45, 35% of the window had passed, so
+  // 41% used is ahead of pace though only a point over the 40% elapsed by noon. The tooltip gives the reading's time.
+  const old = summaryOf(renderRow("codex", { fetchedAt: "2026-12-03T11:45:00Z", windows: [ring(41)] }, {}, now));
+  assert.deepEqual(ringPaces(old), ["ahead"]);
+  assert.match(old, /<span>41% used · 35% of window elapsed<\/span><span>Snapshot: [^<]+<\/span><\/span><\/span><\/button>/);
   // A window whose length or start is unknown, or whose reset has passed, has no pace.
   assert.deepEqual(ringPaces(summaryOf(renderRow("codex", { windows: [{ name: "5-hour", usedPercent: 63, resetAt: "2026-12-03T15:00:00Z" }] }, {}, now))), ["none"]);
   assert.deepEqual(ringPaces(summaryOf(renderRow("codex", { windows: [{ ...ring(63), resetAt: "2026-12-03T11:00:00Z" }] }, {}, now))), ["none"]);
