@@ -694,6 +694,12 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
   .quota-pace { padding: 0 3px; }
   .quota-cell.has-ring .quota-cell-sub.has-pace { gap: 3px; }
 }
+/* Below 375px the ring text is 50px or less: the pill drops to its coloured icon so a countdown like "10d 0h" fits. Its
+   tap area is counted from the icon's edge, as it has no border here. */
+@media (max-width: 374px) {
+  .quota-pace, .quota-pace:hover { padding: 0; border: 0; background: none; }
+  .quota-pace::before { inset: -5px -6px; }
+}
 /* Two or more OpenRouter keys share a row: each key's cell is headed by its label. The keys have a grid of their own
    rather than the window columns, whose titles do not describe them: as many slots as fit (190px or wider, so a
    reading like "$2.25 left of $2.50" is not cut), three on a desktop line and two on a phone's; the details list each

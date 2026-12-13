@@ -761,12 +761,18 @@ function quotaTipId(kind: "ring" | "tick" | "pace", id: string): string {
   return `quota-${kind}-tip-${quotaIdPart(id)}`;
 }
 
+/** A share of a window elapsed as it is shown, rounded down to a tenth. The small allowance keeps a share that is a whole
+ * tenth from showing a tenth short when floating point gives it as just under (59 of 1,000 seconds is 5.8999…%). */
+function elapsedTenths(position: number): number {
+  return Math.floor(position * 10 + 1e-6) / 10;
+}
+
 /** A bar's elapsed-time tick. `id` names it within the grid, like a ring's: it is the focus key that keeps focus and an
  * open tooltip across the minute redraw, and it links the tick to the tooltip lines that describe it. The tick's name
  * says which window it belongs to, so a row with several bars does not repeat one label. */
 function quotaMarker(window: QuotaWindow, nowPosition: number | null, refreshedAt: string | undefined, id: string): string {
   if (nowPosition === null) return "";
-  const elapsed = Math.floor(nowPosition * 10) / 10;
+  const elapsed = elapsedTenths(nowPosition);
   const tipId = quotaTipId("tick", id);
   return `<button class="quota-now-marker" style="left:${nowPosition}%" type="button" data-focus-key="${escapeHtml(`tick:${id}`)}" aria-label="${escapeHtml(`Time elapsed in ${window.name || "this window"}`)}" aria-describedby="${escapeHtml(`${tipId}-more`)}"><span class="quota-now-tooltip" id="${escapeHtml(tipId)}" role="tooltip" hidden><strong>Time elapsed</strong><span class="quota-tip-more" id="${escapeHtml(`${tipId}-more`)}"><span>${elapsed}% of window elapsed</span><span>Resets: ${escapeHtml(formatRefreshTime(window.resetAt))}</span><span>Snapshot: ${escapeHtml(formatRefreshTime(refreshedAt))}</span></span></span></button>`;
 }
@@ -802,7 +808,7 @@ function quotaRing(percent: number, window: QuotaWindow, now: number, refreshedA
     const at = (radius: number, n: 1 | 2) => `x${n}="${(middle + Math.cos(angle) * radius).toFixed(2)}" y${n}="${(middle + Math.sin(angle) * radius).toFixed(2)}"`;
     tick = `<line class="quota-ring-tick" ${at(RING_RADIUS - 2.5, 1)} ${at(RING_RADIUS + 5, 2)}/>`;
   }
-  const elapsed = position === null ? "" : `<span>${Math.floor(position * 10) / 10}% of window elapsed</span>`;
+  const elapsed = position === null ? "" : `<span>${elapsedTenths(position)}% of window elapsed</span>`;
   // A reading whose window has since rolled over shows no reset, as its countdown and tick do not.
   const upcoming = upcomingReset(window, now);
   const reset = upcoming ? `<span>Resets: ${escapeHtml(formatRefreshTime(upcoming))}</span>` : "";
@@ -825,7 +831,7 @@ function quotaPace(percent: number, position: number | null): QuotaPace | null {
 /** A small pill at the start of a ring's second line showing its pace: orange when ahead, green otherwise. Hovering,
  * focusing or tapping it shows what the pace means and the readings it comes from. `title` names the ring's window, so
  * the pills in one row have different names. */
-function quotaPacePill(percent: number, window: QuotaWindow, now: number, refreshedAt: string | undefined, id: string, title: string): string {
+function quotaPacePill(percent: number, window: QuotaWindow, now: number, refreshedAt: string | undefined, id: string, title: string, runsOut = false): string {
   // A window that has reset since the reading shows no pace, as its ring shows no tick.
   if (!upcomingReset(window, now)) return "";
   // The share used was read at the snapshot, so it is set against the share elapsed then: an old reading must not drift
@@ -835,8 +841,9 @@ function quotaPacePill(percent: number, window: QuotaWindow, now: number, refres
   if (position === null) return "";
   // The pace is worked out from the readings the tooltip prints, so the two never disagree at the boundary.
   const used = Number(formatUsedPercent(percent));
-  const elapsed = Math.floor(position * 10) / 10;
-  const pace = quotaPace(used, elapsed);
+  const elapsed = elapsedTenths(position);
+  // A balance projected to run out before the reset is ahead of pace however small the gap, as its run-out warning says.
+  const pace = runsOut ? "ahead" : quotaPace(used, elapsed);
   if (pace === null) return "";
   const text = PACE_TEXT[pace];
   const tipId = quotaTipId("pace", id);
@@ -845,7 +852,7 @@ function quotaPacePill(percent: number, window: QuotaWindow, now: number, refres
   // The tooltip repeats the pill's icon and colour beside its title, so it reads as the key to the pill. It carries the
   // pace class itself because it moves to <body> while shown. The pill's name is the window and the title, and its
   // description the tooltip's other lines, so a screen reader hears each once.
-  const tooltip = `<span class="quota-now-tooltip quota-pace-tip is-${pace}" id="${escapeHtml(tipId)}" role="tooltip" hidden><strong><i class="quota-pace-tip-icon">${icon}</i>${text.title}</strong><span class="quota-tip-more" id="${escapeHtml(`${tipId}-more`)}"><span>${text.detail}</span><span>${formatPercent(used)}% used · ${formatPercent(elapsed)}% of window elapsed</span>${snapshot}</span></span>`;
+  const tooltip = `<span class="quota-now-tooltip quota-pace-tip is-${pace}" id="${escapeHtml(tipId)}" role="tooltip" hidden><strong><i class="quota-pace-tip-icon">${icon}</i>${text.title}</strong><span class="quota-tip-more" id="${escapeHtml(`${tipId}-more`)}"><span>${text.detail}</span><span>${formatPercent(used)}% used · ${formatPercent(elapsed)}% of window elapsed${refreshedAt ? " at the snapshot" : ""}</span>${snapshot}</span></span>`;
   return `<button class="quota-pace is-${pace}" type="button" data-focus-key="${escapeHtml(`pace:${id}`)}" aria-label="${escapeHtml(`${title}: ${text.title}`)}" aria-describedby="${escapeHtml(`${tipId}-more`)}">${icon}${tooltip}</button>`;
 }
 
@@ -856,9 +863,10 @@ function quotaFocusFallbackKey(focusKey: string): string | null {
 }
 
 /** A summary cell drawn as a ring, with its name over a second line: the pace pill, when the window's timing is known,
- * then the countdown, group or run-out date. `readAt` is when the share was read, if not the row's snapshot. */
-function quotaRingCell(percent: number, window: QuotaWindow, now: number, refreshedAt: string | undefined, text: { id: string; title: string; used: string; label: string; labelTitle?: string; sub?: string; tone?: string; heading?: string; readAt?: string }): string {
-  const pace = quotaPacePill(percent, window, now, text.readAt ?? refreshedAt, text.id, text.title);
+ * then the countdown, group or run-out date. `readAt` is when the share was read, if not the row's snapshot; `runsOut`
+ * marks a balance projected to run out before the reset, which is ahead of pace. */
+function quotaRingCell(percent: number, window: QuotaWindow, now: number, refreshedAt: string | undefined, text: { id: string; title: string; used: string; label: string; labelTitle?: string; sub?: string; tone?: string; heading?: string; readAt?: string; runsOut?: boolean }): string {
+  const pace = quotaPacePill(percent, window, now, text.readAt ?? refreshedAt, text.id, text.title, text.runsOut);
   const sub = pace || text.sub ? `<span class="quota-cell-sub${pace ? " has-pace" : ""}">${pace}${text.sub ? `<span class="quota-cell-sub-text">${escapeHtml(text.sub)}</span>` : ""}</span>` : "";
   return `<div class="quota-cell has-ring${text.tone ? ` is-${text.tone}` : ""}">${quotaRing(percent, window, now, refreshedAt, text)}<div class="quota-ring-text">${quotaCellHeading(text.heading)}<span class="quota-cell-label"${text.labelTitle ? ` title="${escapeHtml(text.labelTitle)}"` : ""}>${escapeHtml(text.label)}</span>${sub}</div></div>`;
 }
@@ -1053,7 +1061,7 @@ function openRouterSummaryCells(quota: Quota, now: number, refreshedAt: string |
     const out = month.runsOut === null ? "" : `out ~${shortDate(month.runsOut)}`;
     if (visual === "ring") return [{ column: "other", meter: true, html: quotaRingCell(month.percent, month.window, now, refreshedAt, { id: `${rowKey}:month`, title: named("Monthly spend"), heading,
       // Rows sharing a balance read their pooled spend at one time, so their paces agree as their run-out dates do.
-      readAt: quota?.sharedFetchedAt, used: `${ringUsed(month.percent)} · ${openRouterMonthSentence(month)}`,
+      readAt: quota?.sharedFetchedAt, runsOut: month.runsOut !== null, used: `${ringUsed(month.percent)} · ${openRouterMonthSentence(month)}`,
       label: `${remainingMoney(month.spent)} this month`, labelTitle: openRouterMonthSentence(month), sub: out || `${remainingMoney(month.balance)} left`, tone: out ? "warning" : "" }) }];
     const label = out ? `<span class="quota-cell-inline-reset">${escapeHtml(out)} · </span>${escapeHtml(`${remainingMoney(month.balance)} left`)}` : escapeHtml(`this month · ${remainingMoney(month.balance)} left`);
     return [{ column: "other", meter: true, html: `<div class="quota-cell${out ? " is-warning" : ""}"><div class="quota-cell-reading"><span class="quota-cell-value">${escapeHtml(remainingMoney(month.spent))}</span><span class="quota-cell-label" title="${escapeHtml(openRouterMonthSentence(month))}">${label}</span></div>${quotaBar(month.percent, month.window, now, refreshedAt, `${rowKey}:month`)}${out ? `<span class="quota-cell-sub">${escapeHtml(out)}</span>` : ""}</div>` }];
@@ -1070,7 +1078,7 @@ function quotaDetailWindow(window: QuotaWindow, now: number, refreshedAt: string
   const reading = percent == null ? escapeHtml(window.valueLabel || "Not available") : `${formatUsedPercent(percent)}% used`;
   const resetLabel = reset ? `<span class="quota-reset-label" title="${escapeHtml(timeUntil(reset, now))}">${escapeHtml(timeUntil(reset, now).split(" · ")[0].replace(/^resets/, "Resets"))}</span>`
     : noteMissingReset && !window.resetAt ? `<span class="quota-reset-label">Reset not reported</span>` : "";
-  const pacing = nowPosition === null || percent == null ? "" : `<div class="quota-pacing"><span>${formatUsedPercent(percent)}% used</span><span>${formatPercent(Math.floor(nowPosition * 10) / 10)}% of window elapsed</span></div>`;
+  const pacing = nowPosition === null || percent == null ? "" : `<div class="quota-pacing"><span>${formatUsedPercent(percent)}% used</span><span>${formatPercent(elapsedTenths(nowPosition))}% of window elapsed</span></div>`;
   const formattedLimit = window.unit === "USD" && window.limitValue != null ? money(window.limitValue) : quotaValue(window.limitValue, window.unit);
   const requests = window.requestCount == null ? "" : `${window.requestCount.toLocaleString("en-US")} ${window.requestCount === 1 ? "request" : "requests"}`;
   const foot = [percent == null ? "" : window.valueLabel || "", formattedLimit === null ? "" : `limit ${formattedLimit}`, requests].filter(Boolean).join(" · ");
