@@ -165,11 +165,11 @@ for (const representation of ["day", "week", "month"]) {
   });
 }
 
-test("usage details list providers by total spend, highest first, with token count breaking ties", () => {
+test("usage details list providers by shown spend, highest first, with token count breaking ties", () => {
   const record = (agent: string, modelName: string, cost: number, inputTokens: number) => ({ date: "2026-10-09", agent, modelBreakdowns: [{ modelName, cost, inputTokens }] });
-  const records = parseCcusage({ daily: [record("codex", "small", 1, 10), record("claude", "big-a", 3, 10), record("claude", "big-b", 3, 10), record("grok", "tie-few", 1, 5), record("opencode", "tie-many", 1, 50)] })
+  const records = parseCcusage({ daily: [record("codex", "small", 1, 10), record("claude", "big-a", 3, 10), record("claude", "big-b", 3, 10), record("grok", "tie-few", 1, 5), record("opencode", "tie-many", 1, 50), record("hermes", "float-a", 0.1, 1), record("hermes", "float-b", 0.2, 1), record("gemini", "float-c", 0.3, 9)] })
     .map((item) => ({ ...item, hostId: "local" }));
-  const usage = { records, from: "2026-10-09", to: "2026-10-09", providers: ["codex", "claude", "grok", "opencode"], hosts: [{ hostId: "local", status: "ok", usable: true }] };
+  const usage = { records, from: "2026-10-09", to: "2026-10-09", providers: ["codex", "claude", "grok", "opencode", "hermes", "gemini"], hosts: [{ hostId: "local", status: "ok", usable: true }] };
   const elements = new Map<string, { textContent: string; innerHTML: string; hidden: boolean }>();
   const get = (selector: string) => {
     if (!elements.has(selector)) elements.set(selector, { textContent: "", innerHTML: "", hidden: false });
@@ -183,5 +183,6 @@ test("usage details list providers by total spend, highest first, with token cou
   };
   runInNewContext(`${presentation}\n${formatting}\n${dates}\n${rendering}\nopenUsageDetails(usageBuckets(summarizeSelectedRecords(usage.records), "day")[0], "day");`, context);
   const totals = Array.from(get("#day-details-content").innerHTML.matchAll(/detail-group-total">([^<]+)</g), (match) => match[1]);
-  assert.deepEqual(totals, ["$6.00 · 20 tokens", "$1.00 · 50 tokens", "$1.00 · 10 tokens", "$1.00 · 5 tokens"]);
+  // 0.1 + 0.2 sums just above 0.3, but both show $0.30, so tokens decide.
+  assert.deepEqual(totals, ["$6.00 · 20 tokens", "$1.00 · 50 tokens", "$1.00 · 10 tokens", "$1.00 · 5 tokens", "$0.30 · 9 tokens", "$0.30 · 2 tokens"]);
 });

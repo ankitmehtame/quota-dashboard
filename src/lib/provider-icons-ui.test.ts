@@ -84,5 +84,5 @@ test("day detail breakdowns use icons for known sources and squares for unknown 
   const html = [...elements.values()].map((element) => element.innerHTML).join("");
   assert.match(html, /data-icon="hermes"[^>]*width="14" height="14"/);
   assert.match(html, /data-icon="gemini"[^>]*width="14" height="14"/);
-  assert.match(html, /class="legend-key" data-tool="new-tool" style="--tool-color:var\(--\w+\)"><\/span>New Tool/);
+  assert.match(html, /class="legend-key" data-tool="new-tool" style="--tool-color:var\(--\w+\)"><\/span><span class="detail-group-label" title="New Tool">New Tool<\/span>/);
 });

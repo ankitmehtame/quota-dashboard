@@ -239,3 +239,20 @@ test("dialog close control, Escape, and actual backdrop gestures use native dial
   pointer("pointerdown", 120, 120); pointer("click", 90, 120);
   assert.equal(dialog.closeCount, 2);
 });
+
+test("usage details dialog closes on a press that starts and ends on its backdrop", () => {
+  const helper = app.slice(app.indexOf("function closeOnBackdropClick("), app.indexOf("function bindModelDetailsDialog("));
+  const wiring = app.split("\n").find((line) => line.startsWith("closeOnBackdropClick(") && line.includes("#day-details-dialog"));
+  assert.ok(wiring, "the usage details dialog is wired to close on a backdrop click");
+  const dialog = { listeners: {} as Record<string, ((event: unknown) => void)[]>, closeCount: 0,
+    addEventListener(type: string, listener: (event: unknown) => void) { (this.listeners[type] ||= []).push(listener); },
+    close() { this.closeCount++; }, getBoundingClientRect: () => ({ left: 100, right: 500, top: 100, bottom: 500 }) };
+  runInNewContext(`${helper}\n${wiring}`, { $: (selector: string) => { assert.equal(selector, "#day-details-dialog"); return dialog; } });
+  const pointer = (type: string, x: number) => { for (const listener of dialog.listeners[type] || []) listener({ target: dialog, clientX: x, clientY: 120 }); };
+  pointer("pointerdown", 120); pointer("click", 120);
+  assert.equal(dialog.closeCount, 0);
+  pointer("pointerdown", 90); pointer("click", 120);
+  assert.equal(dialog.closeCount, 0);
+  pointer("pointerdown", 90); pointer("click", 90);
+  assert.equal(dialog.closeCount, 1);
+});
