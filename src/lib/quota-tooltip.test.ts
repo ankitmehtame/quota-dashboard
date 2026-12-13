@@ -135,7 +135,9 @@ test("summary rings open the quota tooltip, draw exact arcs, and keep their text
   // A bar cell's pill stays with the value it leads, so a narrow screen's reversed reading keeps it just before the
   // value. Its reading shows overflow for the pill's focus ring, and the label still cuts itself.
   assert.match(styles, /\.quota-cell-reading\.has-pace\s*\{\s*overflow:\s*visible;\s*\}/);
-  assert.match(styles, /\.quota-cell-paced\s*\{[^}]*flex:\s*0 0 auto;\s*display:\s*inline-flex/);
+  // Like the value alone, the pair is no wider than the reading, and past that the value cuts itself, not the pill.
+  assert.match(styles, /\.quota-cell-paced\s*\{[^}]*flex:\s*0 0 auto;\s*display:\s*inline-flex;[^}]*max-width:\s*100%;\s*min-width:\s*0/);
+  assert.match(styles, /\.quota-cell-paced \.quota-cell-value\s*\{\s*flex:\s*0 1 auto;\s*\}/);
   assert.match(styles, /\.quota-cell-label\s*\{[^}]*min-width:\s*0;\s*overflow:\s*hidden;\s*text-overflow:\s*ellipsis/);
   // Below 375px the pill drops to its coloured icon so countdowns still fit beside it.
   assert.match(styles, /@media \(max-width: 374px\) \{\s*\.quota-pace, \.quota-pace:hover \{ padding: 0; border: 0; background: none; \}/);
