@@ -627,16 +627,27 @@ function quotaValue(value: number | null | undefined, unit: string | null | unde
   return unit ? `${formatted} ${unit}` : formatted;
 }
 
+/** A window's start and reset as timestamps, from its start or else its length. Null when either is unknown. */
+function quotaWindowSpan(window: QuotaWindow | undefined): { start: number; end: number } | null {
+  const end = window?.resetAt ? Date.parse(window.resetAt) : NaN;
+  const start = window?.windowStart ? Date.parse(window.windowStart)
+    : window?.windowSeconds ? end - window.windowSeconds * 1000 : NaN;
+  return Number.isFinite(start) && Number.isFinite(end) && end > start ? { start, end } : null;
+}
+
 function quotaNowPosition(window: QuotaWindow | undefined, now = Date.now()): number | null {
-  const resetAt = window?.resetAt ? Date.parse(window.resetAt) : NaN;
-  const startAt = window?.windowStart ? Date.parse(window.windowStart)
-    : window?.windowSeconds ? resetAt - window.windowSeconds * 1000 : NaN;
-  if (!Number.isFinite(startAt) || !Number.isFinite(resetAt) || resetAt <= startAt || now < startAt || now > resetAt) return null;
-  return ((now - startAt) / (resetAt - startAt)) * 100;
+  const span = quotaWindowSpan(window);
+  if (!span || now < span.start || now > span.end) return null;
+  return ((now - span.start) / (span.end - span.start)) * 100;
 }
 
 function formatRefreshTime(iso: string | null | undefined): string {
   return iso ? new Intl.DateTimeFormat([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: state.hour12 }).format(new Date(iso)) : "unknown";
+}
+
+/** A window's end, or a time projected within it, with its weekday: "Mon, Dec 14, 03:00". */
+function formatWindowTime(time: string | number): string {
+  return new Intl.DateTimeFormat([], { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: state.hour12 }).format(new Date(time));
 }
 
 function formatHeaderRefresh(iso: string | null | undefined, now = Date.now()): string {
@@ -871,7 +882,7 @@ function quotaIdPart(text: string): string {
 
 /** The id of a ring's or tick's tooltip, made from the meter's id within the grid, so different meter ids never share a
  * tooltip id. */
-function quotaTipId(kind: "ring" | "tick" | "pace", id: string): string {
+function quotaTipId(kind: "ring" | "tick" | "pace" | "bar-pace", id: string): string {
   return `quota-${kind}-tip-${quotaIdPart(id)}`;
 }
 
@@ -925,7 +936,7 @@ function quotaRing(percent: number, window: QuotaWindow, now: number, refreshedA
   const elapsed = position === null ? "" : `<span>${elapsedTenths(position)}% of window elapsed</span>`;
   // A reading whose window has since rolled over shows no reset, as its countdown and tick do not.
   const upcoming = upcomingReset(window, now);
-  const reset = upcoming ? `<span>Resets: ${escapeHtml(formatRefreshTime(upcoming))}</span>` : "";
+  const reset = upcoming ? `<span>Window ends: ${escapeHtml(formatWindowTime(upcoming))}</span>` : "";
   // The ring's name is the tooltip's first two lines and its description the rest, so a screen reader hears each once.
   const tipId = quotaTipId("ring", text.id);
   const tooltip = `<span class="quota-now-tooltip quota-ring-tip" id="${escapeHtml(tipId)}" role="tooltip" hidden><strong>${escapeHtml(text.title)}</strong><span>${escapeHtml(text.used)}</span>${quotaTipBar(shown, position)}<span class="quota-tip-more" id="${escapeHtml(`${tipId}-more`)}">${elapsed}${reset}<span>Snapshot: ${escapeHtml(formatRefreshTime(refreshedAt))}</span></span></span>`;
@@ -942,12 +953,29 @@ function quotaPace(percent: number, position: number | null): QuotaPace | null {
   return gap > PACE_TOLERANCE ? "ahead" : gap < -PACE_TOLERANCE ? "under" : "on";
 }
 
-/** A small pill at the start of a ring's second line showing its pace: orange when ahead, green otherwise. Hovering,
- * focusing or tapping it shows what the pace means and the readings it comes from. `title` names the ring's window, so
- * the pills in one row have different names. */
-function quotaPacePill(percent: number, window: QuotaWindow, now: number, refreshedAt: string | undefined, id: string, title: string, runsOut = false): string {
+/** Where a window is heading at its pace, on a straight line from the window's start through the reading: how long
+ * before the reset an ahead window reaches its limit, or how many points an under-paced one leaves unused. An on-pace
+ * window gets no line. `balanceRunsOut` is set for OpenRouter's month, whose limit is the account balance: it is the
+ * cell's own run-out projection (null when the month is too young to project), so the two always agree. */
+function quotaPaceProjection(pace: QuotaPace, used: number, elapsed: number, position: number, start: number, end: number, balanceRunsOut: number | null | undefined): string {
+  if (pace === "on") return "";
+  if (pace === "under") return elapsed > 0 ? `~${Math.round(100 - (used / elapsed) * 100)} points unused at the reset` : "";
+  const before = (time: number) => `~${compactDuration(end - time)} before the reset (~${formatWindowTime(time)})`;
+  if (balanceRunsOut !== undefined) return balanceRunsOut === null ? "" : `Balance runs out ${before(balanceRunsOut)}`;
+  if (used >= 100) return "Limit reached at the snapshot";
+  return `Reaches the limit ${before(start + (end - start) * (position / 100) * (100 / used))}`;
+}
+
+/** A small pill showing a window's pace, orange when ahead and green otherwise: at the start of a ring's second line,
+ * before a bar cell's value, or leading a detail line's pacing row. Hovering, focusing or tapping it shows what the pace
+ * means, the readings it comes from, where the window is heading and when it ends. `title` names the window, so the
+ * pills in one row have different names. A bar's pill has ids of its own, as an expanded row shows a window's ring and
+ * bar at once. `balanceRunsOut` marks OpenRouter's month (see quotaPaceProjection): a run-out before the reset makes it
+ * ahead of pace. */
+function quotaPacePill(percent: number, window: QuotaWindow, now: number, refreshedAt: string | undefined, id: string, title: string, balanceRunsOut?: number | null, meter: "ring" | "bar" = "ring"): string {
   // A window that has reset since the reading shows no pace, as its ring shows no tick.
-  if (!upcomingReset(window, now)) return "";
+  const reset = upcomingReset(window, now);
+  if (!reset) return "";
   // The share used was read at the snapshot, so it is set against the share elapsed then: an old reading must not drift
   // towards under pace while it waits for a refresh.
   const read = Date.parse(refreshedAt ?? "");
@@ -958,31 +986,36 @@ function quotaPacePill(percent: number, window: QuotaWindow, now: number, refres
   const used = Number(formatUsedPercent(percent));
   const elapsed = elapsedTenths(position);
   // A balance projected to run out before the reset is ahead of pace however small the gap, as its run-out warning says.
+  const runsOut = balanceRunsOut != null;
   const pace = runsOut ? "ahead" : quotaPace(used, elapsed);
   if (pace === null) return "";
   const text = PACE_TEXT[pace];
   // When the projection sets the pace, the readings alone may not show why, so the tooltip says so.
   const detail = runsOut ? "At this rate the balance runs out before the reset" : text.detail;
-  const tipId = quotaTipId("pace", id);
+  // quotaNowPosition found the window's start and reset, so its span is known.
+  const span = quotaWindowSpan(window)!;
+  const projection = quotaPaceProjection(pace, used, elapsed, position, span.start, span.end, balanceRunsOut);
+  const tipId = quotaTipId(meter === "bar" ? "bar-pace" : "pace", id);
   const icon = `<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${PACE_ICON_PATHS[pace]}</svg>`;
   const snapshot = refreshedAt ? `<span>Snapshot: ${escapeHtml(formatRefreshTime(refreshedAt))}</span>` : "";
   // The tooltip repeats the pill's icon and colour beside its title, so it reads as the key to the pill. It carries the
   // pace class itself because it moves to <body> while shown. The pill's name is the window and the title, and its
   // description the tooltip's other lines, so a screen reader hears each once.
-  const tooltip = `<span class="quota-now-tooltip quota-pace-tip is-${pace}" id="${escapeHtml(tipId)}" role="tooltip" hidden><strong><i class="quota-pace-tip-icon">${icon}</i>${text.title}</strong><span class="quota-tip-more" id="${escapeHtml(`${tipId}-more`)}"><span>${detail}</span><span>${formatPercent(used)}% used · ${formatPercent(elapsed)}% of window elapsed${refreshedAt ? " at the snapshot" : ""}</span>${snapshot}</span></span>`;
-  return `<button class="quota-pace is-${pace}" type="button" data-focus-key="${escapeHtml(`pace:${id}`)}" aria-label="${escapeHtml(`${title}: ${text.title}`)}" aria-describedby="${escapeHtml(`${tipId}-more`)}">${icon}${tooltip}</button>`;
+  const tooltip = `<span class="quota-now-tooltip quota-pace-tip is-${pace}" id="${escapeHtml(tipId)}" role="tooltip" hidden><strong><i class="quota-pace-tip-icon">${icon}</i>${text.title}</strong><span class="quota-tip-more" id="${escapeHtml(`${tipId}-more`)}"><span>${detail}</span><span>${formatPercent(used)}% used · ${formatPercent(elapsed)}% of window elapsed${refreshedAt ? " at the snapshot" : ""}</span>${projection ? `<span>${escapeHtml(projection)}</span>` : ""}<span>Window ends: ${escapeHtml(formatWindowTime(reset))}</span>${snapshot}</span></span>`;
+  return `<button class="quota-pace is-${pace}" type="button" data-focus-key="${escapeHtml(`${meter === "bar" ? "bar-pace" : "pace"}:${id}`)}" aria-label="${escapeHtml(`${title}: ${text.title}`)}" aria-describedby="${escapeHtml(`${tipId}-more`)}">${icon}${tooltip}</button>`;
 }
 
 /** The control to focus after a redraw when the focused one is gone: a pace pill that went with its window's reset hands
- * focus to its ring, which stays. */
+ * focus to its ring, or a bar's pill to the bar's tick, which stay. */
 function quotaFocusFallbackKey(focusKey: string): string | null {
-  return focusKey.startsWith("pace:") ? `ring:${focusKey.slice("pace:".length)}` : null;
+  if (focusKey.startsWith("pace:")) return `ring:${focusKey.slice("pace:".length)}`;
+  return focusKey.startsWith("bar-pace:") ? `tick:${focusKey.slice("bar-pace:".length)}` : null;
 }
 
 /** A summary cell drawn as a ring, with its name over a second line: the pace pill, when the window's timing is known,
  * then the countdown, group or run-out date. `readAt` is when the share was read, if not the row's snapshot; `runsOut`
- * marks a balance projected to run out before the reset, which is ahead of pace. */
-function quotaRingCell(percent: number, window: QuotaWindow, now: number, refreshedAt: string | undefined, text: { id: string; title: string; used: string; label: string; labelTitle?: string; sub?: string; tone?: string; heading?: string; readAt?: string; runsOut?: boolean }): string {
+ * is set for a balance, to its projected run-out or null (see quotaPacePill). */
+function quotaRingCell(percent: number, window: QuotaWindow, now: number, refreshedAt: string | undefined, text: { id: string; title: string; used: string; label: string; labelTitle?: string; sub?: string; tone?: string; heading?: string; readAt?: string; runsOut?: number | null }): string {
   const pace = quotaPacePill(percent, window, now, text.readAt ?? refreshedAt, text.id, text.title, text.runsOut);
   const sub = pace || text.sub ? `<span class="quota-cell-sub${pace ? " has-pace" : ""}">${pace}${text.sub ? `<span class="quota-cell-sub-text">${escapeHtml(text.sub)}</span>` : ""}</span>` : "";
   return `<div class="quota-cell has-ring${text.tone ? ` is-${text.tone}` : ""}">${quotaRing(percent, window, now, refreshedAt, text)}<div class="quota-ring-text">${quotaCellHeading(text.heading)}<span class="quota-cell-label"${text.labelTitle ? ` title="${escapeHtml(text.labelTitle)}"` : ""}>${escapeHtml(text.label)}</span>${sub}</div></div>`;
@@ -1002,6 +1035,13 @@ function ringUsed(percent: number): string {
 /** A cell's first line naming what it reads, used where several OpenRouter keys share one row. */
 function quotaCellHeading(heading: string | undefined): string {
   return heading ? `<span class="quota-cell-heading">${escapeHtml(heading)}</span>` : "";
+}
+
+/** A bar cell's value, led by its pace pill when it has one. The two stay together, so a narrow screen's reversed line
+ * keeps the pill just before the value and cuts the label instead. */
+function quotaCellValue(value: string, pill: string): string {
+  const html = `<span class="quota-cell-value">${value}</span>`;
+  return pill ? `<span class="quota-cell-paced">${pill}${html}</span>` : html;
 }
 
 function quotaTextCell(value: string, label = "", tone = "", title = "", heading = ""): string {
@@ -1030,7 +1070,9 @@ function quotaWindowCell(window: QuotaWindow, now: number, refreshedAt: string |
     return quotaRingCell(percent, window, now, refreshedAt, { id: meterId || full, title: ringTitle, used: ringUsed(percent),
       label: name, labelTitle: title, sub: group || left });
   }
-  return `<div class="quota-cell"><div class="quota-cell-reading"><span class="quota-cell-value">${formatUsedPercent(percent)}%</span><span class="quota-cell-label"${title ? ` title="${escapeHtml(title)}"` : ""}>${escapeHtml(name)}${extra}</span></div>${quotaBar(percent, window, now, refreshedAt, meterId || window.name || name)}${sub ? `<span class="quota-cell-sub">${escapeHtml(sub)}</span>` : ""}</div>`;
+  const barId = meterId || window.name || name;
+  const pill = quotaPacePill(percent, window, now, refreshedAt, barId, window.name || name, undefined, "bar");
+  return `<div class="quota-cell"><div class="quota-cell-reading${pill ? " has-pace" : ""}">${quotaCellValue(`${formatUsedPercent(percent)}%`, pill)}<span class="quota-cell-label"${title ? ` title="${escapeHtml(title)}"` : ""}>${escapeHtml(name)}${extra}</span></div>${quotaBar(percent, window, now, refreshedAt, barId)}${sub ? `<span class="quota-cell-sub">${escapeHtml(sub)}</span>` : ""}</div>`;
 }
 
 /** Short and Weekly keep the first window reported for them, so a provider's main limits stay in place. Windows
@@ -1194,9 +1236,11 @@ function openRouterSummaryCells(quota: Quota, now: number, refreshedAt: string |
     const title = `${usedOfLimit}${period ? ` · ${timeUntil(new Date(period.end).toISOString(), now)}` : ""}`;
     // The ring's tooltip has its own reset line, so its reading leaves the reset out. It names what is left, since the
     // cell's label saying so is often cut on a phone.
-    if (visual === "ring") return [{ column, meter: true, html: quotaRingCell(percent, window, now, refreshedAt, { id: `${rowKey}:limit`, title: named(`Key limit${reset ? ` · ${reset} (UTC)` : ""}`), heading, used: `${ringUsed(percent)} · ${usedOfLimit} · ${remainingMoney(remaining)} left`,
+    const limitTitle = named(`Key limit${reset ? ` · ${reset} (UTC)` : ""}`);
+    if (visual === "ring") return [{ column, meter: true, html: quotaRingCell(percent, window, now, refreshedAt, { id: `${rowKey}:limit`, title: limitTitle, heading, used: `${ringUsed(percent)} · ${usedOfLimit} · ${remainingMoney(remaining)} left`,
       label: `${remainingMoney(remaining)} left of ${remainingMoney(limit.limitUsd)}`, labelTitle: title, sub: left }) }];
-    const html = `<div class="quota-cell"><div class="quota-cell-reading"><span class="quota-cell-value">${formatPercent(shown)}%</span><span class="quota-cell-label" title="${escapeHtml(title)}">${escapeHtml(`${remainingMoney(remaining)} left of ${remainingMoney(limit.limitUsd)}`)}${left ? `<span class="quota-cell-inline-reset"> · resets ${escapeHtml(left)}</span>` : ""}</span></div>${quotaBar(percent, window, now, refreshedAt, `${rowKey}:limit`)}${left ? `<span class="quota-cell-sub">${escapeHtml(left)}</span>` : ""}</div>`;
+    const limitPill = quotaPacePill(percent, window, now, refreshedAt, `${rowKey}:limit`, limitTitle, undefined, "bar");
+    const html = `<div class="quota-cell"><div class="quota-cell-reading${limitPill ? " has-pace" : ""}">${quotaCellValue(`${formatPercent(shown)}%`, limitPill)}<span class="quota-cell-label" title="${escapeHtml(title)}">${escapeHtml(`${remainingMoney(remaining)} left of ${remainingMoney(limit.limitUsd)}`)}${left ? `<span class="quota-cell-inline-reset"> · resets ${escapeHtml(left)}</span>` : ""}</span></div>${quotaBar(percent, window, now, refreshedAt, `${rowKey}:limit`)}${left ? `<span class="quota-cell-sub">${escapeHtml(left)}</span>` : ""}</div>`;
     return [{ column, meter: true, html }];
   }
   const spent = openRouterPeriodWindow(quota, "monthly")?.usedValue;
@@ -1209,10 +1253,11 @@ function openRouterSummaryCells(quota: Quota, now: number, refreshedAt: string |
     const out = month.runsOut === null ? "" : `out ~${shortDate(month.runsOut)}`;
     if (visual === "ring") return [{ column: "other", meter: true, html: quotaRingCell(month.percent, month.window, now, refreshedAt, { id: `${rowKey}:month`, title: named("Monthly spend"), heading,
       // Rows sharing a balance read their pooled spend at one time, so their paces agree as their run-out dates do.
-      readAt: quota?.sharedFetchedAt, runsOut: month.runsOut !== null, used: `${ringUsed(month.percent)} · ${openRouterMonthSentence(month)}`,
+      readAt: quota?.sharedFetchedAt, runsOut: month.runsOut, used: `${ringUsed(month.percent)} · ${openRouterMonthSentence(month)}`,
       label: `${remainingMoney(month.spent)} this month`, labelTitle: openRouterMonthSentence(month), sub: out || `${remainingMoney(month.balance)} left`, tone: out ? "warning" : "" }) }];
     const label = out ? `<span class="quota-cell-inline-reset">${escapeHtml(out)} · </span>${escapeHtml(`${remainingMoney(month.balance)} left`)}` : escapeHtml(`this month · ${remainingMoney(month.balance)} left`);
-    return [{ column: "other", meter: true, html: `<div class="quota-cell${out ? " is-warning" : ""}"><div class="quota-cell-reading"><span class="quota-cell-value">${escapeHtml(remainingMoney(month.spent))}</span><span class="quota-cell-label" title="${escapeHtml(openRouterMonthSentence(month))}">${label}</span></div>${quotaBar(month.percent, month.window, now, refreshedAt, `${rowKey}:month`)}${out ? `<span class="quota-cell-sub">${escapeHtml(out)}</span>` : ""}</div>` }];
+    const monthPill = quotaPacePill(month.percent, month.window, now, quota?.sharedFetchedAt ?? refreshedAt, `${rowKey}:month`, named("Monthly spend"), month.runsOut, "bar");
+    return [{ column: "other", meter: true, html: `<div class="quota-cell${out ? " is-warning" : ""}"><div class="quota-cell-reading${monthPill ? " has-pace" : ""}">${quotaCellValue(escapeHtml(remainingMoney(month.spent)), monthPill)}<span class="quota-cell-label" title="${escapeHtml(openRouterMonthSentence(month))}">${label}</span></div>${quotaBar(month.percent, month.window, now, refreshedAt, `${rowKey}:month`)}${out ? `<span class="quota-cell-sub">${escapeHtml(out)}</span>` : ""}</div>` }];
   }
   const total = openRouterPeriodWindow(quota, null);
   return total?.valueLabel ? [{ column: "other", html: quotaTextCell(total.valueLabel, "all time", "", "", heading) }] : [];
@@ -1226,7 +1271,8 @@ function quotaDetailWindow(window: QuotaWindow, now: number, refreshedAt: string
   const reading = percent == null ? escapeHtml(window.valueLabel || "Not available") : `${formatUsedPercent(percent)}% used`;
   const resetLabel = reset ? `<span class="quota-reset-label" title="${escapeHtml(timeUntil(reset, now))}">${escapeHtml(timeUntil(reset, now).split(" · ")[0].replace(/^resets/, "Resets"))}</span>`
     : noteMissingReset && !window.resetAt ? `<span class="quota-reset-label">Reset not reported</span>` : "";
-  const pacing = nowPosition === null || percent == null ? "" : `<div class="quota-pacing"><span>${formatUsedPercent(percent)}% used</span><span>${formatPercent(elapsedTenths(nowPosition))}% of window elapsed</span></div>`;
+  const pill = percent == null ? "" : quotaPacePill(percent, window, now, refreshedAt, meterId, window.name || "Usage", undefined, "bar");
+  const pacing = nowPosition === null || percent == null ? "" : `<div class="quota-pacing${pill ? " has-pace" : ""}">${pill}<span>${formatUsedPercent(percent)}% used</span><span>${formatPercent(elapsedTenths(nowPosition))}% of window elapsed</span></div>`;
   const formattedLimit = window.unit === "USD" && window.limitValue != null ? money(window.limitValue) : quotaValue(window.limitValue, window.unit);
   const requests = window.requestCount == null ? "" : `${window.requestCount.toLocaleString("en-US")} ${window.requestCount === 1 ? "request" : "requests"}`;
   const foot = [percent == null ? "" : window.valueLabel || "", formattedLimit === null ? "" : `limit ${formattedLimit}`, requests].filter(Boolean).join(" · ");

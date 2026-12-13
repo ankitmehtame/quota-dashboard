@@ -685,6 +685,15 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
    item that shows overflow is as wide as its content unless its minimum width is reset, so the text would not be cut. */
 .quota-cell.has-ring .quota-cell-sub.has-pace { display: flex; align-items: center; gap: 5px; min-width: 0; overflow: visible; }
 .quota-cell-sub.has-pace .quota-cell-sub-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* A bar's pace: the pill leads its cell's value, or its detail line's pacing row. The pill and value stay together, so a
+   narrow screen's reversed reading keeps the pill just before the value. A reading with a pill shows overflow for the
+   pill's focus ring and tap area; its label is cut on its own, before the pill or value. */
+.quota-cell-reading.has-pace { overflow: visible; }
+.quota-cell-paced { flex: 0 0 auto; display: inline-flex; align-items: baseline; gap: 5px; min-width: 0; }
+.quota-cell-paced .quota-pace { align-self: center; }
+.quota-pacing.has-pace { align-items: center; }
+/* The pill sits closer to the reading it leads than the readings sit to each other. */
+.quota-pacing.has-pace .quota-pace { margin-right: -6px; }
 .quota-pace { --pace: var(--fresh); flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; height: 14px; padding: 0 6px; border: 1px solid transparent; border-radius: 999px; background: color-mix(in srgb, var(--pace) 18%, transparent); color: var(--pace); cursor: default; }
 .quota-pace.is-ahead { --pace: var(--orange); }
 /* The pill is 14px tall; a press up to 5px above or below it, or 3px beside it, still lands on it (24px tall or more).
