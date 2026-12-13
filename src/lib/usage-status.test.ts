@@ -13,7 +13,7 @@ test("dashboard summary counts offline warnings separately from errors", () => {
       data: { providers: { codex: { id: "codex", enabled: true, status: "ok" } }, quotas: {}, usage: { hosts }, serverNow: "2026-01-02", version: "test" },
       hostHealthy: (host: { status: string }) => host.status === "ok",
       relativeTime: String, formatRefreshTime: String,
-      renderHeaderRefresh() {},
+      renderRefreshFreshness() {},
       $: (selector: string) => {
         if (!elements.has(selector)) elements.set(selector, { textContent: "", setAttribute() {} });
         return elements.get(selector);
@@ -34,7 +34,7 @@ test("a pricing warning does not hide a host's coverage problem from the summary
     runInNewContext(`${healthySource}\n${statusRenderer}\nrenderStatus(data);`, {
       data: { providers: { codex: { id: "codex", enabled: true, status: "ok" } }, quotas: {}, usage: { hosts }, serverNow: "2026-01-02", version: "test" },
       relativeTime: String, formatRefreshTime: String,
-      renderHeaderRefresh() {},
+      renderRefreshFreshness() {},
       $: (selector: string) => {
         if (!elements.has(selector)) elements.set(selector, { textContent: "", setAttribute() {} });
         return elements.get(selector);
@@ -54,7 +54,7 @@ test("dashboard summary counts partial OpenRouter failures and valid usage from 
     data: { providers: { openrouter: { id: "openrouter", enabled: true, status: "partial" } },
       quotas: { openrouter: { windows: [], openrouterKeys: [{ windows: [] }, { windows: [{ usedValue: 0 }] }] } },
       usage: { hosts: [] }, version: "test" },
-    hostHealthy: () => true, renderHeaderRefresh() {},
+    hostHealthy: () => true, renderRefreshFreshness() {},
     $: (selector: string) => {
       if (!elements.has(selector)) elements.set(selector, { textContent: "", setAttribute() {} });
       return elements.get(selector);
@@ -69,7 +69,7 @@ test("analytics error is visible even when quotas and hosts are healthy", () => 
   runInNewContext(`${statusRenderer}\nrenderStatus(data);`, {
     data: { providers: { codex: { id: "codex", enabled: true, status: "ok" } }, quotas: {},
       usage: { status: "partial", error: "OpenRouter refresh failed", hosts: [{ status: "ok" }] }, version: "test" },
-    hostHealthy: () => true, renderHeaderRefresh() {},
+    hostHealthy: () => true, renderRefreshFreshness() {},
     $: (selector: string) => {
       if (!elements.has(selector)) elements.set(selector, { textContent: "", setAttribute() {} });
       return elements.get(selector);
