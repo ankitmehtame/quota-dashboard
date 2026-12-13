@@ -1010,7 +1010,8 @@ function quotaTextCell(value: string, label = "", tone = "", title = "", heading
 
 /** A window's cell: used percent, short name and reset countdown, drawn as a ring in a row's summary or over a bar with
  * the elapsed-time tick in its details. A grouped summary names the group instead of the countdown, which its group row
- * shows. */
+ * shows. `groupMax` adds "max" to a grouped cell's name, for a cell that shows the most-used window across groups; a
+ * cell that always shows one group's window passes false. */
 function quotaWindowCell(window: QuotaWindow, now: number, refreshedAt: string | undefined, group?: string, visual: QuotaVisual = "bar", meterId = "", groupMax = true): string {
   const name = group && groupMax ? `${windowShortName(window)} max` : windowShortName(window);
   const percent = window.usedPercent;
@@ -1067,20 +1068,28 @@ function groupedSummaryCells(windows: QuotaWindow[], now: number, refreshedAt: s
 }
 
 /** Antigravity's summary in fixed places instead of the most-used group per column: Gemini's 5-hour and weekly windows,
- * then the other group's (Claude and GPT) weekly window under Other. The other group's 5-hour window is listed only when
- * the row is expanded. Null when no group names Gemini, so a renamed group falls back to the grouped summary. */
+ * then Claude and GPT's weekly window under Other. Claude and GPT's 5-hour window is listed only when the row is
+ * expanded. This holds only for the groups agy reports today: one Gemini group and one Claude and GPT group, each with
+ * at most one 5-hour and one weekly window, and the three shown windows all present. Any other shape returns null, so
+ * the grouped summary shows the most-used windows instead of hiding a window the fixed places have no room for. */
 function antigravitySummaryCells(windows: QuotaWindow[], now: number, refreshedAt: string | undefined, rowKey: string): QuotaCell[] | null {
-  const isGemini = (window: QuotaWindow) => /gemini/i.test(window.group ?? "");
-  const gemini = windows.filter(isGemini);
-  if (!gemini.length) return null;
-  const others = windows.filter((window) => window.group && !isGemini(window));
-  const slots: [QuotaColumn, QuotaWindow | undefined][] = [
-    ["short", gemini.find((window) => quotaColumn(window) === "short")],
-    ["weekly", gemini.find((window) => quotaColumn(window) === "weekly")],
-    ["other", others.find((window) => quotaColumn(window) === "weekly")],
-  ];
-  return slots.flatMap(([column, window]) => window
-    ? [{ column, html: quotaWindowCell(window, now, refreshedAt, window.group, "ring", `${rowKey}:${column}`, false) }] : []);
+  const gemini = windows.filter((window) => /gemini/i.test(window.group ?? ""));
+  const thirdParty = windows.filter((window) => !gemini.includes(window) && /claude|gpt/i.test(window.group ?? ""));
+  if (gemini.length + thirdParty.length !== windows.length) return null;
+  const fits = (group: QuotaWindow[]) => {
+    const columns = group.map(quotaColumn);
+    return new Set(group.map((window) => window.group)).size === 1 && new Set(columns).size === columns.length
+      && columns.every((column) => column === "short" || column === "weekly");
+  };
+  if (!fits(gemini) || !fits(thirdParty)) return null;
+  const find = (group: QuotaWindow[], column: QuotaColumn) => group.find((window) => quotaColumn(window) === column);
+  const slots: [QuotaColumn, QuotaWindow | undefined][] = [["short", find(gemini, "short")], ["weekly", find(gemini, "weekly")], ["other", find(thirdParty, "weekly")]];
+  const cells: QuotaCell[] = [];
+  for (const [column, window] of slots) {
+    if (!window) return null;
+    cells.push({ column, html: quotaWindowCell(window, now, refreshedAt, window.group, "ring", `${rowKey}:${column}`, false) });
+  }
+  return cells;
 }
 
 function utcPeriod(reset: "daily" | "weekly" | "monthly", now: number): { start: number; end: number } {
