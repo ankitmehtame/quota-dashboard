@@ -1064,7 +1064,8 @@ function openRouterSummaryCells(quota: Quota, now: number, refreshedAt: string |
     const out = month.runsOut === null ? "" : `out ~${shortDate(month.runsOut)}`;
     if (visual === "ring") return [{ column: "other", meter: true, html: quotaRingCell(month.percent, month.window, now, refreshedAt, { id: `${rowKey}:month`, title: named("Monthly spend"), heading,
       // Rows sharing a balance read their pooled spend at one time, so their paces agree as their run-out dates do.
-      readAt: quota?.sharedFetchedAt, runsOut: month.runsOut !== null, used: `${ringUsed(month.percent)} · ${openRouterMonthSentence(month)}`,
+      // A run-out on the reset itself, which float error in an exact share can project, is not one before it.
+      readAt: quota?.sharedFetchedAt, runsOut: month.runsOut !== null && month.runsOut < Date.parse(month.window.resetAt ?? "") - 60_000, used: `${ringUsed(month.percent)} · ${openRouterMonthSentence(month)}`,
       label: `${remainingMoney(month.spent)} this month`, labelTitle: openRouterMonthSentence(month), sub: out || `${remainingMoney(month.balance)} left`, tone: out ? "warning" : "" }) }];
     const label = out ? `<span class="quota-cell-inline-reset">${escapeHtml(out)} · </span>${escapeHtml(`${remainingMoney(month.balance)} left`)}` : escapeHtml(`this month · ${remainingMoney(month.balance)} left`);
     return [{ column: "other", meter: true, html: `<div class="quota-cell${out ? " is-warning" : ""}"><div class="quota-cell-reading"><span class="quota-cell-value">${escapeHtml(remainingMoney(month.spent))}</span><span class="quota-cell-label" title="${escapeHtml(openRouterMonthSentence(month))}">${label}</span></div>${quotaBar(month.percent, month.window, now, refreshedAt, `${rowKey}:month`)}${out ? `<span class="quota-cell-sub">${escapeHtml(out)}</span>` : ""}</div>` }];

@@ -1017,6 +1017,13 @@ test("an OpenRouter balance projected to run out before the month ends is ahead 
   const evenSummary = summaryOf(renderRow("openrouter", even, {}, now));
   assert.deepEqual(ringPaces(evenSummary), ["ahead"]);
   assert.match(evenSummary, /<span>At this rate the balance runs out before the reset<\/span><span>50% used · 50% of window elapsed at the snapshot<\/span>/);
+  // An exact share that float error puts a hair over the elapsed share projects a run-out on the reset itself, not before
+  // it: a quarter through December with $2.68 spent and $8.04 left. The pill then follows the five-point rule.
+  const quarter = Date.parse("2026-12-08T18:00:00Z");
+  const exact = { openrouterKeys: [{ ...quota.openrouterKeys[0], fetchedAt: new Date(quarter).toISOString(), ...parseOpenRouterUsage({ data: { usage: 2.68, usage_monthly: 2.68 } }), accountBalanceUsd: 8.04 }] };
+  const exactSummary = summaryOf(renderRow("openrouter", exact, {}, quarter));
+  assert.deepEqual(ringPaces(exactSummary), ["on"]);
+  assert.doesNotMatch(exactSummary, /runs out before the reset/);
 });
 
 test("OpenRouter rows sharing a balance project from one reading time", () => {
