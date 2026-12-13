@@ -150,6 +150,7 @@ for (const representation of ["day", "week", "month"]) {
     runInNewContext(`openUsageDetails(usageBuckets(filterUsageByHosts(usage, new Set(["priced", "unpriced"])), "${representation}").at(-1), "${representation}");`, context);
     assert.match(get("#day-details-summary").innerHTML, representation === "day" ? /\$0\.00\+/ : /\$1\.75\+/);
     assert.match(get("#day-details-content").innerHTML, /unknown-price.*Pricing unavailable/);
+    assert.match(get("#day-details-content").innerHTML, representation === "day" ? /detail-group-total">\$0\.00\+ · / : /detail-group-total">\$1\.75\+ · /);
     if (representation !== "day") assert.match(get("#day-details-content").innerHTML, /2026-10-09.*\$0\.00\+/);
     state.hostSelections.set("unpriced", false);
     runInNewContext("renderUsage(usage);", context);
@@ -163,3 +164,24 @@ for (const representation of ["day", "week", "month"]) {
     assert.equal(get("#pricing-status").hidden, true);
   });
 }
+
+test("usage details list providers by total spend, highest first, with token count breaking ties", () => {
+  const record = (agent: string, modelName: string, cost: number, inputTokens: number) => ({ date: "2026-10-09", agent, modelBreakdowns: [{ modelName, cost, inputTokens }] });
+  const records = parseCcusage({ daily: [record("codex", "small", 1, 10), record("claude", "big-a", 3, 10), record("claude", "big-b", 3, 10), record("grok", "tie-few", 1, 5), record("opencode", "tie-many", 1, 50)] })
+    .map((item) => ({ ...item, hostId: "local" }));
+  const usage = { records, from: "2026-10-09", to: "2026-10-09", providers: ["codex", "claude", "grok", "opencode"], hosts: [{ hostId: "local", status: "ok", usable: true }] };
+  const elements = new Map<string, { textContent: string; innerHTML: string; hidden: boolean }>();
+  const get = (selector: string) => {
+    if (!elements.has(selector)) elements.set(selector, { textContent: "", innerHTML: "", hidden: false });
+    return elements.get(selector)!;
+  };
+  const context = {
+    usage, state: { range: "relative-7", modelsRange: "selected", representation: "day", days: 1, chartScrollLeft: 0, hostSelections: new Map(), sourceSelections: new Map() },
+    document: { querySelector: () => null, querySelectorAll: () => [] },
+    $: (selector: string) => Object.assign(get(selector), { querySelectorAll: () => [], setAttribute() {}, classList: { add() {} }, showModal() {} }),
+    escapeHtml: String, closeHostStatusPopover() {}, bindChartTooltips() {}, activeChartTooltip: null, activeQuotaTooltip: null, activeModelDetails: null,
+  };
+  runInNewContext(`${presentation}\n${formatting}\n${dates}\n${rendering}\nopenUsageDetails(usageBuckets(summarizeSelectedRecords(usage.records), "day")[0], "day");`, context);
+  const totals = Array.from(get("#day-details-content").innerHTML.matchAll(/detail-group-total">([^<]+)</g), (match) => match[1]);
+  assert.deepEqual(totals, ["$6.00 · 20 tokens", "$1.00 · 50 tokens", "$1.00 · 10 tokens", "$1.00 · 5 tokens"]);
+});
