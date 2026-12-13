@@ -683,7 +683,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
 .quota-pace { --pace: var(--fresh); flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; height: 14px; padding: 0 6px; border: 1px solid transparent; border-radius: 999px; background: color-mix(in srgb, var(--pace) 18%, transparent); color: var(--pace); cursor: default; }
 .quota-pace.is-ahead { --pace: var(--orange); }
 /* The pill is 14px tall; a press up to 5px above or below it, or 3px beside it, still lands on it (24px tall or more).
-   The inset counts from inside the pill's 1px border. */
+   The inset counts from inside the pill's 1px border, so it is a pixel more than those margins. */
 .quota-pace { position: relative; }
 .quota-pace::before { content: ''; position: absolute; inset: -6px -4px; }
 .quota-pace:hover { border-color: color-mix(in srgb, var(--pace) 55%, transparent); }
