@@ -574,23 +574,38 @@ function serverClockDrifted(): boolean {
 }
 
 /** After a sleep, asks the server for its time again, so Refresh usage cannot stay green on a stalled estimate. The
- * usage endpoint carries the server's time; only that is taken from the answer, so a late answer cannot replace usage
- * for a period chosen since, and a sample newer than the stalled one wins. A refresh in progress samples the clock
- * anyway. One ask at a time, within the usual usage deadline; a failure (often a network still waking) leaves the
- * stalled sample, so the next tick asks again. */
+ * time endpoint answers at once, so slow usage pricing cannot hold the clock back. A sample newer than the stalled one
+ * wins over a late answer. A refresh in progress samples the clock anyway. One ask at a time, within the usual usage
+ * deadline; a failure (often a network still waking) leaves the stalled sample, so the next tick asks again. */
 function resyncServerClock(): void {
   const anchor = state.serverClock;
   if (!anchor || anchor.resyncing || !serverClockDrifted() || !state.dashboard || hotUsagePoller || activeRefreshes > 0) return;
   anchor.resyncing = true;
-  void fetch(`/api/v1/usage?${usageQuery()}`, { signal: AbortSignal.timeout(USAGE_REQUEST_TIMEOUT_MS) })
+  void fetch("/api/v1/time", { signal: AbortSignal.timeout(USAGE_REQUEST_TIMEOUT_MS) })
     .then((response) => response.ok ? response.json() as Promise<{ serverNow?: unknown }> : null)
     .then((data) => {
       if (!data || state.serverClock !== anchor) return;
       sampleServerClock(data.serverNow);
       renderRefreshFreshness();
+      if (state.serverClock) reloadUsageAfterSleep(state.serverClock);
     })
     .catch(() => undefined)
     .finally(() => { anchor.resyncing = false; });
+}
+
+/** The hosts' run times shown are as old as the sleep, so with the clock right the usage is loaded again quietly, and a
+ * run made meanwhile shows. The answer is written only if nothing changed meanwhile: the same period is chosen, no
+ * refresh is under way, and no other load has sampled the clock since (every load does), so it cannot replace newer
+ * usage or another period's. A failure is left to the next refresh. */
+function reloadUsageAfterSleep(sample: NonNullable<AppState["serverClock"]>): void {
+  const query = usageQuery();
+  void fetch(`/api/v1/usage?${query}`, { signal: AbortSignal.timeout(USAGE_REQUEST_TIMEOUT_MS) })
+    .then((response) => response.ok ? response.json() as Promise<UsageResponse> : null)
+    .then((data) => {
+      if (!data || !state.dashboard || state.serverClock !== sample || usageQuery() !== query || hotUsagePoller || activeRefreshes > 0) return;
+      showUsageResponse(data);
+    })
+    .catch(() => undefined);
 }
 
 function timeUntil(iso: string | null | undefined, now = estimatedServerNow()): string {
@@ -2387,6 +2402,18 @@ function endRefresh(): void {
   updateRefreshButtons();
 }
 
+/** Shows a usage answer for the dashboard already loaded, keeping the chart where it was scrolled. */
+function showUsageResponse(data: UsageResponse): Usage {
+  const scroll = document.querySelector<HTMLElement>(".chart-scroll");
+  if (scroll) state.chartScrollLeft = scroll.scrollLeft;
+  sampleServerClock(data.serverNow);
+  const usage = mergeUsageSources(data.usage);
+  state.dashboard = { ...state.dashboard!, usage, serverNow: data.serverNow };
+  renderUsage(usage, "preserve");
+  renderStatus(state.dashboard);
+  return usage;
+}
+
 async function loadUsage(silent = false, signal?: AbortSignal): Promise<Usage | null> {
   if (!state.dashboard) {
     // A refresh after a failed first load loads the dashboard again, within the refresh's deadline.
@@ -2398,8 +2425,6 @@ async function loadUsage(silent = false, signal?: AbortSignal): Promise<Usage | 
     const refreshedDashboard = state.dashboard as Dashboard | null;
     return refreshedDashboard ? refreshedDashboard.usage : null;
   }
-  const scroll = document.querySelector<HTMLElement>(".chart-scroll");
-  if (scroll) state.chartScrollLeft = scroll.scrollLeft;
   if (!silent) setUsageLoading(true);
   try {
     const response = await fetch(`/api/v1/usage?${usageQuery()}`, signal ? { signal } : undefined);
@@ -2407,12 +2432,7 @@ async function loadUsage(silent = false, signal?: AbortSignal): Promise<Usage | 
     const data = await response.json() as UsageResponse;
     // Answered after the deadline or after a newer refresh began: report it like any abort, and write nothing.
     if (signal?.aborted) throw new Error("Usage request timed out");
-    sampleServerClock(data.serverNow);
-    const usage = mergeUsageSources(data.usage);
-    state.dashboard = { ...state.dashboard, usage, serverNow: data.serverNow };
-    renderUsage(usage, "preserve");
-    renderStatus(state.dashboard);
-    return usage;
+    return showUsageResponse(data);
   } catch (error) {
     // An aborted request's own message is the browser's wording; a timeout is the only abort a caller can see.
     const message = signal?.aborted ? "Usage request timed out" : error instanceof Error ? error.message : "Usage request failed";
