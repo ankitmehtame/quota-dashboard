@@ -953,9 +953,9 @@ function quotaPace(percent: number, position: number | null): QuotaPace | null {
   return gap > PACE_TOLERANCE ? "ahead" : gap < -PACE_TOLERANCE ? "under" : "on";
 }
 
-/** OpenRouter's month, whose limit is the account balance: what is left, the cell's own run-out projection (null when
- * it projects none), and whether the month is old enough to project from at all. */
-type BalanceProjection = { balance: number; runsOut: number | null; projects: boolean };
+/** OpenRouter's month, whose limit is the account balance: what is left, what was spent against it, the cell's own
+ * run-out projection (null when it projects none), and whether the month is old enough to project from at all. */
+type BalanceProjection = { balance: number; pooled: number; runsOut: number | null; projects: boolean };
 
 /** Where a window is heading at its pace, on a straight line from the window's start through the reading: how long
  * before the reset an ahead window reaches its limit, or how many points an under-paced one leaves unused. An on-pace
@@ -963,9 +963,11 @@ type BalanceProjection = { balance: number; runsOut: number | null; projects: bo
  * OpenRouter's month gives its cell's run-out instead, so the two always agree, and no projection at all while the
  * month is too young for the cell to project. */
 function quotaPaceProjection(pace: QuotaPace, used: number, elapsed: number, position: number, start: number, end: number, now: number, balance: BalanceProjection | undefined): string {
+  // A used-up balance is a reading, not a projection, so it is said however young the month.
+  if (balance && balance.balance <= 0) return "Balance used up at the snapshot";
   if (pace === "on" || (balance && !balance.projects)) return "";
   if (pace === "under") return elapsed > 0 ? `~${Math.round(100 - (used / elapsed) * 100)} points unused at the reset` : "";
-  if (balance ? balance.balance <= 0 : used >= 100) return balance ? "Balance used up at the snapshot" : "Limit reached at the snapshot";
+  if (!balance && used >= 100) return "Limit reached at the snapshot";
   const time = balance ? balance.runsOut : start + (end - start) * (position / 100) * (100 / used);
   if (time === null) return "";
   // A run-out in the reset's last half-minute still reads as before it, not "~0m before".
@@ -993,13 +995,17 @@ function quotaPacePill(percent: number, window: QuotaWindow, now: number, refres
   // projection is the exception: it sets the pace itself, and the tooltip then gives that as the reason.
   const used = Number(formatUsedPercent(percent));
   const elapsed = elapsedTenths(position);
-  // A balance projected to run out before the reset is ahead of pace however small the gap, as its run-out warning says.
-  const runsOut = balance?.runsOut != null;
+  // A month with no spend and no balance has nothing to pace.
+  if (balance && balance.balance <= 0 && balance.pooled <= 0) return "";
+  // A balance used up, or projected to run out before the reset, is ahead of pace however small the gap, as its run-out
+  // warning says.
+  const usedUp = balance !== undefined && balance.balance <= 0;
+  const runsOut = usedUp || balance?.runsOut != null;
   const pace = runsOut ? "ahead" : quotaPace(used, elapsed);
   if (pace === null) return "";
   const text = PACE_TEXT[pace];
   // When the projection sets the pace, the readings alone may not show why, so the tooltip says so.
-  const detail = runsOut ? "At this rate the balance runs out before the reset" : text.detail;
+  const detail = usedUp ? "The balance is used up" : runsOut ? "At this rate the balance runs out before the reset" : text.detail;
   // quotaNowPosition found the window's start and reset, so its span is known.
   const span = quotaWindowSpan(window)!;
   const projection = quotaPaceProjection(pace, used, elapsed, position, span.start, span.end, now, balance);
