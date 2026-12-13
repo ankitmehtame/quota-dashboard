@@ -1076,14 +1076,16 @@ function antigravitySummaryCells(windows: QuotaWindow[], now: number, refreshedA
   const gemini = windows.filter((window) => /gemini/i.test(window.group ?? ""));
   const thirdParty = windows.filter((window) => !gemini.includes(window) && /claude|gpt/i.test(window.group ?? ""));
   if (gemini.length + thirdParty.length !== windows.length) return null;
+  // By the lengths the Antigravity parser sets for agy's "5h" and "weekly" buckets, not by column: a daily bucket, or one
+  // the parser has no length for, also lands in the short column but is not the 5-hour window.
+  const kind = (window: QuotaWindow) => window.windowSeconds === 18_000 ? "5h" : window.windowSeconds === 604_800 ? "weekly" : null;
   const fits = (group: QuotaWindow[]) => {
-    const columns = group.map(quotaColumn);
-    return new Set(group.map((window) => window.group)).size === 1 && new Set(columns).size === columns.length
-      && columns.every((column) => column === "short" || column === "weekly");
+    const kinds = group.map(kind);
+    return new Set(group.map((window) => window.group)).size === 1 && new Set(kinds).size === kinds.length && kinds.every(Boolean);
   };
   if (!fits(gemini) || !fits(thirdParty)) return null;
-  const find = (group: QuotaWindow[], column: QuotaColumn) => group.find((window) => quotaColumn(window) === column);
-  const slots: [QuotaColumn, QuotaWindow | undefined][] = [["short", find(gemini, "short")], ["weekly", find(gemini, "weekly")], ["other", find(thirdParty, "weekly")]];
+  const find = (group: QuotaWindow[], wanted: "5h" | "weekly") => group.find((window) => kind(window) === wanted);
+  const slots: [QuotaColumn, QuotaWindow | undefined][] = [["short", find(gemini, "5h")], ["weekly", find(gemini, "weekly")], ["other", find(thirdParty, "weekly")]];
   const cells: QuotaCell[] = [];
   for (const [column, window] of slots) {
     if (!window) return null;

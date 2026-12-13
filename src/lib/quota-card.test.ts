@@ -349,6 +349,18 @@ test("Antigravity cards name every agy bucket and show no reset that is unknown 
   // A Gemini window outside the 5-hour and weekly columns.
   assert.deepEqual(collapsed([...busy, { ...busy[1], name: "Gemini Models · Monthly Limit", windowSeconds: 30 * 86_400, usedPercent: 70 }]),
     ["90% 5h max · Claude and GPT models", "23% weekly max · Gemini Models", "70% monthly max · Gemini Models"]);
+  // A Gemini daily bucket in place of the 5-hour one: agy's "daily" window has no length the parser knows, so it is short
+  // only by name.
+  const daily = parseAntigravityQuota({ command: { data: { groups: [
+    { name: "Gemini Models", buckets: [
+      { id: "gemini-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0.77, reset_time: iso(100 * hour) },
+      { id: "gemini-daily", name: "Daily Limit Remaining", window: "daily", remaining_fraction: 0.4, reset_time: iso(hour) },
+    ] },
+    { name: "Claude and GPT models", buckets: [
+      { id: "3p-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" },
+    ] },
+  ] } } });
+  assert.deepEqual(collapsed(daily), ["60% daily max · Gemini Models", "23% weekly max · Gemini Models"]);
   // A shown window missing: no Gemini 5-hour or weekly window, and no Claude and GPT weekly window.
   assert.deepEqual(collapsed(busy.filter((window) => window.group === "Gemini Models")), ["50% 5h max · Gemini Models", "23% weekly max · Gemini Models"]);
   assert.deepEqual(collapsed(busy.filter((window) => window.group !== "Gemini Models")), ["90% 5h max · Claude and GPT models", "0% weekly max · Claude and GPT models"]);
