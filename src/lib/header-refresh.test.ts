@@ -95,7 +95,7 @@ test("Refresh usage carries its own popup like Refresh all, with no native title
   assert.match(html, /<span class="quota-now-tooltip" id="usage-refresh-freshness" role="tooltip" hidden>/);
   assert.match(app, /bindRefreshTooltip\("usage-refresh-button", "usage-refresh-freshness"\);/);
   // A popup with many hosts scrolls instead of running off the screen.
-  assert.match(styles, /#usage-refresh-freshness\.is-positioned\s*\{[^}]*max-height:\s*calc\(100vh - 16px\);[^}]*overflow-y:\s*auto/);
+  assert.match(styles, /#usage-refresh-freshness\.is-positioned\s*\{[^}]*max-height:\s*calc\(100vh - 16px\);\s*max-height:\s*calc\(100dvh - 16px\);[^}]*overflow-y:\s*auto/);
 });
 
 test("Refresh usage's icon follows the newest active host's run, and its popup lists every active host", () => {
@@ -106,6 +106,9 @@ test("Refresh usage's icon follows the newest active host's run, and its popup l
   const state: { hour12: boolean; dashboard: { usage: { hosts: Host[] } } | null } = { hour12: false, dashboard: { usage: { hosts: [] } } };
   const context = {
     Date: FixedDate, Number,
+    // The server's clock, which the popup measures ages on; the browser's (Date.now) can differ.
+    serverNow: now,
+    estimatedServerNow: () => context.serverNow,
     Intl: { DateTimeFormat: class { format(date: Date) { return date.toISOString().slice(11, 16); } } },
     state, escapeHtml: String, activeQuotaTooltip: null, positionQuotaTooltip() {},
     document: { getElementById: (id: string) => id === "usage-refresh-button" ? button : id === "usage-refresh-freshness" ? tooltip : null },
@@ -150,6 +153,19 @@ test("Refresh usage's icon follows the newest active host's run, and its popup l
   render();
   assert.deepEqual([...classes], ["is-fresh"]);
   assert.equal(tooltip.innerHTML, "<strong>Refreshed just now</strong> <span>12:01</span> <span>local: just now · 12:01</span>");
+
+  // Ages and "ahead" are judged on the server's clock. With the browser 5 minutes fast, a run stamped 4m 30s ahead of
+  // the server is still ahead, and a run 2h before the server's time is 2h old, not 2h 5m.
+  context.serverNow = Date.parse("2026-10-09T11:55:00.000Z");
+  state.dashboard = { usage: { hosts: [
+    { hostId: "fast", generatedAt: "2026-10-09T11:59:30.000Z", status: "ok" },
+    { hostId: "local", generatedAt: "2026-10-09T09:55:00.000Z", status: "ok" },
+  ] } };
+  render();
+  assert.deepEqual([...classes], ["is-stale"]);
+  assert.equal(tooltip.innerHTML, "<strong>Refreshed 2h 0m ago</strong> <span>09:55</span> <span>Over an hour old</span>"
+    + " <span>fast: just now · 11:59 · clock ahead</span> <span>local: 2h 0m ago · 09:55 · over an hour old</span>");
+  context.serverNow = now;
 
   // With only a run stamped ahead there is no known time.
   state.dashboard = { usage: { hosts: [{ hostId: "fast", generatedAt: "2026-10-09T14:00:00.000Z", status: "ok" }] } };

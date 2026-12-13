@@ -190,6 +190,37 @@ test("focus keeps a quota tooltip open: the pointer leaving does not close it, a
   assert.match(styles, /@media \(max-width: 720px\)[\s\S]*?\.quota-grid \{[^}]*scroll-padding-top:\s*0/);
 });
 
+test("a tooltip too tall for either side of its anchor is cut to the larger side and never covers the anchor", () => {
+  const position = app.slice(app.indexOf("function positionQuotaTooltip("), app.indexOf("function closeActiveQuotaTooltip("));
+  const style: Record<string, unknown> = { setProperty() {}, removeProperty() {} };
+  let natural = 500;
+  // The tooltip measures at its natural height, or at its cap once one is set.
+  const tooltip = { style, classList: { add() {}, remove() {} }, getBoundingClientRect: () => ({ width: 200, height: style.maxHeight ? Math.min(natural, parseFloat(String(style.maxHeight))) : natural }) };
+  let rect = { top: 120, bottom: 150, left: 100, width: 80, height: 30 };
+  const anchor = { getBoundingClientRect: () => rect };
+  const run = runInNewContext(`${position}; ({ position: positionQuotaTooltip, clear: clearQuotaTooltip });`, {
+    window: { innerWidth: 850, innerHeight: 353 }, getComputedStyle: () => ({ getPropertyValue: () => "" }),
+  });
+  // 102px above and 185px below a button near the top of a 353px screen: a 500px popup goes below, cut to 185px.
+  run.position(anchor, tooltip);
+  assert.equal(style.maxHeight, "185px");
+  assert.equal(style.top, "160px");
+  // Near the bottom there is more room above, so it goes above, ending a gap clear of the button.
+  rect = { top: 250, bottom: 280, left: 100, width: 80, height: 30 };
+  run.position(anchor, tooltip);
+  assert.equal(style.maxHeight, "232px");
+  assert.equal(style.top, "8px");
+  // A tooltip that fits keeps its own height, even after a cut one; closing it clears the cut.
+  natural = 90;
+  run.position(anchor, tooltip);
+  assert.equal(style.maxHeight, "");
+  assert.equal(style.top, "150px");
+  natural = 500;
+  run.position(anchor, tooltip);
+  run.clear(tooltip);
+  assert.equal(style.maxHeight, "");
+});
+
 test("a ring tooltip's bar keeps the provider's colour once moved to <body>, and the global span reset cannot hide it", () => {
   const position = app.slice(app.indexOf("function positionQuotaTooltip("), app.indexOf("function closeActiveQuotaTooltip("));
   const props = new Map<string, string>();
