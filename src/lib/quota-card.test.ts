@@ -1010,7 +1010,13 @@ test("an OpenRouter balance projected to run out before the month ends is ahead 
   assert.match(summary, /quota-cell has-ring is-warning/);
   assert.match(summary, /out ~Dec/);
   assert.deepEqual(ringPaces(summary), ["ahead"]);
-  assert.match(summary, /<span>54% used · 50% of window elapsed at the snapshot<\/span>/);
+  // The tooltip says the projection set the pace, which the readings alone need not show.
+  assert.match(summary, /<strong>[^]*?Ahead of pace<\/strong><span class="quota-tip-more" id="[^"]*"><span>At this rate the balance runs out before the reset<\/span><span>54% used · 50% of window elapsed at the snapshot<\/span>/);
+  // The same balance just over halfway, with readings that round to an even 50%, is still ahead and still says why.
+  const even = { openrouterKeys: [{ ...quota.openrouterKeys[0], ...parseOpenRouterUsage({ data: { usage: 50.04, usage_monthly: 50.04 } }), accountBalanceUsd: 49.96 }] };
+  const evenSummary = summaryOf(renderRow("openrouter", even, {}, now));
+  assert.deepEqual(ringPaces(evenSummary), ["ahead"]);
+  assert.match(evenSummary, /<span>At this rate the balance runs out before the reset<\/span><span>50% used · 50% of window elapsed at the snapshot<\/span>/);
 });
 
 test("OpenRouter rows sharing a balance project from one reading time", () => {
