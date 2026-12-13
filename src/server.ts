@@ -1195,6 +1195,8 @@ async function handleApi(request: import("node:http").IncomingMessage, response:
     const statuses = Object.fromEntries(await Promise.all(config.providerOrder.map(async (id) => [id, providerStatus({ id, config: config.providers[id], result: { configured: await configuredStatus(id, config.providers[id].enabled) } })])));
     return json(response, 200, { version: buildInfo.version, apiVersion: 1, providerOrder: config.providerOrder, providers: statuses, usageSources: config.usageSources, usageSourceLabels: (await openRouterUsageLabels()).labels, remoteTriggerPort: remoteLocalTriggerPort });
   }
+  // Only the clock, for a page that slept: it must answer at once, unlike usage, which can wait on slow pricing.
+  if (request.method === "GET" && url.pathname === "/api/v1/time") return json(response, 200, { version: buildInfo.version, apiVersion: 1, serverNow: new Date().toISOString() });
   if (request.method === "GET" && url.pathname === "/api/v1/usage") {
     const { range, usage } = await buildUsage(url, config);
     return json(response, 200, { version: buildInfo.version, apiVersion: 1, serverNow: new Date().toISOString(), timezone: usageTimezone, from: range.from, to: range.to, usage });

@@ -850,6 +850,7 @@ The normalized, versioned API is designed for native clients and widgets:
 - `GET /api/v1/quotas`
 - `POST /api/v1/quotas/:id/refresh`
 - `GET /api/v1/widget-summary`
+- `GET /api/v1/time`
 - `PUT /api/v1/providers/:id/enabled`
 
 Remote agents use `POST /api/v1/remote/ingest` and `GET /api/v1/remote/commands`, which
@@ -858,7 +859,8 @@ need `REMOTE_API_TOKEN` (see Remote usage).
 `GET /api/v1/usage` and the dashboard expose `usage.status`, `severity`, `error`,
 `sources`, `sourceLabels`, `analyticsRefreshing`, and normalized records. Analytics failures can make usage
 partial even when quota rows and usage hosts are healthy; saved data may be stale.
-`GET /api/v1/providers` exposes `usageSourceLabels` for display names. `POST
+`GET /api/v1/providers` exposes `usageSourceLabels` for display names. `GET /api/v1/time`
+returns only `{ serverNow }`, at once. `POST
 /api/v1/quotas/:id/refresh` force-fetches one enabled provider's quota and returns
 `{ provider, quota, serverNow }`; it returns 404 for an unknown provider and 409 for a
 disabled one. Cooldowns still apply: during one, it returns the last result with a future
