@@ -953,26 +953,34 @@ function quotaPace(percent: number, position: number | null): QuotaPace | null {
   return gap > PACE_TOLERANCE ? "ahead" : gap < -PACE_TOLERANCE ? "under" : "on";
 }
 
+/** OpenRouter's month, whose limit is the account balance: what is left, the cell's own run-out projection (null when
+ * it projects none), and whether the month is old enough to project from at all. */
+type BalanceProjection = { balance: number; runsOut: number | null; projects: boolean };
+
 /** Where a window is heading at its pace, on a straight line from the window's start through the reading: how long
  * before the reset an ahead window reaches its limit, or how many points an under-paced one leaves unused. An on-pace
- * window gets no line. `balanceRunsOut` is set for OpenRouter's month, whose limit is the account balance: it is the
- * cell's own run-out projection (null when the month is too young to project), so the two always agree. */
-function quotaPaceProjection(pace: QuotaPace, used: number, elapsed: number, position: number, start: number, end: number, balanceRunsOut: number | null | undefined): string {
-  if (pace === "on") return "";
+ * window gets no line. A projected time that has passed by `now`, as one from an old snapshot can, is told in the past.
+ * OpenRouter's month gives its cell's run-out instead, so the two always agree, and no projection at all while the
+ * month is too young for the cell to project. */
+function quotaPaceProjection(pace: QuotaPace, used: number, elapsed: number, position: number, start: number, end: number, now: number, balance: BalanceProjection | undefined): string {
+  if (pace === "on" || (balance && !balance.projects)) return "";
   if (pace === "under") return elapsed > 0 ? `~${Math.round(100 - (used / elapsed) * 100)} points unused at the reset` : "";
-  const before = (time: number) => `~${compactDuration(end - time)} before the reset (~${formatWindowTime(time)})`;
-  if (balanceRunsOut !== undefined) return balanceRunsOut === null ? "" : `Balance runs out ${before(balanceRunsOut)}`;
-  if (used >= 100) return "Limit reached at the snapshot";
-  return `Reaches the limit ${before(start + (end - start) * (position / 100) * (100 / used))}`;
+  if (balance ? balance.balance <= 0 : used >= 100) return balance ? "Balance used up at the snapshot" : "Limit reached at the snapshot";
+  const time = balance ? balance.runsOut : start + (end - start) * (position / 100) * (100 / used);
+  if (time === null) return "";
+  // A run-out in the reset's last half-minute still reads as before it, not "~0m before".
+  const when = `~${compactDuration(Math.max(end - time, 60_000))} before the reset (~${formatWindowTime(time)})`;
+  if (time <= now) return `${balance ? "Balance ran out" : "Reached the limit"} ${when}, at the snapshot's pace`;
+  return `${balance ? "Balance runs out" : "Reaches the limit"} ${when}`;
 }
 
 /** A small pill showing a window's pace, orange when ahead and green otherwise: at the start of a ring's second line,
  * before a bar cell's value, or leading a detail line's pacing row. Hovering, focusing or tapping it shows what the pace
  * means, the readings it comes from, where the window is heading and when it ends. `title` names the window, so the
  * pills in one row have different names. A bar's pill has ids of its own, as an expanded row shows a window's ring and
- * bar at once. `balanceRunsOut` marks OpenRouter's month (see quotaPaceProjection): a run-out before the reset makes it
- * ahead of pace. */
-function quotaPacePill(percent: number, window: QuotaWindow, now: number, refreshedAt: string | undefined, id: string, title: string, balanceRunsOut?: number | null, meter: "ring" | "bar" = "ring"): string {
+ * bar at once. `balance` marks OpenRouter's month (see quotaPaceProjection): a run-out before the reset makes it ahead
+ * of pace. */
+function quotaPacePill(percent: number, window: QuotaWindow, now: number, refreshedAt: string | undefined, id: string, title: string, balance?: BalanceProjection, meter: "ring" | "bar" = "ring"): string {
   // A window that has reset since the reading shows no pace, as its ring shows no tick.
   const reset = upcomingReset(window, now);
   if (!reset) return "";
@@ -986,7 +994,7 @@ function quotaPacePill(percent: number, window: QuotaWindow, now: number, refres
   const used = Number(formatUsedPercent(percent));
   const elapsed = elapsedTenths(position);
   // A balance projected to run out before the reset is ahead of pace however small the gap, as its run-out warning says.
-  const runsOut = balanceRunsOut != null;
+  const runsOut = balance?.runsOut != null;
   const pace = runsOut ? "ahead" : quotaPace(used, elapsed);
   if (pace === null) return "";
   const text = PACE_TEXT[pace];
@@ -994,7 +1002,7 @@ function quotaPacePill(percent: number, window: QuotaWindow, now: number, refres
   const detail = runsOut ? "At this rate the balance runs out before the reset" : text.detail;
   // quotaNowPosition found the window's start and reset, so its span is known.
   const span = quotaWindowSpan(window)!;
-  const projection = quotaPaceProjection(pace, used, elapsed, position, span.start, span.end, balanceRunsOut);
+  const projection = quotaPaceProjection(pace, used, elapsed, position, span.start, span.end, now, balance);
   const tipId = quotaTipId(meter === "bar" ? "bar-pace" : "pace", id);
   const icon = `<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${PACE_ICON_PATHS[pace]}</svg>`;
   const snapshot = refreshedAt ? `<span>Snapshot: ${escapeHtml(formatRefreshTime(refreshedAt))}</span>` : "";
@@ -1005,18 +1013,19 @@ function quotaPacePill(percent: number, window: QuotaWindow, now: number, refres
   return `<button class="quota-pace is-${pace}" type="button" data-focus-key="${escapeHtml(`${meter === "bar" ? "bar-pace" : "pace"}:${id}`)}" aria-label="${escapeHtml(`${title}: ${text.title}`)}" aria-describedby="${escapeHtml(`${tipId}-more`)}">${icon}${tooltip}</button>`;
 }
 
-/** The control to focus after a redraw when the focused one is gone: a pace pill that went with its window's reset hands
- * focus to its ring, or a bar's pill to the bar's tick, which stay. */
-function quotaFocusFallbackKey(focusKey: string): string | null {
+/** The control to focus after a redraw when the focused one is gone: a ring's pace pill that went with its window's reset
+ * hands focus to its ring, which stays. A bar's pill and tick go together at the reset and the bar has no other control,
+ * so either hands focus to its row's details toggle (`rowKey` is the row the control was in). */
+function quotaFocusFallbackKey(focusKey: string, rowKey?: string): string | null {
   if (focusKey.startsWith("pace:")) return `ring:${focusKey.slice("pace:".length)}`;
-  return focusKey.startsWith("bar-pace:") ? `tick:${focusKey.slice("bar-pace:".length)}` : null;
+  return (focusKey.startsWith("bar-pace:") || focusKey.startsWith("tick:")) && rowKey ? `toggle:${rowKey}` : null;
 }
 
 /** A summary cell drawn as a ring, with its name over a second line: the pace pill, when the window's timing is known,
- * then the countdown, group or run-out date. `readAt` is when the share was read, if not the row's snapshot; `runsOut`
- * is set for a balance, to its projected run-out or null (see quotaPacePill). */
-function quotaRingCell(percent: number, window: QuotaWindow, now: number, refreshedAt: string | undefined, text: { id: string; title: string; used: string; label: string; labelTitle?: string; sub?: string; tone?: string; heading?: string; readAt?: string; runsOut?: number | null }): string {
-  const pace = quotaPacePill(percent, window, now, text.readAt ?? refreshedAt, text.id, text.title, text.runsOut);
+ * then the countdown, group or run-out date. `readAt` is when the share was read, if not the row's snapshot; `balance`
+ * is set for OpenRouter's month (see quotaPacePill). */
+function quotaRingCell(percent: number, window: QuotaWindow, now: number, refreshedAt: string | undefined, text: { id: string; title: string; used: string; label: string; labelTitle?: string; sub?: string; tone?: string; heading?: string; readAt?: string; balance?: BalanceProjection }): string {
+  const pace = quotaPacePill(percent, window, now, text.readAt ?? refreshedAt, text.id, text.title, text.balance);
   const sub = pace || text.sub ? `<span class="quota-cell-sub${pace ? " has-pace" : ""}">${pace}${text.sub ? `<span class="quota-cell-sub-text">${escapeHtml(text.sub)}</span>` : ""}</span>` : "";
   return `<div class="quota-cell has-ring${text.tone ? ` is-${text.tone}` : ""}">${quotaRing(percent, window, now, refreshedAt, text)}<div class="quota-ring-text">${quotaCellHeading(text.heading)}<span class="quota-cell-label"${text.labelTitle ? ` title="${escapeHtml(text.labelTitle)}"` : ""}>${escapeHtml(text.label)}</span>${sub}</div></div>`;
 }
@@ -1164,7 +1173,7 @@ function readingPredates(quota: Quota, start: number): boolean {
   return Number.isFinite(fetched) && fetched < start;
 }
 
-type OpenRouterMonth = { spent: number; pooled: number; balance: number; shared: boolean; percent: number; window: QuotaWindow; runsOut: number | null };
+type OpenRouterMonth = { spent: number; pooled: number; balance: number; shared: boolean; percent: number; window: QuotaWindow; runsOut: number | null; projects: boolean };
 
 /** This UTC month's spend against spend plus the account balance. Keys that share the balance are projected from their
  * combined spend, so the run-out date holds for the account. Null when either figure is missing or the reading is from
@@ -1188,11 +1197,12 @@ function openRouterMonth(quota: Quota, now: number): OpenRouterMonth | null {
   const elapsed = snapshot - period.start;
   const rate = elapsed > 0 ? pooled / elapsed : 0;
   const ahead = percent > (elapsed / (period.end - period.start)) * 100;
-  const projected = elapsed >= MONTH_PROJECTION_GRACE_MS && ahead && rate > 0 ? snapshot + Math.max(0, balance) / rate : null;
+  const projects = elapsed >= MONTH_PROJECTION_GRACE_MS;
+  const projected = projects && ahead && rate > 0 ? snapshot + Math.max(0, balance) / rate : null;
   // A share that float error tips a hair over the elapsed share projects a run-out on the reset itself, which is not one
   // before it. The error moves the projection by far less than a millisecond, so any real run-out before the reset counts.
   const runsOut = projected !== null && projected < period.end - 1 ? projected : null;
-  return { spent, pooled, balance, shared: (quota?.sharedKeys ?? 1) > 1, percent, window, runsOut };
+  return { spent, pooled, balance, shared: (quota?.sharedKeys ?? 1) > 1, percent, window, runsOut, projects };
 }
 
 function openRouterMonthSentence(month: OpenRouterMonth): string {
@@ -1253,10 +1263,10 @@ function openRouterSummaryCells(quota: Quota, now: number, refreshedAt: string |
     const out = month.runsOut === null ? "" : `out ~${shortDate(month.runsOut)}`;
     if (visual === "ring") return [{ column: "other", meter: true, html: quotaRingCell(month.percent, month.window, now, refreshedAt, { id: `${rowKey}:month`, title: named("Monthly spend"), heading,
       // Rows sharing a balance read their pooled spend at one time, so their paces agree as their run-out dates do.
-      readAt: quota?.sharedFetchedAt, runsOut: month.runsOut, used: `${ringUsed(month.percent)} · ${openRouterMonthSentence(month)}`,
+      readAt: quota?.sharedFetchedAt, balance: month, used: `${ringUsed(month.percent)} · ${openRouterMonthSentence(month)}`,
       label: `${remainingMoney(month.spent)} this month`, labelTitle: openRouterMonthSentence(month), sub: out || `${remainingMoney(month.balance)} left`, tone: out ? "warning" : "" }) }];
     const label = out ? `<span class="quota-cell-inline-reset">${escapeHtml(out)} · </span>${escapeHtml(`${remainingMoney(month.balance)} left`)}` : escapeHtml(`this month · ${remainingMoney(month.balance)} left`);
-    const monthPill = quotaPacePill(month.percent, month.window, now, quota?.sharedFetchedAt ?? refreshedAt, `${rowKey}:month`, named("Monthly spend"), month.runsOut, "bar");
+    const monthPill = quotaPacePill(month.percent, month.window, now, quota?.sharedFetchedAt ?? refreshedAt, `${rowKey}:month`, named("Monthly spend"), month, "bar");
     return [{ column: "other", meter: true, html: `<div class="quota-cell${out ? " is-warning" : ""}"><div class="quota-cell-reading${monthPill ? " has-pace" : ""}">${quotaCellValue(escapeHtml(remainingMoney(month.spent)), monthPill)}<span class="quota-cell-label" title="${escapeHtml(openRouterMonthSentence(month))}">${label}</span></div>${quotaBar(month.percent, month.window, now, refreshedAt, `${rowKey}:month`)}${out ? `<span class="quota-cell-sub">${escapeHtml(out)}</span>` : ""}</div>` }];
   }
   const total = openRouterPeriodWindow(quota, null);
@@ -1522,7 +1532,9 @@ function renderQuotas(data: Dashboard): void {
   if (activeQuotaTooltip?.anchor.closest("#quota-grid")) closeActiveQuotaTooltip();
   const grid = $("#quota-grid") as HTMLElement;
   // Re-rendering replaces the row buttons; keep keyboard focus on the same row's button and the list where it was.
-  const focusKey = document.activeElement instanceof HTMLElement && grid.contains(document.activeElement) ? document.activeElement.closest<HTMLElement>("[data-focus-key]")?.dataset.focusKey : undefined;
+  const focused = document.activeElement instanceof HTMLElement && grid.contains(document.activeElement) ? document.activeElement : null;
+  const focusKey = focused?.closest<HTMLElement>("[data-focus-key]")?.dataset.focusKey;
+  const focusRowKey = focused?.closest<HTMLElement>("[data-row-key]")?.dataset.rowKey;
   const scrollTop = grid.scrollTop;
   const rows = providerOrder.filter((id) => data.providers[id]?.enabled).map((id) => quotaRows(id, data.providers[id], data.quotas[id])).join("");
   grid.innerHTML = rows ? `${quotaColumnsHeader()}${rows}` : `<div class="quota-empty-row">No providers enabled. Open Settings to begin.</div>`;
@@ -1533,7 +1545,7 @@ function renderQuotas(data: Dashboard): void {
     suppressQuotaTooltipFocus = !tooltipWasOpen;
     // OpenRouter's buttons are keyed "openrouter" or "openrouter:<key>" as its key count changes; either finds the one row.
     const [control, row] = focusKey.split(":");
-    const fallbackKey = quotaFocusFallbackKey(focusKey);
+    const fallbackKey = quotaFocusFallbackKey(focusKey, focusRowKey);
     const target = grid.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(focusKey)}"]`)
       ?? ((control === "refresh" || control === "toggle") && row === "openrouter" ? grid.querySelector<HTMLElement>(`[data-focus-key="${control}:openrouter"], [data-focus-key^="${control}:openrouter:"]`) : null)
       ?? (fallbackKey ? grid.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(fallbackKey)}"]`) : null);

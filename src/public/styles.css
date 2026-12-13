@@ -689,7 +689,9 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
    narrow screen's reversed reading keeps the pill just before the value. A reading with a pill shows overflow for the
    pill's focus ring and tap area; its label is cut on its own, before the pill or value. */
 .quota-cell-reading.has-pace { overflow: visible; }
-.quota-cell-paced { flex: 0 0 auto; display: inline-flex; align-items: baseline; gap: 5px; min-width: 0; }
+/* As the value alone does, the pair keeps its width up to the reading's; past that the value cuts itself, not the pill. */
+.quota-cell-paced { flex: 0 0 auto; display: inline-flex; align-items: baseline; gap: 5px; max-width: 100%; min-width: 0; }
+.quota-cell-paced .quota-cell-value { flex: 0 1 auto; }
 .quota-cell-paced .quota-pace { align-self: center; }
 .quota-pacing.has-pace { align-items: center; }
 /* The pill sits closer to the reading it leads than the readings sit to each other. */
