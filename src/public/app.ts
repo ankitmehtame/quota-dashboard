@@ -708,6 +708,17 @@ function bindRefreshTooltip(buttonId: string, tooltipId: string): void {
   // A click or key press that refreshes closes the popup: the button is disabled while it refreshes, so the pointer
   // leaving or focus moving on would not close it.
   button.addEventListener("click", () => { if (activeQuotaTooltip?.tooltip === tooltip) closeActiveQuotaTooltip(); });
+  // A popup taller than the screen scrolls inside itself (Refresh usage with many hosts). It closes when focus leaves the
+  // button, so from the keyboard the button's arrow, page and Home/End keys scroll it instead of the page.
+  button.addEventListener("keydown", (event) => {
+    if (activeQuotaTooltip?.tooltip !== tooltip || tooltip.scrollHeight <= tooltip.clientHeight) return;
+    const page = Math.max(40, tooltip.clientHeight - 40);
+    const steps: Record<string, number> = { ArrowDown: 40, ArrowUp: -40, PageDown: page, PageUp: -page, End: tooltip.scrollHeight, Home: -tooltip.scrollHeight };
+    const step = steps[event.key];
+    if (step === undefined || event.altKey || event.ctrlKey || event.metaKey) return;
+    event.preventDefault();
+    tooltip.scrollTop += step;
+  });
 }
 
 function formatRenewalDate(iso: string | null | undefined, includeTime = false): string | null {
