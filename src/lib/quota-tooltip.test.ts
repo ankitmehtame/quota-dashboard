@@ -138,6 +138,9 @@ test("summary rings open the quota tooltip, draw exact arcs, and keep their text
   // Like the value alone, the pair is no wider than the reading, and past that the value cuts itself, not the pill.
   assert.match(styles, /\.quota-cell-paced\s*\{[^}]*flex:\s*0 0 auto;\s*display:\s*inline-flex;[^}]*max-width:\s*100%;\s*min-width:\s*0/);
   assert.match(styles, /\.quota-cell-paced \.quota-cell-value\s*\{\s*flex:\s*0 1 auto;\s*\}/);
+  // A bar's pill sits above the bar's tick (z-index 2), whose press area reaches into the lines beside the bar.
+  assert.match(styles, /\.quota-now-marker\s*\{[^}]*z-index:\s*2;/);
+  assert.match(styles, /\.quota-cell-paced \.quota-pace, \.quota-pacing\.has-pace \.quota-pace\s*\{\s*z-index:\s*3;\s*\}/);
   assert.match(styles, /\.quota-cell-label\s*\{[^}]*min-width:\s*0;\s*overflow:\s*hidden;\s*text-overflow:\s*ellipsis/);
   // Below 375px the pill drops to its coloured icon so countdowns still fit beside it.
   assert.match(styles, /@media \(max-width: 374px\) \{\s*\.quota-pace, \.quota-pace:hover \{ padding: 0; border: 0; background: none; \}/);

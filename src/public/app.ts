@@ -1005,7 +1005,9 @@ function quotaPacePill(percent: number, window: QuotaWindow, now: number, refres
   if (pace === null) return "";
   const text = PACE_TEXT[pace];
   // When the projection sets the pace, the readings alone may not show why, so the tooltip says so.
-  const detail = usedUp ? "The balance is used up" : runsOut ? "At this rate the balance runs out before the reset" : text.detail;
+  // An old snapshot's run-out may have passed by now, as its projection line then says.
+  const detail = usedUp ? "The balance is used up" : !runsOut ? text.detail
+    : balance!.runsOut! <= now ? "At the snapshot's rate the balance ran out before the reset" : "At this rate the balance runs out before the reset";
   // quotaNowPosition found the window's start and reset, so its span is known.
   const span = quotaWindowSpan(window)!;
   const projection = quotaPaceProjection(pace, used, elapsed, position, span.start, span.end, now, balance);

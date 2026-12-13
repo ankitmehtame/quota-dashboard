@@ -693,6 +693,9 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
 .quota-cell-paced { flex: 0 0 auto; display: inline-flex; align-items: baseline; gap: 5px; max-width: 100%; min-width: 0; }
 .quota-cell-paced .quota-cell-value { flex: 0 1 auto; }
 .quota-cell-paced .quota-pace { align-self: center; }
+/* A bar's tick (z-index 2) reaches past the bar into the line above and below it; a pill there stays on top of it, so a
+   press on the pill opens the pill and not the tick. */
+.quota-cell-paced .quota-pace, .quota-pacing.has-pace .quota-pace { z-index: 3; }
 .quota-pacing.has-pace { align-items: center; }
 /* The pill sits closer to the reading it leads than the readings sit to each other. */
 .quota-pacing.has-pace .quota-pace { margin-right: -6px; }
