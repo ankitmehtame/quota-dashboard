@@ -28,6 +28,16 @@ test("quota rerenders close active card tooltips without closing the header tool
   assert.ok(body.indexOf("bindQuotaTooltips()") < body.indexOf(".focus({ preventScroll: true })"));
 });
 
+test("a tap on the text beside a ring opens the ring's tooltip instead of the row", () => {
+  const click = app.slice(app.indexOf('$("#quota-grid").addEventListener("click"'), app.indexOf('$("#quota-more").addEventListener("click"'));
+  const ring = click.indexOf('closest(".quota-cell.has-ring")');
+  assert.ok(ring > 0);
+  assert.match(click.slice(ring), /quotaTooltipOpeners\.get\(ring\)[\s\S]*return;/);
+  assert.ok(ring < click.indexOf("toggleQuotaRow(key)"));
+  // Anything else on the summary, such as the provider's name and icon, still opens the row.
+  assert.match(click, /closest\("\.quota-row-summary"\)[^\n]*dataset\.rowKey;\s*if \(key\)\s*toggleQuotaRow\(key\);/);
+});
+
 test("summary rings open the quota tooltip, draw exact arcs, and keep their text on one line each beside the ring", () => {
   const bind = app.slice(app.indexOf("function bindQuotaTooltips("), app.indexOf("function positionHostStatusPopover("));
   assert.match(bind, /\.quota-ring/);
