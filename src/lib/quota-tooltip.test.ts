@@ -128,6 +128,10 @@ test("summary rings open the quota tooltip, draw exact arcs, and keep their text
   assert.match(styles, /\.quota-ring-text\s*\{[^}]*flex:\s*1 1 0;[^}]*min-width:\s*0/);
   // A line too long for the cell ends in an ellipsis instead of taking another; the tooltip has it in full.
   assert.match(styles, /\.quota-cell\.has-ring \.quota-cell-label, \.quota-cell\.has-ring \.quota-cell-sub\s*\{[^}]*text-overflow:\s*ellipsis;\s*white-space:\s*nowrap/);
+  // A line with a pace pill shows overflow for the pill's focus ring, so it resets its minimum width to stay inside the
+  // cell, and its text cuts itself.
+  assert.match(styles, /\.quota-cell\.has-ring \.quota-cell-sub\.has-pace\s*\{[^}]*min-width:\s*0;\s*overflow:\s*visible/);
+  assert.match(styles, /\.quota-cell-sub\.has-pace \.quota-cell-sub-text\s*\{[^}]*min-width:\s*0;\s*overflow:\s*hidden;\s*text-overflow:\s*ellipsis/);
   assert.doesNotMatch(styles, /\.quota-cell\.has-ring[^{]*\{[^}]*line-clamp/);
 });
 

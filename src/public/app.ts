@@ -856,9 +856,9 @@ function quotaFocusFallbackKey(focusKey: string): string | null {
 }
 
 /** A summary cell drawn as a ring, with its name over a second line: the pace pill, when the window's timing is known,
- * then the countdown, group or run-out date. */
-function quotaRingCell(percent: number, window: QuotaWindow, now: number, refreshedAt: string | undefined, text: { id: string; title: string; used: string; label: string; labelTitle?: string; sub?: string; tone?: string; heading?: string }): string {
-  const pace = quotaPacePill(percent, window, now, refreshedAt, text.id, text.title);
+ * then the countdown, group or run-out date. `readAt` is when the share was read, if not the row's snapshot. */
+function quotaRingCell(percent: number, window: QuotaWindow, now: number, refreshedAt: string | undefined, text: { id: string; title: string; used: string; label: string; labelTitle?: string; sub?: string; tone?: string; heading?: string; readAt?: string }): string {
+  const pace = quotaPacePill(percent, window, now, text.readAt ?? refreshedAt, text.id, text.title);
   const sub = pace || text.sub ? `<span class="quota-cell-sub${pace ? " has-pace" : ""}">${pace}${text.sub ? `<span class="quota-cell-sub-text">${escapeHtml(text.sub)}</span>` : ""}</span>` : "";
   return `<div class="quota-cell has-ring${text.tone ? ` is-${text.tone}` : ""}">${quotaRing(percent, window, now, refreshedAt, text)}<div class="quota-ring-text">${quotaCellHeading(text.heading)}<span class="quota-cell-label"${text.labelTitle ? ` title="${escapeHtml(text.labelTitle)}"` : ""}>${escapeHtml(text.label)}</span>${sub}</div></div>`;
 }
@@ -1051,7 +1051,9 @@ function openRouterSummaryCells(quota: Quota, now: number, refreshedAt: string |
     // The run-out date leads the label on wide screens so a narrow column cuts the balance, not the date; below 900px
     // it moves to the line under the bar, where countdowns go.
     const out = month.runsOut === null ? "" : `out ~${shortDate(month.runsOut)}`;
-    if (visual === "ring") return [{ column: "other", meter: true, html: quotaRingCell(month.percent, month.window, now, refreshedAt, { id: `${rowKey}:month`, title: named("Monthly spend"), heading, used: `${ringUsed(month.percent)} · ${openRouterMonthSentence(month)}`,
+    if (visual === "ring") return [{ column: "other", meter: true, html: quotaRingCell(month.percent, month.window, now, refreshedAt, { id: `${rowKey}:month`, title: named("Monthly spend"), heading,
+      // Rows sharing a balance read their pooled spend at one time, so their paces agree as their run-out dates do.
+      readAt: quota?.sharedFetchedAt, used: `${ringUsed(month.percent)} · ${openRouterMonthSentence(month)}`,
       label: `${remainingMoney(month.spent)} this month`, labelTitle: openRouterMonthSentence(month), sub: out || `${remainingMoney(month.balance)} left`, tone: out ? "warning" : "" }) }];
     const label = out ? `<span class="quota-cell-inline-reset">${escapeHtml(out)} · </span>${escapeHtml(`${remainingMoney(month.balance)} left`)}` : escapeHtml(`this month · ${remainingMoney(month.balance)} left`);
     return [{ column: "other", meter: true, html: `<div class="quota-cell${out ? " is-warning" : ""}"><div class="quota-cell-reading"><span class="quota-cell-value">${escapeHtml(remainingMoney(month.spent))}</span><span class="quota-cell-label" title="${escapeHtml(openRouterMonthSentence(month))}">${label}</span></div>${quotaBar(month.percent, month.window, now, refreshedAt, `${rowKey}:month`)}${out ? `<span class="quota-cell-sub">${escapeHtml(out)}</span>` : ""}</div>` }];
