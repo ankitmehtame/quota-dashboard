@@ -361,9 +361,14 @@ test("Antigravity cards name every agy bucket and show no reset that is unknown 
     ] },
   ] } } });
   assert.deepEqual(collapsed(daily), ["60% daily max · Gemini Models", "23% weekly max · Gemini Models"]);
-  // A shown window missing: no Gemini 5-hour or weekly window, and no Claude and GPT weekly window.
+  // One group missing.
   assert.deepEqual(collapsed(busy.filter((window) => window.group === "Gemini Models")), ["50% 5h max · Gemini Models", "23% weekly max · Gemini Models"]);
   assert.deepEqual(collapsed(busy.filter((window) => window.group !== "Gemini Models")), ["90% 5h max · Claude and GPT models", "0% weekly max · Claude and GPT models"]);
+  // Both groups present but one shown window missing: Gemini's 5-hour, Gemini's weekly, or Claude and GPT's weekly.
+  const without = (name: string) => collapsed(busy.filter((window) => window.name !== name));
+  assert.deepEqual(without("Gemini Models · Five Hour Limit"), ["90% 5h max · Claude and GPT models", "23% weekly max · Gemini Models"]);
+  assert.deepEqual(without("Gemini Models · Weekly Limit"), ["90% 5h max · Claude and GPT models", "0% weekly max · Claude and GPT models"]);
+  assert.deepEqual(without("Claude and GPT models · Weekly Limit"), ["90% 5h max · Claude and GPT models", "23% weekly max · Gemini Models"]);
   // A cached reading whose 5-hour reset has since passed keeps its bar but not its countdown.
   const cached = render({ windows: windows.map((window) => window.windowSeconds === 18_000 ? { ...window, resetAt: iso(-hour), windowEnd: iso(-hour) } : window) });
   assert.ok(cached.includes("50%"));
