@@ -5,7 +5,7 @@ import { runInNewContext } from "node:vm";
 
 const app = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
 const formatter = app.slice(app.indexOf("function formatHeaderRefresh("), app.indexOf("function renderHeaderRefresh("));
-const renderer = app.slice(app.indexOf("function formatRefreshTime("), app.indexOf("/** A refresh button's popup opens on mouse hover"));
+const renderer = app.slice(app.indexOf("function formatHeaderRefresh("), app.indexOf("/** A refresh button's popup opens on mouse hover"));
 const styles = readFileSync(new URL("../public/styles.css", import.meta.url), "utf8");
 const html = readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
 const now = Date.parse("2026-10-09T12:00:00.000Z");
@@ -18,14 +18,14 @@ function format(iso?: string): string {
 test("header refresh label formats completed time units and invalid timestamps", () => {
   assert.equal(format("2026-10-09T12:00:00.000Z"), "Refreshed just now");
   assert.equal(format("2026-10-09T11:36:00.000Z"), "Refreshed 24m ago");
-  assert.equal(format("2026-10-09T10:55:00.000Z"), "Refreshed 1h 5m ago");
-  assert.equal(format("2026-10-07T08:00:00.000Z"), "Refreshed 2d 4h ago");
+  assert.equal(format("2026-10-09T10:55:00.000Z"), "Refreshed 1h 05m ago");
+  assert.equal(format("2026-10-07T08:00:00.000Z"), "Refreshed 2d 04h ago");
   assert.equal(format("2026-10-09T11:59:00.001Z"), "Refreshed just now");
   assert.equal(format("2026-10-09T11:59:00.000Z"), "Refreshed 1m ago");
   assert.equal(format("2026-10-09T11:00:00.001Z"), "Refreshed 59m ago");
-  assert.equal(format("2026-10-09T11:00:00.000Z"), "Refreshed 1h 0m ago");
+  assert.equal(format("2026-10-09T11:00:00.000Z"), "Refreshed 1h 00m ago");
   assert.equal(format("2026-10-08T12:00:00.001Z"), "Refreshed 23h 59m ago");
-  assert.equal(format("2026-10-08T12:00:00.000Z"), "Refreshed 1d 0h ago");
+  assert.equal(format("2026-10-08T12:00:00.000Z"), "Refreshed 1d 00h ago");
   assert.equal(format("2026-10-09T12:01:00.000Z"), "Refreshed just now");
   assert.equal(format("not-a-date"), "Refreshed —");
   assert.equal(format(undefined), "Refreshed —");
@@ -42,7 +42,7 @@ test("Refresh all's icon is green within the hour and yellow after it, and its p
   };
   const context = {
     Date: FixedDate,
-    Intl: { DateTimeFormat: class { format() { return "Oct 9, 11:36"; } } },
+    formatDateTime: () => "Oct 9, 11:36",
     state, escapeHtml: String, activeQuotaTooltip: null as { tooltip: unknown } | null,
     positionQuotaTooltip: (...args: unknown[]) => positioned.push(args),
     document: { getElementById: (id: string) => id === "refresh-button" ? button : id === "refresh-freshness" ? tooltip : null },
@@ -63,13 +63,13 @@ test("Refresh all's icon is green within the hour and yellow after it, and its p
   context.activeQuotaTooltip = { tooltip };
   render();
   assert.deepEqual([...classes], ["is-stale"]);
-  assert.equal(tooltip.innerHTML, "<strong>Refreshed 1h 5m ago</strong> <span>Oct 9, 11:36</span> <span>Over an hour old</span>");
+  assert.equal(tooltip.innerHTML, "<strong>Refreshed 1h 05m ago</strong> <span>Oct 9, 11:36</span> <span>Over an hour old</span>");
   assert.deepEqual(positioned, [[button, tooltip]], "an open popup is placed again for its new text");
 
   // A refresh's status (Refresh all has no native title) is the popup's last line.
   button.dataset.status = "Usage refresh failed";
   render();
-  assert.equal(tooltip.innerHTML, "<strong>Refreshed 1h 5m ago</strong> <span>Oct 9, 11:36</span> <span>Over an hour old</span> <span>Usage refresh failed</span>");
+  assert.equal(tooltip.innerHTML, "<strong>Refreshed 1h 05m ago</strong> <span>Oct 9, 11:36</span> <span>Over an hour old</span> <span>Usage refresh failed</span>");
   delete button.dataset.status;
 
   // An unknown time shows neither colour.
@@ -109,7 +109,7 @@ test("Refresh usage's icon follows the newest active host's run, and its popup l
     // The server's clock, which the popup measures ages on; the browser's (Date.now) can differ.
     serverNow: now,
     estimatedServerNow: () => context.serverNow,
-    Intl: { DateTimeFormat: class { format(date: Date) { return date.toISOString().slice(11, 16); } } },
+    formatDateTime: (iso: string) => new Date(iso).toISOString().slice(11, 16),
     state, escapeHtml: String, activeQuotaTooltip: null, positionQuotaTooltip() {},
     document: { getElementById: (id: string) => id === "usage-refresh-button" ? button : id === "usage-refresh-freshness" ? tooltip : null },
   };
@@ -136,8 +136,8 @@ test("Refresh usage's icon follows the newest active host's run, and its popup l
   assert.deepEqual([...classes], ["is-fresh"]);
   assert.equal(tooltip.innerHTML, "<strong>Refreshed 24m ago</strong> <span>11:36</span>"
     + " <span>ubclient: 24m ago · 11:36</span> <span>pi: 1h 30m ago · 10:30 · not reachable</span>"
-    + " <span>mini: 1h 45m ago · 10:15 · over an hour old</span> <span>nas: 2h 0m ago · 10:00 · error</span>"
-    + " <span>laptop: 3h 0m ago · 09:00 · offline</span> <span>vps: no run yet</span>");
+    + " <span>mini: 1h 45m ago · 10:15 · over an hour old</span> <span>nas: 2h 00m ago · 10:00 · error</span>"
+    + " <span>laptop: 3h 00m ago · 09:00 · offline</span> <span>vps: no run yet</span>");
 
   // A run stamped more than a minute ahead is not the newest: it cannot keep the icon green for usage over an hour
   // old. A minute ahead is clock noise and still counts.
@@ -147,8 +147,8 @@ test("Refresh usage's icon follows the newest active host's run, and its popup l
   ] } };
   render();
   assert.deepEqual([...classes], ["is-stale"]);
-  assert.equal(tooltip.innerHTML, "<strong>Refreshed 2h 0m ago</strong> <span>10:00</span> <span>Over an hour old</span>"
-    + " <span>fast: just now · 14:00 · clock ahead</span> <span>local: 2h 0m ago · 10:00 · over an hour old</span>");
+  assert.equal(tooltip.innerHTML, "<strong>Refreshed 2h 00m ago</strong> <span>10:00</span> <span>Over an hour old</span>"
+    + " <span>fast: just now · 14:00 · clock ahead</span> <span>local: 2h 00m ago · 10:00 · over an hour old</span>");
   state.dashboard = { usage: { hosts: [{ hostId: "local", generatedAt: "2026-10-09T12:01:00.000Z", status: "ok" }] } };
   render();
   assert.deepEqual([...classes], ["is-fresh"]);
@@ -163,8 +163,8 @@ test("Refresh usage's icon follows the newest active host's run, and its popup l
   ] } };
   render();
   assert.deepEqual([...classes], ["is-stale"]);
-  assert.equal(tooltip.innerHTML, "<strong>Refreshed 2h 0m ago</strong> <span>09:55</span> <span>Over an hour old</span>"
-    + " <span>fast: just now · 11:59 · clock ahead</span> <span>local: 2h 0m ago · 09:55 · over an hour old</span>");
+  assert.equal(tooltip.innerHTML, "<strong>Refreshed 2h 00m ago</strong> <span>09:55</span> <span>Over an hour old</span>"
+    + " <span>fast: just now · 11:59 · clock ahead</span> <span>local: 2h 00m ago · 09:55 · over an hour old</span>");
   context.serverNow = now;
 
   // With only a run stamped ahead there is no known time.
@@ -178,8 +178,8 @@ test("Refresh usage's icon follows the newest active host's run, and its popup l
   button.dataset.status = "Waiting for fresh usage from laptop…";
   render();
   assert.deepEqual([...classes], ["is-stale"]);
-  assert.equal(tooltip.innerHTML, "<strong>Refreshed 1h 5m ago</strong> <span>10:55</span> <span>Over an hour old</span>"
-    + " <span>laptop: 1h 5m ago · 10:55 · over an hour old</span> <span>Waiting for fresh usage from laptop…</span>");
+  assert.equal(tooltip.innerHTML, "<strong>Refreshed 1h 05m ago</strong> <span>10:55</span> <span>Over an hour old</span>"
+    + " <span>laptop: 1h 05m ago · 10:55 · over an hour old</span> <span>Waiting for fresh usage from laptop…</span>");
 });
 
 test("a long press on Refresh all opens its popup and does not refresh; a tap or a scroll does neither", () => {

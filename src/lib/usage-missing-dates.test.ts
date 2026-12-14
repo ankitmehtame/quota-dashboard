@@ -25,9 +25,12 @@ test("missing calendar dates group across leap days and year boundaries", () => 
   assert.deepEqual(Array.from(result), ["2024-02-28 to 2024-03-01", "2025-12-31 to 2026-01-01", "2026-01-04"]);
 });
 
-test("missing dates use default locale with year and stable UTC calendar labels", () => {
-  const formatter = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "2-digit", day: "2-digit", timeZone: "UTC" });
-  assert.deepEqual(Array.from(evaluate('missingUsageDateRanges(["2026-09-18"])')), [formatter.format(new Date("2026-09-18T12:00:00Z"))]);
+test("missing dates read as weekday, day and month, with the year only when it is not this year", () => {
+  const thisYear = new Date().getFullYear();
+  const [older, current] = Array.from(evaluate(`missingUsageDateRanges(["${thisYear}-09-18", "${thisYear - 1}-09-16", "${thisYear - 1}-09-17"])`)) as string[];
+  const weekday = (date: string) => new Intl.DateTimeFormat("en-US", { weekday: "short", timeZone: "UTC" }).format(new Date(`${date}T12:00:00Z`));
+  assert.equal(older, `${weekday(`${thisYear - 1}-09-16`)}, 16 Sep ${thisYear - 1} to ${weekday(`${thisYear - 1}-09-17`)}, 17 Sep ${thisYear - 1}`);
+  assert.equal(current, `${weekday(`${thisYear}-09-18`)}, 18 Sep`);
 });
 
 test("details appear only for the incomplete-range branch", () => {
