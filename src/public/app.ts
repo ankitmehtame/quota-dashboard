@@ -562,7 +562,10 @@ function dateFormatter(options: Intl.DateTimeFormatOptions): Intl.DateTimeFormat
   const now = Date.now();
   if (!(Math.abs(now - memo.zoneReadAt) < 60_000)) {
     const zone = new Intl.DateTimeFormat().resolvedOptions().timeZone;
-    if (zone !== memo.zone) memo.cache.clear();
+    if (zone !== memo.zone) {
+      memo.cache.clear();
+      memo.clears += 1;
+    }
     memo.zone = zone;
     memo.zoneReadAt = now;
   }
@@ -575,6 +578,7 @@ function dateFormatter(options: Intl.DateTimeFormatOptions): Intl.DateTimeFormat
     const zone = options.timeZone ? memo.zone : formatter.resolvedOptions().timeZone;
     if (zone !== memo.zone) {
       memo.cache.clear();
+      memo.clears += 1;
       memo.zone = zone;
       memo.zoneReadAt = now;
     }
@@ -583,7 +587,8 @@ function dateFormatter(options: Intl.DateTimeFormatOptions): Intl.DateTimeFormat
   return formatter;
 }
 // A property rather than a const beside it, so the tests can load this code more than once into one context.
-dateFormatter.memo = { cache: new Map<string, Intl.DateTimeFormat>(), zone: "", zoneReadAt: -Infinity };
+// `clears` counts the times the cache started over, so a caller can tell a zone change happened while it formatted.
+dateFormatter.memo = { cache: new Map<string, Intl.DateTimeFormat>(), zone: "", zoneReadAt: -Infinity, clears: 0 };
 
 /** The browser-local calendar day a time falls on, as a count of days, so two times compare by day. */
 function localDayNumber(date: Date): number {
@@ -608,6 +613,14 @@ function formatCalendarDay(value: string, weekday = true): string {
  * and tomorrow are named: "Today, 14:00". A time in another year than `now` adds it: "Fri, 21 Sep 2099, 13:34".
  * `short` leaves out the weekday, for places with little room: "15 Dec, 14:00". "unknown" when it is not a time. */
 function formatDateTime(time: string | number | null | undefined, now = estimatedServerNow(), short = false): string {
+  const clears = dateFormatter.memo.clears;
+  const text = formatDateTimeOnce(time, now, short);
+  // A zone change noticed partway through could pair one zone's clock with another's day. Formatting again then
+  // uses only formatters made in the new zone.
+  return dateFormatter.memo.clears === clears ? text : formatDateTimeOnce(time, now, short);
+}
+
+function formatDateTimeOnce(time: string | number | null | undefined, now: number, short: boolean): string {
   const timestamp = typeof time === "string" ? Date.parse(time) : time ?? NaN;
   if (!Number.isFinite(timestamp)) return "unknown";
   const date = new Date(timestamp);
