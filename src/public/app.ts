@@ -1615,6 +1615,11 @@ function sizePageScrollPadding(): void {
 function sizeQuotaPanel(): void {
   const grid = $("#quota-grid") as HTMLElement | null;
   if (!grid) return;
+  // What the list scrolls into view stops below its sticky column titles, as tall as they are drawn (larger text makes
+  // them taller than the stylesheet's fallback), with room for a focus ring drawn outside the control (a 2px outline 1px
+  // off); with the titles hidden on phones, the stylesheet's own value applies.
+  const titles = grid.querySelector<HTMLElement>(".quota-columns");
+  grid.style.scrollPaddingTop = titles && titles.offsetParent !== null ? `${Math.ceil(titles.getBoundingClientRect().height) + 4}px` : "";
   // The same width at which rows switch to their stacked layout (styles.css).
   const phone = window.matchMedia("(max-width: 720px)").matches;
   const top = grid.getBoundingClientRect().top + window.scrollY;
