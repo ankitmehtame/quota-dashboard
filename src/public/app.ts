@@ -568,7 +568,18 @@ function dateFormatter(options: Intl.DateTimeFormatOptions): Intl.DateTimeFormat
   }
   const key = JSON.stringify(options);
   let formatter = memo.cache.get(key);
-  if (!formatter) memo.cache.set(key, formatter = new Intl.DateTimeFormat("en-US", options));
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat("en-US", options);
+    // One made between zone reads may be in a newer zone than the cache. The cache then starts over in that zone, so
+    // every cached formatter without a zone of its own is always in memo.zone, and a change back is noticed.
+    const zone = options.timeZone ? memo.zone : formatter.resolvedOptions().timeZone;
+    if (zone !== memo.zone) {
+      memo.cache.clear();
+      memo.zone = zone;
+      memo.zoneReadAt = now;
+    }
+    memo.cache.set(key, formatter);
+  }
   return formatter;
 }
 // A property rather than a const beside it, so the tests can load this code more than once into one context.
