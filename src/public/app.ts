@@ -1532,13 +1532,15 @@ function quotaColumnsHeader(): string {
 }
 
 /** Whether a control in the quota list is in the list's view, wholly or, with `partly`, at least in part. The view is
- * inside the list, below its sticky column titles and above the fade over its last rows (the list's scroll padding), and
- * inside the window below the sticky top bar (the page's scroll padding). */
+ * inside the list, below its sticky column titles (the list's scroll padding), and inside the window below the sticky top
+ * bar (the page's scroll padding). Being wholly in view also means being above the fade over the list's last rows (its
+ * bottom scroll padding); a control under the fade still shows, so it is partly in view. */
 function inQuotaView(control: HTMLElement, grid: HTMLElement, partly = false): boolean {
   const box = control.getBoundingClientRect();
   const list = grid.getBoundingClientRect();
   const top = Math.max(list.top + (parseFloat(getComputedStyle(grid).scrollPaddingTop) || 0), parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop) || 0);
-  const bottom = Math.min(list.bottom - (parseFloat(getComputedStyle(grid).scrollPaddingBottom) || 0), window.innerHeight);
+  const fade = partly ? 0 : parseFloat(getComputedStyle(grid).scrollPaddingBottom) || 0;
+  const bottom = Math.min(list.bottom - fade, window.innerHeight);
   // With the list wholly under the top bar or below the window, nothing of it is in view.
   if (bottom <= top) return false;
   return partly ? box.bottom > top && box.top < bottom : box.top >= top && box.bottom <= bottom;
@@ -1561,9 +1563,12 @@ function renderQuotas(data: Dashboard): void {
   const scrollTop = grid.scrollTop;
   const rows = providerOrder.filter((id) => data.providers[id]?.enabled).map((id) => quotaRows(id, data.providers[id], data.quotas[id])).join("");
   grid.innerHTML = rows ? `${quotaColumnsHeader()}${rows}` : `<div class="quota-empty-row">No providers enabled. Open Settings to begin.</div>`;
-  // Size the list for its new rows before restoring its scroll and following focus, so both measure the list as shown.
+  // Size the list for its new rows before restoring its scroll and following focus, so both measure the list as shown, and
+  // mark whether rows are below for the restored scroll (sizing marked it for the top), as the fade's scroll padding the
+  // focus check reads depends on it.
   sizeQuotaPanel();
   grid.scrollTop = scrollTop;
+  updateQuotaMore();
   // Bind first so restoring focus to a reset chip can reopen its tooltip.
   bindQuotaTooltips();
   if (focusKey) {

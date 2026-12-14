@@ -38,6 +38,8 @@ test("quota rerenders close active card tooltips without closing the header tool
   // The list is sized for its new rows before its scroll is restored and focus is followed, so both measure it as shown.
   assert.ok(render.indexOf("sizeQuotaPanel()") > render.indexOf(".innerHTML") && render.indexOf("sizeQuotaPanel()") < render.indexOf("grid.scrollTop = scrollTop"));
   assert.ok(render.indexOf("sizeQuotaPanel()") < render.indexOf("inQuotaView(target, grid)"));
+  // Whether rows are below, and so the fade's scroll padding, is marked for the restored scroll before the focus check.
+  assert.match(render, /sizeQuotaPanel\(\);\s*grid\.scrollTop = scrollTop;\s*updateQuotaMore\(\);/);
   assert.match(body, /if \(target && document\.activeElement === target && \(fallback \|\| \(focusWasInView && !inQuotaView\(target, grid\)\)\)\)\s*target\.scrollIntoView\(\{ block: "nearest" \}\);/);
   // That scroll may move the page too, so the page keeps what it scrolls to clear of the sticky top bar: its scroll
   // padding follows the bar's height while the bar sticks, and is dropped when it does not.
@@ -48,7 +50,8 @@ test("quota rerenders close active card tooltips without closing the header tool
   assert.match(styles, /\.has-sticky-bar #top \{ scroll-margin-top: 0; \}/);
   // What the list scrolls into view stops above the fade over its last rows, which the view check leaves out too.
   assert.match(styles, /\.quota-grid\.has-more \{ scroll-padding-bottom: 36px; [^}]*mask-image: linear-gradient\(to bottom, #000 calc\(100% - 36px\)/);
-  assert.match(app, /list\.bottom - \(parseFloat\(getComputedStyle\(grid\)\.scrollPaddingBottom\) \|\| 0\)/);
+  // A control under the fade still shows, so it counts as partly in view and is followed when a redraw moves it.
+  assert.match(app, /const fade = partly \? 0 : parseFloat\(getComputedStyle\(grid\)\.scrollPaddingBottom\) \|\| 0;\s*const bottom = Math\.min\(list\.bottom - fade, window\.innerHeight\);/);
 });
 
 test("a tap on the text beside a ring opens the ring's tooltip instead of the row", () => {
