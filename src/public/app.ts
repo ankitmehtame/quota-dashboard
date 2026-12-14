@@ -554,16 +554,25 @@ function formatDay(date: Date, options: { weekday?: boolean; year?: boolean; tim
 }
 
 /** An English formatter for these options, made once: a minute's redraw formats many times, and making one is slow. A
- * formatter keeps the zone it was made in, so the key holds the browser's current offset: a tab left open across a
- * zone or daylight-saving change gets new formatters rather than showing the old zone. */
+ * formatter keeps the zone it was made in, so at most once a minute the browser's zone is read again and a new zone
+ * empties the cache: a tab left open across a zone change stops showing the old one. The zone's name is compared, not
+ * its offset, as zones can share today's offset and differ on other dates (Denver and Phoenix in January). */
 function dateFormatter(options: Intl.DateTimeFormatOptions): Intl.DateTimeFormat {
-  const key = `${new Date().getTimezoneOffset()}|${JSON.stringify(options)}`;
-  let formatter = dateFormatter.cache.get(key);
-  if (!formatter) dateFormatter.cache.set(key, formatter = new Intl.DateTimeFormat("en-US", options));
+  const memo = dateFormatter.memo;
+  const now = Date.now();
+  if (!(Math.abs(now - memo.zoneReadAt) < 60_000)) {
+    const zone = new Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (zone !== memo.zone) memo.cache.clear();
+    memo.zone = zone;
+    memo.zoneReadAt = now;
+  }
+  const key = JSON.stringify(options);
+  let formatter = memo.cache.get(key);
+  if (!formatter) memo.cache.set(key, formatter = new Intl.DateTimeFormat("en-US", options));
   return formatter;
 }
 // A property rather than a const beside it, so the tests can load this code more than once into one context.
-dateFormatter.cache = new Map<string, Intl.DateTimeFormat>();
+dateFormatter.memo = { cache: new Map<string, Intl.DateTimeFormat>(), zone: "", zoneReadAt: -Infinity };
 
 /** The browser-local calendar day a time falls on, as a count of days, so two times compare by day. */
 function localDayNumber(date: Date): number {
