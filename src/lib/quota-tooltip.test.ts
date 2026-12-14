@@ -33,12 +33,22 @@ test("quota rerenders close active card tooltips without closing the header tool
   // away from focus does not jump back at each redraw.
   // Any part of it in view before the redraw counts, so a control a few pixels clipped is still followed.
   assert.match(render, /const focusWasInView = focused \? inQuotaView\(focused, grid, true\) : false;[^]*?\.innerHTML\s*=/);
-  assert.match(app, /return partly \? box\.bottom > top && box\.top < bottom : box\.top >= top && box\.bottom <= bottom;/);
+  // An empty view, with the list wholly under the top bar or below the window, has nothing in it.
+  assert.match(app, /if \(bottom <= top\)\s*return false;\s*return partly \? box\.bottom > top && box\.top < bottom : box\.top >= top && box\.bottom <= bottom;/);
+  // The list is sized for its new rows before its scroll is restored and focus is followed, so both measure it as shown.
+  assert.ok(render.indexOf("sizeQuotaPanel()") > render.indexOf(".innerHTML") && render.indexOf("sizeQuotaPanel()") < render.indexOf("grid.scrollTop = scrollTop"));
+  assert.ok(render.indexOf("sizeQuotaPanel()") < render.indexOf("inQuotaView(target, grid)"));
   assert.match(body, /if \(target && document\.activeElement === target && \(fallback \|\| \(focusWasInView && !inQuotaView\(target, grid\)\)\)\)\s*target\.scrollIntoView\(\{ block: "nearest" \}\);/);
   // That scroll may move the page too, so the page keeps what it scrolls to clear of the sticky top bar: its scroll
   // padding follows the bar's height while the bar sticks, and is dropped when it does not.
   assert.match(app, /function sizePageScrollPadding\(\)[^]*?getComputedStyle\(bar\)\.position === "sticky"[^]*?document\.documentElement\.style\.scrollPaddingTop = sticky \? `\$\{bar\.offsetHeight\}px` : "";/);
   assert.match(app, /new ResizeObserver\(\(\) => \{\s*sizePageScrollPadding\(\);\s*sizeQuotaPanel\(\);\s*\}\)\.observe\(\$\("\.topbar"\)\)/);
+  // The brand link's target drops its own margin for the bar while the padding keeps that room, so the two do not add.
+  assert.match(app, /document\.documentElement\.classList\.toggle\("has-sticky-bar", sticky\);/);
+  assert.match(styles, /\.has-sticky-bar #top \{ scroll-margin-top: 0; \}/);
+  // What the list scrolls into view stops above the fade over its last rows, which the view check leaves out too.
+  assert.match(styles, /\.quota-grid\.has-more \{ scroll-padding-bottom: 36px; [^}]*mask-image: linear-gradient\(to bottom, #000 calc\(100% - 36px\)/);
+  assert.match(app, /list\.bottom - \(parseFloat\(getComputedStyle\(grid\)\.scrollPaddingBottom\) \|\| 0\)/);
 });
 
 test("a tap on the text beside a ring opens the ring's tooltip instead of the row", () => {
