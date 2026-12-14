@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 
 const app = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
+const dates = app.slice(app.indexOf("function localApiDate("), app.indexOf("function formatTokens("));
 const renderer = app.slice(app.indexOf("function formatFileSize("), app.indexOf("function renderColdUsageSettings("));
 const escape = app.slice(app.indexOf("const escapeHtml ="), app.indexOf("const usageSourceNames ="));
 const html = readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
@@ -39,7 +40,7 @@ test("Cursor import defaults to the local machine, posts the CSV to the chosen m
   let reloaded = 0;
   let settingsReloaded = 0;
   const response = { hostId, rows: 3, cursorRows: 2, added: 2, updated: 0, moved: 1, skipped: 1, skippedByProduct: { "grok-build": 1 }, invalid: 0, from: "2026-11-27", to: "2026-11-27", unpricedModels: [{ model: "<model>", rows: 1 }] };
-  runInNewContext(`${escape}\n${renderer}\nrenderCursorImportSettings(usage);`, {
+  runInNewContext(`${escape}\n${dates}\n${renderer}\nrenderCursorImportSettings(usage);`, {
     usage: { hosts: [{ hostId: "controller", local: true }, { hostId }] },
     bindRangeMenus() {}, closeRangeMenus() {}, showToast() {}, loadDashboard: async () => { reloaded++; }, loadSettings: async () => { settingsReloaded++; result.innerHTML = ""; result.hidden = true; },
     fetch: async (url: string, options: { body: unknown; headers: Record<string, string> }) => {
@@ -64,7 +65,7 @@ test("Cursor import defaults to the local machine, posts the CSV to the chosen m
   assert.equal(reloaded, 2);
   // Settings reload after each import so the new Cursor source toggle appears; the summary survives the redraw.
   assert.equal(settingsReloaded, 2);
-  assert.match(result.innerHTML, /Imported 2 Cursor rows for 2026-11-27 on odd-&quot;&lt;host&gt;/);
+  assert.match(result.innerHTML, /Imported 2 Cursor rows for Fri, 27 Nov(?: 2026)? on odd-&quot;&lt;host&gt;/);
   assert.match(result.innerHTML, /1 skipped: grok-build \(counted by ccusage\)/);
   assert.match(result.innerHTML, /import-stat import-warning"><span class="import-stat-value">1<\/span><span class="import-stat-label">moved host/);
   assert.match(result.innerHTML, /1 row unpriced: &lt;model&gt;\. Add it to ccusage pricingOverrides\./);

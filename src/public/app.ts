@@ -544,17 +544,28 @@ function missingUsageDetails(host: UsageHost): string {
   return ranges.length ? `<span class="usage-missing-dates"><span>Missing usage dates:</span>${ranges.map((range) => `<span>${escapeHtml(range)}</span>`).join("")}</span>` : "";
 }
 
-/** A day as the dashboard shows it, day before month whatever the locale: "14 Dec", "Mon, 14 Dec" with its weekday,
- * and "Mon, 14 Dec 2025" with its year. Names come from the browser's locale. No zone means the browser's. */
+/** A day as the dashboard shows it, day before month: "14 Dec", "Mon, 14 Dec" with its weekday, and "Mon, 14 Dec 2025"
+ * with its year. Names are English like the rest of the page, as some locales' parts read wrongly out of their own
+ * order ("17 12" for Japanese). No zone means the browser's. */
 function formatDay(date: Date, options: { weekday?: boolean; year?: boolean; timeZone?: string } = {}): string {
-  const parts = new Intl.DateTimeFormat([], { weekday: "short", day: "numeric", month: "short", year: "numeric", ...(options.timeZone ? { timeZone: options.timeZone } : {}) }).formatToParts(date);
+  const parts = dateFormatter({ weekday: "short", day: "numeric", month: "short", year: "numeric", ...(options.timeZone ? { timeZone: options.timeZone } : {}) }).formatToParts(date);
   const part = (type: Intl.DateTimeFormatPartTypes) => parts.find((item) => item.type === type)?.value ?? "";
   return `${options.weekday ? `${part("weekday")}, ` : ""}${part("day")} ${part("month")}${options.year ? ` ${part("year")}` : ""}`;
 }
 
+/** An English formatter for these options, made once: a minute's redraw formats many times, and making one is slow. */
+function dateFormatter(options: Intl.DateTimeFormatOptions): Intl.DateTimeFormat {
+  const key = JSON.stringify(options);
+  let formatter = dateFormatter.cache.get(key);
+  if (!formatter) dateFormatter.cache.set(key, formatter = new Intl.DateTimeFormat("en-US", options));
+  return formatter;
+}
+// A property rather than a const beside it, so the tests can load this code more than once into one context.
+dateFormatter.cache = new Map<string, Intl.DateTimeFormat>();
+
 /** The browser-local calendar day a time falls on, as a count of days, so two times compare by day. */
 function localDayNumber(date: Date): number {
-  const parts = new Intl.DateTimeFormat("en-US", { year: "numeric", month: "numeric", day: "numeric" }).formatToParts(date);
+  const parts = dateFormatter({ year: "numeric", month: "numeric", day: "numeric" }).formatToParts(date);
   const value = (type: Intl.DateTimeFormatPartTypes) => Number(parts.find((item) => item.type === type)?.value);
   return Date.UTC(value("year"), value("month") - 1, value("day")) / 86_400_000;
 }
@@ -578,10 +589,11 @@ function formatDateTime(time: string | number | null | undefined, now = estimate
   const timestamp = typeof time === "string" ? Date.parse(time) : time ?? NaN;
   if (!Number.isFinite(timestamp)) return "unknown";
   const date = new Date(timestamp);
-  const clock = new Intl.DateTimeFormat([], { hour: "2-digit", minute: "2-digit", hour12: state.hour12 }).format(date);
+  // An hour cycle rather than hour12, which in some engines shows midnight as "24:00".
+  const clock = dateFormatter({ hour: "2-digit", minute: "2-digit", hourCycle: state.hour12 ? "h12" : "h23" }).format(date);
   const days = localDayNumber(date) - localDayNumber(new Date(now));
   if (Math.abs(days) <= 1) return `${days < 0 ? "Yesterday" : days > 0 ? "Tomorrow" : "Today"}, ${clock}`;
-  const year = (at: Date) => new Intl.DateTimeFormat("en-US", { year: "numeric" }).format(at);
+  const year = (at: Date) => dateFormatter({ year: "numeric" }).format(at);
   return `${formatDay(date, { weekday: !short, year: year(date) !== year(new Date(now)) })}, ${clock}`;
 }
 
@@ -722,7 +734,9 @@ function renderHeaderRefresh(): void {
   const refreshedAt = state.dashboard?.cache?.fetchedAt || state.dashboard?.serverNow;
   const timestamp = refreshedAt ? Date.parse(refreshedAt) : NaN;
   const known = Number.isFinite(timestamp);
-  const stale = known && Date.now() - timestamp > STALE_REFRESH_MS;
+  // One clock for the age and the time's day name, so "Refreshed 1d 02h ago" never sits beside "Today, …".
+  const now = Date.now();
+  const stale = known && now - timestamp > STALE_REFRESH_MS;
   button.classList.toggle("is-fresh", known && !stale);
   button.classList.toggle("is-stale", stale);
   // The parts are lines on screen only through CSS; the spaces between them (collapsed between the lines) keep the
@@ -730,7 +744,7 @@ function renderHeaderRefresh(): void {
   // A refresh in progress, or one that is waiting on hosts or failed, adds its status (setRefreshButtonTitle).
   const status = button.dataset.status;
   tooltip.innerHTML = `${known
-    ? `<strong>${escapeHtml(formatHeaderRefresh(refreshedAt))}</strong> <span>${escapeHtml(formatDateTime(refreshedAt))}</span>${stale ? " <span>Over an hour old</span>" : ""}`
+    ? `<strong>${escapeHtml(formatHeaderRefresh(refreshedAt, now))}</strong> <span>${escapeHtml(formatDateTime(refreshedAt, now))}</span>${stale ? " <span>Over an hour old</span>" : ""}`
     : "<strong>Refresh time unavailable</strong>"}${status ? ` <span>${escapeHtml(status)}</span>` : ""}`;
   if (activeQuotaTooltip?.tooltip === tooltip) positionQuotaTooltip(button, tooltip);
 }
@@ -764,7 +778,7 @@ function renderUsageRefresh(): void {
   };
   const status = button.dataset.status;
   tooltip.innerHTML = `${known
-    ? `<strong>${escapeHtml(formatHeaderRefresh(refreshedAt, now))}</strong> <span>${escapeHtml(formatDateTime(refreshedAt))}</span>${stale ? " <span>Over an hour old</span>" : ""}`
+    ? `<strong>${escapeHtml(formatHeaderRefresh(refreshedAt, now))}</strong> <span>${escapeHtml(formatDateTime(refreshedAt, now))}</span>${stale ? " <span>Over an hour old</span>" : ""}`
     : "<strong>Refresh time unavailable</strong>"}${hosts.map(hostLine).join("")}${status ? ` <span>${escapeHtml(status)}</span>` : ""}`;
   if (activeQuotaTooltip?.tooltip === tooltip) positionQuotaTooltip(button, tooltip);
 }
@@ -941,7 +955,7 @@ function quotaMarker(window: QuotaWindow, nowPosition: number | null, refreshedA
   if (nowPosition === null) return "";
   const elapsed = elapsedTenths(nowPosition);
   const tipId = quotaTipId("tick", id);
-  return `<button class="quota-now-marker" style="left:${nowPosition}%" type="button" data-focus-key="${escapeHtml(`tick:${id}`)}" aria-label="${escapeHtml(`Time elapsed in ${window.name || "this window"}`)}" aria-describedby="${escapeHtml(`${tipId}-more`)}"><span class="quota-now-tooltip" id="${escapeHtml(tipId)}" role="tooltip" hidden><strong>Time elapsed</strong><span class="quota-tip-more" id="${escapeHtml(`${tipId}-more`)}"><span>${elapsed}% of window elapsed</span><span>Resets: ${escapeHtml(formatTimeLeft(window.resetAt, now))}</span><span>Snapshot: ${escapeHtml(formatDateTime(refreshedAt))}</span></span></span></button>`;
+  return `<button class="quota-now-marker" style="left:${nowPosition}%" type="button" data-focus-key="${escapeHtml(`tick:${id}`)}" aria-label="${escapeHtml(`Time elapsed in ${window.name || "this window"}`)}" aria-describedby="${escapeHtml(`${tipId}-more`)}"><span class="quota-now-tooltip" id="${escapeHtml(tipId)}" role="tooltip" hidden><strong>Time elapsed</strong><span class="quota-tip-more" id="${escapeHtml(`${tipId}-more`)}"><span>${elapsed}% of window elapsed</span><span>Resets: ${escapeHtml(formatTimeLeft(window.resetAt, now))}</span><span>Snapshot: ${escapeHtml(formatDateTime(refreshedAt, now))}</span></span></span></button>`;
 }
 
 /** A display-only copy of a window's bar for a ring's tooltip: the same fill and elapsed tick, with no button or tooltip
@@ -981,7 +995,7 @@ function quotaRing(percent: number, window: QuotaWindow, now: number, refreshedA
   const reset = upcoming ? `<span>Window ends: ${escapeHtml(formatTimeLeft(upcoming, now))}</span>` : "";
   // The ring's name is the tooltip's first two lines and its description the rest, so a screen reader hears each once.
   const tipId = quotaTipId("ring", text.id);
-  const tooltip = `<span class="quota-now-tooltip quota-ring-tip" id="${escapeHtml(tipId)}" role="tooltip" hidden><strong>${escapeHtml(text.title)}</strong><span>${escapeHtml(text.used)}</span>${quotaTipBar(shown, position)}<span class="quota-tip-more" id="${escapeHtml(`${tipId}-more`)}">${elapsed}${reset}<span>Snapshot: ${escapeHtml(formatDateTime(refreshedAt))}</span></span></span>`;
+  const tooltip = `<span class="quota-now-tooltip quota-ring-tip" id="${escapeHtml(tipId)}" role="tooltip" hidden><strong>${escapeHtml(text.title)}</strong><span>${escapeHtml(text.used)}</span>${quotaTipBar(shown, position)}<span class="quota-tip-more" id="${escapeHtml(`${tipId}-more`)}">${elapsed}${reset}<span>Snapshot: ${escapeHtml(formatDateTime(refreshedAt, now))}</span></span></span>`;
   return `<button class="quota-ring" type="button" data-focus-key="${escapeHtml(`ring:${text.id}`)}" aria-label="${escapeHtml(`${text.title}: ${text.used}`)}" aria-describedby="${escapeHtml(`${tipId}-more`)}"><svg width="${RING_SIZE}" height="${RING_SIZE}" viewBox="0 0 ${RING_SIZE} ${RING_SIZE}" aria-hidden="true"><circle class="quota-ring-track" cx="${middle}" cy="${middle}" r="${RING_RADIUS}"/>${arc}${tick}</svg><span class="quota-ring-value" aria-hidden="true">${Math.floor(shown)}</span>${tooltip}</button>`;
 }
 
@@ -1055,7 +1069,7 @@ function quotaPacePill(percent: number, window: QuotaWindow, now: number, refres
   const projection = quotaPaceProjection(pace, used, elapsed, position, span.start, span.end, now, balance);
   const tipId = quotaTipId(meter === "bar" ? "bar-pace" : "pace", id);
   const icon = `<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${PACE_ICON_PATHS[pace]}</svg>`;
-  const snapshot = refreshedAt ? `<span>Snapshot: ${escapeHtml(formatDateTime(refreshedAt))}</span>` : "";
+  const snapshot = refreshedAt ? `<span>Snapshot: ${escapeHtml(formatDateTime(refreshedAt, now))}</span>` : "";
   // The tooltip repeats the pill's icon and colour beside its title, so it reads as the key to the pill. It carries the
   // pace class itself because it moves to <body> while shown. The pill's name is the window and the title, and its
   // description the tooltip's other lines, so a screen reader hears each once.
@@ -2685,7 +2699,7 @@ function formatFileSize(bytes: number): string {
 }
 
 function cursorImportSummary(result: CursorImportResult): string {
-  const range = result.from && result.to ? (result.from === result.to ? ` for ${result.from}` : ` for ${result.from} to ${result.to}`) : "";
+  const range = result.from && result.to ? (result.from === result.to ? ` for ${formatCalendarDay(result.from)}` : ` for ${compactUsageDateRange(result.from, result.to)}`) : "";
   const stats = [["new", result.added], ["updated", result.updated], ["moved host", result.moved], ["skipped", result.skipped]] as const;
   const notes = [
     ...Object.entries(result.skippedByProduct).map(([product, rows]) => `${rows} skipped: ${product}${product === "grok-build" ? " (counted by ccusage)" : ""}`),
