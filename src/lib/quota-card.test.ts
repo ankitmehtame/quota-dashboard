@@ -438,6 +438,13 @@ test("date formatters follow a time zone change within a minute, even to a zone 
     process.env.TZ = "America/Phoenix";
     now += 61_000;
     assert.equal(runInNewContext(july, context), "Fri, 9 Jul, 07:00 PM");
+    // A change noticed partway through one time does not pair one zone's clock with another's day: here the clock is
+    // cached in Phoenix by a time today, and the weekday formatter is first made after the switch to Tokyo.
+    const fresh = { state: { hour12: false }, Date: class extends Date { static now() { return now; } } };
+    runInNewContext(renderer, fresh);
+    runInNewContext('formatDateTime(Date.parse("2027-01-10T18:00:00Z"), Date.parse("2027-01-10T19:00:00Z"));', fresh);
+    process.env.TZ = "Asia/Tokyo";
+    assert.equal(runInNewContext(july, fresh), "Sat, 10 Jul, 11:00");
   } finally {
     if (zone === undefined) delete process.env.TZ;
     else process.env.TZ = zone;
