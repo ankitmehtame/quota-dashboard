@@ -26,16 +26,19 @@ test("chart axes clear safely when no hosts or records are selected", () => {
 });
 
 test("chart dollar ticks share the bars' maximum and dates include an intermediate tick", () => {
+  // Dates in this year carry no year; the test must not depend on the year it runs in.
+  const year = new Date().getFullYear();
   const elements = renderAxes([
-    { from: "2026-10-01", costUsd: 12 },
-    { from: "2026-10-02", costUsd: 20 },
-    { from: "2026-10-03", costUsd: 8 },
+    { from: `${year}-10-01`, costUsd: 12 },
+    { from: `${year}-10-02`, costUsd: 20 },
+    { from: `${year}-10-03`, costUsd: 8 },
   ]);
   assert.equal(elements.get("#chart-scale")!.innerHTML, "<span>$20.00</span><span>$15.00</span><span>$10.00</span><span>$5.00</span><span>$0.00</span>");
   assert.equal((elements.get("#chart-dates")!.innerHTML.match(/<span>/g) || []).length, 3);
   assert.match(elements.get("#chart-dates")!.innerHTML, />2 Oct</);
-  const single = renderAxes([{ from: "2026-10-01", costUsd: 0 }]);
-  assert.equal((single.get("#chart-dates")!.innerHTML.match(/<span>/g) || []).length, 1);
+  // A date in another year names it.
+  const single = renderAxes([{ from: `${year - 1}-10-01`, costUsd: 0 }]);
+  assert.equal(single.get("#chart-dates")!.innerHTML, `<span>1 Oct ${year - 1}</span>`);
   assert.equal(single.get("#chart-scale")!.innerHTML, "");
 });
 

@@ -553,9 +553,11 @@ function formatDay(date: Date, options: { weekday?: boolean; year?: boolean; tim
   return `${options.weekday ? `${part("weekday")}, ` : ""}${part("day")} ${part("month")}${options.year ? ` ${part("year")}` : ""}`;
 }
 
-/** An English formatter for these options, made once: a minute's redraw formats many times, and making one is slow. */
+/** An English formatter for these options, made once: a minute's redraw formats many times, and making one is slow. A
+ * formatter keeps the zone it was made in, so the key holds the browser's current offset: a tab left open across a
+ * zone or daylight-saving change gets new formatters rather than showing the old zone. */
 function dateFormatter(options: Intl.DateTimeFormatOptions): Intl.DateTimeFormat {
-  const key = JSON.stringify(options);
+  const key = `${new Date().getTimezoneOffset()}|${JSON.stringify(options)}`;
   let formatter = dateFormatter.cache.get(key);
   if (!formatter) dateFormatter.cache.set(key, formatter = new Intl.DateTimeFormat("en-US", options));
   return formatter;

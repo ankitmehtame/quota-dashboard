@@ -101,7 +101,8 @@ function renderOllama(payload: unknown): string {
 
 test("Ollama balance row shows 17.3 percent used, credits, and the actual reset date", () => {
   const until = new Date(Date.now() + 15 * 86_400_000);
-  const day = `${until.getDate()} ${new Intl.DateTimeFormat([], { month: "short" }).format(until)}`;
+  // Month names are English whatever the locale the tests run in.
+  const day = `${until.getDate()} ${new Intl.DateTimeFormat("en-US", { month: "short" }).format(until)}`;
   const html = renderOllama({ included: { balance_usd: 2.06662, allowance_usd: 2.5,
     period: { from: new Date(Date.now() - 15 * 86_400_000).toISOString().replace(/\.\d{3}Z$/, "Z"), until: until.toISOString().replace(/\.\d{3}Z$/, "Z") } }, purchased: { balance_usd: 0 } });
   for (const text of ["monthly", "17.3%", "$2.07 remaining", "$0.43 used", "limit $2.50", "to go)", day]) {
