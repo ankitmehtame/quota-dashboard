@@ -1531,6 +1531,16 @@ function quotaColumnsHeader(): string {
   return `<div class="quota-columns" aria-hidden="true"><span>Provider</span>${QUOTA_COLUMNS.map((column) => `<span>${QUOTA_COLUMN_TITLES[column]}</span>`).join("")}<span></span></div>`;
 }
 
+/** Whether a control in the quota list is wholly in the list's view: inside the list, below its sticky column titles (the
+ * list's scroll padding), and inside the window below the sticky top bar (the page's scroll padding). */
+function inQuotaView(control: HTMLElement, grid: HTMLElement): boolean {
+  const box = control.getBoundingClientRect();
+  const list = grid.getBoundingClientRect();
+  const listTop = list.top + (parseFloat(getComputedStyle(grid).scrollPaddingTop) || 0);
+  const pageTop = parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop) || 0;
+  return box.top >= Math.max(listTop, pageTop) && box.bottom <= Math.min(list.bottom, window.innerHeight);
+}
+
 function renderQuotas(data: Dashboard): void {
   // Reopen the focused chip's tooltip after the redraw only if it was open before.
   const tooltipWasOpen = Boolean(activeQuotaTooltip && activeQuotaTooltip.anchor === document.activeElement);
@@ -1543,6 +1553,7 @@ function renderQuotas(data: Dashboard): void {
   const focused = document.activeElement instanceof HTMLElement && grid.contains(document.activeElement) ? document.activeElement : null;
   const focusKey = focused?.closest<HTMLElement>("[data-focus-key]")?.dataset.focusKey;
   const focusRowKey = focused?.closest<HTMLElement>("[data-row-key]")?.dataset.rowKey;
+  const focusWasInView = focused ? inQuotaView(focused, grid) : false;
   const scrollTop = grid.scrollTop;
   const rows = providerOrder.filter((id) => data.providers[id]?.enabled).map((id) => quotaRows(id, data.providers[id], data.quotas[id])).join("");
   grid.innerHTML = rows ? `${quotaColumnsHeader()}${rows}` : `<div class="quota-empty-row">No providers enabled. Open Settings to begin.</div>`;
@@ -1559,9 +1570,11 @@ function renderQuotas(data: Dashboard): void {
     const fallback = same ? null : fallbackKey ? grid.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(fallbackKey)}"]`) : null;
     const target = same ?? fallback;
     try { target?.focus({ preventScroll: true }); } finally { suppressQuotaTooltipFocus = false; }
-    // The same control is where it was, so the list stays put. A fallback, such as a row's toggle once its bar's pill has
-    // gone with a reset, may be scrolled out of the list's view, so it is brought into view where focus can be seen.
-    if (fallback && document.activeElement === fallback) fallback.scrollIntoView({ block: "nearest" });
+    // A fallback, such as a row's toggle once its bar's pill has gone with a reset, may be scrolled out of the list's view,
+    // so it is brought into view where focus can be seen. The same control stays where the list has it, unless the redraw
+    // moved it out of view, as when a line above it goes with its window's reset; one already scrolled away stays away, so
+    // a list scrolled by the wheel does not jump back at each redraw.
+    if (target && document.activeElement === target && (fallback || (focusWasInView && !inQuotaView(target, grid)))) target.scrollIntoView({ block: "nearest" });
   }
   const pointedAnchor = pointedKey ? grid.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(pointedKey)}"]`) : null;
   if (pointedAnchor) quotaTooltipOpeners.get(pointedAnchor)?.();
@@ -1580,6 +1593,14 @@ function toggleQuotaRow(key: string): void {
 }
 
 /** Caps the provider list so the Usage section starts on screen; the list scrolls inside when it has more rows. */
+/** Keep what the page scrolls into view, such as a control focus falls back to after a redraw, clear of the sticky top
+ * bar: the page's scroll padding is the bar's height while it sticks, and none once it scrolls away (560px and below). */
+function sizePageScrollPadding(): void {
+  const bar = $(".topbar") as HTMLElement | null;
+  const sticky = bar !== null && getComputedStyle(bar).position === "sticky";
+  document.documentElement.style.scrollPaddingTop = sticky ? `${bar.offsetHeight}px` : "";
+}
+
 function sizeQuotaPanel(): void {
   const grid = $("#quota-grid") as HTMLElement | null;
   if (!grid) return;
@@ -1735,9 +1756,11 @@ $("#quota-grid").addEventListener("scroll", () => {
   updateQuotaMore();
 }, { passive: true });
 window.addEventListener("scroll", followQuotaTooltipOnScroll, { passive: true });
-window.addEventListener("resize", () => sizeQuotaPanel());
-// The top bar above the list can change height (it wraps on narrow screens), which moves the list.
-if (typeof ResizeObserver !== "undefined") new ResizeObserver(() => sizeQuotaPanel()).observe($(".topbar"));
+window.addEventListener("resize", () => { sizePageScrollPadding(); sizeQuotaPanel(); });
+// The top bar above the list can change height (it wraps on narrow screens), which moves the list and the page's
+// scroll padding.
+if (typeof ResizeObserver !== "undefined") new ResizeObserver(() => { sizePageScrollPadding(); sizeQuotaPanel(); }).observe($(".topbar"));
+sizePageScrollPadding();
 
 function recordTokens(record: UsageRecord): number {
   return record.inputTokens + record.cachedInputTokens + record.cacheCreationTokens + record.outputTokens + record.reasoningTokens;

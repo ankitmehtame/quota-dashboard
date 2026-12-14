@@ -29,7 +29,14 @@ test("quota rerenders close active card tooltips without closing the header tool
   // A fallback control, which may be scrolled out of the list's view, is brought into view once focused; the same control
   // keeps the list where it was.
   assert.match(body, /const fallback = same \? null : fallbackKey \?[^;]*;\s*const target = same \?\? fallback;/);
-  assert.match(body, /if \(fallback && document\.activeElement === fallback\)\s*fallback\.scrollIntoView\(\{ block: "nearest" \}\);/);
+  // The same control is brought back into view only if the redraw moved it out of a view it was in, so a list scrolled
+  // away from focus does not jump back at each redraw.
+  assert.match(render, /const focusWasInView = focused \? inQuotaView\(focused, grid\) : false;[^]*?\.innerHTML\s*=/);
+  assert.match(body, /if \(target && document\.activeElement === target && \(fallback \|\| \(focusWasInView && !inQuotaView\(target, grid\)\)\)\)\s*target\.scrollIntoView\(\{ block: "nearest" \}\);/);
+  // That scroll may move the page too, so the page keeps what it scrolls to clear of the sticky top bar: its scroll
+  // padding follows the bar's height while the bar sticks, and is dropped when it does not.
+  assert.match(app, /function sizePageScrollPadding\(\)[^]*?getComputedStyle\(bar\)\.position === "sticky"[^]*?document\.documentElement\.style\.scrollPaddingTop = sticky \? `\$\{bar\.offsetHeight\}px` : "";/);
+  assert.match(app, /new ResizeObserver\(\(\) => \{\s*sizePageScrollPadding\(\);\s*sizeQuotaPanel\(\);\s*\}\)\.observe\(\$\("\.topbar"\)\)/);
 });
 
 test("a tap on the text beside a ring opens the ring's tooltip instead of the row", () => {
