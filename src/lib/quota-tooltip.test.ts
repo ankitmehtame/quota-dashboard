@@ -36,6 +36,8 @@ test("quota rerenders close active card tooltips without closing the header tool
   // and whether rows are below (the fade's scroll padding) is marked for the restored scroll.
   assert.ok(render.indexOf("sizeQuotaPanel()") > render.indexOf(".innerHTML") && render.indexOf("sizeQuotaPanel()") < render.indexOf("quotaFocusHidden(target, grid)"));
   assert.match(render, /sizeQuotaPanel\(\);\s*grid\.scrollTop = scrollTop;\s*updateQuotaMore\(\);/);
+  // The list's top scroll padding is its sticky titles' drawn height, so larger text cannot leave a control under them.
+  assert.match(app, /function sizeQuotaPanel\(\)[^]*?grid\.style\.scrollPaddingTop = titles && titles\.offsetParent !== null \? `\$\{Math\.ceil\(titles\.getBoundingClientRect\(\)\.height\) \+ 4\}px` : "";/);
   // That scroll may move the page too, so the page keeps what it scrolls to clear of the sticky top bar: its scroll
   // padding follows the bar's height while the bar sticks, and is dropped when it does not.
   assert.match(app, /function sizePageScrollPadding\(\)[^]*?getComputedStyle\(bar\)\.position === "sticky"[^]*?document\.documentElement\.style\.scrollPaddingTop = sticky \? `\$\{bar\.offsetHeight\}px` : "";/);
