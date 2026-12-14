@@ -1554,10 +1554,14 @@ function renderQuotas(data: Dashboard): void {
     // OpenRouter's buttons are keyed "openrouter" or "openrouter:<key>" as its key count changes; either finds the one row.
     const [control, row] = focusKey.split(":");
     const fallbackKey = quotaFocusFallbackKey(focusKey, focusRowKey);
-    const target = grid.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(focusKey)}"]`)
-      ?? ((control === "refresh" || control === "toggle") && row === "openrouter" ? grid.querySelector<HTMLElement>(`[data-focus-key="${control}:openrouter"], [data-focus-key^="${control}:openrouter:"]`) : null)
-      ?? (fallbackKey ? grid.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(fallbackKey)}"]`) : null);
+    const same = grid.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(focusKey)}"]`)
+      ?? ((control === "refresh" || control === "toggle") && row === "openrouter" ? grid.querySelector<HTMLElement>(`[data-focus-key="${control}:openrouter"], [data-focus-key^="${control}:openrouter:"]`) : null);
+    const fallback = same ? null : fallbackKey ? grid.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(fallbackKey)}"]`) : null;
+    const target = same ?? fallback;
     try { target?.focus({ preventScroll: true }); } finally { suppressQuotaTooltipFocus = false; }
+    // The same control is where it was, so the list stays put. A fallback, such as a row's toggle once its bar's pill has
+    // gone with a reset, may be scrolled out of the list's view, so it is brought into view where focus can be seen.
+    if (fallback && document.activeElement === fallback) fallback.scrollIntoView({ block: "nearest" });
   }
   const pointedAnchor = pointedKey ? grid.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(pointedKey)}"]`) : null;
   if (pointedAnchor) quotaTooltipOpeners.get(pointedAnchor)?.();
