@@ -416,6 +416,34 @@ test("Claude stale quota keeps measurement time and error; auth errors have no q
   assert.match(renderClaude({ windows: [], error: "<script>" }, "error"), /&lt;script&gt;/);
 });
 
+test("date formatters follow a time zone change within a minute, even to a zone with the same offset today", () => {
+  // Denver and Phoenix are both UTC-7 in January, but only Denver moves to UTC-6 in summer, so a July time tells
+  // their formatters apart where today's offset cannot.
+  const zone = process.env.TZ;
+  let now = Date.parse("2027-01-10T12:00:00Z");
+  const context = { state: { hour12: false }, Date: class extends Date { static now() { return now; } } };
+  const july = 'formatDateTime(Date.parse("2027-07-10T02:00:00Z"), Date.parse("2027-01-10T12:00:00Z"));';
+  try {
+    process.env.TZ = "America/Denver";
+    runInNewContext(renderer, context);
+    assert.equal(runInNewContext(july, context), "Fri, 9 Jul, 20:00");
+    process.env.TZ = "America/Phoenix";
+    // The zone is read again at most once a minute, as often as the page redraws.
+    now += 61_000;
+    assert.equal(runInNewContext(july, context), "Fri, 9 Jul, 19:00");
+    // A formatter first made while briefly in another zone does not stay cached in it once the zone changes back.
+    process.env.TZ = "Asia/Tokyo";
+    context.state.hour12 = true;
+    assert.equal(runInNewContext(july, context), "Sat, 10 Jul, 11:00 AM");
+    process.env.TZ = "America/Phoenix";
+    now += 61_000;
+    assert.equal(runInNewContext(july, context), "Fri, 9 Jul, 07:00 PM");
+  } finally {
+    if (zone === undefined) delete process.env.TZ;
+    else process.env.TZ = zone;
+  }
+});
+
 test("server clock estimate drives markers and countdowns despite wall-clock skew and jumps", () => {
   for (const skew of [-3_600_000, 3_600_000]) {
     let wall = Date.parse("2026-10-16T12:00:00Z") + skew;
