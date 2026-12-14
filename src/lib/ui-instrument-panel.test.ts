@@ -4,11 +4,12 @@ import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 
 const app = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
+const dates = app.slice(app.indexOf("function calendarDate("), app.indexOf("function formatTokens("));
 const axes = app.slice(app.indexOf("const max = Math.max(...buckets.map"), app.indexOf("const usageTooltip ="));
 
 function renderAxes(buckets: Array<{ from: string; costUsd: number }>) {
   const elements = new Map<string, { innerHTML: string }>();
-  runInNewContext(axes, {
+  runInNewContext(`${dates}\n${axes}`, {
     buckets, escapeHtml: String, money: (value: number) => `$${value.toFixed(2)}`,
     $: (selector: string) => {
       if (!elements.has(selector)) elements.set(selector, { innerHTML: "" });
@@ -32,7 +33,7 @@ test("chart dollar ticks share the bars' maximum and dates include an intermedia
   ]);
   assert.equal(elements.get("#chart-scale")!.innerHTML, "<span>$20.00</span><span>$15.00</span><span>$10.00</span><span>$5.00</span><span>$0.00</span>");
   assert.equal((elements.get("#chart-dates")!.innerHTML.match(/<span>/g) || []).length, 3);
-  assert.match(elements.get("#chart-dates")!.innerHTML, /Oct 2/);
+  assert.match(elements.get("#chart-dates")!.innerHTML, />2 Oct</);
   const single = renderAxes([{ from: "2026-10-01", costUsd: 0 }]);
   assert.equal((single.get("#chart-dates")!.innerHTML.match(/<span>/g) || []).length, 1);
   assert.equal(single.get("#chart-scale")!.innerHTML, "");

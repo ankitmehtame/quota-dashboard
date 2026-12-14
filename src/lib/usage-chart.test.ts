@@ -6,6 +6,7 @@ import { runInNewContext } from "node:vm";
 // Exercise the compiled renderer without running the dashboard's startup requests.
 const app = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
 const renderer = app.slice(app.indexOf("function renderUsage("), app.indexOf("function openUsageDetails("));
+const dates = app.slice(app.indexOf("function calendarDate("), app.indexOf("function formatTokens("));
 const presentation = app.slice(app.indexOf("const usageSourceNames ="), app.indexOf("const HOT_USAGE_POLL_INTERVAL_MS"));
 const pricing = app.slice(app.indexOf("function spend("), app.indexOf("function modelSpend("));
 const sourceFilter = app.slice(app.indexOf("function filterUsageBySources("), app.indexOf("function summarizeSelectedRecords("));
@@ -21,7 +22,7 @@ function renderChart(days: Array<{ date: string; costs: number[]; tokens?: numbe
   const chart = { innerHTML: "", querySelectorAll: () => [] };
   const elements = new Map<string, { innerHTML?: string; textContent?: string }>();
   const usage = { from: days[0].date, to: days.at(-1)!.date, daily: buckets, providers };
-  runInNewContext(`${presentation}\n${pricing}\n${sourceFilter}\n${renderer}\nrenderUsage(usage);`, {
+  runInNewContext(`${dates}\n${presentation}\n${pricing}\n${sourceFilter}\n${renderer}\nrenderUsage(usage);`, {
     usage, state: { chartScrollLeft: 0, hostSelections: new Map(), sourceSelections: new Map() },
     document: { querySelector: () => null, querySelectorAll: () => [] },
     $: (selector: string) => {

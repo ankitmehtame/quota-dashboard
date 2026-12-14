@@ -8,7 +8,7 @@ import { parseAntigravityQuota } from "./antigravity.js";
 
 const app = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
 const icons = app.slice(app.indexOf("const usageSourceNames ="), app.indexOf("const HOT_USAGE_POLL_INTERVAL_MS"));
-const renderer = app.slice(app.indexOf("function formatTokens("), app.indexOf("function renderQuotas("));
+const renderer = app.slice(app.indexOf("function formatDay("), app.indexOf("function renderQuotas("));
 
 test("OpenRouter renders labeled independent cards, UTC USD usage, limits and separate BYOK with escaped labels", () => {
   const usage = parseOpenRouterUsage({ data: { usage: 100, usage_daily: 0, usage_weekly: 4, usage_monthly: 8,
@@ -28,7 +28,7 @@ test("OpenRouter renders labeled independent cards, UTC USD usage, limits and se
   assert.equal([...html.matchAll(/<article/g)].length, 1);
   assert.equal([...html.matchAll(/class="quota-cell-heading"/g)].length, 3);
   // A key's monthly spending limit is its quota bar: $11 of $20 used.
-  assert.match(html, /quota-cell-value">55%<\/span>(?:<\/span>)?<span class="quota-cell-label" title="\$11\.00 of \$20\.00 used · resets in [^"]*">\$9\.00 left of \$20\.00<span class="quota-cell-inline-reset"> · resets /);
+  assert.match(html, /quota-cell-value">55%<\/span>(?:<\/span>)?<span class="quota-cell-label" title="\$11\.00 of \$20\.00 used · resets [A-Z][a-z]+, [^"]* to go\)">\$9\.00 left of \$20\.00<span class="quota-cell-inline-reset"> · resets /);
   for (const text of ["Home &lt;Assistant&gt;", "Automations", "Error · 2 keys", "total",
     "$100.00 spent", "$20.00", "$9.00 remaining", "includes BYOK", "BYOK usage · separate from credits", "$10.00 spent", "HTTP 401", "OPENROUTER_KEY_3_LABEL is missing"]) {
     assert.ok(html.includes(text), `Missing ${text}`);
@@ -101,10 +101,10 @@ function renderOllama(payload: unknown): string {
 
 test("Ollama balance row shows 17.3 percent used, credits, and the actual reset date", () => {
   const until = new Date(Date.now() + 15 * 86_400_000);
-  const day = new Intl.DateTimeFormat([], { month: "short", day: "numeric" }).format(until);
+  const day = `${until.getDate()} ${new Intl.DateTimeFormat([], { month: "short" }).format(until)}`;
   const html = renderOllama({ included: { balance_usd: 2.06662, allowance_usd: 2.5,
     period: { from: new Date(Date.now() - 15 * 86_400_000).toISOString().replace(/\.\d{3}Z$/, "Z"), until: until.toISOString().replace(/\.\d{3}Z$/, "Z") } }, purchased: { balance_usd: 0 } });
-  for (const text of ["monthly", "17.3%", "$2.07 remaining", "$0.43 used", "limit $2.50", "resets in", day]) {
+  for (const text of ["monthly", "17.3%", "$2.07 remaining", "$0.43 used", "limit $2.50", "to go)", day]) {
     assert.ok(html.includes(text), `Missing ${text}`);
   }
   assert.match(html, /class="bar"/);
@@ -114,7 +114,7 @@ test("Ollama balance row shows 17.3 percent used, credits, and the actual reset 
   assert.doesNotMatch(html, /\$2\.07 included/);
   assert.ok(html.indexOf("quota-row-summary") < html.indexOf("quota-credit-balance"));
   assert.ok(html.indexOf("quota-detail-window") < html.indexOf("quota-credit-balance"));
-  assert.ok(html.includes(`class="quota-reset-label" title="resets in `) && html.includes(`">Resets in 1`));
+  assert.match(html, /class="quota-reset-label">Resets [A-Z][a-z]{2}, [^<]+ \(1[45]d to go\)</);
   assert.match(html, /<div class="quota-foot"><span>\$2\.07 remaining · \$0\.43 used · limit \$2\.50<\/span><\/div>/);
   assert.doesNotMatch(html, /reset not reported|No balance reported|Not available|quota-error|approx|inferred/);
 });
@@ -167,13 +167,24 @@ function renderCodex(quota: Record<string, unknown>, hour12 = false, timeZone = 
   });
 }
 
+/** A time as the dashboard prints it: "Mon, 24 Aug, 18:45", "Today, 18:45" within a day of `now`, and the year when it
+ * is not `now`'s. Each part comes from a formatter of its own, so this does not share the app's code. No zone means the
+ * zone the tests run in. */
+function dashboardTime(time: string | number, hour12 = false, timeZone?: string, now = Date.now()): string {
+  const part = (options: Intl.DateTimeFormatOptions, at: string | number = time) => new Intl.DateTimeFormat("en-US", { ...options, timeZone }).format(new Date(at));
+  const clock = part({ hour: "2-digit", minute: "2-digit", hour12 });
+  const day = (at: string | number) => Date.parse(`${part({ year: "numeric" }, at)}-${part({ month: "2-digit" }, at)}-${part({ day: "2-digit" }, at)}T00:00:00Z`) / 86_400_000;
+  const days = day(time) - day(now);
+  if (Math.abs(days) <= 1) return `${["Yesterday", "Today", "Tomorrow"][days + 1]}, ${clock}`;
+  const year = part({ year: "numeric" });
+  return `${part({ weekday: "short" })}, ${part({ day: "numeric" })} ${part({ month: "short" })}${year === part({ year: "numeric" }, now) ? "" : ` ${year}`}, ${clock}`;
+}
+
 test("Codex renewal shows browser-local date and time in the preferred hour format", () => {
   const renewal = "2026-08-25T01:45:22.000Z";
   for (const timeZone of ["America/Los_Angeles", "Asia/Kolkata", "UTC"]) {
     for (const hour12 of [true, false]) {
-      const expected = new Intl.DateTimeFormat("en-US", {
-        year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12, timeZone,
-      }).format(new Date(renewal));
+      const expected = dashboardTime(renewal, hour12, timeZone);
       const html = renderCodex({ planType: "plus", subscriptionActiveUntil: renewal }, hour12, timeZone);
       assert.ok(html.includes(`Renews ${expected}`), html);
       assert.match(html, /plus subscription/);
@@ -206,15 +217,13 @@ test("Codex renewal preserves stale data, quota resets, and credit expiration da
   for (const hour12 of [true, false]) {
     const withoutRenewal = renderCodex(quota, hour12);
     const html = renderCodex({ ...quota, subscriptionActiveUntil: parseCodexRenewalDate("2024-02-29T01:45:00") }, hour12);
-    assert.match(html, /Renews Feb 28, 2024/);
+    assert.match(html, /Renews Wed, 28 Feb 2024, (05:45 PM|17:45)</);
     assert.match(html, /Stale · last known quota measured/);
     assert.match(html, /5-hour/);
     assert.match(html, /weekly/);
-    assert.match(html, /resets in/);
-    const expiry = new Intl.DateTimeFormat("en-US", {
-      year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12, timeZone: "America/Los_Angeles",
-    }).format(new Date("2099-09-21T13:34:22Z"));
-    assert.ok(html.includes(`quota-reset-expiry">Expires ${expiry}</span>`));
+    assert.match(html, /Resets [^<]+ \((?:1h 00m|59m) to go\)/);
+    const expiry = hour12 ? "Mon, 21 Sep 2099, 06:34 AM" : "Mon, 21 Sep 2099, 06:34";
+    assert.match(html, new RegExp(`quota-reset-expiry">Expires ${expiry} \\(\\d+d to go\\)</span>`));
     // The renewal date only adds a line to the details; the summary and everything after it are unchanged.
     // Tick positions move between the two renders, so they are left out of the comparison.
     const withoutTicks = (value: string) => value.replace(/left:[\d.]+%|[xy][12]="[\d.]+"|[\d.]+% of window elapsed/g, "");
@@ -229,11 +238,9 @@ test("reset expiry time follows browser timezone and 12/24-hour preference", () 
   const expiresAt = "2099-09-21T01:34:22Z";
   for (const timeZone of ["America/Los_Angeles", "Asia/Kolkata", "UTC"]) {
     for (const hour12 of [true, false]) {
-      const expected = new Intl.DateTimeFormat("en-US", {
-        year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12, timeZone,
-      }).format(new Date(expiresAt));
+      const expected = dashboardTime(expiresAt, hour12, timeZone);
       const html = renderCodex({ resetCredits: [{ title: "Full reset", expiresAt }] }, hour12, timeZone);
-      assert.ok(html.includes(`Expires ${expected}`), html);
+      assert.ok(html.includes(`Expires ${expected} (`), html);
     }
   }
 });
@@ -250,7 +257,7 @@ test("Claude cards label even one window and do not invent a balance", () => {
   const html = renderClaude({ windows: parseClaudeQuota({ five_hour: { utilization: 12.5, resets_at: new Date(Date.now() + 3_600_000).toISOString() } }) });
   assert.match(html, /5-hour/);
   assert.match(html, /12\.5%/);
-  assert.match(html, /resets in/);
+  assert.match(html, /Resets [^<]+ \((?:1h 00m|59m) to go\)/);
   assert.doesNotMatch(html, /No balance reported|quota-credit-balance|limit /);
 });
 
@@ -264,7 +271,7 @@ test("Claude cards render available reset grants in the existing usage limit res
     assert.match(html, /Usage limit resets/);
     assert.match(html, /Launch &lt;reset&gt; \(2 resets remaining\)/);
     assert.match(html, /quota-reset-expiry">Expires /);
-    assert.match(html, /Nov 17, 2099/);
+    assert.match(html, /1[67] Nov 2099/);
     assert.match(html, /12\.5%/);
     // The only extra buttons are the reset chip and the ring, which show details on hover; nothing offers to redeem a reset.
     assert.doesNotMatch(html, /<button(?! class="quota-(refresh|toggle|reset-chip|ring))|redeem|quota-credit-balance/);
@@ -279,7 +286,7 @@ test("Grok cards name the weekly pool, show the product split, and do not invent
       currentPeriod: { type: "USAGE_PERIOD_TYPE_WEEKLY", start: new Date(Date.now() - 3 * 86_400_000).toISOString(), end: new Date(Date.now() + 4 * 86_400_000).toISOString() } } }) },
     state: { hour12: false }, escapeHtml: String,
   });
-  for (const text of ["Grok", "Weekly", "3%", "resets in", "Cursor 2% · Grok Build 1%", 'data-icon="grok"', "var(--grok)"]) assert.ok(html.includes(text), `Missing ${text}`);
+  for (const text of ["Grok", "Weekly", "3%", "to go)", "Cursor 2% · Grok Build 1%", 'data-icon="grok"', "var(--grok)"]) assert.ok(html.includes(text), `Missing ${text}`);
   assert.match(html, /class="bar"/);
   // The product split is a detail: the collapsed summary shows only the weekly window.
   const summary = html.slice(0, html.indexOf('<div class="quota-row-details"'));
@@ -309,7 +316,7 @@ test("Antigravity cards name every agy bucket and show no reset that is unknown 
   // Collapsed, Gemini's windows take the first two columns and Claude and GPT's weekly window takes Other.
   assert.deepEqual(ringReadings(summary), ["50% 5h · Gemini Models", "23% weekly · Gemini Models", "0% weekly · Claude and GPT models"]);
   // The group survives a narrow label: it is in the title, and on the ring's second line where the countdown goes.
-  assert.match(summary, /class="quota-cell-label" title="Gemini Models · resets in [^"]*">5h</);
+  assert.match(summary, /class="quota-cell-label" title="Gemini Models · resets [^"]* to go\)">5h</);
   assert.equal(summary.match(/<span class="quota-cell-sub-text">Gemini Models<\/span>/g)?.length, 2);
   // Expanded, every group gets its own row with the same columns.
   const groups = [...html.matchAll(/class="quota-subrow-name">([^<]*)</g)].map((match) => match[1]);
@@ -391,7 +398,7 @@ test("Claude stale quota keeps measurement time and error; auth errors have no q
   const html = renderClaude({ windows: parseClaudeQuota({ seven_day: { utilization: 44 } }), stale: true,
     error: "Claude returned HTTP 429", fetchedAt: "2026-10-15T03:04:00Z", cooldownUntil: Date.now() + 300_000 }, "error");
   assert.match(html, /Stale · last known quota measured/);
-  assert.match(html, /Oct 15/);
+  assert.match(html, /1[45] Oct/);
   assert.match(html, /44%/);
   assert.match(html, /Weekly/);
   assert.match(html, /HTTP 429/);
@@ -418,11 +425,11 @@ test("server clock estimate drives markers and countdowns despite wall-clock ske
     const run = (code: string) => runInNewContext(`${renderer}\n${code}`, context);
     run('sampleServerClock("2026-10-16T12:00:00Z");');
     assert.equal(run("quotaNowPosition(window, estimatedServerNow());"), 40);
-    assert.match(run("timeUntil(window.resetAt);"), /resets in 3h 0m/);
+    assert.match(run("timeUntil(window.resetAt);"), /^resets (Today|Tomorrow), \d\d:\d\d \(3h 00m to go\)$/);
     monotonic += 60_000;
     wall += 86_400_000;
     assert.equal(run("estimatedServerNow();"), Date.parse("2026-10-16T12:01:00Z"));
-    assert.match(run("timeUntil(window.resetAt);"), /resets in 2h 59m/);
+    assert.match(run("timeUntil(window.resetAt);"), /\(2h 59m to go\)$/);
     run('sampleServerClock("2026-10-16T13:00:00Z");');
     assert.equal(run("quotaNowPosition(window, estimatedServerNow());"), 60);
     for (const sample of ["undefined", '"invalid"', '"1"', '"2026-10-16"', "null"]) {
@@ -708,7 +715,7 @@ const ringReadings = (summary: string) => [...summary.matchAll(/quota-ring-value
 const ringPaces = (summary: string) => summary.split('<button class="quota-ring"').slice(1)
   .map((cell) => cell.match(/<button class="quota-pace is-(\w+)"/)?.[1] ?? "none");
 /** A time as a pace tooltip prints it, in the local time zone the tests run in (state.hour12 is false). */
-const windowTime = (time: string | number) => new Intl.DateTimeFormat([], { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date(time));
+const windowTime = (time: string | number, now = Date.parse("2026-12-03T12:00:00Z")) => dashboardTime(time, false, undefined, now);
 
 test("collapsed rows draw rings with a tick and tooltip, and the expanded row adds a bar for each window", () => {
   const now = Date.parse("2026-12-03T12:00:00Z");
@@ -720,7 +727,7 @@ test("collapsed rows draw rings with a tick and tooltip, and the expanded row ad
   const details = html.slice(summary.length);
   assert.doesNotMatch(summary, /class="bar/);
   // The second line is the countdown alone, after the pace pill.
-  assert.deepEqual(ringReadings(summary), ["42% 5h · 3h 0m", "91% weekly · 2d 0h"]);
+  assert.deepEqual(ringReadings(summary), ["42% 5h · 3h 00m", "91% weekly · 2d 00h"]);
   assert.doesNotMatch(summary, /quota-cell-inline-reset|resets 3h/);
   // 42% used with 40% elapsed is on pace; 91% used with 71.4% elapsed is ahead.
   assert.deepEqual(ringPaces(summary), ["on", "ahead"]);
@@ -763,7 +770,7 @@ test("each ring shows its pace as a pill with a tooltip, within five points of t
   // what the pace means and what it is read from, so a screen reader hears the title once.
   assert.match(summary, /<span class="quota-cell-sub has-pace"><button class="quota-pace is-ahead" type="button" data-focus-key="pace:codex:5-hour~short~0" aria-label="5-hour: Ahead of pace" aria-describedby="quota-pace-tip-codex_3a_5-hour_7e_short_7e_0-more"><svg [^>]*aria-hidden="true">/);
   // The tooltip's title repeats the pill's icon, in the pill's colour, which the tooltip carries as it moves to <body>.
-  assert.match(summary, /<span class="quota-now-tooltip quota-pace-tip is-ahead" id="quota-pace-tip-codex_3a_5-hour_7e_short_7e_0" role="tooltip" hidden><strong><i class="quota-pace-tip-icon"><svg [^>]*aria-hidden="true"><path d="M16 7h6v6"\/><path d="m22 7-8\.5 8\.5-5-5L2 17"\/><\/svg><\/i>Ahead of pace<\/strong><span class="quota-tip-more" id="quota-pace-tip-codex_3a_5-hour_7e_short_7e_0-more"><span>Spending faster than the window elapses<\/span><span>63% used · 40% of window elapsed<\/span><span>Reaches the limit ~1h 50m before the reset \(~[^<)]+\)<\/span><span>Window ends: [^<]+<\/span><\/span><\/span><\/button><span class="quota-cell-sub-text">3h 0m<\/span><\/span>/);
+  assert.match(summary, /<span class="quota-now-tooltip quota-pace-tip is-ahead" id="quota-pace-tip-codex_3a_5-hour_7e_short_7e_0" role="tooltip" hidden><strong><i class="quota-pace-tip-icon"><svg [^>]*aria-hidden="true"><path d="M16 7h6v6"\/><path d="m22 7-8\.5 8\.5-5-5L2 17"\/><\/svg><\/i>Ahead of pace<\/strong><span class="quota-tip-more" id="quota-pace-tip-codex_3a_5-hour_7e_short_7e_0-more"><span>Spending faster than the window elapses<\/span><span>63% used · 40% of window elapsed<\/span><span>Reaches the limit ~1h 50m before the reset \(~[^<)]+\)<\/span><span>Window ends: [^<]+<\/span><\/span><\/span><\/button><span class="quota-cell-sub-text">3h 00m<\/span><\/span>/);
   assert.match(summaryOf(renderRow("codex", { windows: [ring(20)] }, {}, now)), /quota-pace-tip is-under"[^>]*><strong><i class="quota-pace-tip-icon"><svg [^>]*><path d="M16 17h6v-6"\/>.*?<\/i>Under pace<\/strong><span class="quota-tip-more" id="[^"]*"><span>Headroom left for the rest of the window<\/span><span>20% used · 40% of window elapsed<\/span>/);
   // The pace uses the readings the tooltip prints: 45.04% used rounds to 45%, exactly 5 points over 40%, so on pace.
   assert.deepEqual([45.04, 45.06].map(paceOf), ["on", "ahead"]);
@@ -803,7 +810,7 @@ test("a pace pill's tooltip gives where the window is heading and when it ends",
   };
   // Ahead: on a straight line from the window's start, 63% at 40% reaches 100% at 63.5% of the window, 13:10:29 UTC,
   // which is 1h 50m before the reset. The time is local, with its weekday, as is the window's end.
-  assert.ok(tip(63).includes(`<span>Reaches the limit ~1h 50m before the reset (~${windowTime("2026-12-03T13:10:29Z")})</span><span>Window ends: ${windowTime("2026-12-03T15:00:00Z")}</span>`));
+  assert.ok(tip(63).includes(`<span>Reaches the limit ~1h 50m before the reset (~${windowTime("2026-12-03T13:10:29Z")})</span><span>Window ends: ${windowTime("2026-12-03T15:00:00Z")} (3h 00m to go)</span>`));
   assert.match(tip(63), /<span>Reaches the limit ~1h 50m before the reset \(~[^<)]+\)<\/span><span>Window ends: [^<]+<\/span>$/);
   // A limit already reached has no time to project.
   assert.match(tip(100), /<span>Limit reached at the snapshot<\/span><span>Window ends: /);
@@ -814,7 +821,7 @@ test("a pace pill's tooltip gives where the window is heading and when it ends",
   // An old snapshot's projected time that has passed by now is told in the past: read at 12:00 with 90% used of a window
   // ending 15:00 (40% elapsed) and drawn at 14:30, the limit was reached at 12:13:20 UTC at that pace.
   const stale = summaryOf(renderRow("codex", { fetchedAt: "2026-12-03T12:00:00Z", windows: [ring(90)] }, {}, Date.parse("2026-12-03T14:30:00Z")));
-  assert.ok(stale.includes(`<span>Reached the limit ~2h 47m before the reset (~${windowTime("2026-12-03T12:13:20Z")}), at the snapshot's pace</span>`));
+  assert.ok(stale.includes(`<span>Reached the limit ~2h 47m before the reset (~${windowTime("2026-12-03T12:13:20Z", Date.parse("2026-12-03T14:30:00Z"))}), at the snapshot's pace</span>`));
   // On pace has no projection, only the window's end.
   assert.match(tip(42), /<span>42% used · 40% of window elapsed<\/span><span>Window ends: [^<]+<\/span>$/);
   // The end time is the window's own reset, and the ring's tooltip words it the same way.
@@ -871,11 +878,11 @@ test("OpenRouter's bars show pace pills apart from their rings, and the month's 
   assert.equal(lines.length, 2);
   assert.equal(new Set(lines).size, 1);
   // $54 at 15.5 days is $3.48 a day, so the $46 left lasts 13.2 more days, to about 16:53 UTC on Dec 29: 2d 7h before the reset.
-  assert.match(lines[0], /^Balance runs out ~2d 7h before the reset \(~[A-Z][a-z]{2}, Dec \d+, \d\d:\d\d\)$/);
+  assert.match(lines[0], /^Balance runs out ~2d 07h before the reset \(~[A-Z][a-z]{2}, \d+ Dec, \d\d:\d\d\)$/);
   assert.doesNotMatch(html, /Reaches the limit/);
   // Drawn after that run-out from the same snapshot, both lines say it in the past.
   const after = renderRow("openrouter", quota, {}, Date.parse("2026-12-30T12:00:00Z"));
-  assert.equal(after.match(/<span>At the snapshot's rate the balance ran out before the reset<\/span><span>54% used · [\d.]+% of window elapsed at the snapshot<\/span><span>Balance ran out ~2d 7h before the reset \(~[^<]+\), at the snapshot's pace<\/span>/g)?.length, 2);
+  assert.equal(after.match(/<span>At the snapshot's rate the balance ran out before the reset<\/span><span>54% used · [\d.]+% of window elapsed at the snapshot<\/span><span>Balance ran out ~2d 07h before the reset \(~[^<]+\), at the snapshot's pace<\/span>/g)?.length, 2);
   assert.doesNotMatch(after, /balance runs out before the reset|Balance runs out ~/);
   // An empty balance has already run out, which the pill says instead of projecting a run-out at the snapshot.
   const empty = renderRow("openrouter", { openrouterKeys: [{ ...quota.openrouterKeys[0], accountBalanceUsd: 0 }] }, {}, now);
@@ -1042,13 +1049,13 @@ test("a usage limit reset that expires within 72 hours is highlighted; later and
   const at = (offset: number) => new Date(Date.now() + offset).toISOString();
   const soon = renderRow("codex", { resetCredits: [{ id: "a", title: "Full reset", expiresAt: at(30 * hour + 60_000) }, { id: "b", title: "Later reset", expiresAt: at(400 * hour) }] });
   assert.match(soon, /<article class="quota-row has-expiring-reset"/);
-  assert.match(soon, /<button class="quota-reset-chip is-expiring" type="button"[^>]*>⏳ <span class="quota-chip-long">Reset expires in <\/span>1d 6h<span class="quota-now-tooltip quota-reset-tooltip" id="quota-resets-tip-codex" role="tooltip" hidden>/);
+  assert.match(soon, /<button class="quota-reset-chip is-expiring" type="button"[^>]*>⏳ <span class="quota-chip-long">Reset expires in <\/span>1d 06h<span class="quota-now-tooltip quota-reset-tooltip" id="quota-resets-tip-codex" role="tooltip" hidden>/);
   // Hovering the chip lists every reset, soonest first, with the expiring one marked.
   const tip = soon.match(/<span class="quota-now-tooltip quota-reset-tooltip"[\s\S]*?<\/button>/)![0];
-  assert.match(tip, /quota-reset-tip-item is-expiring"><strong>Full reset<\/strong><span class="quota-reset-tip-expiry">Expires in 1d 6h · [^<]+<\/span><\/span><span class="quota-reset-tip-item"><strong>Later reset<\/strong>/);
+  assert.match(tip, /quota-reset-tip-item is-expiring"><strong>Full reset<\/strong><span class="quota-reset-tip-expiry">Expires [^<]+ \(1d 06h to go\)<\/span><\/span><span class="quota-reset-tip-item"><strong>Later reset<\/strong>/);
   assert.doesNotMatch(soon, /1 of 2|2 resets/);
   // The details list both, with the soon one highlighted and counted down.
-  assert.match(soon, /class="quota-reset is-expiring"><span class="quota-reset-title">Full reset<\/span><span class="quota-reset-expiry">Expires in 1d 6h · /);
+  assert.match(soon, /class="quota-reset is-expiring"><span class="quota-reset-title">Full reset<\/span><span class="quota-reset-expiry">Expires [^<]+ \(1d 06h to go\)</);
   assert.match(soon, /class="quota-reset"><span class="quota-reset-title">Later reset/);
   const later = renderRow("codex", { resetCredits: [{ id: "b", title: "Later reset", expiresAt: at(73 * hour) }, { id: "c", title: "No date", expiresAt: null }] });
   assert.doesNotMatch(later, /is-expiring|has-expiring-reset/);
@@ -1083,11 +1090,11 @@ test("OpenRouter without a spending limit shows this month's spend against what 
   const hotRow = renderRow("openrouter", key(14.6, 3.4), {}, Date.parse("2026-12-17T00:00:00Z"));
   const hot = summaryOf(hotRow);
   assert.match(hot, /<div class="quota-cell has-ring is-warning"><button class="quota-ring"/);
-  assert.match(ringReadings(hot)[0], /^81% \$14\.60 this month · out ~Dec 2[01]$/);
+  assert.match(ringReadings(hot)[0], /^81% \$14\.60 this month · out ~2[01] Dec$/);
   const hotDetails = hotRow.slice(hot.length);
-  assert.match(hotDetails, /<div class="quota-cell is-warning"><div class="quota-cell-reading has-pace"><span class="quota-cell-paced"><button class="quota-pace is-ahead"[^]*?<\/button><span class="quota-cell-value">\$14\.60<\/span><\/span><span class="quota-cell-label" title="[^"]*runs out around Dec 2[01]"><span class="quota-cell-inline-reset">out ~Dec 2[01] · <\/span>\$3\.40 left</); // Dec 20 17:30 UTC, shown in local time
+  assert.match(hotDetails, /<div class="quota-cell is-warning"><div class="quota-cell-reading has-pace"><span class="quota-cell-paced"><button class="quota-pace is-ahead"[^]*?<\/button><span class="quota-cell-value">\$14\.60<\/span><\/span><span class="quota-cell-label" title="[^"]*runs out around 2[01] Dec"><span class="quota-cell-inline-reset">out ~2[01] Dec · <\/span>\$3\.40 left</); // Dec 20 17:30 UTC, shown in local time
   // Below 900px the date moves under the bar, so a narrow label cannot cut it.
-  assert.match(hotDetails, /<span class="quota-cell-sub">out ~Dec 2[01]<\/span>/);
+  assert.match(hotDetails, /<span class="quota-cell-sub">out ~2[01] Dec<\/span>/);
   assert.match(hotDetails, /<div class="bar"><span style="width:[\d.]+%"><\/span>/);
   // Too early in the month to project.
   assert.doesNotMatch(renderRow("openrouter", key(5, 1), {}, Date.parse("2026-12-02T00:00:00Z")), /is-warning|out ~/);
@@ -1226,9 +1233,9 @@ test("the OpenRouter run-out date is measured from the reading, so later re-rend
   const quota = { openrouterKeys: [{ id: "default", label: "Default", configured: true, status: "ok", fetchedAt: "2026-12-10T00:00:00Z",
     ...parseOpenRouterUsage({ data: { usage: 20, usage_monthly: 18 } }), accountBalanceUsd: 2 }] };
   // $18 in 9 days is $2/day, so the $2 left runs out on Dec 11 whenever the row is drawn.
-  const dates = ["2026-12-10T06:00:00Z", "2026-12-15T00:00:00Z", "2026-12-25T00:00:00Z"].map((at) => summaryOf(renderRow("openrouter", quota, {}, Date.parse(at))).match(/out ~([A-Za-z]+ \d+)/)?.[1]);
+  const dates = ["2026-12-10T06:00:00Z", "2026-12-15T00:00:00Z", "2026-12-25T00:00:00Z"].map((at) => summaryOf(renderRow("openrouter", quota, {}, Date.parse(at))).match(/out ~(\d+ [A-Za-z]+)/)?.[1]);
   assert.equal(new Set(dates).size, 1, String(dates));
-  assert.match(dates[0] ?? "", /Dec 1[01]/);
+  assert.match(dates[0] ?? "", /1[01] Dec/);
 });
 
 test("OpenRouter rows sharing a balance use the same total, even when a repeated key's reading differs", () => {
@@ -1310,7 +1317,7 @@ test("an OpenRouter balance projected to run out before the month ends is ahead 
     ...parseOpenRouterUsage({ data: { usage: 54, usage_monthly: 54 } }), accountBalanceUsd: 46 }] };
   const summary = summaryOf(renderRow("openrouter", quota, {}, now));
   assert.match(summary, /quota-cell has-ring is-warning/);
-  assert.match(summary, /out ~Dec/);
+  assert.match(summary, /out ~\d+ Dec/);
   assert.deepEqual(ringPaces(summary), ["ahead"]);
   // The tooltip says the projection set the pace, which the readings alone need not show.
   assert.match(summary, /<strong>[^]*?Ahead of pace<\/strong><span class="quota-tip-more" id="[^"]*"><span>At this rate the balance runs out before the reset<\/span><span>54% used · 50% of window elapsed at the snapshot<\/span>/);
@@ -1341,7 +1348,7 @@ test("OpenRouter rows sharing a balance project from one reading time", () => {
     ...parseOpenRouterUsage({ data: { usage: 15, usage_monthly: 15 } }), accountBalanceUsd: 10 });
   const html = renderRow("openrouter", { openrouterKeys: [key("a", "2026-12-14T00:00:00Z"), key("b", "2026-12-15T12:00:00Z")] }, {}, now);
   // Each row has the date under its ring and under its bar.
-  const dates = [...html.matchAll(/<span class="quota-cell-sub(?:-text)?">out ~([A-Za-z]+ \d+)<\/span>/g)].map((match) => match[1]);
+  const dates = [...html.matchAll(/<span class="quota-cell-sub(?:-text)?">out ~(\d+ [A-Za-z]+)<\/span>/g)].map((match) => match[1]);
   assert.equal(dates.length, 4);
   assert.equal(new Set(dates).size, 1);
   // Their pace pills agree too, both set against the share of the month elapsed at the shared reading time.

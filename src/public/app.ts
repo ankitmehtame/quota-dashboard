@@ -515,20 +515,19 @@ function compactUsageDateRange(from: string | undefined, to: string | undefined)
   const start = localApiDate(from);
   const end = localApiDate(to);
   if (!start || !end || start > end) return "—";
-  const includeYear = start.getFullYear() !== new Date().getFullYear() || end.getFullYear() !== new Date().getFullYear();
-  const formatter = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", ...(includeYear ? { year: "numeric" } : {}) });
-  return formatter.formatRange(start, end);
+  // Day before month, as everywhere else: "1 – 14 Dec", "20 Nov – 14 Dec", "20 Dec 2025 – 14 Dec 2026".
+  const thisYear = new Date().getFullYear();
+  const year = start.getFullYear() !== thisYear || end.getFullYear() !== thisYear;
+  const sameYear = start.getFullYear() === end.getFullYear();
+  const sameMonth = sameYear && start.getMonth() === end.getMonth();
+  const last = formatDay(end, { year });
+  if (sameMonth && start.getDate() === end.getDate()) return last;
+  return `${sameMonth ? start.getDate() : formatDay(start, { year: year && !sameYear })} – ${last}`;
 }
 
 function missingUsageDateRanges(dates: string[] = []): string[] {
   const sorted = [...new Set(dates)].filter((date) => calendarDate(date)).sort();
-  let formatter: Intl.DateTimeFormat | undefined;
-  try {
-    formatter = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "2-digit", day: "2-digit", timeZone: "UTC" });
-  } catch {
-    // Keep ISO calendar labels when locale formatting is unavailable.
-  }
-  const format = (date: string): string => formatter ? formatter.format(calendarDate(date)!) : date;
+  const format = (date: string): string => formatCalendarDay(date);
   const ranges: string[] = [];
   for (let index = 0; index < sorted.length; index++) {
     const from = sorted[index];
@@ -543,6 +542,62 @@ function missingUsageDetails(host: UsageHost): string {
   if ((host.disabledReason && host.severity !== "warning") || host.error || host.included === false || host.complete !== false) return "";
   const ranges = missingUsageDateRanges(host.missingDates);
   return ranges.length ? `<span class="usage-missing-dates"><span>Missing usage dates:</span>${ranges.map((range) => `<span>${escapeHtml(range)}</span>`).join("")}</span>` : "";
+}
+
+/** A day as the dashboard shows it, day before month whatever the locale: "14 Dec", "Mon, 14 Dec" with its weekday,
+ * and "Mon, 14 Dec 2025" with its year. Names come from the browser's locale. No zone means the browser's. */
+function formatDay(date: Date, options: { weekday?: boolean; year?: boolean; timeZone?: string } = {}): string {
+  const parts = new Intl.DateTimeFormat([], { weekday: "short", day: "numeric", month: "short", year: "numeric", ...(options.timeZone ? { timeZone: options.timeZone } : {}) }).formatToParts(date);
+  const part = (type: Intl.DateTimeFormatPartTypes) => parts.find((item) => item.type === type)?.value ?? "";
+  return `${options.weekday ? `${part("weekday")}, ` : ""}${part("day")} ${part("month")}${options.year ? ` ${part("year")}` : ""}`;
+}
+
+/** The browser-local calendar day a time falls on, as a count of days, so two times compare by day. */
+function localDayNumber(date: Date): number {
+  const parts = new Intl.DateTimeFormat("en-US", { year: "numeric", month: "numeric", day: "numeric" }).formatToParts(date);
+  const value = (type: Intl.DateTimeFormatPartTypes) => Number(parts.find((item) => item.type === type)?.value);
+  return Date.UTC(value("year"), value("month") - 1, value("day")) / 86_400_000;
+}
+
+/** A usage calendar date ("2026-12-14") as "Mon, 14 Dec", or "14 Dec" without its weekday, with the year when it is
+ * not this year. Anything else, or a browser that cannot format dates, gets the text back as it is. */
+function formatCalendarDay(value: string, weekday = true): string {
+  const date = calendarDate(value);
+  if (!date) return value;
+  try {
+    return formatDay(date, { weekday, year: date.getUTCFullYear() !== new Date().getFullYear(), timeZone: "UTC" });
+  } catch {
+    return value;
+  }
+}
+
+/** Every time the dashboard shows, in one form: "Mon, 15 Dec, 14:00", or "02:00 PM" in 12-hour time. Yesterday, today
+ * and tomorrow are named: "Today, 14:00". A time in another year than `now` adds it: "Fri, 21 Sep 2099, 13:34".
+ * `short` leaves out the weekday, for places with little room: "15 Dec, 14:00". "unknown" when it is not a time. */
+function formatDateTime(time: string | number | null | undefined, now = estimatedServerNow(), short = false): string {
+  const timestamp = typeof time === "string" ? Date.parse(time) : time ?? NaN;
+  if (!Number.isFinite(timestamp)) return "unknown";
+  const date = new Date(timestamp);
+  const clock = new Intl.DateTimeFormat([], { hour: "2-digit", minute: "2-digit", hour12: state.hour12 }).format(date);
+  const days = localDayNumber(date) - localDayNumber(new Date(now));
+  if (Math.abs(days) <= 1) return `${days < 0 ? "Yesterday" : days > 0 ? "Tomorrow" : "Today"}, ${clock}`;
+  const year = (at: Date) => new Intl.DateTimeFormat("en-US", { year: "numeric" }).format(at);
+  return `${formatDay(date, { weekday: !short, year: year(date) !== year(new Date(now)) })}, ${clock}`;
+}
+
+/** A time still ahead with how long is left: "Mon, 15 Dec, 14:00 (1d 01h to go)". A time already past has no count. */
+function formatTimeLeft(time: string | number | null | undefined, now = estimatedServerNow()): string {
+  const timestamp = typeof time === "string" ? Date.parse(time) : time ?? NaN;
+  const date = formatDateTime(timestamp, now);
+  return Number.isFinite(timestamp) && timestamp > now ? `${date} (${compactDuration(timestamp - now)} to go)` : date;
+}
+
+/** A time with how far it is from now either way, for the tooltip of a place that shows it short: "Mon, 15 Dec, 14:00
+ * (1d 01h to go)" or "Today, 09:12 (3h 10m ago)". */
+function formatTimeRelative(time: string | number | null | undefined, now = estimatedServerNow()): string {
+  const timestamp = typeof time === "string" ? Date.parse(time) : time ?? NaN;
+  if (!Number.isFinite(timestamp) || timestamp > now) return formatTimeLeft(timestamp, now);
+  return `${formatDateTime(timestamp, now)} (${compactDuration(now - timestamp)} ago)`;
 }
 
 function formatTokens(value: number | null | undefined): string {
@@ -610,15 +665,8 @@ function reloadUsageAfterSleep(sample: NonNullable<AppState["serverClock"]>): vo
 
 function timeUntil(iso: string | null | undefined, now = estimatedServerNow()): string {
   if (!iso) return "no reset reported";
-  const timestamp = Date.parse(iso);
-  if (!Number.isFinite(timestamp)) return "reset time unavailable";
-  const minutes = Math.max(0, Math.round((timestamp - now) / 60_000));
-  const days = Math.floor(minutes / 1440);
-  const hours = Math.floor((minutes % 1440) / 60);
-  const remainder = minutes % 60;
-  const duration = days > 0 ? `${days}d ${hours}h ${remainder}m` : hours > 0 ? `${hours}h ${remainder}m` : `${remainder}m`;
-  const date = new Intl.DateTimeFormat([], { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: state.hour12 }).format(new Date(timestamp));
-  return `resets in ${duration} · ${date}`;
+  if (!Number.isFinite(Date.parse(iso))) return "reset time unavailable";
+  return `resets ${formatTimeLeft(iso, now)}`;
 }
 
 function quotaValue(value: number | null | undefined, unit: string | null | undefined): string | null {
@@ -641,15 +689,6 @@ function quotaNowPosition(window: QuotaWindow | undefined, now = Date.now()): nu
   return ((now - span.start) / (span.end - span.start)) * 100;
 }
 
-function formatRefreshTime(iso: string | null | undefined): string {
-  return iso ? new Intl.DateTimeFormat([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: state.hour12 }).format(new Date(iso)) : "unknown";
-}
-
-/** A window's end, or a time projected within it, with its weekday: "Mon, Dec 14, 03:00". */
-function formatWindowTime(time: string | number): string {
-  return new Intl.DateTimeFormat([], { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: state.hour12 }).format(new Date(time));
-}
-
 function formatHeaderRefresh(iso: string | null | undefined, now = Date.now()): string {
   return `Refreshed ${formatRefreshAge(iso, now)}`;
 }
@@ -663,8 +702,9 @@ function formatRefreshAge(iso: string | null | undefined, now = Date.now()): str
   if (minutes < 60) return `${minutes}m ago`;
   const hours = Math.floor(minutes / 60);
   const days = Math.floor(hours / 24);
-  if (days > 0) return `${days}d ${hours % 24}h ago`;
-  return `${hours}h ${minutes % 60}m ago`;
+  const pad = (value: number) => String(value).padStart(2, "0");
+  if (days > 0) return `${days}d ${pad(hours % 24)}h ago`;
+  return `${hours}h ${pad(minutes % 60)}m ago`;
 }
 
 /** Both refresh buttons' icon colours and popups. */
@@ -690,7 +730,7 @@ function renderHeaderRefresh(): void {
   // A refresh in progress, or one that is waiting on hosts or failed, adds its status (setRefreshButtonTitle).
   const status = button.dataset.status;
   tooltip.innerHTML = `${known
-    ? `<strong>${escapeHtml(formatHeaderRefresh(refreshedAt))}</strong> <span>${escapeHtml(formatRefreshTime(refreshedAt))}</span>${stale ? " <span>Over an hour old</span>" : ""}`
+    ? `<strong>${escapeHtml(formatHeaderRefresh(refreshedAt))}</strong> <span>${escapeHtml(formatDateTime(refreshedAt))}</span>${stale ? " <span>Over an hour old</span>" : ""}`
     : "<strong>Refresh time unavailable</strong>"}${status ? ` <span>${escapeHtml(status)}</span>` : ""}`;
   if (activeQuotaTooltip?.tooltip === tooltip) positionQuotaTooltip(button, tooltip);
 }
@@ -716,7 +756,7 @@ function renderUsageRefresh(): void {
   button.classList.toggle("is-fresh", known && !stale);
   button.classList.toggle("is-stale", stale);
   const hostLine = (host: UsageHost) => {
-    const when = Number.isFinite(runAt(host)) ? `${formatRefreshAge(host.generatedAt, now)} · ${formatRefreshTime(host.generatedAt)}` : "no run yet";
+    const when = Number.isFinite(runAt(host)) ? `${formatRefreshAge(host.generatedAt, now)} · ${formatDateTime(host.generatedAt, now)}` : "no run yet";
     // Age by the same hour as the icon, so a host's line never calls it old while the icon is green for it.
     const note = host.error ? "error" : host.unreachable ? "not reachable" : host.status === "offline" ? "offline"
       : !Number.isFinite(runAt(host)) ? "" : ahead(host) ? "clock ahead" : now - runAt(host) > STALE_REFRESH_MS ? "over an hour old" : "";
@@ -724,7 +764,7 @@ function renderUsageRefresh(): void {
   };
   const status = button.dataset.status;
   tooltip.innerHTML = `${known
-    ? `<strong>${escapeHtml(formatHeaderRefresh(refreshedAt, now))}</strong> <span>${escapeHtml(formatRefreshTime(refreshedAt))}</span>${stale ? " <span>Over an hour old</span>" : ""}`
+    ? `<strong>${escapeHtml(formatHeaderRefresh(refreshedAt, now))}</strong> <span>${escapeHtml(formatDateTime(refreshedAt))}</span>${stale ? " <span>Over an hour old</span>" : ""}`
     : "<strong>Refresh time unavailable</strong>"}${hosts.map(hostLine).join("")}${status ? ` <span>${escapeHtml(status)}</span>` : ""}`;
   if (activeQuotaTooltip?.tooltip === tooltip) positionQuotaTooltip(button, tooltip);
 }
@@ -793,11 +833,9 @@ function bindRefreshTooltip(buttonId: string, tooltipId: string): void {
   });
 }
 
-function formatRenewalDate(iso: string | null | undefined, includeTime = false): string | null {
-  if (!iso || !Number.isFinite(Date.parse(iso))) return null;
-  return new Intl.DateTimeFormat([], { year: "numeric", month: "short", day: "numeric",
-    ...(includeTime ? { hour: "2-digit", minute: "2-digit", hour12: state.hour12 } as const : {}),
-  }).format(new Date(iso));
+/** A renewal or expiry with how long is left, or null when none is reported. */
+function formatRenewalDate(iso: string | null | undefined, now: number): string | null {
+  return iso && Number.isFinite(Date.parse(iso)) ? formatTimeLeft(iso, now) : null;
 }
 
 function formatPercent(value: number): string {
@@ -817,14 +855,18 @@ type QuotaCell = { column: QuotaColumn; html: string; percent?: number | null; m
 /** How a cell draws its share: a ring in a row's summary, a horizontal bar in its expanded details. */
 type QuotaVisual = "ring" | "bar";
 
-type QuotaStatusNote = { text: string; tone: "ok" | "warning" | "danger" | "muted" };
+/** `title` is the note in full when `text` shortens it. */
+type QuotaStatusNote = { text: string; tone: "ok" | "warning" | "danger" | "muted"; title?: string };
 
+/** A length of time as every countdown shows it: "12d", "1d 01h", "5h 03m", "42m" or "<1m". From a week on, the hours
+ * are left out. */
 function compactDuration(ms: number): string {
   const minutes = Math.max(0, Math.round(ms / 60_000));
   const days = Math.floor(minutes / 1440);
   const hours = Math.floor((minutes % 1440) / 60);
   const remainder = minutes % 60;
-  return days > 0 ? `${days}d ${hours}h` : hours > 0 ? `${hours}h ${remainder}m` : `${remainder}m`;
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return days >= 7 ? `${days}d` : days > 0 ? `${days}d ${pad(hours)}h` : hours > 0 ? `${hours}h ${pad(remainder)}m` : minutes > 0 ? `${minutes}m` : "<1m";
 }
 
 /** Whether a window length is a nominal one; lengths worked out from period timestamps can be off by a little. */
@@ -895,11 +937,11 @@ function elapsedTenths(position: number): number {
 /** A bar's elapsed-time tick. `id` names it within the grid, like a ring's: it is the focus key that keeps focus and an
  * open tooltip across the minute redraw, and it links the tick to the tooltip lines that describe it. The tick's name
  * says which window it belongs to, so a row with several bars does not repeat one label. */
-function quotaMarker(window: QuotaWindow, nowPosition: number | null, refreshedAt: string | undefined, id: string): string {
+function quotaMarker(window: QuotaWindow, nowPosition: number | null, refreshedAt: string | undefined, id: string, now: number): string {
   if (nowPosition === null) return "";
   const elapsed = elapsedTenths(nowPosition);
   const tipId = quotaTipId("tick", id);
-  return `<button class="quota-now-marker" style="left:${nowPosition}%" type="button" data-focus-key="${escapeHtml(`tick:${id}`)}" aria-label="${escapeHtml(`Time elapsed in ${window.name || "this window"}`)}" aria-describedby="${escapeHtml(`${tipId}-more`)}"><span class="quota-now-tooltip" id="${escapeHtml(tipId)}" role="tooltip" hidden><strong>Time elapsed</strong><span class="quota-tip-more" id="${escapeHtml(`${tipId}-more`)}"><span>${elapsed}% of window elapsed</span><span>Resets: ${escapeHtml(formatRefreshTime(window.resetAt))}</span><span>Snapshot: ${escapeHtml(formatRefreshTime(refreshedAt))}</span></span></span></button>`;
+  return `<button class="quota-now-marker" style="left:${nowPosition}%" type="button" data-focus-key="${escapeHtml(`tick:${id}`)}" aria-label="${escapeHtml(`Time elapsed in ${window.name || "this window"}`)}" aria-describedby="${escapeHtml(`${tipId}-more`)}"><span class="quota-now-tooltip" id="${escapeHtml(tipId)}" role="tooltip" hidden><strong>Time elapsed</strong><span class="quota-tip-more" id="${escapeHtml(`${tipId}-more`)}"><span>${elapsed}% of window elapsed</span><span>Resets: ${escapeHtml(formatTimeLeft(window.resetAt, now))}</span><span>Snapshot: ${escapeHtml(formatDateTime(refreshedAt))}</span></span></span></button>`;
 }
 
 /** A display-only copy of a window's bar for a ring's tooltip: the same fill and elapsed tick, with no button or tooltip
@@ -911,7 +953,7 @@ function quotaTipBar(percent: number, position: number | null): string {
 }
 
 function quotaBar(percent: number, window: QuotaWindow, now: number, refreshedAt: string | undefined, id: string): string {
-  return `<div class="bar"><span style="width:${Math.min(Math.max(percent, 0), 100)}%"></span>${quotaMarker(window, quotaNowPosition(window, now), refreshedAt, id)}</div>`;
+  return `<div class="bar"><span style="width:${Math.min(Math.max(percent, 0), 100)}%"></span>${quotaMarker(window, quotaNowPosition(window, now), refreshedAt, id, now)}</div>`;
 }
 
 /** A ring for a row's summary: the arc is the share used, the outer tick how far the window has run, and the whole
@@ -936,10 +978,10 @@ function quotaRing(percent: number, window: QuotaWindow, now: number, refreshedA
   const elapsed = position === null ? "" : `<span>${elapsedTenths(position)}% of window elapsed</span>`;
   // A reading whose window has since rolled over shows no reset, as its countdown and tick do not.
   const upcoming = upcomingReset(window, now);
-  const reset = upcoming ? `<span>Window ends: ${escapeHtml(formatWindowTime(upcoming))}</span>` : "";
+  const reset = upcoming ? `<span>Window ends: ${escapeHtml(formatTimeLeft(upcoming, now))}</span>` : "";
   // The ring's name is the tooltip's first two lines and its description the rest, so a screen reader hears each once.
   const tipId = quotaTipId("ring", text.id);
-  const tooltip = `<span class="quota-now-tooltip quota-ring-tip" id="${escapeHtml(tipId)}" role="tooltip" hidden><strong>${escapeHtml(text.title)}</strong><span>${escapeHtml(text.used)}</span>${quotaTipBar(shown, position)}<span class="quota-tip-more" id="${escapeHtml(`${tipId}-more`)}">${elapsed}${reset}<span>Snapshot: ${escapeHtml(formatRefreshTime(refreshedAt))}</span></span></span>`;
+  const tooltip = `<span class="quota-now-tooltip quota-ring-tip" id="${escapeHtml(tipId)}" role="tooltip" hidden><strong>${escapeHtml(text.title)}</strong><span>${escapeHtml(text.used)}</span>${quotaTipBar(shown, position)}<span class="quota-tip-more" id="${escapeHtml(`${tipId}-more`)}">${elapsed}${reset}<span>Snapshot: ${escapeHtml(formatDateTime(refreshedAt))}</span></span></span>`;
   return `<button class="quota-ring" type="button" data-focus-key="${escapeHtml(`ring:${text.id}`)}" aria-label="${escapeHtml(`${text.title}: ${text.used}`)}" aria-describedby="${escapeHtml(`${tipId}-more`)}"><svg width="${RING_SIZE}" height="${RING_SIZE}" viewBox="0 0 ${RING_SIZE} ${RING_SIZE}" aria-hidden="true"><circle class="quota-ring-track" cx="${middle}" cy="${middle}" r="${RING_RADIUS}"/>${arc}${tick}</svg><span class="quota-ring-value" aria-hidden="true">${Math.floor(shown)}</span>${tooltip}</button>`;
 }
 
@@ -971,7 +1013,7 @@ function quotaPaceProjection(pace: QuotaPace, used: number, elapsed: number, pos
   const time = balance ? balance.runsOut : start + (end - start) * (position / 100) * (100 / used);
   if (time === null) return "";
   // A run-out in the reset's last half-minute still reads as before it, not "~0m before".
-  const when = `~${compactDuration(Math.max(end - time, 60_000))} before the reset (~${formatWindowTime(time)})`;
+  const when = `~${compactDuration(Math.max(end - time, 60_000))} before the reset (~${formatDateTime(time, now)})`;
   if (time <= now) return `${balance ? "Balance ran out" : "Reached the limit"} ${when}, at the snapshot's pace`;
   return `${balance ? "Balance runs out" : "Reaches the limit"} ${when}`;
 }
@@ -1013,11 +1055,11 @@ function quotaPacePill(percent: number, window: QuotaWindow, now: number, refres
   const projection = quotaPaceProjection(pace, used, elapsed, position, span.start, span.end, now, balance);
   const tipId = quotaTipId(meter === "bar" ? "bar-pace" : "pace", id);
   const icon = `<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${PACE_ICON_PATHS[pace]}</svg>`;
-  const snapshot = refreshedAt ? `<span>Snapshot: ${escapeHtml(formatRefreshTime(refreshedAt))}</span>` : "";
+  const snapshot = refreshedAt ? `<span>Snapshot: ${escapeHtml(formatDateTime(refreshedAt))}</span>` : "";
   // The tooltip repeats the pill's icon and colour beside its title, so it reads as the key to the pill. It carries the
   // pace class itself because it moves to <body> while shown. The pill's name is the window and the title, and its
   // description the tooltip's other lines, so a screen reader hears each once.
-  const tooltip = `<span class="quota-now-tooltip quota-pace-tip is-${pace}" id="${escapeHtml(tipId)}" role="tooltip" hidden><strong><i class="quota-pace-tip-icon">${icon}</i>${text.title}</strong><span class="quota-tip-more" id="${escapeHtml(`${tipId}-more`)}"><span>${detail}</span><span>${formatPercent(used)}% used · ${formatPercent(elapsed)}% of window elapsed${refreshedAt ? " at the snapshot" : ""}</span>${projection ? `<span>${escapeHtml(projection)}</span>` : ""}<span>Window ends: ${escapeHtml(formatWindowTime(reset))}</span>${snapshot}</span></span>`;
+  const tooltip = `<span class="quota-now-tooltip quota-pace-tip is-${pace}" id="${escapeHtml(tipId)}" role="tooltip" hidden><strong><i class="quota-pace-tip-icon">${icon}</i>${text.title}</strong><span class="quota-tip-more" id="${escapeHtml(`${tipId}-more`)}"><span>${detail}</span><span>${formatPercent(used)}% used · ${formatPercent(elapsed)}% of window elapsed${refreshedAt ? " at the snapshot" : ""}</span>${projection ? `<span>${escapeHtml(projection)}</span>` : ""}<span>Window ends: ${escapeHtml(formatTimeLeft(reset, now))}</span>${snapshot}</span></span>`;
   return `<button class="quota-pace is-${pace}" type="button" data-focus-key="${escapeHtml(`${meter === "bar" ? "bar-pace" : "pace"}:${id}`)}" aria-label="${escapeHtml(`${title}: ${text.title}`)}" aria-describedby="${escapeHtml(`${tipId}-more`)}">${icon}${tooltip}</button>`;
 }
 
@@ -1166,7 +1208,7 @@ function utcPeriod(reset: "daily" | "weekly" | "monthly", now: number): { start:
 }
 
 function shortDate(timestamp: number): string {
-  return new Intl.DateTimeFormat([], { month: "short", day: "numeric" }).format(new Date(timestamp));
+  return formatDay(new Date(timestamp));
 }
 
 /** The window in an OpenRouter key's usage (or BYOK usage) that a spending limit with this reset period counts against. */
@@ -1287,7 +1329,7 @@ function quotaDetailWindow(window: QuotaWindow, now: number, refreshedAt: string
   const reset = upcomingReset(window, now);
   const nowPosition = quotaNowPosition(window, now);
   const reading = percent == null ? escapeHtml(window.valueLabel || "Not available") : `${formatUsedPercent(percent)}% used`;
-  const resetLabel = reset ? `<span class="quota-reset-label" title="${escapeHtml(timeUntil(reset, now))}">${escapeHtml(timeUntil(reset, now).split(" · ")[0].replace(/^resets/, "Resets"))}</span>`
+  const resetLabel = reset ? `<span class="quota-reset-label">Resets ${escapeHtml(formatTimeLeft(reset, now))}</span>`
     : noteMissingReset && !window.resetAt ? `<span class="quota-reset-label">Reset not reported</span>` : "";
   const pill = percent == null ? "" : quotaPacePill(percent, window, now, refreshedAt, meterId, window.name || "Usage", undefined, "bar");
   const pacing = nowPosition === null || percent == null ? "" : `<div class="quota-pacing${pill ? " has-pace" : ""}">${pill}<span>${formatUsedPercent(percent)}% used</span><span>${formatPercent(elapsedTenths(nowPosition))}% of window elapsed</span></div>`;
@@ -1325,10 +1367,9 @@ function expiringSoon(expiresAt: string | null | undefined, now: number): boolea
 function resetCreditsTooltip(credits: ReturnType<typeof activeResetCredits>, now: number, tooltipId: string): string {
   const sorted = [...credits].sort((a, b) => (a.expiresAt ? Date.parse(a.expiresAt) : Infinity) - (b.expiresAt ? Date.parse(b.expiresAt) : Infinity));
   const items = sorted.map((credit) => {
-    const expiry = formatRenewalDate(credit.expiresAt, true);
-    const left = credit.expiresAt ? compactDuration(Date.parse(credit.expiresAt) - now) : "";
+    const expiry = formatRenewalDate(credit.expiresAt, now);
     const soon = expiringSoon(credit.expiresAt, now);
-    return `<span class="quota-reset-tip-item${soon ? " is-expiring" : ""}"><strong>${escapeHtml(credit.title)}</strong>${credit.description ? `<span>${escapeHtml(credit.description)}</span>` : ""}<span class="quota-reset-tip-expiry">${expiry ? `Expires in ${escapeHtml(left)} · ${escapeHtml(expiry)}` : "Expiration not reported"}</span></span>`;
+    return `<span class="quota-reset-tip-item${soon ? " is-expiring" : ""}"><strong>${escapeHtml(credit.title)}</strong>${credit.description ? `<span>${escapeHtml(credit.description)}</span>` : ""}<span class="quota-reset-tip-expiry">${expiry ? `Expires ${escapeHtml(expiry)}` : "Expiration not reported"}</span></span>`;
   }).join("");
   return `<span class="quota-now-tooltip quota-reset-tooltip" id="${escapeHtml(tooltipId)}" role="tooltip" hidden><span class="quota-reset-tip-title">Usage limit resets</span>${items}</span>`;
 }
@@ -1355,7 +1396,7 @@ function quotaRefreshButton(key: string, id: string, provider: Provider, status:
   const coolingDown = !refreshing && cooldownUntil !== undefined && cooldownUntil > now;
   const action = status === "error" ? "Retry" : "Refresh";
   const title = refreshing ? "Refreshing…" : refreshed ? "Updated" : coolingDown
-    ? `Paused until ${formatRefreshTime(new Date(cooldownUntil).toISOString())}` : gridRefreshing ? "Refreshing all quotas…" : action;
+    ? `Paused until ${formatTimeLeft(cooldownUntil, now)}` : gridRefreshing ? "Refreshing all quotas…" : action;
   const disabled = refreshing || coolingDown || gridRefreshing;
   const classes = ["quota-refresh", refreshing ? "is-refreshing" : "", refreshed ? "is-refreshed" : "", coolingDown ? "is-paused" : "", status === "error" ? "is-error" : ""].filter(Boolean).join(" ");
   const label = `${action} ${provider.shortName} quota (${status})${refreshing ? ". Refreshing" : refreshed ? ". Updated" : coolingDown ? `. ${title}` : ""}`;
@@ -1366,8 +1407,9 @@ function quotaRefreshButton(key: string, id: string, provider: Provider, status:
 function quotaStatusNote(id: string, status: string, quota: Quota, cooldownUntil: number | undefined, now: number): QuotaStatusNote | null {
   if (state.quotaRefreshing?.has(id)) return null;
   if (status !== "error" && state.quotaRefreshed?.has(id)) return { text: "Updated", tone: "ok" };
-  if (cooldownUntil !== undefined && cooldownUntil > now) return { text: `Paused until ${formatRefreshTime(new Date(cooldownUntil).toISOString())}`, tone: "warning" };
-  if (quota?.stale) return { text: `Stale · ${formatRefreshTime(quota.fetchedAt)}`, tone: "warning" };
+  // The note sits beside the refresh button with little room, so it gives the time short and its title the rest.
+  if (cooldownUntil !== undefined && cooldownUntil > now) return { text: `Paused until ${formatDateTime(cooldownUntil, now, true)}`, title: `Paused until ${formatTimeRelative(cooldownUntil, now)}`, tone: "warning" };
+  if (quota?.stale) return { text: `Stale · ${formatDateTime(quota.fetchedAt, now, true)}`, title: `Stale · measured ${formatTimeRelative(quota.fetchedAt, now)}`, tone: "warning" };
   if (status === "error") return { text: "Error", tone: "danger" };
   if (status === "setup needed") return { text: "Setup needed", tone: "muted" };
   if (status === "off") return { text: "Off", tone: "muted" };
@@ -1377,18 +1419,18 @@ function quotaStatusNote(id: string, status: string, quota: Quota, cooldownUntil
 /** The expanded part of a row: everything the summary leaves out. */
 function quotaDetails(id: string, provider: Provider, quota: Quota, windows: QuotaWindow[], grouped: boolean, now: number, refreshedAt: string | undefined, cooldownUntil = quota?.cooldownUntil, rowKey = id): string {
   const subtitle = quota?.planType ? `${quota.planType} subscription` : provider.description;
-  const renewalDate = formatRenewalDate(quota?.subscriptionActiveUntil, true);
+  const renewalDate = formatRenewalDate(quota?.subscriptionActiveUntil, now);
   const plan = renewalDate ? `<div class="quota-plan"><span class="quota-renewal">Renews ${escapeHtml(renewalDate)}</span></div>` : "";
-  const stale = quota?.stale ? `<div class="quota-error">Stale · last known quota measured ${escapeHtml(formatRefreshTime(quota.fetchedAt))}</div>` : "";
+  const stale = quota?.stale ? `<div class="quota-error">Stale · last known quota measured ${escapeHtml(formatDateTime(quota.fetchedAt, now))}</div>` : "";
   const credits = quota?.creditBalance;
   const totalBalance = credits ? money(credits.includedUsd + (credits.purchasedUsd ?? 0)) : "";
   const showIncludedBalance = credits && money(credits.includedUsd) !== totalBalance;
   const creditBalance = credits ? `<div class="quota-percent quota-balance quota-credit-balance${showIncludedBalance ? "" : " quota-credit-balance-inline"}"><span class="quota-balance-primary">${escapeHtml(credits.purchasedUsd === null ? `${money(credits.includedUsd)} included balance` : `${totalBalance} balance`)}</span><span class="quota-balance-secondary">${escapeHtml(`${showIncludedBalance ? `${money(credits.includedUsd)} included · ` : ""}${credits.purchasedUsd === null ? "Purchased balance not reported" : `${money(credits.purchasedUsd)} purchased`}`)}</span></div>` : "";
   const resetCredits = activeResetCredits(quota, now);
   const resets = resetCredits.length ? `<div class="quota-resets"><div class="quota-resets-title">Usage limit resets</div>${resetCredits.map((credit) => {
-    const expiry = formatRenewalDate(credit.expiresAt, true);
+    const expiry = formatRenewalDate(credit.expiresAt, now);
     const soon = expiringSoon(credit.expiresAt, now);
-    return `<div class="quota-reset${soon ? " is-expiring" : ""}"><span class="quota-reset-title">${escapeHtml(credit.title)}</span><span class="quota-reset-expiry">${expiry ? `Expires ${soon ? `in ${escapeHtml(compactDuration(Date.parse(credit.expiresAt!) - now))} · ` : ""}${escapeHtml(expiry)}` : "Expiration not reported"}</span></div>`;
+    return `<div class="quota-reset${soon ? " is-expiring" : ""}"><span class="quota-reset-title">${escapeHtml(credit.title)}</span><span class="quota-reset-expiry">${expiry ? `Expires ${escapeHtml(expiry)}` : "Expiration not reported"}</span></div>`;
   }).join("")}</div>` : "";
   let openrouter = "";
   if (id === "openrouter" && quota?.windows?.length) {
@@ -1417,7 +1459,7 @@ function quotaDetails(id: string, provider: Provider, quota: Quota, windows: Quo
   const windowLines = listed.map((window, index) => quotaDetailWindow(window, now, refreshedAt, id === "ollama" && window.name === "monthly", `${rowKey}:detail:${listedParts[index]}`)).join("");
   const error = quota?.error ? `<div class="quota-error">${escapeHtml(quota.error)}</div>` : "";
   // An OpenRouter key row is paused by its provider's cooldown, so that time is shown on each key's details.
-  const cooldown = cooldownUntil && cooldownUntil > now ? `<div class="quota-foot">Retry after ${escapeHtml(formatRefreshTime(new Date(cooldownUntil).toISOString()))}</div>` : "";
+  const cooldown = cooldownUntil && cooldownUntil > now ? `<div class="quota-foot">Retry after ${escapeHtml(formatTimeLeft(cooldownUntil, now))}</div>` : "";
   const body = `${subtitle ? `<div class="quota-detail-sub">${escapeHtml(subtitle)}</div>` : ""}${plan}${stale}${windowLines}${openrouter}${creditBalance}${resets}${error}${cooldown}`;
   return `${groups?.rows ?? ""}<div class="quota-detail-body">${body}</div>`;
 }
@@ -1442,7 +1484,7 @@ function quotaRow(key: string, id: string, provider: Provider, quota: Quota, pro
   const toggle = `<button class="quota-toggle" type="button" data-toggle-row="${escapeHtml(key)}" data-focus-key="${escapeHtml(`toggle:${key}`)}" aria-expanded="${expanded}" aria-controls="${escapeHtml(detailsId)}" aria-label="${escapeHtml(`${expanded ? "Hide" : "Show"} ${provider.shortName} details`)}">${CHEVRON_ICON}</button>`;
   const actions = `<div class="quota-row-actions">${resetCreditsChip(resetCredits, now, key)}${quotaRefreshButton(key, id, provider, status, providerQuota?.cooldownUntil, now)}${toggle}</div>`;
   // Status text sits under the name rather than among the buttons, so a long note cannot squeeze the window columns.
-  const statusNote = note ? `<span class="quota-row-status is-${note.tone}" title="${escapeHtml(note.text)}">${escapeHtml(note.text)}</span>` : "";
+  const statusNote = note ? `<span class="quota-row-status is-${note.tone}" title="${escapeHtml(note.title ?? note.text)}">${escapeHtml(note.text)}</span>` : "";
   // An OpenRouter key's account balance sits under its name, so the window columns mean the same on every row.
   const balanceNote = id === "openrouter" && quota?.accountBalanceUsd !== undefined ? `${remainingMoney(quota.accountBalanceUsd)} balance` : "";
   // The title gives the full name, which a narrow column can cut (OpenRouter key labels in particular).
@@ -1487,7 +1529,7 @@ function openRouterKeysRow(provider: Provider, quota: Quota, keys: Array<{ entry
   const onAccount = keys.filter(({ entry }) => marked ? entry.creditAccount : entry.accountBalanceUsd !== undefined);
   const partial = marked ? onAccount.length < keys.length : keys.some(({ entry }) => entry.accountBalanceUsd === undefined && entry.status !== "error");
   const balanceNote = amount !== undefined ? `${remainingMoney(amount)} balance${partial ? ` · ${onAccount.map(({ entry }) => entry.label).join(", ")}` : ""}` : "";
-  const statusNote = note ? `<span class="quota-row-status is-${note.tone}" title="${escapeHtml(note.text)}">${escapeHtml(note.text)}</span>` : "";
+  const statusNote = note ? `<span class="quota-row-status is-${note.tone}" title="${escapeHtml(note.title ?? note.text)}">${escapeHtml(note.text)}</span>` : "";
   const nameTitle = `${provider.shortName} · ${keys.map(({ entry }) => entry.label).join(", ")} · credit usage in USD`;
   const name = `<div class="quota-row-name" title="${escapeHtml(nameTitle)}">${sourceIcon(key, 20)}<span class="quota-row-titles"><span class="quota-row-title">${escapeHtml(provider.shortName)}</span>${balanceNote ? `<span class="quota-row-note" title="${escapeHtml(balanceNote)}">${escapeHtml(balanceNote)}</span>` : ""}${statusNote}</span></div>`;
   const expanded = sameQuotaRow(state.quotaExpanded, key);
@@ -1950,7 +1992,7 @@ function usageBuckets(usage: Usage, representation: ConcreteRepresentation): Usa
 }
 
 function usageBucketLabel(bucket: UsageBucket, representation: ConcreteRepresentation): string {
-  return representation === "day" ? bucket.date : compactUsageDateRange(bucket.from, bucket.to);
+  return representation === "day" ? formatCalendarDay(bucket.date) : compactUsageDateRange(bucket.from, bucket.to);
 }
 
 function todaySpend(usage: Usage, hosts: UsageHost[], usableHosts: UsageHost[], selectedHostIds: Set<string>): PricingStatus & { amount: number; known: boolean; partial: boolean } {
@@ -2038,7 +2080,7 @@ function renderModelDetails(usage: Usage, emptyKnown = true): void {
   const details = modelUsageDetails(usage, activeModelDetails, todayOnly, emptyKnown);
   $("#model-details-title").textContent = activeModelDetails.model;
   $("#model-details-provider").innerHTML = `${sourceIcon(activeModelDetails.provider)}${escapeHtml(usageSourceName(activeModelDetails.provider))}`;
-  $("#model-details-scope").textContent = todayOnly ? `Today · ${usage.to || "Date unavailable"}` : `Selected range · ${compactUsageDateRange(usage.from, usage.to)}`;
+  $("#model-details-scope").textContent = todayOnly ? `Today · ${usage.to ? formatCalendarDay(usage.to) : "Date unavailable"}` : `Selected range · ${compactUsageDateRange(usage.from, usage.to)}`;
   $("#model-details-stats").innerHTML = details
     ? `<span><strong>${spend(details.totalCostUsd, details.missingPricing)}</strong> total${details.missingPricing ? " · Pricing unavailable for some usage" : ""}</span><span><strong>${formatTokens(details.totalTokens)}</strong> tokens</span>`
     : `<span>Cost unavailable</span><span>Token count unavailable</span>`;
@@ -2187,7 +2229,7 @@ function renderUsage(usage: Usage, scrollMode: "newest" | "preserve" = "preserve
   const max = Math.max(...buckets.map((bucket) => bucket.costUsd), 0);
   $("#chart-scale").innerHTML = max > 0 ? [max, max * .75, max * .5, max * .25, 0].map((value) => `<span>${money(value)}</span>`).join("") : "";
   const dateTicks = [...new Set([0, Math.floor((buckets.length - 1) / 2), buckets.length - 1])].filter((index) => index >= 0 && index < buckets.length);
-  $("#chart-dates").innerHTML = dateTicks.map((index) => `<span>${escapeHtml(new Intl.DateTimeFormat([], { month: "short", day: "numeric", timeZone: "UTC" }).format(new Date(`${buckets[index].from}T00:00:00Z`)))}</span>`).join("");
+  $("#chart-dates").innerHTML = dateTicks.map((index) => `<span>${escapeHtml(formatCalendarDay(buckets[index].from, false))}</span>`).join("");
   const usageTooltip = (bucket: UsageBucket, hoveredProvider: string, segments: Array<PricingStatus & { provider: string; costUsd: number; totalTokens: number }>): string => {
     const sortedSegments = [...segments].sort((a, b) => b.costUsd - a.costUsd);
     const harnesses = sortedSegments.map((segment) => `<span class="harness-row ${segment.provider === hoveredProvider ? "hovered" : ""}">${sourceIcon(segment.provider, 14, true)}<span class="harness-name">${escapeHtml(sourceNames(segment.provider))}</span><span class="harness-detail"> · ${spend(segment.costUsd, segment.missingPricing)} · ${formatTokens(segment.totalTokens)} tokens${segment.missingPricing ? " · Pricing unavailable" : ""}</span></span>`).join("");
