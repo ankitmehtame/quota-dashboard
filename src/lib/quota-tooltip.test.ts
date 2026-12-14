@@ -26,6 +26,10 @@ test("quota rerenders close active card tooltips without closing the header tool
   // Tooltips are bound before focus returns, so a focused reset chip shows its list again after the redraw.
   const body = render.slice(0, render.indexOf("function toggleQuotaRow("));
   assert.ok(body.indexOf("bindQuotaTooltips()") < body.indexOf(".focus({ preventScroll: true })"));
+  // A fallback control, which may be scrolled out of the list's view, is brought into view once focused; the same control
+  // keeps the list where it was.
+  assert.match(body, /const fallback = same \? null : fallbackKey \?[^;]*;\s*const target = same \?\? fallback;/);
+  assert.match(body, /if \(fallback && document\.activeElement === fallback\)\s*fallback\.scrollIntoView\(\{ block: "nearest" \}\);/);
 });
 
 test("a tap on the text beside a ring opens the ring's tooltip instead of the row", () => {
