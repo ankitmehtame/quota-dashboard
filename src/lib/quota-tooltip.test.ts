@@ -31,7 +31,9 @@ test("quota rerenders close active card tooltips without closing the header tool
   assert.match(body, /const fallback = same \? null : fallbackKey \?[^;]*;\s*const target = same \?\? fallback;/);
   // The same control is brought back into view only if the redraw moved it out of a view it was in, so a list scrolled
   // away from focus does not jump back at each redraw.
-  assert.match(render, /const focusWasInView = focused \? inQuotaView\(focused, grid\) : false;[^]*?\.innerHTML\s*=/);
+  // Any part of it in view before the redraw counts, so a control a few pixels clipped is still followed.
+  assert.match(render, /const focusWasInView = focused \? inQuotaView\(focused, grid, true\) : false;[^]*?\.innerHTML\s*=/);
+  assert.match(app, /return partly \? box\.bottom > top && box\.top < bottom : box\.top >= top && box\.bottom <= bottom;/);
   assert.match(body, /if \(target && document\.activeElement === target && \(fallback \|\| \(focusWasInView && !inQuotaView\(target, grid\)\)\)\)\s*target\.scrollIntoView\(\{ block: "nearest" \}\);/);
   // That scroll may move the page too, so the page keeps what it scrolls to clear of the sticky top bar: its scroll
   // padding follows the bar's height while the bar sticks, and is dropped when it does not.
