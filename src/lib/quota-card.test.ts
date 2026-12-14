@@ -245,11 +245,12 @@ test("reset expiry time follows browser timezone and 12/24-hour preference", () 
   }
 });
 
-function renderClaude(quota: Record<string, unknown>, status = "ok"): string {
+function renderClaude(quota: Record<string, unknown>, status = "ok", now?: number): string {
   return runInNewContext(`${icons}\n${renderer}\nquotaRows("claude", provider, quota);`, {
     provider: { id: "claude", shortName: "Claude", description: "Subscription quota", accent: "orange", configured: true, status },
     quota, state: { hour12: false },
     escapeHtml: (value: unknown) => String(value).replaceAll("<", "&lt;").replaceAll(">", "&gt;"),
+    ...(now === undefined ? {} : { Date: class extends Date { static now() { return now!; } } }),
   });
 }
 
@@ -395,10 +396,11 @@ test("quota cards use 20px decorative icons for every provider, including Go", (
 });
 
 test("Claude stale quota keeps measurement time and error; auth errors have no quota bars", () => {
+  // A fixed clock two months on, so the measurement never reads as today or yesterday.
+  const now = Date.parse("2026-12-14T12:00:00Z");
   const html = renderClaude({ windows: parseClaudeQuota({ seven_day: { utilization: 44 } }), stale: true,
-    error: "Claude returned HTTP 429", fetchedAt: "2026-10-15T03:04:00Z", cooldownUntil: Date.now() + 300_000 }, "error");
-  assert.match(html, /Stale · last known quota measured/);
-  assert.match(html, /1[45] Oct/);
+    error: "Claude returned HTTP 429", fetchedAt: "2026-10-15T03:04:00Z", cooldownUntil: now + 300_000 }, "error", now);
+  assert.match(html, /Stale · last known quota measured (Wed, 14|Thu, 15) Oct, \d\d:\d\d</);
   assert.match(html, /44%/);
   assert.match(html, /Weekly/);
   assert.match(html, /HTTP 429/);

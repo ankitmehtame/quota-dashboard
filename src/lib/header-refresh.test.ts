@@ -42,7 +42,8 @@ test("Refresh all's icon is green within the hour and yellow after it, and its p
   };
   const context = {
     Date: FixedDate,
-    formatDateTime: () => "Oct 9, 11:36",
+    // Checks that the time is formatted against the same clock as its age.
+    formatDateTime: (_iso: string, at: number) => { assert.equal(at, now); return "Oct 9, 11:36"; },
     state, escapeHtml: String, activeQuotaTooltip: null as { tooltip: unknown } | null,
     positionQuotaTooltip: (...args: unknown[]) => positioned.push(args),
     document: { getElementById: (id: string) => id === "refresh-button" ? button : id === "refresh-freshness" ? tooltip : null },
