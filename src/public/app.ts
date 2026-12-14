@@ -1532,13 +1532,15 @@ function quotaColumnsHeader(): string {
 }
 
 /** Whether a control in the quota list is in the list's view, wholly or, with `partly`, at least in part. The view is
- * inside the list, below its sticky column titles (the list's scroll padding), and inside the window below the sticky
- * top bar (the page's scroll padding). */
+ * inside the list, below its sticky column titles and above the fade over its last rows (the list's scroll padding), and
+ * inside the window below the sticky top bar (the page's scroll padding). */
 function inQuotaView(control: HTMLElement, grid: HTMLElement, partly = false): boolean {
   const box = control.getBoundingClientRect();
   const list = grid.getBoundingClientRect();
   const top = Math.max(list.top + (parseFloat(getComputedStyle(grid).scrollPaddingTop) || 0), parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop) || 0);
-  const bottom = Math.min(list.bottom, window.innerHeight);
+  const bottom = Math.min(list.bottom - (parseFloat(getComputedStyle(grid).scrollPaddingBottom) || 0), window.innerHeight);
+  // With the list wholly under the top bar or below the window, nothing of it is in view.
+  if (bottom <= top) return false;
   return partly ? box.bottom > top && box.top < bottom : box.top >= top && box.bottom <= bottom;
 }
 
@@ -1559,6 +1561,8 @@ function renderQuotas(data: Dashboard): void {
   const scrollTop = grid.scrollTop;
   const rows = providerOrder.filter((id) => data.providers[id]?.enabled).map((id) => quotaRows(id, data.providers[id], data.quotas[id])).join("");
   grid.innerHTML = rows ? `${quotaColumnsHeader()}${rows}` : `<div class="quota-empty-row">No providers enabled. Open Settings to begin.</div>`;
+  // Size the list for its new rows before restoring its scroll and following focus, so both measure the list as shown.
+  sizeQuotaPanel();
   grid.scrollTop = scrollTop;
   // Bind first so restoring focus to a reset chip can reopen its tooltip.
   bindQuotaTooltips();
@@ -1582,7 +1586,8 @@ function renderQuotas(data: Dashboard): void {
   const pointedAnchor = pointedKey ? grid.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(pointedKey)}"]`) : null;
   if (pointedAnchor) quotaTooltipOpeners.get(pointedAnchor)?.();
   scheduleCooldownRender(data);
-  sizeQuotaPanel();
+  // Following focus may have scrolled the list, which changes how many rows are below it.
+  updateQuotaMore();
 }
 
 function toggleQuotaRow(key: string): void {
@@ -1595,15 +1600,18 @@ function toggleQuotaRow(key: string): void {
   if (state.quotaExpanded) $("#quota-grid").querySelector(`[data-row-key="${CSS.escape(state.quotaExpanded)}"]`)?.scrollIntoView({ block: "nearest" });
 }
 
-/** Caps the provider list so the Usage section starts on screen; the list scrolls inside when it has more rows. */
 /** Keep what the page scrolls into view, such as a control focus falls back to after a redraw, clear of the sticky top
- * bar: the page's scroll padding is the bar's height while it sticks, and none once it scrolls away (560px and below). */
+ * bar: the page's scroll padding is the bar's height while it sticks, and none once it scrolls away (560px and below).
+ * While it sticks, `has-sticky-bar` lets the brand link's target drop its own margin for the bar (styles.css), which the
+ * padding now keeps, so the two do not add up. */
 function sizePageScrollPadding(): void {
   const bar = $(".topbar") as HTMLElement | null;
   const sticky = bar !== null && getComputedStyle(bar).position === "sticky";
   document.documentElement.style.scrollPaddingTop = sticky ? `${bar.offsetHeight}px` : "";
+  document.documentElement.classList.toggle("has-sticky-bar", sticky);
 }
 
+/** Caps the provider list so the Usage section starts on screen; the list scrolls inside when it has more rows. */
 function sizeQuotaPanel(): void {
   const grid = $("#quota-grid") as HTMLElement | null;
   if (!grid) return;
