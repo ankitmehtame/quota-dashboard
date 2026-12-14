@@ -1531,19 +1531,19 @@ function quotaColumnsHeader(): string {
   return `<div class="quota-columns" aria-hidden="true"><span>Provider</span>${QUOTA_COLUMNS.map((column) => `<span>${QUOTA_COLUMN_TITLES[column]}</span>`).join("")}<span></span></div>`;
 }
 
-/** Whether a control in the quota list is in the list's view, wholly or, with `partly`, at least in part. The view is
- * inside the list, below its sticky column titles (the list's scroll padding), and inside the window below the sticky top
- * bar (the page's scroll padding). Being wholly in view also means being above the fade over the list's last rows (its
- * bottom scroll padding); a control under the fade still shows, so it is partly in view. */
-function inQuotaView(control: HTMLElement, grid: HTMLElement, partly = false): boolean {
+/** Whether a focused control in the quota list needs scrolling into view after a redraw: the list shows in the window,
+ * below the sticky top bar (the page's scroll padding), but the control is not wholly in the list's view, below its sticky
+ * column titles and above the fade over its last rows (the list's scroll paddings). A list off screen is left alone, so a
+ * page scrolled away from it does not jump back at each redraw. */
+function quotaFocusHidden(control: HTMLElement, grid: HTMLElement): boolean {
   const box = control.getBoundingClientRect();
   const list = grid.getBoundingClientRect();
-  const top = Math.max(list.top + (parseFloat(getComputedStyle(grid).scrollPaddingTop) || 0), parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop) || 0);
-  const fade = partly ? 0 : parseFloat(getComputedStyle(grid).scrollPaddingBottom) || 0;
-  const bottom = Math.min(list.bottom - fade, window.innerHeight);
-  // With the list wholly under the top bar or below the window, nothing of it is in view.
-  if (bottom <= top) return false;
-  return partly ? box.bottom > top && box.top < bottom : box.top >= top && box.bottom <= bottom;
+  const padding = getComputedStyle(grid);
+  const pageTop = parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop) || 0;
+  if (list.bottom <= pageTop || list.top >= window.innerHeight) return false;
+  const top = Math.max(list.top + (parseFloat(padding.scrollPaddingTop) || 0), pageTop);
+  const bottom = Math.min(list.bottom - (parseFloat(padding.scrollPaddingBottom) || 0), window.innerHeight);
+  return box.top < top || box.bottom > bottom;
 }
 
 function renderQuotas(data: Dashboard): void {
@@ -1558,8 +1558,6 @@ function renderQuotas(data: Dashboard): void {
   const focused = document.activeElement instanceof HTMLElement && grid.contains(document.activeElement) ? document.activeElement : null;
   const focusKey = focused?.closest<HTMLElement>("[data-focus-key]")?.dataset.focusKey;
   const focusRowKey = focused?.closest<HTMLElement>("[data-row-key]")?.dataset.rowKey;
-  // Any part in view counts, so a control a few pixels clipped is still followed when the redraw moves it away.
-  const focusWasInView = focused ? inQuotaView(focused, grid, true) : false;
   const scrollTop = grid.scrollTop;
   const rows = providerOrder.filter((id) => data.providers[id]?.enabled).map((id) => quotaRows(id, data.providers[id], data.quotas[id])).join("");
   grid.innerHTML = rows ? `${quotaColumnsHeader()}${rows}` : `<div class="quota-empty-row">No providers enabled. Open Settings to begin.</div>`;
@@ -1581,12 +1579,9 @@ function renderQuotas(data: Dashboard): void {
     const fallback = same ? null : fallbackKey ? grid.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(fallbackKey)}"]`) : null;
     const target = same ?? fallback;
     try { target?.focus({ preventScroll: true }); } finally { suppressQuotaTooltipFocus = false; }
-    // A fallback, such as a row's toggle once its bar's pill has gone with a reset, may be scrolled out of the list's view,
-    // so it is brought into view where focus can be seen. The same control stays where the list has it, unless the redraw
-    // moved it out of view, as when a line above it goes with its window's reset: one that was at least partly in view is
-    // brought wholly into view. One already scrolled wholly away stays away, so a list scrolled by the wheel does not jump
-    // back at each redraw.
-    if (target && document.activeElement === target && (fallback || (focusWasInView && !inQuotaView(target, grid)))) target.scrollIntoView({ block: "nearest" });
+    // Focus is kept where it can be seen: a fallback, such as a row's toggle once its bar's pill has gone with a reset, or
+    // the same control moved by the redraw, as when a line above it goes, is scrolled wholly into the list's view.
+    if (target && document.activeElement === target && quotaFocusHidden(target, grid)) target.scrollIntoView({ block: "nearest" });
   }
   const pointedAnchor = pointedKey ? grid.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(pointedKey)}"]`) : null;
   if (pointedAnchor) quotaTooltipOpeners.get(pointedAnchor)?.();

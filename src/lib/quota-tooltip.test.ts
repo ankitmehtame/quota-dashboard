@@ -26,21 +26,16 @@ test("quota rerenders close active card tooltips without closing the header tool
   // Tooltips are bound before focus returns, so a focused reset chip shows its list again after the redraw.
   const body = render.slice(0, render.indexOf("function toggleQuotaRow("));
   assert.ok(body.indexOf("bindQuotaTooltips()") < body.indexOf(".focus({ preventScroll: true })"));
-  // A fallback control, which may be scrolled out of the list's view, is brought into view once focused; the same control
-  // keeps the list where it was.
   assert.match(body, /const fallback = same \? null : fallbackKey \?[^;]*;\s*const target = same \?\? fallback;/);
-  // The same control is brought back into view only if the redraw moved it out of a view it was in, so a list scrolled
-  // away from focus does not jump back at each redraw.
-  // Any part of it in view before the redraw counts, so a control a few pixels clipped is still followed.
-  assert.match(render, /const focusWasInView = focused \? inQuotaView\(focused, grid, true\) : false;[^]*?\.innerHTML\s*=/);
-  // An empty view, with the list wholly under the top bar or below the window, has nothing in it.
-  assert.match(app, /if \(bottom <= top\)\s*return false;\s*return partly \? box\.bottom > top && box\.top < bottom : box\.top >= top && box\.bottom <= bottom;/);
-  // The list is sized for its new rows before its scroll is restored and focus is followed, so both measure it as shown.
-  assert.ok(render.indexOf("sizeQuotaPanel()") > render.indexOf(".innerHTML") && render.indexOf("sizeQuotaPanel()") < render.indexOf("grid.scrollTop = scrollTop"));
-  assert.ok(render.indexOf("sizeQuotaPanel()") < render.indexOf("inQuotaView(target, grid)"));
-  // Whether rows are below, and so the fade's scroll padding, is marked for the restored scroll before the focus check.
+  // A focused control, the same one or a fallback, is scrolled wholly into the list's view when the redraw leaves it out.
+  assert.match(body, /if \(target && document\.activeElement === target && quotaFocusHidden\(target, grid\)\)\s*target\.scrollIntoView\(\{ block: "nearest" \}\);/);
+  // The view is below the list's sticky titles and above its fade (its scroll paddings) and below the page's top bar; a
+  // list off screen is left alone, so a page scrolled away from it does not jump back at each redraw.
+  assert.match(app, /function quotaFocusHidden\(control, grid\) \{[^]*?if \(list\.bottom <= pageTop \|\| list\.top >= window\.innerHeight\)\s*return false;[^]*?list\.bottom - \(parseFloat\(padding\.scrollPaddingBottom\) \|\| 0\)[^]*?return box\.top < top \|\| box\.bottom > bottom;/);
+  // The list is sized for its new rows before its scroll is restored and focus is followed, so both measure it as shown,
+  // and whether rows are below (the fade's scroll padding) is marked for the restored scroll.
+  assert.ok(render.indexOf("sizeQuotaPanel()") > render.indexOf(".innerHTML") && render.indexOf("sizeQuotaPanel()") < render.indexOf("quotaFocusHidden(target, grid)"));
   assert.match(render, /sizeQuotaPanel\(\);\s*grid\.scrollTop = scrollTop;\s*updateQuotaMore\(\);/);
-  assert.match(body, /if \(target && document\.activeElement === target && \(fallback \|\| \(focusWasInView && !inQuotaView\(target, grid\)\)\)\)\s*target\.scrollIntoView\(\{ block: "nearest" \}\);/);
   // That scroll may move the page too, so the page keeps what it scrolls to clear of the sticky top bar: its scroll
   // padding follows the bar's height while the bar sticks, and is dropped when it does not.
   assert.match(app, /function sizePageScrollPadding\(\)[^]*?getComputedStyle\(bar\)\.position === "sticky"[^]*?document\.documentElement\.style\.scrollPaddingTop = sticky \? `\$\{bar\.offsetHeight\}px` : "";/);
@@ -50,8 +45,6 @@ test("quota rerenders close active card tooltips without closing the header tool
   assert.match(styles, /\.has-sticky-bar #top \{ scroll-margin-top: 0; \}/);
   // What the list scrolls into view stops above the fade over its last rows, which the view check leaves out too.
   assert.match(styles, /\.quota-grid\.has-more \{ scroll-padding-bottom: 36px; [^}]*mask-image: linear-gradient\(to bottom, #000 calc\(100% - 36px\)/);
-  // A control under the fade still shows, so it counts as partly in view and is followed when a redraw moves it.
-  assert.match(app, /const fade = partly \? 0 : parseFloat\(getComputedStyle\(grid\)\.scrollPaddingBottom\) \|\| 0;\s*const bottom = Math\.min\(list\.bottom - fade, window\.innerHeight\);/);
 });
 
 test("a tap on the text beside a ring opens the ring's tooltip instead of the row", () => {
