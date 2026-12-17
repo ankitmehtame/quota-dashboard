@@ -1118,7 +1118,7 @@ test("an ingest marks the date while it writes, and a completed one leaves no ma
     await store.ingest(container({ daily: [row("codex", 3)] }, { category: "hot", runId: "hot-1", generatedAt: "2026-09-18T11:30:00.000Z" }));
     renames.mock.restore();
     syncBuiltinESMExports();
-    const marker = { kind: "ingest", runId: "hot-1", generatedAt: "2026-09-18T11:30:00.000Z" };
+    const marker = { kind: "ingest", runId: "hot-1", generatedAt: "2026-09-18T11:30:00.000Z", category: "hot" };
     assert.match(seen[0][0], /^raw\.\d{4}-/, "the archive is the first change, and the marker is already there");
     assert.deepEqual(seen.map(([name]) => name).slice(-2), ["raw.json", "raw.hot.json"]);
     assert.ok(seen.every(([, value]) => JSON.stringify(value) === JSON.stringify(marker)));
@@ -1141,7 +1141,7 @@ test("an interrupted ingest leaves its marker, and one that changed nothing puts
     renames.mock.restore();
     syncBuiltinESMExports();
     const interrupted = await readFile(join(directory, ".pending"), "utf8");
-    assert.deepEqual(JSON.parse(interrupted), { kind: "ingest", runId: "cut-short", generatedAt: "2026-09-18T11:40:00.000Z" });
+    assert.deepEqual(JSON.parse(interrupted), { kind: "ingest", runId: "cut-short", generatedAt: "2026-09-18T11:40:00.000Z", category: "daily" });
 
     // This ingest writes its own marker, then fails making its archive, so it changes nothing. The earlier marker goes
     // back exactly as it was.
@@ -1357,7 +1357,7 @@ test("an archive the failed ingest could not remove keeps the ingest's marker", 
     rms.mock.restore();
     syncBuiltinESMExports();
     assert.equal((await rawArchives(directory)).length, 1);
-    assert.deepEqual(JSON.parse(await readFile(join(directory, ".pending"), "utf8")), { kind: "ingest", runId: "left-archive", generatedAt: "2026-09-18T11:50:00.000Z" });
+    assert.deepEqual(JSON.parse(await readFile(join(directory, ".pending"), "utf8")), { kind: "ingest", runId: "left-archive", generatedAt: "2026-09-18T11:50:00.000Z", category: "daily" });
     assert.ok(messages.some((message) => message.includes("Could not remove the raw archive")));
   });
 });
@@ -1410,7 +1410,7 @@ test("a restored marker keeps its exact bytes, and an archive whose chmod and re
     rms.mock.restore();
     syncBuiltinESMExports();
     assert.equal((await rawArchives(directory)).length, 1);
-    assert.deepEqual(JSON.parse(await readFile(join(directory, ".pending"), "utf8")), { kind: "ingest", runId: "archive-left", generatedAt: "2026-09-18T11:55:00.000Z" });
+    assert.deepEqual(JSON.parse(await readFile(join(directory, ".pending"), "utf8")), { kind: "ingest", runId: "archive-left", generatedAt: "2026-09-18T11:55:00.000Z", category: "daily" });
     assert.ok(messages.some((message) => message.includes("Could not remove the raw archive")));
   });
 });

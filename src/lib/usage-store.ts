@@ -118,7 +118,8 @@ const PENDING_FILE = ".pending";
 const STORED_AHEAD_TOLERANCE_MS = 60_000;
 
 export type PendingMarker =
-  | { kind: "ingest"; runId: string; generatedAt: string }
+  /** `category` tells a cold write from a hot one with the same run ID. Markers written before it existed have none. */
+  | { kind: "ingest"; runId: string; generatedAt: string; category?: string }
   | { kind: "revert"; runId: string };
 
 /** An ingest for a date that a revert is restoring. It fails at once instead of waiting; the caller retries later. */
@@ -636,11 +637,11 @@ export class FilesystemUsageStore {
 
   /**
    * Snapshot a date before a cold run writes it, so the run can be reverted. Runs under the date's lock, before the
-   * ingest changes anything, and takes the snapshot lock itself. `current` is the date's raw.json identity and
-   * `pending` its `.pending` file as found. A failure fails the ingest: a write that could not be captured could not
+   * ingest changes anything, and takes the snapshot lock itself. `current` is the date's raw.json identity,
+   * `currentCold` whether that raw.json is a cold run's, and `pending` its `.pending` file as found. A failure fails the ingest: a write that could not be captured could not
    * be undone.
    */
-  private async capture(container: RawUsageContainer, directory: string, current: RunIdentity, pending: PendingFile, scheduled: boolean): Promise<void> {
+  private async capture(container: RawUsageContainer, directory: string, current: RunIdentity, currentCold: boolean, pending: PendingFile, scheduled: boolean): Promise<void> {
     const runDir = join(this.dataRoot, SNAPSHOTS_DIR, snapshotRunFolder(container.runId));
     const hostDir = join(runDir, "hosts", container.hostId);
     const dateDir = join(hostDir, container.date);
@@ -654,17 +655,21 @@ export class FilesystemUsageStore {
       const pruned = host?.prunedDates?.includes(container.date) ?? false;
       const entry = pruned ? null : await readSnapshotEntry(entryPath);
       if (entry) {
-        // Has another write happened since this run's last one? Not if this run's own marker is there: its last
-        // attempt was the last write to start, since any other would have replaced the marker. With no marker, not if
-        // raw.json is one this run wrote: its write was the last to finish. A raw.json equal to the captured one is not
-        // enough on its own, nor is a marker equal to the captured one: the run that wrote either may have written
-        // again since, with other files beside it. So the captured identity counts only while every file is still the
-        // captured one, the very same link. Capturing again when unsure costs a copy of the same state at worst.
+        // Has another write happened since this run's last one? "This run's" means a cold write naming an identity in
+        // `writes`: a hot write can carry the same run ID and time. Not if this run's own marker is there and raw.json is
+        // the captured one or this run's: its last attempt was the last write to start, since any other would have
+        // replaced the marker. With no marker, not if raw.json is this run's: its write was the last to finish. A
+        // raw.json equal to the captured one is not enough on its own, nor is a marker equal to the captured one: the
+        // run that wrote either may have written again since, with other files beside it. So the captured identity
+        // counts only while every file is still the captured one, the very same link. Capturing again when unsure
+        // costs a copy of the same state at worst.
         const marker = pending.marker;
-        const ownMarker = marker?.kind === "ingest" && entry.writes.some((write) => sameIdentity(write, { runId: marker.runId, generatedAt: marker.generatedAt }));
-        const known = ownMarker || (pending.bytes === null && (
-          (current !== null && entry.writes.some((write) => sameIdentity(write, current)))
-          || (sameIdentity(current, entry.before) && await unchangedSinceCapture(directory, join(dateDir, entry.dir), entry.files))));
+        const ours = (identity: RunIdentity, cold: boolean) => cold && identity !== null && entry.writes.some((write) => sameIdentity(write, identity));
+        const currentOurs = ours(current, currentCold);
+        const ownMarker = marker?.kind === "ingest" && ours({ runId: marker.runId, generatedAt: marker.generatedAt }, marker.category === "cold");
+        const known = (ownMarker && (currentOurs || sameIdentity(current, entry.before)))
+          || (pending.bytes === null && (currentOurs
+            || (sameIdentity(current, entry.before) && await unchangedSinceCapture(directory, join(dateDir, entry.dir), entry.files))));
         if (known) {
           // A chunk retry, a lease redelivery or a reused run ID with nothing in between: the capture stands.
           await this.touchSnapshotHost(runDir, hostDir, hostPath, host);
@@ -679,13 +684,17 @@ export class FilesystemUsageStore {
         return;
       }
       // A scheduled run that skipped an empty date can find its own output there on a retry: complete, after a lost
-      // response (raw.json is its own and no marker), or partial, after an interrupted write (its own marker; any other
-      // write would have replaced the marker). Capturing now would save that output as the state to go back to.
-      // Another run's marker means that run wrote in between. A date whose entry was pruned is captured again: its
-      // first state is gone, and this write must still be revertible.
+      // response (raw.json is its own and no marker), or partial, after an interrupted write (its own cold marker, and
+      // raw.json missing or its own; any other write would have replaced the marker). Capturing now would save that
+      // output as the state to go back to. Another run's marker or raw.json means that run wrote: an attempt from
+      // before captures existed can leave this run's marker over another run's raw.json. A date whose entry was pruned
+      // is captured again: its first state is gone, and this write must still be revertible.
+      const ownRaw = current !== null && currentCold && current.runId === container.runId;
       const ownOutput = pending.bytes === null
-        ? current?.runId === container.runId
-        : pending.marker?.kind === "ingest" && pending.marker.runId === container.runId;
+        ? ownRaw
+        : pending.marker?.kind === "ingest" && pending.marker.runId === container.runId && (current === null || ownRaw)
+          // A marker from before markers named their category is this run's too: only a cold run is named scheduled-.
+          && (pending.marker.category === "cold" || pending.marker.category === undefined);
       if (scheduled && ownOutput && !pruned) return;
       if (scheduled && !(await this.holdsUsage(directory))) return;
       if (!(await readJsonIfExists(join(runDir, "run.json")))) {
@@ -784,7 +793,7 @@ export class FilesystemUsageStore {
     const previousRaw = await fileExists(rawPath) ? await readJson(rawPath) : null;
     const previousToolIds = previousRaw === null ? new Set<string>() : rawToolIds(previousRaw);
     // Before the first change, and after everything that can reject the write without touching the folder.
-    if (container.category === "cold") await this.capture(container, directory, identityOf(previousRaw), previousPending, options.scheduled === true);
+    if (container.category === "cold") await this.capture(container, directory, identityOf(previousRaw), isObject(previousRaw) && previousRaw.category === "cold", previousPending, options.scheduled === true);
     const missingToolIds = [...previousToolIds].filter((toolId) => !grouped.has(toolId));
     const shouldArchive = missingToolIds.length > 0;
     const rawContents = JSON.stringify(container);
@@ -796,7 +805,7 @@ export class FilesystemUsageStore {
     // Set once this ingest starts writing its marker, and once its first usage file is in place.
     let markerWritten = false;
     let changed = false;
-    const marker: PendingMarker = { kind: "ingest", runId: container.runId, generatedAt: container.generatedAt };
+    const marker: PendingMarker = { kind: "ingest", runId: container.runId, generatedAt: container.generatedAt, category: container.category };
     try {
       for (const toolId of toolIds) {
         const normalized = containerForFile(container, toolId, grouped.get(toolId) || []);
