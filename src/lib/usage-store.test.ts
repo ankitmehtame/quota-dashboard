@@ -296,7 +296,7 @@ test("skips raw archive pruning when a tool file cannot be read", async () => {
   });
 });
 
-test("an ingest that fails before a retained file names its raw archive leaves no archive behind", async (t) => {
+test("a failed ingest removes its raw archive until a renamed file needs it", async (t) => {
   await withTickingStore(async (store, directory) => {
     await store.ingest(container({ daily: [row("codex", 1), row("claude", 2)] }));
     // A corrupt retained file fails the ingest before raw.json changes, so every retry would archive again.
@@ -319,6 +319,23 @@ test("an ingest that fails before a retained file names its raw archive leaves n
     writes.mock.restore();
     syncBuiltinESMExports();
     assert.deepEqual(await rawArchives(directory), []);
+
+    // A chmod that fails after a retained file is renamed keeps the archive that file now names.
+    await store.ingest(container({ daily: [row("codex", 1), row("claude", 2)] }, { runId: "restored" }));
+    const originalChmod = fs.chmod;
+    const chmods = t.mock.method(fs, "chmod", async (...args: Parameters<typeof fs.chmod>) => {
+      if (String(args[0]).endsWith("claude.json")) throw new Error("chmod failed");
+      return originalChmod(...args);
+    });
+    syncBuiltinESMExports();
+    t.after(() => { chmods.mock.restore(); syncBuiltinESMExports(); });
+    await assert.rejects(store.ingest(container({ daily: [row("codex", 1)] }, { runId: "chmod-fails" })), /chmod failed/);
+    chmods.mock.restore();
+    syncBuiltinESMExports();
+    const claudeArchive = JSON.parse(await readFile(join(directory, "claude.json"), "utf8")).rawFile;
+    assert.deepEqual(await rawArchives(directory), [claudeArchive]);
+    await store.ingest(container({ daily: [row("codex", 1), row("claude", 2)] }, { runId: "restored-again" }));
+    await rm(join(directory, claudeArchive));
 
     // A failed rename of a present tool's file, before any retained file names the archive, removes it too.
     await rm(join(directory, "codex.json"));
