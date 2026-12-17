@@ -275,9 +275,16 @@ async function archiveRaw(rawPath: string, directory: string, now: Date): Promis
     }
     const temp = await writeTempFile(directory, await readFile(rawPath, "utf8"));
     try {
-      await renameTempFile(temp, target);
+      await rename(temp, target);
     } catch (error) {
       await rm(temp, { force: true }).catch(() => undefined);
+      throw error;
+    }
+    try {
+      await chmod(target, 0o600);
+    } catch (error) {
+      // The caller never learns this name, so it could not clean the archive up.
+      await rm(target, { force: true }).catch(() => undefined);
       throw error;
     }
     return name;
@@ -415,9 +422,11 @@ export class FilesystemUsageStore {
       const hotRunRecorded = container.category === "hot" && await this.commitHotRun(container);
       return { written: true, hostId, date: container.date, toolIds, ...(archivedRawFile ? { archivedRawFile } : {}), ...(hotRunRecorded ? { hotRunRecorded } : {}) };
     } catch (error) {
-      // Until a retained file that names it is renamed into place, nothing refers to the new archive, and pruning runs
-      // only after a successful ingest. Without this, an ingest that keeps failing would add an archive on every attempt.
+      // Until a retained file that names it, or the new raw.json, is in place, nothing needs the new archive. After that
+      // it stays, and pruning keeps the count bounded. Without this, an ingest that keeps failing would add an archive
+      // on every attempt.
       if (archivedRawFile && !keepArchive) await rm(join(directory, archivedRawFile), { force: true }).catch(() => undefined);
+      else if (archivedRawFile) await pruneRawArchives(directory, this.log);
       throw error;
     } finally {
       for (const file of tempFiles) await rm(file.temp, { force: true }).catch(() => undefined);

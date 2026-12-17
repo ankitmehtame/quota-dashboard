@@ -361,6 +361,55 @@ test("a failed ingest removes its raw archive until a renamed file needs it", as
   });
 });
 
+test("a failed second rename removes the raw archive, and a failed ingest that keeps its archive still prunes", async (t) => {
+  await withTickingStore(async (store, directory) => {
+    await store.ingest(container({ daily: [row("codex", 1), row("opencode", 2), row("claude", 3)] }));
+
+    // opencode.json is renamed after codex.json. Its failure comes after a successful rename, but before any file
+    // names the archive, so the archive goes.
+    await rm(join(directory, "opencode.json"));
+    await mkdir(join(directory, "opencode.json"));
+    await assert.rejects(store.ingest(container({ daily: [row("codex", 1), row("opencode", 2)] }, { runId: "blocked-second" })));
+    assert.deepEqual(await rawArchives(directory), []);
+    await rm(join(directory, "opencode.json"), { recursive: true });
+
+    // A rename onto raw.json that keeps failing comes after claude.json names each new archive. Every attempt keeps
+    // its archive, and pruning keeps the total at the referenced one plus three.
+    const originalRename = fs.rename;
+    const renames = t.mock.method(fs, "rename", async (...args: Parameters<typeof fs.rename>) => {
+      if (String(args[1]).endsWith("/raw.json")) throw new Error("rename failed");
+      return originalRename(...args);
+    });
+    syncBuiltinESMExports();
+    t.after(() => { renames.mock.restore(); syncBuiltinESMExports(); });
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      await assert.rejects(store.ingest(container({ daily: [row("codex", 1), row("opencode", 2)] }, { runId: `retry-${attempt}` })), /rename failed/);
+    }
+    renames.mock.restore();
+    syncBuiltinESMExports();
+    const archives = await rawArchives(directory);
+    assert.equal(archives.length, 4);
+    assert.ok(archives.includes(JSON.parse(await readFile(join(directory, "claude.json"), "utf8")).rawFile));
+  });
+});
+
+test("archiveRaw removes an archive whose chmod fails", async (t) => {
+  await withTickingStore(async (store, directory) => {
+    await store.ingest(container({ daily: [row("codex", 1), row("claude", 2)] }));
+    const originalChmod = fs.chmod;
+    const chmods = t.mock.method(fs, "chmod", async (...args: Parameters<typeof fs.chmod>) => {
+      if (/\/raw\.\d{4}-.+\.json$/.test(String(args[0]))) throw new Error("chmod failed");
+      return originalChmod(...args);
+    });
+    syncBuiltinESMExports();
+    t.after(() => { chmods.mock.restore(); syncBuiltinESMExports(); });
+    await assert.rejects(store.ingest(container({ daily: [row("codex", 1)] }, { runId: "archive-chmod" })), /chmod failed/);
+    chmods.mock.restore();
+    syncBuiltinESMExports();
+    assert.deepEqual(await rawArchives(directory), []);
+  });
+});
+
 test("skips corrupted normalized files while reading the remaining records", async () => {
   await withStore(async (store, root) => {
     await store.ingest(container({ daily: [row("codex", 1)] }));
