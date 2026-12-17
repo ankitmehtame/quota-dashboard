@@ -1111,9 +1111,11 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
       // A date a revert is restoring fails at once (DateBusyError) and the upload's other dates still land, so a stuck
       // revert holds back only its own dates. The upload then fails (500). The agent retries a cold chunk, writing its
       // stored dates again; it drops a failed hot upload, and the next scheduled run takes its place.
-      // A cold chunk goes on past any failed date. A hot upload goes on only past a busy date: that date fails before it
-      // writes anything, so a later date cannot record the run as stored, which would clear the host's error although
-      // the upload failed. Any other failure stops a hot upload, since it may come after the date's files landed.
+      // A cold chunk goes on past any failed date. A hot upload goes on only past a busy date, which fails before this
+      // attempt writes anything; any other failure stops it, since it may come after the date's files landed. The dates
+      // after a busy one are stored with recordHotRun: false, so none records the run as stored (which would clear the
+      // host's error although the upload failed). Writing nothing now is not enough on its own: the busy date can
+      // already hold this run's files from an earlier attempt.
       const continuesPast = (error: unknown) => ingest.run!.category !== "hot" || error instanceof DateBusyError;
       let failure: { error: unknown } | null = null;
       for (const snapshot of usageSnapshots(ingest)) {
