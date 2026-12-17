@@ -1378,3 +1378,39 @@ test("the busy check comes before the ingest touches the date folder", async (t)
     assert.equal(chmods.mock.calls.length, 0);
   });
 });
+
+test("a restored marker keeps its exact bytes, and an archive whose chmod and removal both fail keeps the new marker", async (t) => {
+  await withTickingStore(async (store, directory, messages) => {
+    await store.ingest(container({ daily: [row("codex", 1), row("claude", 2)] }));
+    // Not valid UTF-8, so a text round trip would change it.
+    const earlier = Buffer.from([0x7b, 0xff, 0x7d]);
+    await writeFile(join(directory, ".pending"), earlier);
+    const originalChmod = fs.chmod;
+    const chmods = t.mock.method(fs, "chmod", async (...args: Parameters<typeof fs.chmod>) => {
+      if (/\/raw\.\d{4}-.+\.json$/.test(String(args[0]))) throw new Error("chmod failed");
+      return originalChmod(...args);
+    });
+    syncBuiltinESMExports();
+    t.after(() => { chmods.mock.restore(); syncBuiltinESMExports(); });
+    // The archive's chmod fails and the archive is removed: nothing changed, so the earlier marker returns byte for byte.
+    await assert.rejects(store.ingest(container({ daily: [row("codex", 3)] }, { runId: "archive-chmod" })), /chmod failed/);
+    assert.deepEqual(await readFile(join(directory, ".pending")), earlier);
+    assert.deepEqual(await rawArchives(directory), []);
+
+    // Now the removal fails too, so the archive stays, and so does this ingest's marker.
+    const originalRm = fs.rm;
+    const rms = t.mock.method(fs, "rm", async (...args: Parameters<typeof fs.rm>) => {
+      if (/\/raw\.\d{4}-.+\.json$/.test(String(args[0]))) throw new Error("rm failed");
+      return originalRm(...args);
+    });
+    syncBuiltinESMExports();
+    t.after(() => { rms.mock.restore(); syncBuiltinESMExports(); });
+    await assert.rejects(store.ingest(container({ daily: [row("codex", 4)] }, { runId: "archive-left", generatedAt: "2026-09-18T11:55:00.000Z" })), /chmod failed/);
+    chmods.mock.restore();
+    rms.mock.restore();
+    syncBuiltinESMExports();
+    assert.equal((await rawArchives(directory)).length, 1);
+    assert.deepEqual(JSON.parse(await readFile(join(directory, ".pending"), "utf8")), { kind: "ingest", runId: "archive-left", generatedAt: "2026-09-18T11:55:00.000Z" });
+    assert.ok(messages.some((message) => message.includes("Could not remove the raw archive")));
+  });
+});

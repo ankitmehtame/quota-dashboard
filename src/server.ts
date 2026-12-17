@@ -1108,9 +1108,12 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
       const generatedAt = Date.parse(ingest.run!.generatedAt);
       const range = ingest.run!.range;
       let whole = Boolean(range) && dateList(range!.from, range!.to).every((date) => ingest.run!.days.some((day) => day.date === date));
-      // A date that fails does not stop the others: one a revert is restoring fails at once (DateBusyError), and the
-      // upload's other dates still land. The upload then fails (500), so the agent retries it, and the dates already
-      // stored are written again.
+      // In a cold chunk, a date that fails does not stop the others: one a revert is restoring fails at once
+      // (DateBusyError), and the chunk's other dates still land. The upload then fails (500), and the agent retries the
+      // chunk, writing its stored dates again. A hot upload stops at its first failure instead. The agent drops a failed
+      // hot upload and the next scheduled run takes its place, so its later dates would gain little; and a later date
+      // could record the whole run as stored, clearing the host's error, although the upload failed.
+      const continueAfterFailure = ingest.run!.category !== "hot";
       let failure: { error: unknown } | null = null;
       for (const snapshot of usageSnapshots(ingest)) {
         // The store checks under the date's lock, so nothing can land between the check and the write. A read error
@@ -1120,6 +1123,7 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
         try {
           outcome = await remoteUsagePersistence.store(snapshot, { skipIfStoredAfter: generatedAt });
         } catch (error) {
+          if (!continueAfterFailure) throw error;
           failure ??= { error };
           continue;
         }

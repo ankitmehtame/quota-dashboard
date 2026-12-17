@@ -283,6 +283,27 @@ test("a cold upload stores its other dates when one is being reverted, then fail
   }
 });
 
+test("a hot upload stops at a date being reverted, stores nothing after it, and records no hot run", { timeout: 60_000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), "quota-remote-busy-hot-"));
+  const dayDir = (date: string) => join(root, "data", "usage", "laptop", date.slice(0, 4), date.slice(5, 7), date.slice(8, 10));
+  const today = new Date().toISOString().slice(0, 10);
+  const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+  await mkdir(dayDir(yesterday), { recursive: true });
+  await writeFile(join(dayDir(yesterday), ".pending"), JSON.stringify({ kind: "revert", runId: "cold-old" }));
+  const { base, child } = await startServer(root, { REMOTE_API_TOKEN: TOKEN });
+  try {
+    const day = (date: string) => ({ date, data: { daily: [{ date, agent: "codex", modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: 1, cost: 1 }] }] } });
+    const hot = { category: "hot", runId: "hot-busy", generatedAt: new Date().toISOString(), range: { from: yesterday, to: today }, days: [day(yesterday), day(today)] };
+    assert.equal((await post(base, ingestBody({ sequence: 1, run: hot }))).status, 500);
+    assert.ok(!(await readdir(dayDir(yesterday))).includes("raw.json"));
+    assert.ok(!(await readdir(dayDir(today)).catch(() => [] as string[])).includes("raw.json"), "the date after the failure is not stored");
+    assert.ok(!(await readdir(join(root, "data", "usage", "laptop"))).includes("hot-run.json"));
+  } finally {
+    await stopServer(child);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("a host whose wake cannot connect is reported unreachable until it checks in again", { timeout: 60_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), "quota-remote-unreachable-"));
   const { base, child, output } = await startServer(root, { REMOTE_API_TOKEN: TOKEN });
