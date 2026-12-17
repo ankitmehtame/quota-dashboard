@@ -256,7 +256,7 @@ async function ensurePrivateDirectory(path: string): Promise<void> {
   await chmod(path, 0o700);
 }
 
-async function writeTempFile(directory: string, contents: string): Promise<string> {
+async function writeTempFile(directory: string, contents: string | Buffer): Promise<string> {
   const path = join(directory, `.tmp-${randomUUID()}`);
   await writeFile(path, contents, { encoding: "utf8", mode: 0o600, flag: "wx" });
   await chmod(path, 0o600);
@@ -294,8 +294,12 @@ function archiveTimestamp(now: Date): string {
   return now.toISOString().replace(/[.:]/g, "-");
 }
 
-/** Copy raw.json to a new timestamped archive and return the archive's name. Pruning is separate: see pruneRawArchives. */
-async function archiveRaw(rawPath: string, directory: string, now: Date): Promise<string> {
+/**
+ * Copy raw.json to a new timestamped archive and return the archive's name. `created` hears the name as soon as the
+ * archive exists, so the caller can clean it up even if a later step here fails. Pruning is separate: see
+ * pruneRawArchives.
+ */
+async function archiveRaw(rawPath: string, directory: string, now: Date, created: (name: string) => void): Promise<string> {
   const stamp = archiveTimestamp(now);
   let suffix = 0;
   while (true) {
@@ -312,13 +316,8 @@ async function archiveRaw(rawPath: string, directory: string, now: Date): Promis
       await rm(temp, { force: true }).catch(() => undefined);
       throw error;
     }
-    try {
-      await chmod(target, 0o600);
-    } catch (error) {
-      // The caller never learns this name, so it could not clean the archive up.
-      await rm(target, { force: true }).catch(() => undefined);
-      throw error;
-    }
+    created(name);
+    await chmod(target, 0o600);
     return name;
   }
 }
@@ -364,28 +363,28 @@ async function pruneRawArchives(directory: string, log: (message: string) => voi
   }
 }
 
-/** Read a date's write marker. `text` is the file as found, so it can be put back exactly. */
-async function readPendingFile(path: string): Promise<{ text: string | null; marker: PendingMarker | null; unreadable: boolean }> {
-  let text: string;
+/** Read a date's write marker. `bytes` is the file as found, so it can be put back exactly. */
+async function readPendingFile(path: string): Promise<{ bytes: Buffer | null; marker: PendingMarker | null; unreadable: boolean }> {
+  let bytes: Buffer;
   try {
-    text = await readFile(path, "utf8");
+    bytes = await readFile(path);
   } catch (error) {
-    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return { text: null, marker: null, unreadable: false };
+    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return { bytes: null, marker: null, unreadable: false };
     throw error;
   }
   try {
-    const value = JSON.parse(text) as unknown;
+    const value = JSON.parse(bytes.toString("utf8")) as unknown;
     if (isObject(value) && typeof value.runId === "string"
       && (value.kind === "revert" || (value.kind === "ingest" && typeof value.generatedAt === "string"))) {
-      return { text, marker: value as PendingMarker, unreadable: false };
+      return { bytes, marker: value as PendingMarker, unreadable: false };
     }
   } catch {
     // Reported below.
   }
-  return { text, marker: null, unreadable: true };
+  return { bytes, marker: null, unreadable: true };
 }
 
-async function writeMarkerFile(directory: string, path: string, contents: string): Promise<void> {
+async function writeMarkerFile(directory: string, path: string, contents: string | Buffer): Promise<void> {
   const temp = await writeTempFile(directory, contents);
   try {
     await renameTempFile(temp, path);
@@ -508,7 +507,7 @@ export class FilesystemUsageStore {
         // the marker's rename can land and its chmod still fail, and putting the old marker back is safe either way.
         markerWritten = true;
         await writeMarkerFile(directory, pendingPath, `${JSON.stringify(marker)}\n`);
-        archivedRawFile = await archiveRaw(rawPath, directory, this.now());
+        archivedRawFile = await archiveRaw(rawPath, directory, this.now(), (name) => { archivedRawFile = name; });
         for (const file of retained) {
           tempFiles.push({ temp: await writeTempFile(directory, `${JSON.stringify({ ...file.value, rawFile: archivedRawFile })}\n`), target: file.target, namesArchive: true });
         }
@@ -556,9 +555,9 @@ export class FilesystemUsageStore {
       // marker goes back to what it was: none, or the marker of an earlier write that was itself interrupted. Otherwise
       // this marker stays.
       if (markerWritten && !changed && !archiveLeft) {
-        const restore = previousPending.text === null
+        const restore = previousPending.bytes === null
           ? rm(pendingPath, { force: true })
-          : writeMarkerFile(directory, pendingPath, previousPending.text);
+          : writeMarkerFile(directory, pendingPath, previousPending.bytes);
         await restore.catch((restoreError) => this.log(`Could not restore the write marker ${pendingPath}: ${restoreError instanceof Error ? restoreError.message : String(restoreError)}`));
       }
       throw error;
