@@ -139,7 +139,7 @@ const iconCache = createIconCache({
   log: (message) => dailyLogger.log(message),
 });
 const remoteUsagePersistence = createRemoteUsagePersistence<UsageSnapshot>({
-  ingest: (message) => usageStore.ingest(message),
+  ingest: (message, options) => usageStore.ingest(message, options),
   onStored: (message, result) => {
     dashboardCache.clear();
     dailyLogger.log(`remote persistence success host=${message.hostId} date=${message.date} category=${message.category} runId=${message.runId}${result.hotRunRecorded ? " hotRun=recorded" : ""}`);
@@ -1109,14 +1109,10 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
       const range = ingest.run!.range;
       let whole = Boolean(range) && dateList(range!.from, range!.to).every((date) => ingest.run!.days.some((day) => day.date === date));
       for (const snapshot of usageSnapshots(ingest)) {
-        // The check runs inside the store, so a read error fails the upload (500) the same way a write error does: it
-        // is logged and shown as the host's error, and nothing is written over usage that could not be checked.
-        const outcome = await remoteUsagePersistence.store(snapshot, {
-          skip: async () => {
-            const existingAt = await usageStore.newestStoredAt(hostId, snapshot.date, Date.now() + 60_000);
-            return existingAt !== null && existingAt > generatedAt;
-          },
-        });
+        // The store checks under the date's lock, so nothing can land between the check and the write. A read error
+        // fails the upload (500) the same way a write error does: it is logged and shown as the host's error, and
+        // nothing is written over usage that could not be checked.
+        const outcome = await remoteUsagePersistence.store(snapshot, { skipIfStoredAfter: generatedAt });
         if (outcome === "skipped") {
           whole = false;
           dailyLogger.log(`remote ingest skipped httpId=${httpId} host=${hostId} date=${snapshot.date} runId=${ingest.run!.runId} reason=newer-usage-stored`);

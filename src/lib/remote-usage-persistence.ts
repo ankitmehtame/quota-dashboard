@@ -1,18 +1,17 @@
-import type { IngestResult, RawUsageContainer } from "./usage-store.js";
+import type { IngestOptions, IngestResult, RawUsageContainer } from "./usage-store.js";
 
 export type RemoteUsagePersistenceOptions<T extends RawUsageContainer> = {
-  ingest: (message: T) => Promise<IngestResult>;
+  ingest: (message: T, options: IngestOptions) => Promise<IngestResult>;
   onStored?: (message: T, result: IngestResult) => void;
   onFailed?: (message: T, error: unknown) => void;
 };
 
 export type RemoteUsagePersistence<T extends RawUsageContainer> = {
   /**
-   * Store one message after every earlier message for the same host. Rejects when the ingest fails. `skip`, when given,
-   * runs in the same place first: true leaves the message unstored ("skipped"), and an error from it is handled like an
-   * ingest failure, so it is logged and shown as the host's error.
+   * Store one message after every earlier message for the same host. Rejects when the ingest fails. The options go to
+   * the ingest; a message the ingest skips (see IngestOptions) resolves "skipped".
    */
-  store: (message: T, options?: { skip?: () => Promise<boolean> }) => Promise<"stored" | "skipped">;
+  store: (message: T, options?: IngestOptions) => Promise<"stored" | "skipped">;
   /** The host's persistence error, if any of its dates failed since its last recorded hot run. */
   error: (hostId: string) => string | null;
 };
@@ -29,11 +28,8 @@ export function createRemoteUsagePersistence<T extends RawUsageContainer>(option
     store(message, storeOptions = {}) {
       const hostId = message.hostId;
       const previous = chains.get(hostId) || Promise.resolve();
-      const next = previous.catch(() => undefined).then(async () => {
-        if (await storeOptions.skip?.()) return null;
-        return options.ingest(message);
-      }).then((result): "stored" | "skipped" => {
-        if (!result) return "skipped";
+      const next = previous.catch(() => undefined).then(() => options.ingest(message, storeOptions)).then((result): "stored" | "skipped" => {
+        if (result.skipped) return "skipped";
         if (result.hotRunRecorded) errors.delete(hostId);
         else errors.get(hostId)?.delete(message.date);
         if (errors.get(hostId)?.size === 0) errors.delete(hostId);

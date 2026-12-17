@@ -75,8 +75,19 @@ export type UsageStoreOptions = {
   log?: (message: string) => void;
 };
 
+export type IngestOptions = {
+  /**
+   * Skip the write when the date already holds usage generated after this time (ms since the epoch), so an upload that
+   * arrives late cannot replace newer usage. Snapshots stamped more than a minute ahead of the store's clock are left out
+   * of the comparison (see newestStoredAt). Checked under the date lock, so no other write can land in between.
+   */
+  skipIfStoredAfter?: number;
+};
+
 export type IngestResult = {
   written: boolean;
+  /** Why nothing was written, when an option asked the store to skip. */
+  skipped?: "newer-usage-stored";
   hostId?: string;
   date?: string;
   toolIds?: string[];
@@ -84,6 +95,27 @@ export type IngestResult = {
   /** True when this ingest completed a hot run and recorded it as the host's newest. */
   hotRunRecorded?: boolean;
 };
+
+/**
+ * `<date folder>/.pending` marks a write in progress. An ingest writes it before its first change to the folder and
+ * removes it after its last rename, so one left behind means a write was interrupted partway. A revert (a later
+ * change) writes its own. The name does not end in .json, so readers of usage files never see it.
+ */
+const PENDING_FILE = ".pending";
+/** How far ahead of the store's clock a stored snapshot may be stamped and still count as newer usage. */
+const STORED_AHEAD_TOLERANCE_MS = 60_000;
+
+export type PendingMarker =
+  | { kind: "ingest"; runId: string; generatedAt: string }
+  | { kind: "revert"; runId: string };
+
+/** An ingest for a date that a revert is restoring. It fails at once instead of waiting; the caller retries later. */
+export class DateBusyError extends Error {
+  constructor(readonly hostId: string, readonly date: string, readonly runId: string) {
+    super(`Usage for ${hostId} on ${date} is being reverted (run ${runId}); try again later`);
+    this.name = "DateBusyError";
+  }
+}
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -328,6 +360,37 @@ async function pruneRawArchives(directory: string, log: (message: string) => voi
   }
 }
 
+/** Read a date's write marker. `text` is the file as found, so it can be put back exactly. */
+async function readPendingFile(path: string): Promise<{ text: string | null; marker: PendingMarker | null; unreadable: boolean }> {
+  let text: string;
+  try {
+    text = await readFile(path, "utf8");
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return { text: null, marker: null, unreadable: false };
+    throw error;
+  }
+  try {
+    const value = JSON.parse(text) as unknown;
+    if (isObject(value) && typeof value.runId === "string"
+      && (value.kind === "revert" || (value.kind === "ingest" && typeof value.generatedAt === "string"))) {
+      return { text, marker: value as PendingMarker, unreadable: false };
+    }
+  } catch {
+    // Reported below.
+  }
+  return { text, marker: null, unreadable: true };
+}
+
+async function writeMarkerFile(directory: string, path: string, contents: string): Promise<void> {
+  const temp = await writeTempFile(directory, contents);
+  try {
+    await renameTempFile(temp, path);
+  } catch (error) {
+    await rm(temp, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
 function newestSnapshot<T extends { generatedAt: string }>(snapshots: Array<T | null>): T | null {
   return snapshots.reduce<T | null>((newest, snapshot) => snapshot && (!newest || Date.parse(snapshot.generatedAt) > Date.parse(newest.generatedAt)) ? snapshot : newest, null);
 }
@@ -346,6 +409,8 @@ export class FilesystemUsageStore {
   private toolDiscoveryRevision = 0;
   private toolIdsCache: { ids: string[]; expiresAt: number } | null = null;
   private toolDiscovery: { revision: number; promise: Promise<string[]> } | null = null;
+  /** One promise chain per host and date. Every write to a date folder runs in it, one at a time. */
+  private readonly dateLocks = new Map<string, Promise<unknown>>();
 
   constructor(options: UsageStoreOptions) {
     if (!options || typeof options.dataRoot !== "string" || options.dataRoot.trim() === "") throw new Error("dataRoot is required");
@@ -354,10 +419,29 @@ export class FilesystemUsageStore {
     this.log = options.log || ((message) => console.error(message));
   }
 
-  /** Store one complete host/date result. Missing messages and dates do nothing. */
-  async ingest(input: RawUsageContainer | null | undefined): Promise<IngestResult> {
+  /**
+   * Store one complete host/date result. Missing messages and dates do nothing. The whole call holds the date's lock.
+   * Throws DateBusyError, without waiting, when a revert is restoring the date.
+   */
+  async ingest(input: RawUsageContainer | null | undefined, options: IngestOptions = {}): Promise<IngestResult> {
     if (!input || typeof input !== "object" || typeof input.date !== "string" || input.date.trim() === "") return { written: false };
     const container = validateContainer(input);
+    return this.withDateLock(container.hostId, container.date, () => this.ingestLocked(container, options));
+  }
+
+  private async withDateLock<T>(hostId: string, date: string, run: () => Promise<T>): Promise<T> {
+    const key = `${hostId}/${date}`;
+    const previous = this.dateLocks.get(key) || Promise.resolve();
+    const current = previous.catch(() => undefined).then(run);
+    this.dateLocks.set(key, current);
+    try {
+      return await current;
+    } finally {
+      if (this.dateLocks.get(key) === current) this.dateLocks.delete(key);
+    }
+  }
+
+  private async ingestLocked(container: RawUsageContainer, options: IngestOptions): Promise<IngestResult> {
     const records = parseCcusage(container.data);
     if (records.some((record) => record.date !== container.date)) {
       throw new Error(`Parsed usage records must all use container date ${container.date}`);
@@ -375,6 +459,15 @@ export class FilesystemUsageStore {
     await ensurePrivateDirectory(join(this.dataRoot, hostId, container.date.slice(0, 4), container.date.slice(5, 7)));
     await ensurePrivateDirectory(directory);
 
+    const pendingPath = join(directory, PENDING_FILE);
+    const previousPending = await readPendingFile(pendingPath);
+    if (previousPending.marker?.kind === "revert") throw new DateBusyError(hostId, container.date, previousPending.marker.runId);
+    if (previousPending.unreadable) this.log(`Replacing an unreadable write marker ${pendingPath}`);
+    if (options.skipIfStoredAfter !== undefined) {
+      const storedAt = await this.newestStoredAt(hostId, container.date, this.now().getTime() + STORED_AHEAD_TOLERANCE_MS);
+      if (storedAt !== null && storedAt > options.skipIfStoredAfter) return { written: false, hostId, date: container.date, skipped: "newer-usage-stored" };
+    }
+
     const rawPath = join(directory, "raw.json");
     const previousRaw = await fileExists(rawPath) ? await readJson(rawPath) : null;
     const previousToolIds = previousRaw === null ? new Set<string>() : rawToolIds(previousRaw);
@@ -386,6 +479,10 @@ export class FilesystemUsageStore {
     let archivedRawFile: string | undefined;
     // The new archive is kept once a retained file that names it, or the new raw.json, is in place.
     let keepArchive = false;
+    // Set once this ingest has written its marker, and once its first usage file is in place.
+    let markerWritten = false;
+    let changed = false;
+    const marker: PendingMarker = { kind: "ingest", runId: container.runId, generatedAt: container.generatedAt };
     try {
       for (const toolId of toolIds) {
         const normalized = containerForFile(container, toolId, grouped.get(toolId) || []);
@@ -401,6 +498,9 @@ export class FilesystemUsageStore {
           if (!isObject(value) || !Array.isArray(value.records)) throw new Error(`Invalid normalized usage file: ${toolId}.json`);
           retained.push({ target, value });
         }
+        // The marker goes in before the first change to the folder, and the new archive is one.
+        await writeMarkerFile(directory, pendingPath, `${JSON.stringify(marker)}\n`);
+        markerWritten = true;
         archivedRawFile = await archiveRaw(rawPath, directory, this.now());
         for (const file of retained) {
           tempFiles.push({ temp: await writeTempFile(directory, `${JSON.stringify({ ...file.value, rawFile: archivedRawFile })}\n`), target: file.target, namesArchive: true });
@@ -413,13 +513,21 @@ export class FilesystemUsageStore {
         const { data: _data, ...metadata } = container;
         tempFiles.push({ temp: await writeTempFile(directory, `${JSON.stringify(metadata)}\n`), target: join(directory, HOT_SNAPSHOT_FILE) });
       }
+      if (!markerWritten) {
+        await writeMarkerFile(directory, pendingPath, `${JSON.stringify(marker)}\n`);
+        markerWritten = true;
+      }
       for (const file of tempFiles) {
         // Not renameTempFile: the flag must be set as soon as the rename lands, even if the chmod after it fails.
         await rename(file.temp, file.target);
+        changed = true;
         // Once raw.json is replaced, the archive is the only copy of the old one.
         if (file.namesArchive || file.target === rawPath) keepArchive = true;
         await chmod(file.target, 0o600);
       }
+      // The last rename is done, so the date holds this run in full.
+      await rm(pendingPath, { force: true });
+      markerWritten = false;
       await pruneRawArchives(directory, this.log, archivedRawFile);
       this.toolDiscoveryRevision++;
       this.toolIdsCache = null;
@@ -431,6 +539,14 @@ export class FilesystemUsageStore {
       // on every attempt.
       if (archivedRawFile && !keepArchive) await rm(join(directory, archivedRawFile), { force: true }).catch(() => undefined);
       else if (archivedRawFile) await pruneRawArchives(directory, this.log, archivedRawFile);
+      // A failure before the first usage file moved leaves the date as it was, so its marker goes back to what it was:
+      // none, or the marker of an earlier write that was itself interrupted. After that, this marker stays.
+      if (markerWritten && !changed) {
+        const restore = previousPending.text === null
+          ? rm(pendingPath, { force: true })
+          : writeMarkerFile(directory, pendingPath, previousPending.text);
+        await restore.catch((restoreError) => this.log(`Could not restore the write marker ${pendingPath}: ${restoreError instanceof Error ? restoreError.message : String(restoreError)}`));
+      }
       throw error;
     } finally {
       for (const file of tempFiles) await rm(file.temp, { force: true }).catch(() => undefined);
