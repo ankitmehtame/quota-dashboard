@@ -1135,9 +1135,12 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
       // host's error although the upload failed). Writing nothing now is not enough on its own: the busy date can
       // already hold this run's files from an earlier attempt.
       const continuesPast = (error: unknown) => ingest.run!.category !== "hot" || error instanceof DateBusyError;
-      // The agent names its scheduled cold runs scheduled-<date> (RemoteHttpPublisher.scheduleColdHistory). Only that
-      // exact shape counts: before callers were refused the prefix, a manual request could be named scheduled-<anything>.
-      const scheduled = /^scheduled-\d{4}-\d{2}-\d{2}$/.test(ingest.run!.runId);
+      // The agent names its scheduled cold runs scheduled-<date> (RemoteHttpPublisher.scheduleColdHistory) and sends
+      // only that date. Before callers were refused the prefix, a manual request could be named scheduled-<anything>,
+      // and one queued then may still be running. So a date counts as scheduled only when it is the one the ID names,
+      // and only while no command here carries the ID: a scheduled run never comes from a command.
+      const scheduledDate = /^scheduled-(\d{4}-\d{2}-\d{2})$/.exec(ingest.run!.runId)?.[1];
+      const commanded = remoteHosts.get(hostId)?.commands.some((command) => command.requestId === ingest.run!.runId) ?? false;
       let failure: { error: unknown } | null = null;
       for (const snapshot of usageSnapshots(ingest)) {
         // The store checks under the date's lock, so nothing can land between the check and the write. A read error
@@ -1146,7 +1149,7 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
         let outcome: "stored" | "skipped";
         try {
           // After a failure, no later date records the run: the failed date may hold this run from an earlier attempt.
-          outcome = await remoteUsagePersistence.store(snapshot, { skipIfStoredAfter: generatedAt, scheduled, ...(failure ? { recordHotRun: false } : {}) });
+          outcome = await remoteUsagePersistence.store(snapshot, { skipIfStoredAfter: generatedAt, scheduled: snapshot.date === scheduledDate && !commanded, ...(failure ? { recordHotRun: false } : {}) });
         } catch (error) {
           if (!continuesPast(error)) throw error;
           failure ??= { error };

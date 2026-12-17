@@ -287,7 +287,11 @@ test("a cold upload stores its other dates when one is being reverted, then fail
 test("a remote scheduled run takes no snapshot of an empty date, a manual run does, and a caller cannot claim a scheduled ID", { timeout: 60_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), "quota-remote-capture-"));
   const usage = join(root, "data", "usage");
-  const entry = (runId: string) => join(usage, ".snapshots", createHash("sha256").update(Buffer.from(runId, "utf16le")).digest("hex"), "hosts", "laptop", "2026-03-01", "entry.json");
+  const entry = (runId: string, date = "2026-03-01") => join(usage, ".snapshots", createHash("sha256").update(Buffer.from(runId, "utf16le")).digest("hex"), "hosts", "laptop", date, "entry.json");
+  // A manual command a caller named scheduled-<date> before the prefix was refused, still leased at the upgrade.
+  await mkdir(join(usage, ".remote-hosts"), { recursive: true });
+  const legacy = { requestId: "scheduled-2026-03-07", category: "cold", from: "2026-03-07", to: "2026-03-07", mode: "offline", queuedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 86_400_000).toISOString(), leasedUntil: new Date(Date.now() + 3_600_000).toISOString(), deliveries: 1 };
+  await writeFile(join(usage, ".remote-hosts", "laptop.json"), JSON.stringify({ hostId: "laptop", lastSeen: new Date().toISOString(), commands: [legacy] }));
   const { base, child, output } = await startServer(root, { REMOTE_API_TOKEN: TOKEN });
   try {
     const day = { date: "2026-03-01", data: { daily: [{ date: "2026-03-01", agent: "codex", modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: 1, cost: 1 }] }] } };
@@ -304,7 +308,14 @@ test("a remote scheduled run takes no snapshot of an empty date, a manual run do
     // refused): an empty date is captured.
     const other = { ...run("scheduled-custom", 3), days: [{ ...day, date: "2026-03-05", data: { daily: [{ ...day.data.daily[0], date: "2026-03-05" }] } }] };
     assert.equal((await post(base, ingestBody({ sequence: 4, run: other }))).status, 200);
-    assert.deepEqual(JSON.parse(await readFile(join(usage, ".snapshots", createHash("sha256").update(Buffer.from("scheduled-custom", "utf16le")).digest("hex"), "hosts", "laptop", "2026-03-05", "entry.json"), "utf8")).files, []);
+    assert.deepEqual(JSON.parse(await readFile(entry("scheduled-custom", "2026-03-05"), "utf8")).files, []);
+    const onDate = (runId: string, minutes: number, date: string) => ({ ...run(runId, minutes), days: [{ ...day, date, data: { daily: [{ ...day.data.daily[0], date }] } }] });
+    // So is one writing a date other than the one its ID names: the agent's scheduled runs send only that date.
+    assert.equal((await post(base, ingestBody({ sequence: 5, run: onDate("scheduled-2026-03-01", 4, "2026-03-06") }))).status, 200);
+    assert.deepEqual(JSON.parse(await readFile(entry("scheduled-2026-03-01", "2026-03-06"), "utf8")).files, []);
+    // And one this dashboard holds a command for, even on the date its ID names: a scheduled run never comes from one.
+    assert.equal((await post(base, ingestBody({ sequence: 6, run: onDate("scheduled-2026-03-07", 5, "2026-03-07") }))).status, 200);
+    assert.deepEqual(JSON.parse(await readFile(entry("scheduled-2026-03-07", "2026-03-07"), "utf8")).files, []);
 
     const claimed = await fetch(`${base}/api/v1/usage/cold`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ hostId: "laptop", from: "2026-03-01", to: "2026-03-01", requestId: "scheduled-2026-03-01" }) });
     assert.equal(claimed.status, 400);
