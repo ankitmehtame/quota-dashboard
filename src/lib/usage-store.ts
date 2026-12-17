@@ -403,9 +403,11 @@ export class FilesystemUsageStore {
         tempFiles.push({ temp: await writeTempFile(directory, `${JSON.stringify(metadata)}\n`), target: join(directory, HOT_SNAPSHOT_FILE) });
       }
       for (const file of tempFiles) {
-        await renameTempFile(file.temp, file.target);
+        // Not renameTempFile: the flag must be set as soon as the rename lands, even if the chmod after it fails.
+        await rename(file.temp, file.target);
         // Once raw.json is replaced, the archive is the only copy of the old one.
         if (file.namesArchive || file.target === rawPath) keepArchive = true;
+        await chmod(file.target, 0o600);
       }
       await pruneRawArchives(directory, this.log);
       this.toolDiscoveryRevision++;
