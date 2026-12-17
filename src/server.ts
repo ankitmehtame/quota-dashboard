@@ -1122,7 +1122,8 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
         // written over usage that could not be checked.
         let outcome: "stored" | "skipped";
         try {
-          outcome = await remoteUsagePersistence.store(snapshot, { skipIfStoredAfter: generatedAt });
+          // After a failure, no later date records the run: the failed date may hold this run from an earlier attempt.
+          outcome = await remoteUsagePersistence.store(snapshot, { skipIfStoredAfter: generatedAt, ...(failure ? { recordHotRun: false } : {}) });
         } catch (error) {
           if (!continuesPast(error)) throw error;
           failure ??= { error };
