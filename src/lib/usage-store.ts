@@ -82,6 +82,12 @@ export type IngestOptions = {
    * of the comparison (see newestStoredAt). Checked under the date lock, so no other write can land in between.
    */
   skipIfStoredAfter?: number;
+  /**
+   * False keeps a hot ingest from recording its run (see commitHotRun). For an upload whose earlier date failed: a later
+   * date could otherwise find every date holding the run (the failed one from an earlier attempt) and record it,
+   * clearing the host's error although the upload failed.
+   */
+  recordHotRun?: boolean;
 };
 
 export type IngestResult = {
@@ -98,7 +104,8 @@ export type IngestResult = {
 
 /**
  * `<date folder>/.pending` marks a write in progress. An ingest writes it before its first change to the folder and
- * removes it after its last rename, so one left behind means a write was interrupted partway. A revert (a later
+ * removes it after its last rename. One left behind means the write it names was interrupted partway, or finished but
+ * could not remove it (logged); compare its runId and generatedAt with raw.json to tell which. A revert (a later
  * change) writes its own. The name does not end in .json, so readers of usage files never see it.
  */
 const PENDING_FILE = ".pending";
@@ -540,7 +547,7 @@ export class FilesystemUsageStore {
       await pruneRawArchives(directory, this.log, archivedRawFile);
       this.toolDiscoveryRevision++;
       this.toolIdsCache = null;
-      const hotRunRecorded = container.category === "hot" && await this.commitHotRun(container);
+      const hotRunRecorded = container.category === "hot" && options.recordHotRun !== false && await this.commitHotRun(container);
       return { written: true, hostId, date: container.date, toolIds, ...(archivedRawFile ? { archivedRawFile } : {}), ...(hotRunRecorded ? { hotRunRecorded } : {}) };
     } catch (error) {
       // Until a retained file that names it, or the new raw.json, is in place, nothing needs the new archive. After that

@@ -305,10 +305,21 @@ test("a hot upload goes on past a date being reverted, stores the other date, an
     // Any other failure stops a hot upload: yesterday's folder is a file, so writing it fails, and today is not reached.
     await rm(dayDir(yesterday), { recursive: true });
     await writeFile(dayDir(yesterday), "not a folder");
-    const other = { ...hot, runId: "hot-broken", generatedAt: new Date(now + 1_000).toISOString() };
+    // Newer than today's stored run, so the freshness check would let it through if the loop wrongly reached today.
+    const other = { ...hot, runId: "hot-broken", generatedAt: new Date(Date.parse(hot.generatedAt) + 1_000).toISOString() };
     assert.equal((await post(base, ingestBody({ sequence: 2, run: other }))).status, 500);
     assert.equal(JSON.parse(await readFile(join(dayDir(today), "raw.json"), "utf8")).runId, "hot-busy", "today is left as it was");
     assert.ok(!(await readdir(join(root, "data", "usage", "laptop"))).includes("hot-run.json"));
+
+    // A replay of a run whose busy date already holds it, from an earlier partial upload, still records nothing.
+    await rm(dayDir(yesterday));
+    const replayed = { ...hot, runId: "hot-replayed", generatedAt: new Date(Date.parse(hot.generatedAt) + 2_000).toISOString() };
+    assert.equal((await post(base, ingestBody({ sequence: 3, run: { ...replayed, days: [day(yesterday)] } }))).status, 200);
+    await writeFile(join(dayDir(yesterday), ".pending"), JSON.stringify({ kind: "revert", runId: "cold-old" }));
+    assert.equal((await post(base, ingestBody({ sequence: 4, run: replayed }))).status, 500);
+    assert.equal(JSON.parse(await readFile(join(dayDir(today), "raw.json"), "utf8")).runId, "hot-replayed");
+    const recorded = await readFile(join(root, "data", "usage", "laptop", "hot-run.json"), "utf8").then((text) => JSON.parse(text) as { runId: string }, () => null);
+    assert.notEqual(recorded?.runId, "hot-replayed", "the failed upload's run is not recorded");
   } finally {
     await stopServer(child);
     await rm(root, { recursive: true, force: true });
