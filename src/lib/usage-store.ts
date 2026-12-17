@@ -105,8 +105,8 @@ export type IngestResult = {
 /**
  * `<date folder>/.pending` marks a write in progress. An ingest writes it before its first change to the folder and
  * removes it after its last rename. One left behind means the write it names was interrupted partway, or finished but
- * could not remove it (logged); compare its runId and generatedAt with raw.json to tell which. A revert (a later
- * change) writes its own. The name does not end in .json, so readers of usage files never see it.
+ * could not remove it (logged). The files cannot tell those two apart: a hot write whose last rename (raw.hot.json)
+ * failed leaves a raw.json that matches the marker. A revert (a later change) writes its own. The name does not end in .json, so readers of usage files never see it.
  */
 const PENDING_FILE = ".pending";
 /** How far ahead of the store's clock a stored snapshot may be stamped and still count as newer usage. */
