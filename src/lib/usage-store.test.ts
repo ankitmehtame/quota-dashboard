@@ -270,6 +270,8 @@ test("never prunes a raw archive that a retained tool file names, and caps only 
 
     // Bringing the tools back leaves their archives unreferenced. Only the newest three of those stay.
     await store.ingest(container({ daily: [row("codex", 1), ...dropped.map((toolId) => row(toolId, 3))] }, { runId: "all-back" }));
+    // That run made no archive of its own, and it still prunes the oldest of the four.
+    assert.deepEqual(await rawArchives(directory), referenced.slice(1).sort());
     await store.ingest(container({ daily: [row("codex", 1), row("opencode", 3), row("claude", 3), row("hermes", 3)] }, { runId: "drop-gemini" }));
     const geminiArchive = await rawFileOf("gemini");
     const kept = await rawArchives(directory);
@@ -291,6 +293,34 @@ test("skips raw archive pruning when a tool file cannot be read", async () => {
     await store.ingest(container({ daily: [row("codex", 1)] }, { runId: "drop-4" }));
     assert.equal((await rawArchives(directory)).length, 5);
     assert.ok(messages.some((message) => message.includes("Raw archive pruning skipped") && message.includes("broken.json")));
+  });
+});
+
+test("an ingest that fails before its renames leaves no raw archive behind", async (t) => {
+  await withTickingStore(async (store, directory) => {
+    await store.ingest(container({ daily: [row("codex", 1), row("claude", 2)] }));
+    // A corrupt retained file fails the ingest before raw.json changes, so every retry would archive again.
+    await writeFile(join(directory, "claude.json"), "not json");
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      await assert.rejects(store.ingest(container({ daily: [row("codex", 1)] }, { runId: `retry-${attempt}` })));
+    }
+    assert.deepEqual(await rawArchives(directory), []);
+
+    // A failure after the archive is made, while the retained file is rewritten, removes the archive too.
+    await store.ingest(container({ daily: [row("codex", 1), row("claude", 2)] }, { runId: "repaired" }));
+    const original = fs.writeFile;
+    const writes = t.mock.method(fs, "writeFile", async (...args: Parameters<typeof fs.writeFile>) => {
+      if (String(args[1]).includes('"rawFile":"raw.2')) throw new Error("disk full");
+      return original(...args);
+    });
+    syncBuiltinESMExports();
+    t.after(() => { writes.mock.restore(); syncBuiltinESMExports(); });
+    await assert.rejects(store.ingest(container({ daily: [row("codex", 1)] }, { runId: "disk-full" })), /disk full/);
+    writes.mock.restore();
+    syncBuiltinESMExports();
+    assert.deepEqual(await rawArchives(directory), []);
+    await store.ingest(container({ daily: [row("codex", 1)] }, { runId: "recovered" }));
+    assert.equal((await rawArchives(directory)).length, 1);
   });
 });
 
