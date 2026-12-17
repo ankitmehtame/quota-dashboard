@@ -79,18 +79,27 @@ test("keeps a date's error until that date succeeds or a hot run is recorded", a
   assert.equal(persistence.error("mac"), null, "a recorded hot run clears the host's errors");
 });
 
-test("a skip check runs in order before the ingest, and its failure is reported like an ingest failure", async () => {
+test("passes the options to the ingest, reports a skipped message, and reports a failed check like any failure", async () => {
   const ingested: string[] = [];
   const failed: string[] = [];
+  const stored: string[] = [];
   const persistence = createRemoteUsagePersistence({
-    ingest: async (item) => { ingested.push(item.date); return { written: true }; },
+    ingest: async (item, options) => {
+      if (item.date === "2026-09-16") throw new Error("EIO: read failed");
+      if (options.skipIfStoredAfter !== undefined && options.skipIfStoredAfter < Date.parse(`${item.date}T12:00:00.000Z`)) {
+        return { written: false, skipped: "newer-usage-stored" };
+      }
+      ingested.push(item.date);
+      return { written: true };
+    },
+    onStored: (item) => stored.push(item.date),
     onFailed: (item) => failed.push(item.date),
   });
-  assert.equal(await persistence.store(message("mac", "2026-09-17"), { skip: async () => true }), "skipped");
-  assert.equal(await persistence.store(message("mac", "2026-09-18"), { skip: async () => false }), "stored");
+  assert.equal(await persistence.store(message("mac", "2026-09-17"), { skipIfStoredAfter: Date.parse("2026-09-17T10:00:00.000Z") }), "skipped");
+  assert.equal(await persistence.store(message("mac", "2026-09-18")), "stored");
   assert.deepEqual(ingested, ["2026-09-18"]);
-  await assert.rejects(persistence.store(message("mac", "2026-09-16"), { skip: async () => { throw new Error("EIO: read failed"); } }), /EIO/);
+  assert.deepEqual(stored, ["2026-09-18"], "a skipped message is not reported as stored");
+  await assert.rejects(persistence.store(message("mac", "2026-09-16"), { skipIfStoredAfter: 0 }), /EIO/);
   assert.deepEqual(failed, ["2026-09-16"]);
   assert.equal(persistence.error("mac"), "EIO: read failed");
-  assert.deepEqual(ingested, ["2026-09-18"], "nothing is written when the check fails");
 });
