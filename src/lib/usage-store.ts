@@ -1,5 +1,5 @@
-import { randomUUID } from "node:crypto";
-import { chmod, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { chmod, copyFile, link, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { sanitizeHostId } from "../remote/protocol.js";
@@ -88,6 +88,11 @@ export type IngestOptions = {
    * clearing the host's error although the upload failed.
    */
   recordHotRun?: boolean;
+  /**
+   * True for a scheduled cold run (the local scheduler's, or a remote `scheduled-<date>` run). Such a run takes no
+   * snapshot of a date that held no usage before it, so routine backfills do not fill `.snapshots`.
+   */
+  scheduled?: boolean;
 };
 
 export type IngestResult = {
@@ -370,8 +375,10 @@ async function pruneRawArchives(directory: string, log: (message: string) => voi
   }
 }
 
-/** Read a date's write marker. `bytes` is the file as found, so it can be put back exactly. */
-async function readPendingFile(path: string): Promise<{ bytes: Buffer | null; marker: PendingMarker | null; unreadable: boolean }> {
+/** A date's write marker as found. `bytes` is the file itself, so it can be put back exactly. */
+type PendingFile = { bytes: Buffer | null; marker: PendingMarker | null; unreadable: boolean };
+
+async function readPendingFile(path: string): Promise<PendingFile> {
   let bytes: Buffer;
   try {
     bytes = await readFile(path);
@@ -381,10 +388,7 @@ async function readPendingFile(path: string): Promise<{ bytes: Buffer | null; ma
   }
   try {
     const value = JSON.parse(bytes.toString("utf8")) as unknown;
-    if (isObject(value) && typeof value.runId === "string"
-      && (value.kind === "revert" || (value.kind === "ingest" && typeof value.generatedAt === "string"))) {
-      return { bytes, marker: value as PendingMarker, unreadable: false };
-    }
+    if (isPendingMarker(value)) return { bytes, marker: value, unreadable: false };
   } catch {
     // Reported below.
   }
@@ -399,6 +403,158 @@ async function writeMarkerFile(directory: string, path: string, contents: string
     await rm(temp, { force: true }).catch(() => undefined);
     throw error;
   }
+}
+
+/**
+ * Snapshots of cold runs, so a run can be reverted. Layout under the data root:
+ *
+ *   .snapshots/<sha256(runId)>/run.json                       { runId, createdAt, scheduled }
+ *   .snapshots/<sha256(runId)>/<hostId>/host.json             { lastWriteAt, prunedAt?, prunedDates? }
+ *   .snapshots/<sha256(runId)>/<hostId>/<date>/entry.json     see SnapshotEntry
+ *   .snapshots/<sha256(runId)>/<hostId>/<date>/cap-<n>/       the date's files before the run's first write
+ *
+ * The run folder is a hash because run IDs may hold `/` and `..`. Captured files sit in their own folder, so a tool
+ * named `entry` cannot collide with entry.json. `listHostIds` never lists `.snapshots`: a sanitized host ID cannot
+ * start with a dot. Captures hard-link the date's files: the store never writes a file in place (every write is a
+ * temp file and a rename, and deletions are `rm`), so a linked file keeps its old content.
+ */
+const SNAPSHOTS_DIR = ".snapshots";
+const CAPTURE_DIR = /^cap-(\d+)$/;
+/** Errors on which a capture copies a file instead of linking it: no hard links across devices or on this filesystem. */
+const LINK_FALLBACK_CODES = new Set(["EXDEV", "EPERM", "EACCES", "EMLINK", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"]);
+
+/** The `{ runId, generatedAt }` of a date's raw.json, or null when there is none. */
+export type RunIdentity = { runId: string; generatedAt: string } | null;
+
+export type SnapshotEntry = {
+  /** The `cap-<n>` folder holding the captured files. */
+  dir: string;
+  /** The date's non-hot `*.json` files at capture. May be non-empty without raw.json. */
+  files: string[];
+  before: RunIdentity;
+  /**
+   * The `.pending` of an interrupted write present at capture, or null. The captured folder holds the file itself
+   * (as `.pending`) whenever the date had one, including an unreadable one, whose parsed marker here is null.
+   */
+  beforePending: PendingMarker | null;
+  /** Every identity this run has started writing to the date since the capture. */
+  writes: Array<NonNullable<RunIdentity>>;
+};
+
+type SnapshotHost = { lastWriteAt: string; prunedAt?: string; prunedDates?: string[] };
+
+function errorCode(error: unknown): unknown {
+  return error && typeof error === "object" && "code" in error ? error.code : undefined;
+}
+
+function sameIdentity(a: RunIdentity, b: RunIdentity): boolean {
+  return a === null || b === null ? a === b : a.runId === b.runId && a.generatedAt === b.generatedAt;
+}
+
+function isIdentity(value: unknown): value is NonNullable<RunIdentity> {
+  return isObject(value) && typeof value.runId === "string" && typeof value.generatedAt === "string";
+}
+
+function identityOf(raw: unknown): RunIdentity {
+  if (raw === null) return null;
+  const value = isObject(raw) ? raw : {};
+  return { runId: typeof value.runId === "string" ? value.runId : "", generatedAt: typeof value.generatedAt === "string" ? value.generatedAt : "" };
+}
+
+function isPendingMarker(value: unknown): value is PendingMarker {
+  return isObject(value) && typeof value.runId === "string"
+    && (value.kind === "revert" || (value.kind === "ingest" && typeof value.generatedAt === "string"));
+}
+
+/** Read a JSON file, or null when it does not exist. Any other failure, including invalid JSON, throws. */
+async function readJsonIfExists(path: string): Promise<unknown> {
+  try {
+    return await readJson(path);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return null;
+    throw error;
+  }
+}
+
+async function readSnapshotEntry(path: string): Promise<SnapshotEntry | null> {
+  const value = await readJsonIfExists(path);
+  if (value === null) return null;
+  if (!isObject(value) || typeof value.dir !== "string" || !CAPTURE_DIR.test(value.dir)
+    || !Array.isArray(value.files) || !value.files.every((name) => typeof name === "string")
+    || !(value.before === null || isIdentity(value.before))
+    || !(value.beforePending === null || isPendingMarker(value.beforePending))
+    || !Array.isArray(value.writes) || !value.writes.every(isIdentity)) {
+    throw new Error(`Invalid snapshot entry ${path}`);
+  }
+  return value as SnapshotEntry;
+}
+
+async function readSnapshotHost(path: string): Promise<SnapshotHost | null> {
+  const value = await readJsonIfExists(path);
+  if (value === null) return null;
+  if (!isObject(value) || typeof value.lastWriteAt !== "string"
+    || (value.prunedAt !== undefined && typeof value.prunedAt !== "string")
+    || (value.prunedDates !== undefined && !(Array.isArray(value.prunedDates) && value.prunedDates.every((date) => typeof date === "string")))) {
+    throw new Error(`Invalid snapshot host record ${path}`);
+  }
+  return value as SnapshotHost;
+}
+
+async function writeJsonFile(directory: string, path: string, value: unknown): Promise<void> {
+  await writeMarkerFile(directory, path, `${JSON.stringify(value)}\n`);
+}
+
+async function readBytesIfExists(path: string): Promise<Buffer | null> {
+  try {
+    return await readFile(path);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return null;
+    throw error;
+  }
+}
+
+/** The captured folders of a date's snapshot, by number. */
+async function captureDirs(dateDir: string): Promise<Array<{ name: string; n: number }>> {
+  let names: string[];
+  try {
+    names = await readdir(dateDir);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return [];
+    throw error;
+  }
+  return names.flatMap((name) => {
+    const match = CAPTURE_DIR.exec(name);
+    return match ? [{ name, n: Number(match[1]) }] : [];
+  });
+}
+
+/**
+ * Link the date folder's non-hot `*.json` files, and its `.pending`, into `target`, and return the `*.json` names.
+ * raw.hot.json stays out: a revert never touches it. A file that cannot be linked is copied instead.
+ */
+async function captureFiles(source: string, target: string): Promise<string[]> {
+  let entries: import("node:fs").Dirent[];
+  try {
+    entries = await readdir(source, { withFileTypes: true });
+  } catch (error) {
+    if (errorCode(error) !== "ENOENT") throw error;
+    entries = [];
+  }
+  const files = entries.filter((entry) => entry.isFile() && entry.name.endsWith(".json") && entry.name !== HOT_SNAPSHOT_FILE)
+    .map((entry) => entry.name).sort();
+  const names = [...files, ...entries.some((entry) => entry.isFile() && entry.name === PENDING_FILE) ? [PENDING_FILE] : []];
+  await mkdir(target, { mode: 0o700 });
+  await chmod(target, 0o700);
+  for (const name of names) {
+    try {
+      await link(join(source, name), join(target, name));
+    } catch (error) {
+      if (!LINK_FALLBACK_CODES.has(errorCode(error) as string)) throw error;
+      await copyFile(join(source, name), join(target, name));
+      await chmod(join(target, name), 0o600);
+    }
+  }
+  return files;
 }
 
 function newestSnapshot<T extends { generatedAt: string }>(snapshots: Array<T | null>): T | null {
@@ -421,6 +577,8 @@ export class FilesystemUsageStore {
   private toolDiscovery: { revision: number; promise: Promise<string[]> } | null = null;
   /** One promise chain per host and date. Every write to a date folder runs in it, one at a time. */
   private readonly dateLocks = new Map<string, Promise<unknown>>();
+  /** Guards everything under `.snapshots`. Always the innermost lock: never held while waiting for a date lock. */
+  private snapshotLock: Promise<unknown> = Promise.resolve();
 
   constructor(options: UsageStoreOptions) {
     if (!options || typeof options.dataRoot !== "string" || options.dataRoot.trim() === "") throw new Error("dataRoot is required");
@@ -448,6 +606,114 @@ export class FilesystemUsageStore {
       return await current;
     } finally {
       if (this.dateLocks.get(key) === current) this.dateLocks.delete(key);
+    }
+  }
+
+  private async withSnapshotLock<T>(run: () => Promise<T>): Promise<T> {
+    const current = this.snapshotLock.catch(() => undefined).then(run);
+    this.snapshotLock = current;
+    return current;
+  }
+
+  /**
+   * Snapshot a date before a cold run writes it, so the run can be reverted. Runs under the date's lock, before the
+   * ingest changes anything, and takes the snapshot lock itself. `current` is the date's raw.json identity and
+   * `pending` its `.pending` file as found. A failure fails the ingest: a write that could not be captured could not
+   * be undone.
+   */
+  private async capture(container: RawUsageContainer, directory: string, current: RunIdentity, pending: PendingFile, scheduled: boolean): Promise<void> {
+    const runDir = join(this.dataRoot, SNAPSHOTS_DIR, createHash("sha256").update(container.runId).digest("hex"));
+    const hostDir = join(runDir, container.hostId);
+    const dateDir = join(hostDir, container.date);
+    const entryPath = join(dateDir, "entry.json");
+    const hostPath = join(hostDir, "host.json");
+    const identity = { runId: container.runId, generatedAt: container.generatedAt };
+    await this.withSnapshotLock(async () => {
+      const entry = await readSnapshotEntry(entryPath);
+      const host = await readSnapshotHost(hostPath);
+      if (entry) {
+        // Another write has happened since this run's last one when the date's raw.json is neither the captured one
+        // nor one this run wrote, or when a .pending is there that this run did not write and the capture did not hold.
+        const capturedPending = await readBytesIfExists(join(dateDir, entry.dir, PENDING_FILE));
+        const knownIdentity = sameIdentity(current, entry.before) || entry.writes.some((write) => sameIdentity(write, current));
+        const marker = pending.marker;
+        const knownPending = pending.bytes === null
+          || (marker?.kind === "ingest" && entry.writes.some((write) => sameIdentity(write, { runId: marker.runId, generatedAt: marker.generatedAt })))
+          || (capturedPending !== null && capturedPending.equals(pending.bytes));
+        if (knownIdentity && knownPending) {
+          // A chunk retry, a lease redelivery or a reused run ID with nothing in between: the capture stands.
+          await this.touchSnapshotHost(runDir, hostDir, hostPath, host);
+          if (!entry.writes.some((write) => sameIdentity(write, identity))) {
+            await writeJsonFile(dateDir, entryPath, { ...entry, writes: [...entry.writes, identity] });
+          }
+          return;
+        }
+        // Capture again, so a revert restores the state just before this write and keeps the other write's changes.
+        await this.touchSnapshotHost(runDir, hostDir, hostPath, host);
+        await this.captureDate(directory, dateDir, entryPath, current, pending, identity);
+        return;
+      }
+      // This run wrote the date before any entry existed: a scheduled run on an empty date whose response was lost.
+      // Capturing now would save its own output. A date whose entry was pruned is captured again: its first state is
+      // gone, and this write must still be revertible.
+      if (scheduled && current?.runId === container.runId && !host?.prunedDates?.includes(container.date)) return;
+      if (scheduled && !(await this.holdsUsage(directory))) return;
+      if (!(await readJsonIfExists(join(runDir, "run.json")))) {
+        await ensurePrivateDirectory(join(this.dataRoot, SNAPSHOTS_DIR));
+        await ensurePrivateDirectory(runDir);
+        await writeJsonFile(runDir, join(runDir, "run.json"), { runId: container.runId, createdAt: this.now().toISOString(), scheduled });
+      }
+      if (host?.prunedAt) this.log(`Snapshot of run ${container.runId} on ${container.hostId} was pruned at ${host.prunedAt}; its earlier writes there can no longer be reverted`);
+      await this.touchSnapshotHost(runDir, hostDir, hostPath, host);
+      await this.captureDate(directory, dateDir, entryPath, current, pending, identity);
+      if (host?.prunedDates?.includes(container.date)) {
+        const latest = await readSnapshotHost(hostPath);
+        if (latest) await writeJsonFile(hostDir, hostPath, { ...latest, prunedDates: (latest.prunedDates ?? []).filter((date) => date !== container.date) });
+      }
+    });
+  }
+
+  /** True when the date folder holds a non-hot `*.json` file. */
+  private async holdsUsage(directory: string): Promise<boolean> {
+    try {
+      return (await readdir(directory, { withFileTypes: true })).some((entry) => entry.isFile() && entry.name.endsWith(".json") && entry.name !== HOT_SNAPSHOT_FILE);
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") return false;
+      throw error;
+    }
+  }
+
+  /** Record a write by this run on this host, creating host.json for its first one. */
+  private async touchSnapshotHost(runDir: string, hostDir: string, hostPath: string, host: SnapshotHost | null): Promise<void> {
+    await ensurePrivateDirectory(join(this.dataRoot, SNAPSHOTS_DIR));
+    await ensurePrivateDirectory(runDir);
+    await ensurePrivateDirectory(hostDir);
+    await writeJsonFile(hostDir, hostPath, { ...host, lastWriteAt: this.now().toISOString() });
+  }
+
+  /**
+   * Link the date's files into a new `cap-<n>` folder and point entry.json at it, replacing any earlier entry. Until
+   * entry.json is replaced, the old entry and its complete folder stand, so a crash leaves one whole snapshot; other
+   * `cap-*` folders are orphans and are deleted afterwards.
+   */
+  private async captureDate(directory: string, dateDir: string, entryPath: string, current: RunIdentity, pending: PendingFile, identity: NonNullable<RunIdentity>): Promise<void> {
+    await ensurePrivateDirectory(dateDir);
+    const existing = await captureDirs(dateDir);
+    const dir = `cap-${Math.max(0, ...existing.map((folder) => folder.n)) + 1}`;
+    try {
+      const files = await captureFiles(directory, join(dateDir, dir));
+      // An unreadable marker is null here; the captured folder keeps the file itself.
+      const entry: SnapshotEntry = { dir, files, before: current, beforePending: pending.marker, writes: [identity] };
+      await writeJsonFile(dateDir, entryPath, entry);
+    } catch (error) {
+      // The entry's rename can land and its chmod still fail: then the new folder is the snapshot and stays.
+      const adopted = await readSnapshotEntry(entryPath).then((entry) => entry?.dir === dir, () => false);
+      if (!adopted) await rm(join(dateDir, dir), { recursive: true, force: true }).catch(() => undefined);
+      throw error;
+    }
+    for (const folder of existing) {
+      await rm(join(dateDir, folder.name), { recursive: true, force: true })
+        .catch((error) => this.log(`Could not remove the old snapshot folder ${join(dateDir, folder.name)}: ${error instanceof Error ? error.message : String(error)}`));
     }
   }
 
@@ -484,6 +750,8 @@ export class FilesystemUsageStore {
     const rawPath = join(directory, "raw.json");
     const previousRaw = await fileExists(rawPath) ? await readJson(rawPath) : null;
     const previousToolIds = previousRaw === null ? new Set<string>() : rawToolIds(previousRaw);
+    // Before the first change, and after everything that can reject the write without touching the folder.
+    if (container.category === "cold") await this.capture(container, directory, identityOf(previousRaw), previousPending, options.scheduled === true);
     const missingToolIds = [...previousToolIds].filter((toolId) => !grouped.has(toolId));
     const shouldArchive = missingToolIds.length > 0;
     const rawContents = JSON.stringify(container);

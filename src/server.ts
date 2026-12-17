@@ -414,7 +414,7 @@ async function runLocalUsageJob(range: { from: string; to: string }, category: "
           ...(ccusageVersion() ? { ccusageVersion: ccusageVersion() } : {}),
           range,
           data: documents.get(date) ?? { daily: [] },
-        });
+        }, { scheduled: category === "cold" && scheduled });
         dashboardCache.clear();
         if (category === "cold") logColdLocal(coldRequestId, `day ${date} end elapsed=${elapsedSeconds(startedAt)}`, false, scheduled);
         else logHotLocal(coldRequestId, `day ${date} persisted elapsed=${elapsedSeconds(startedAt)}`, scheduled);
@@ -559,17 +559,35 @@ function startLocalHotScheduler(): void {
 
 type LocalColdQueueResult = "accepted" | "duplicate" | "full" | "shutdown";
 
+/** Scheduled and manual jobs for one range are kept apart: a scheduled job may skip capture, a manual one never does. */
+function localColdKey(job: Pick<LocalColdJob, "from" | "to" | "offline" | "scheduled">): string {
+  return `${job.from}:${job.to}:${job.offline ? "offline" : "online"}:${job.scheduled ? "scheduled" : "manual"}`;
+}
+
 function queueLocalCold(from: string, to: string, offline: boolean, requestId: string = randomUUID(), scheduled = false): LocalColdQueueResult {
   if (shuttingDown) { logColdLocal(requestId, `local enqueue skipped reason=shutdown range=${from}..${to}`, false, scheduled); return "shutdown"; }
-  const key = `${from}:${to}:${offline ? "offline" : "online"}`;
-  const duplicate = localColdQueued.has(key);
+  const key = localColdKey({ from, to, offline, scheduled });
+  const manualKey = localColdKey({ from, to, offline, scheduled: false });
+  const scheduledKey = localColdKey({ from, to, offline, scheduled: true });
+  // A scheduled request joins any job for its range. A manual one joins a manual job, or a queued scheduled job, which
+  // becomes manual. A running scheduled job may already have skipped capturing a date, so a manual request queues its own.
+  const upgrade = !scheduled && !localColdQueued.has(manualKey) ? localColdQueue.find((job) => localColdKey(job) === scheduledKey) : undefined;
+  const duplicateKey = localColdQueued.has(manualKey) ? manualKey : (scheduled && localColdQueued.has(scheduledKey)) || upgrade ? scheduledKey : null;
+  const duplicate = duplicateKey !== null;
   const analyticsDuplicate = openRouterColdQueue.some((job) => job.from === from && job.to === to);
   if (!duplicate && localColdQueue.length >= MAX_LOCAL_COLD_QUEUE) { logColdLocal(requestId, `local enqueue skipped reason=full range=${from}..${to} mode=${offline ? "offline" : "online"}`, false, scheduled); return "full"; }
   if (!scheduled && !analyticsDuplicate && openRouterColdQueue.length >= MAX_LOCAL_COLD_QUEUE) { logColdLocal(requestId, `analytics enqueue skipped reason=full range=${from}..${to}`, false, scheduled); return "full"; }
   if (!scheduled && !analyticsDuplicate) queueOpenRouterCold(from, to);
   if (duplicate) {
-    const originalJobId = localColdQueuedJobIds.get(key) || "unknown";
-    logColdLocal(requestId, `local enqueue deduplicated jobId=${originalJobId} range=${from}..${to} mode=${offline ? "offline" : "online"}`, false, scheduled);
+    const originalJobId = localColdQueuedJobIds.get(duplicateKey) || "unknown";
+    if (upgrade) {
+      upgrade.scheduled = false;
+      localColdQueued.delete(scheduledKey);
+      localColdQueuedJobIds.delete(scheduledKey);
+      localColdQueued.add(manualKey);
+      localColdQueuedJobIds.set(manualKey, originalJobId);
+    }
+    logColdLocal(requestId, `local enqueue deduplicated jobId=${originalJobId}${upgrade ? " upgraded=manual" : ""} range=${from}..${to} mode=${offline ? "offline" : "online"}`, false, scheduled);
     return "duplicate";
   }
   localColdQueued.add(key);
@@ -584,7 +602,7 @@ async function drainLocalColdQueue(): Promise<void> {
   if (localColdPromise || shuttingDown) return;
   const job = localColdQueue.shift();
   if (!job) return;
-  const key = `${job.from}:${job.to}:${job.offline ? "offline" : "online"}`;
+  const key = localColdKey(job);
   logColdLocal(job.requestId, `local dequeue range=${job.from}..${job.to} mode=${job.offline ? "offline" : "online"}`, false, job.scheduled);
   localColdPromise = runLocalUsageJob({ from: job.from, to: job.to }, "cold", job.offline, localColdTimeoutMs, job.requestId, job.scheduled)
     .then(() => {
@@ -1117,6 +1135,8 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
       // host's error although the upload failed). Writing nothing now is not enough on its own: the busy date can
       // already hold this run's files from an earlier attempt.
       const continuesPast = (error: unknown) => ingest.run!.category !== "hot" || error instanceof DateBusyError;
+      // The agent names its scheduled cold runs scheduled-<date> (RemoteHttpPublisher.scheduleColdHistory).
+      const scheduled = ingest.run!.runId.startsWith("scheduled-");
       let failure: { error: unknown } | null = null;
       for (const snapshot of usageSnapshots(ingest)) {
         // The store checks under the date's lock, so nothing can land between the check and the write. A read error
@@ -1125,7 +1145,7 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
         let outcome: "stored" | "skipped";
         try {
           // After a failure, no later date records the run: the failed date may hold this run from an earlier attempt.
-          outcome = await remoteUsagePersistence.store(snapshot, { skipIfStoredAfter: generatedAt, ...(failure ? { recordHotRun: false } : {}) });
+          outcome = await remoteUsagePersistence.store(snapshot, { skipIfStoredAfter: generatedAt, scheduled, ...(failure ? { recordHotRun: false } : {}) });
         } catch (error) {
           if (!continuesPast(error)) throw error;
           failure ??= { error };
@@ -1240,6 +1260,8 @@ async function handleApi(request: import("node:http").IncomingMessage, response:
     if (mode !== "online" && mode !== "offline") return json(response, 400, { error: "mode must be online or offline" });
     if (input.hostId !== undefined && (typeof input.hostId !== "string" || sanitizeHostId(input.hostId) !== input.hostId)) return json(response, 400, { error: "hostId is invalid" });
     if (input.requestId !== undefined && !isValidRequestId(input.requestId)) return json(response, 400, { error: "requestId must be a non-empty string of at most 128 characters without control characters" });
+    // Remote agents name their scheduled runs scheduled-<date>, and the store treats such a run as scheduled.
+    if (typeof input.requestId === "string" && input.requestId.startsWith("scheduled-")) return json(response, 400, { error: "requestId must not start with scheduled-" });
     const requestId = typeof input.requestId === "string" ? input.requestId : randomUUID();
     const hostId = input.hostId as string | undefined;
     const target = hostId || "all";

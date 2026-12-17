@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createServer as createTcpServer } from "node:net";
 import { createServer as createHttpServer, type IncomingMessage } from "node:http";
 import { spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmod, mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -277,6 +278,31 @@ test("a cold upload stores its other dates when one is being reverted, then fail
     assert.equal((await post(base, ingestBody({ sequence: 1, run: cold }))).status, 500);
     assert.ok(!(await readdir(dayDir(busy))).includes("raw.json"), "the date being reverted is left alone");
     assert.equal(JSON.parse(await readFile(join(dayDir(free), "raw.json"), "utf8")).runId, "cold-busy", "the date after it is stored");
+  } finally {
+    await stopServer(child);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a remote scheduled run takes no snapshot of an empty date, a manual run does, and a caller cannot claim a scheduled ID", { timeout: 60_000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), "quota-remote-capture-"));
+  const usage = join(root, "data", "usage");
+  const entry = (runId: string) => join(usage, ".snapshots", createHash("sha256").update(runId).digest("hex"), "laptop", "2026-03-01", "entry.json");
+  const { base, child, output } = await startServer(root, { REMOTE_API_TOKEN: TOKEN });
+  try {
+    const day = { date: "2026-03-01", data: { daily: [{ date: "2026-03-01", agent: "codex", modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: 1, cost: 1 }] }] } };
+    const run = (runId: string, minutes: number) => ({ category: "cold", runId, generatedAt: new Date(Date.parse("2026-03-02T00:00:00.000Z") + minutes * 60_000).toISOString(), days: [day] });
+    assert.equal((await post(base, ingestBody({ sequence: 1, run: run("scheduled-2026-03-01", 0) }))).status, 200, output());
+    assert.ok(!(await readdir(usage)).includes(".snapshots"), "a scheduled backfill of an empty date is not captured");
+    assert.equal((await post(base, ingestBody({ sequence: 2, run: run("manual-1", 1) }))).status, 200);
+    assert.equal(JSON.parse(await readFile(entry("manual-1"), "utf8")).before.runId, "scheduled-2026-03-01");
+    // The next scheduled run overwrites data another run wrote, so it is captured.
+    assert.equal((await post(base, ingestBody({ sequence: 3, run: run("scheduled-2026-03-01", 2) }))).status, 200);
+    assert.equal(JSON.parse(await readFile(entry("scheduled-2026-03-01"), "utf8")).before.runId, "manual-1");
+
+    const claimed = await fetch(`${base}/api/v1/usage/cold`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ hostId: "laptop", from: "2026-03-01", to: "2026-03-01", requestId: "scheduled-2026-03-01" }) });
+    assert.equal(claimed.status, 400);
+    assert.match(((await claimed.json()) as { error: string }).error, /scheduled-/);
   } finally {
     await stopServer(child);
     await rm(root, { recursive: true, force: true });
