@@ -261,7 +261,8 @@ function archiveTimestamp(now: Date): string {
   return now.toISOString().replace(/[.:]/g, "-");
 }
 
-async function archiveRaw(rawPath: string, directory: string, now: Date, log: (message: string) => void): Promise<string> {
+/** Copy raw.json to a new timestamped archive and return the archive's name. Pruning is separate: see pruneRawArchives. */
+async function archiveRaw(rawPath: string, directory: string, now: Date): Promise<string> {
   const stamp = archiveTimestamp(now);
   let suffix = 0;
   while (true) {
@@ -278,13 +279,38 @@ async function archiveRaw(rawPath: string, directory: string, now: Date, log: (m
       await rm(temp, { force: true }).catch(() => undefined);
       throw error;
     }
-    try {
-      const archives = (await readdir(directory)).filter((name) => /^raw\.\d{4}-.+\.json$/.test(name)).sort((a, b) => b.localeCompare(a));
-      await Promise.all(archives.slice(MAX_RAW_ARCHIVES).map((archive) => rm(join(directory, archive), { force: true })));
-    } catch (error) {
-      log(`Raw archive pruning failed in ${directory}: ${error instanceof Error ? error.message : String(error)}`);
-    }
     return name;
+  }
+}
+
+function isNormalizedFileName(name: string): boolean {
+  return name.endsWith(".json") && name !== "raw.json" && !name.startsWith("raw.");
+}
+
+/**
+ * Keep every raw archive that a usage file names as its rawFile, plus the newest MAX_RAW_ARCHIVES of the rest.
+ * Run it after the usage files are renamed into place, so it sees the references this ingest wrote.
+ * If a usage file cannot be read, its reference is unknown, so nothing is pruned.
+ */
+async function pruneRawArchives(directory: string, log: (message: string) => void): Promise<void> {
+  try {
+    const names = await readdir(directory);
+    const referenced = new Set<string>();
+    for (const name of names.filter(isNormalizedFileName)) {
+      let value: unknown;
+      try {
+        value = await readJson(join(directory, name));
+      } catch (error) {
+        if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") continue;
+        log(`Raw archive pruning skipped in ${directory}: cannot read ${name}: ${error instanceof Error ? error.message : String(error)}`);
+        return;
+      }
+      if (isObject(value) && typeof value.rawFile === "string") referenced.add(value.rawFile);
+    }
+    const unreferenced = names.filter((name) => /^raw\.\d{4}-.+\.json$/.test(name) && !referenced.has(name)).sort((a, b) => b.localeCompare(a));
+    await Promise.all(unreferenced.slice(MAX_RAW_ARCHIVES).map((archive) => rm(join(directory, archive), { force: true })));
+  } catch (error) {
+    log(`Raw archive pruning failed in ${directory}: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 
@@ -350,7 +376,7 @@ export class FilesystemUsageStore {
 
       let archivedRawFile: string | undefined;
       if (shouldArchive) {
-        archivedRawFile = await archiveRaw(rawPath, directory, this.now(), this.log);
+        archivedRawFile = await archiveRaw(rawPath, directory, this.now());
         for (const toolId of missingToolIds) {
           const target = join(directory, `${toolId}.json`);
           if (!(await fileExists(target))) continue;
@@ -370,6 +396,7 @@ export class FilesystemUsageStore {
         tempFiles.push({ temp: await writeTempFile(directory, `${JSON.stringify(metadata)}\n`), target: join(directory, HOT_SNAPSHOT_FILE) });
       }
       for (const file of tempFiles) await renameTempFile(file.temp, file.target);
+      if (archivedRawFile) await pruneRawArchives(directory, this.log);
       this.toolDiscoveryRevision++;
       this.toolIdsCache = null;
       const hotRunRecorded = container.category === "hot" && await this.commitHotRun(container);
@@ -474,7 +501,7 @@ export class FilesystemUsageStore {
         }
         throw error;
       }
-      for (const name of names.filter((entry) => entry.endsWith(".json") && entry !== "raw.json" && !entry.startsWith("raw."))) {
+      for (const name of names.filter(isNormalizedFileName)) {
         try {
           const value = await readJson(join(directory, name));
           if (!isObject(value) || !Array.isArray(value.records)) throw new Error(`Invalid normalized usage file: ${name}`);
