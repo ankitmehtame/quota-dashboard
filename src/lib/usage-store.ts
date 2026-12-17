@@ -354,7 +354,11 @@ async function pruneRawArchives(directory: string, log: (message: string) => voi
     }
     const unreferenced = names.filter((name) => RAW_ARCHIVE_NAME.test(name) && !referenced.has(name))
       .sort((a, b) => Number(b === keep) - Number(a === keep) || b.localeCompare(a));
-    await Promise.all(unreferenced.slice(MAX_RAW_ARCHIVES).map((archive) => rm(join(directory, archive), { force: true })));
+    // allSettled, not all: every deletion has finished when this returns, so none outlives the caller's date lock.
+    const results = await Promise.allSettled(unreferenced.slice(MAX_RAW_ARCHIVES).map((archive) => rm(join(directory, archive), { force: true })));
+    for (const result of results) {
+      if (result.status === "rejected") log(`Raw archive pruning failed in ${directory}: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`);
+    }
   } catch (error) {
     log(`Raw archive pruning failed in ${directory}: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -442,6 +446,13 @@ export class FilesystemUsageStore {
   }
 
   private async ingestLocked(container: RawUsageContainer, options: IngestOptions): Promise<IngestResult> {
+    const hostId = container.hostId;
+    const directory = datePath(this.dataRoot, hostId, container.date);
+    // Before anything else: a date a revert is restoring fails at once.
+    const pendingPath = join(directory, PENDING_FILE);
+    const previousPending = await readPendingFile(pendingPath);
+    if (previousPending.marker?.kind === "revert") throw new DateBusyError(hostId, container.date, previousPending.marker.runId);
+
     const records = parseCcusage(container.data);
     if (records.some((record) => record.date !== container.date)) {
       throw new Error(`Parsed usage records must all use container date ${container.date}`);
@@ -451,22 +462,17 @@ export class FilesystemUsageStore {
       if (!grouped.has(toolId)) grouped.set(toolId, []);
     }
     const toolIds = [...grouped.keys()].sort();
-    const hostId = container.hostId;
-    const directory = datePath(this.dataRoot, hostId, container.date);
     await ensurePrivateDirectory(this.dataRoot);
     await ensurePrivateDirectory(join(this.dataRoot, hostId));
     await ensurePrivateDirectory(join(this.dataRoot, hostId, container.date.slice(0, 4)));
     await ensurePrivateDirectory(join(this.dataRoot, hostId, container.date.slice(0, 4), container.date.slice(5, 7)));
     await ensurePrivateDirectory(directory);
 
-    const pendingPath = join(directory, PENDING_FILE);
-    const previousPending = await readPendingFile(pendingPath);
-    if (previousPending.marker?.kind === "revert") throw new DateBusyError(hostId, container.date, previousPending.marker.runId);
-    if (previousPending.unreadable) this.log(`Replacing an unreadable write marker ${pendingPath}`);
     if (options.skipIfStoredAfter !== undefined) {
       const storedAt = await this.newestStoredAt(hostId, container.date, this.now().getTime() + STORED_AHEAD_TOLERANCE_MS);
       if (storedAt !== null && storedAt > options.skipIfStoredAfter) return { written: false, hostId, date: container.date, skipped: "newer-usage-stored" };
     }
+    if (previousPending.unreadable) this.log(`Replacing an unreadable write marker ${pendingPath}`);
 
     const rawPath = join(directory, "raw.json");
     const previousRaw = await fileExists(rawPath) ? await readJson(rawPath) : null;
@@ -479,7 +485,7 @@ export class FilesystemUsageStore {
     let archivedRawFile: string | undefined;
     // The new archive is kept once a retained file that names it, or the new raw.json, is in place.
     let keepArchive = false;
-    // Set once this ingest has written its marker, and once its first usage file is in place.
+    // Set once this ingest starts writing its marker, and once its first usage file is in place.
     let markerWritten = false;
     let changed = false;
     const marker: PendingMarker = { kind: "ingest", runId: container.runId, generatedAt: container.generatedAt };
@@ -498,9 +504,10 @@ export class FilesystemUsageStore {
           if (!isObject(value) || !Array.isArray(value.records)) throw new Error(`Invalid normalized usage file: ${toolId}.json`);
           retained.push({ target, value });
         }
-        // The marker goes in before the first change to the folder, and the new archive is one.
-        await writeMarkerFile(directory, pendingPath, `${JSON.stringify(marker)}\n`);
+        // The marker goes in before the first change to the folder, and the new archive is one. The flag is set first:
+        // the marker's rename can land and its chmod still fail, and putting the old marker back is safe either way.
         markerWritten = true;
+        await writeMarkerFile(directory, pendingPath, `${JSON.stringify(marker)}\n`);
         archivedRawFile = await archiveRaw(rawPath, directory, this.now());
         for (const file of retained) {
           tempFiles.push({ temp: await writeTempFile(directory, `${JSON.stringify({ ...file.value, rawFile: archivedRawFile })}\n`), target: file.target, namesArchive: true });
@@ -514,8 +521,8 @@ export class FilesystemUsageStore {
         tempFiles.push({ temp: await writeTempFile(directory, `${JSON.stringify(metadata)}\n`), target: join(directory, HOT_SNAPSHOT_FILE) });
       }
       if (!markerWritten) {
-        await writeMarkerFile(directory, pendingPath, `${JSON.stringify(marker)}\n`);
         markerWritten = true;
+        await writeMarkerFile(directory, pendingPath, `${JSON.stringify(marker)}\n`);
       }
       for (const file of tempFiles) {
         // Not renameTempFile: the flag must be set as soon as the rename lands, even if the chmod after it fails.
@@ -537,11 +544,18 @@ export class FilesystemUsageStore {
       // Until a retained file that names it, or the new raw.json, is in place, nothing needs the new archive. After that
       // it stays, and pruning keeps the count bounded. Without this, an ingest that keeps failing would add an archive
       // on every attempt.
-      if (archivedRawFile && !keepArchive) await rm(join(directory, archivedRawFile), { force: true }).catch(() => undefined);
-      else if (archivedRawFile) await pruneRawArchives(directory, this.log, archivedRawFile);
-      // A failure before the first usage file moved leaves the date as it was, so its marker goes back to what it was:
-      // none, or the marker of an earlier write that was itself interrupted. After that, this marker stays.
-      if (markerWritten && !changed) {
+      // A new archive that could not be removed is a change to the folder, so the marker stays for it.
+      let archiveLeft = false;
+      if (archivedRawFile && !keepArchive) {
+        await rm(join(directory, archivedRawFile), { force: true }).catch((removeError) => {
+          archiveLeft = true;
+          this.log(`Could not remove the raw archive ${archivedRawFile} in ${directory}: ${removeError instanceof Error ? removeError.message : String(removeError)}`);
+        });
+      } else if (archivedRawFile) await pruneRawArchives(directory, this.log, archivedRawFile);
+      // A failure before the first usage file moved, with no archive left behind, leaves the date as it was, so its
+      // marker goes back to what it was: none, or the marker of an earlier write that was itself interrupted. Otherwise
+      // this marker stays.
+      if (markerWritten && !changed && !archiveLeft) {
         const restore = previousPending.text === null
           ? rm(pendingPath, { force: true })
           : writeMarkerFile(directory, pendingPath, previousPending.text);

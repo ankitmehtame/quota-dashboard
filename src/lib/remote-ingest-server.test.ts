@@ -263,6 +263,26 @@ test("without REMOTE_API_TOKEN the remote endpoints do not exist, and saved queu
   }
 });
 
+test("a cold upload stores its other dates when one is being reverted, then fails so the agent retries", { timeout: 60_000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), "quota-remote-busy-"));
+  const dayDir = (date: string) => join(root, "data", "usage", "laptop", date.slice(0, 4), date.slice(5, 7), date.slice(8, 10));
+  const busy = "2026-03-01";
+  const free = "2026-03-02";
+  await mkdir(dayDir(busy), { recursive: true });
+  await writeFile(join(dayDir(busy), ".pending"), JSON.stringify({ kind: "revert", runId: "cold-old" }));
+  const { base, child } = await startServer(root, { REMOTE_API_TOKEN: TOKEN });
+  try {
+    const day = (date: string) => ({ date, data: { daily: [{ date, agent: "codex", modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: 1, cost: 1 }] }] } });
+    const cold = { category: "cold", runId: "cold-busy", generatedAt: new Date().toISOString(), days: [day(busy), day(free)] };
+    assert.equal((await post(base, ingestBody({ sequence: 1, run: cold }))).status, 500);
+    assert.ok(!(await readdir(dayDir(busy))).includes("raw.json"), "the date being reverted is left alone");
+    assert.equal(JSON.parse(await readFile(join(dayDir(free), "raw.json"), "utf8")).runId, "cold-busy", "the date after it is stored");
+  } finally {
+    await stopServer(child);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("a host whose wake cannot connect is reported unreachable until it checks in again", { timeout: 60_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), "quota-remote-unreachable-"));
   const { base, child, output } = await startServer(root, { REMOTE_API_TOKEN: TOKEN });

@@ -1108,16 +1108,27 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
       const generatedAt = Date.parse(ingest.run!.generatedAt);
       const range = ingest.run!.range;
       let whole = Boolean(range) && dateList(range!.from, range!.to).every((date) => ingest.run!.days.some((day) => day.date === date));
+      // A date that fails does not stop the others: one a revert is restoring fails at once (DateBusyError), and the
+      // upload's other dates still land. The upload then fails (500), so the agent retries it, and the dates already
+      // stored are written again.
+      let failure: { error: unknown } | null = null;
       for (const snapshot of usageSnapshots(ingest)) {
         // The store checks under the date's lock, so nothing can land between the check and the write. A read error
-        // fails the upload (500) the same way a write error does: it is logged and shown as the host's error, and
-        // nothing is written over usage that could not be checked.
-        const outcome = await remoteUsagePersistence.store(snapshot, { skipIfStoredAfter: generatedAt });
+        // fails the date the same way a write error does: it is logged and shown as the host's error, and nothing is
+        // written over usage that could not be checked.
+        let outcome: "stored" | "skipped";
+        try {
+          outcome = await remoteUsagePersistence.store(snapshot, { skipIfStoredAfter: generatedAt });
+        } catch (error) {
+          failure ??= { error };
+          continue;
+        }
         if (outcome === "skipped") {
           whole = false;
           dailyLogger.log(`remote ingest skipped httpId=${httpId} host=${hostId} date=${snapshot.date} runId=${ingest.run!.runId} reason=newer-usage-stored`);
         }
       }
+      if (failure) throw failure.error;
       // Only a hot run's result is used, by storeHotRun; a cold chunk skips the read.
       if (ingest.run!.category !== "hot" || !whole) return false;
       const recorded = await usageStore.readHotRun(hostId);

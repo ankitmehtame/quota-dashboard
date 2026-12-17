@@ -1211,7 +1211,7 @@ test("an ingest fails at once for a date a revert is restoring, and other dates 
 test("skipIfStoredAfter skips a date holding newer usage, decided after the writes queued before it", async (t) => {
   await withTickingStore(async (store, directory) => {
     await store.ingest(container({ daily: [row("codex", 1)] }, { runId: "old", generatedAt: "2026-09-18T10:00:00.000Z" }));
-    // Older than what is stored: written.
+    // The stored usage is older than this run: written.
     const written = await store.ingest(container({ daily: [row("codex", 2)] }, { runId: "newer", generatedAt: "2026-09-18T10:30:00.000Z" }), { skipIfStoredAfter: Date.parse("2026-09-18T10:30:00.000Z") });
     assert.equal(written.written, true);
     // A newer run is held at its first rename while a late upload of an older run waits behind it.
@@ -1235,5 +1235,146 @@ test("skipIfStoredAfter skips a date holding newer usage, decided after the writ
     assert.deepEqual(await late, { written: false, hostId: "my-laptop", date: "2026-09-18", skipped: "newer-usage-stored" });
     assert.equal(JSON.parse(await readFile(join(directory, "raw.json"), "utf8")).runId, "newest");
     assert.ok(!(await readdir(directory)).includes(".pending"));
+  });
+});
+
+test("a marker whose chmod fails is still put back, and a skipped ingest leaves an unreadable marker unreported", async (t) => {
+  const messages: string[] = [];
+  const root = await mkdtemp(join(tmpdir(), "quota-dashboard-store-"));
+  try {
+    const store = new FilesystemUsageStore({ dataRoot: root, now: () => new Date("2026-09-18T12:00:00.000Z"), log: (message) => messages.push(message) });
+    const directory = join(root, "my-laptop", "2026", "09", "18");
+    await store.ingest(container({ daily: [row("codex", 1)] }, { generatedAt: "2026-09-18T11:00:00.000Z" }));
+    const earlier = JSON.stringify({ kind: "ingest", runId: "earlier", generatedAt: "2026-09-18T09:00:00.000Z" });
+    await writeFile(join(directory, ".pending"), earlier);
+    // The new marker's rename lands and its chmod fails, once. The ingest changed nothing, so the earlier marker returns.
+    let failed = false;
+    const originalChmod = fs.chmod;
+    const chmods = t.mock.method(fs, "chmod", async (...args: Parameters<typeof fs.chmod>) => {
+      if (!failed && String(args[0]).endsWith("/.pending")) { failed = true; throw new Error("chmod failed"); }
+      return originalChmod(...args);
+    });
+    syncBuiltinESMExports();
+    t.after(() => { chmods.mock.restore(); syncBuiltinESMExports(); });
+    await assert.rejects(store.ingest(container({ daily: [row("codex", 2)] }, { runId: "marker-chmod" })), /chmod failed/);
+    chmods.mock.restore();
+    syncBuiltinESMExports();
+    assert.equal(await readFile(join(directory, ".pending"), "utf8"), earlier);
+
+    await writeFile(join(directory, ".pending"), "{ not json");
+    const skipped = await store.ingest(container({ daily: [row("codex", 3)] }, { runId: "late", generatedAt: "2026-09-18T10:00:00.000Z" }), { skipIfStoredAfter: Date.parse("2026-09-18T10:00:00.000Z") });
+    assert.equal(skipped.skipped, "newer-usage-stored");
+    assert.equal(await readFile(join(directory, ".pending"), "utf8"), "{ not json");
+    assert.ok(!messages.some((message) => message.includes("unreadable write marker")));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("skipIfStoredAfter: equal times write, and only snapshots up to a minute ahead of the store's clock count", async () => {
+  await withStore(async (store, root) => {
+    const directory = join(root, "my-laptop", "2026", "09", "18");
+    const at = (iso: string) => ({ skipIfStoredAfter: Date.parse(iso) });
+    await store.ingest(container({ daily: [row("codex", 1)] }, { runId: "stored", generatedAt: "2026-09-18T11:00:00.000Z" }));
+    // Stored at the same time as this run: not newer, so written.
+    assert.equal((await store.ingest(container({ daily: [row("codex", 2)] }, { runId: "same", generatedAt: "2026-09-18T11:00:00.000Z" }), at("2026-09-18T11:00:00.000Z"))).written, true);
+    // The store's clock reads 12:00. A snapshot stamped 12:01 still counts and blocks an older run...
+    await store.ingest(container({ daily: [row("codex", 3)] }, { runId: "ahead-60s", generatedAt: "2026-09-18T12:01:00.000Z" }));
+    assert.equal((await store.ingest(container({ daily: [row("codex", 4)] }, { runId: "older", generatedAt: "2026-09-18T11:30:00.000Z" }), at("2026-09-18T11:30:00.000Z"))).skipped, "newer-usage-stored");
+    // ...but one stamped further ahead is left out, so it cannot block a corrected run.
+    await store.ingest(container({ daily: [row("codex", 5)] }, { runId: "ahead-61s", generatedAt: "2026-09-18T12:01:01.000Z" }));
+    assert.equal((await store.ingest(container({ daily: [row("codex", 6)] }, { runId: "corrected", generatedAt: "2026-09-18T11:45:00.000Z" }), at("2026-09-18T11:45:00.000Z"))).written, true);
+    assert.equal(JSON.parse(await readFile(join(directory, "raw.json"), "utf8")).runId, "corrected");
+  });
+});
+
+test("a failed ingest frees the date for the ingest queued behind it, and no lock is kept once the date is idle", async () => {
+  await withStore(async (store, root) => {
+    const directory = join(root, "my-laptop", "2026", "09", "18");
+    await store.ingest(container({ daily: [row("codex", 1), row("claude", 2)] }));
+    await writeFile(join(directory, "claude.json"), "not json");
+    // The first drops claude and fails reading its corrupt file. The second, queued while the first holds the lock,
+    // writes both tools and does not read it.
+    const failing = store.ingest(container({ daily: [row("codex", 3)] }, { runId: "fails" }));
+    const queued = store.ingest(container({ daily: [row("codex", 4), row("claude", 5)] }, { runId: "queued" }));
+    await assert.rejects(failing);
+    assert.equal((await queued).written, true);
+    assert.equal(JSON.parse(await readFile(join(directory, "raw.json"), "utf8")).runId, "queued");
+    const locks = (store as unknown as { dateLocks: Map<string, unknown> }).dateLocks;
+    assert.equal(locks.size, 0);
+  });
+});
+
+test("archive pruning waits for every deletion, even after one fails, before the date is released", async (t) => {
+  await withTickingStore(async (store, directory, messages) => {
+    await store.ingest(container({ daily: [row("codex", 1), row("claude", 2)] }));
+    // Five unreferenced archives, all older than the one the next ingest makes. Pruning keeps that one and the two
+    // newest of these, and deletes the other three.
+    for (let day = 1; day <= 5; day += 1) await writeFile(join(directory, `raw.2020-01-0${day}T00-00-00-000Z.json`), "{}");
+    let slowFinished = false;
+    const originalRm = fs.rm;
+    const rms = t.mock.method(fs, "rm", async (...args: Parameters<typeof fs.rm>) => {
+      const path = String(args[0]);
+      if (path.endsWith("raw.2020-01-01T00-00-00-000Z.json")) throw new Error("rm failed");
+      if (path.endsWith("raw.2020-01-02T00-00-00-000Z.json")) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        await originalRm(...args);
+        slowFinished = true;
+        return;
+      }
+      return originalRm(...args);
+    });
+    syncBuiltinESMExports();
+    t.after(() => { rms.mock.restore(); syncBuiltinESMExports(); });
+    await store.ingest(container({ daily: [row("codex", 3)] }, { runId: "drop-claude" }));
+    assert.equal(slowFinished, true, "the slow deletion finished before the ingest returned");
+    rms.mock.restore();
+    syncBuiltinESMExports();
+    const left = await rawArchives(directory);
+    assert.ok(left.includes("raw.2020-01-01T00-00-00-000Z.json"));
+    assert.ok(!left.includes("raw.2020-01-02T00-00-00-000Z.json"));
+    assert.ok(messages.some((message) => message.includes("rm failed")));
+  });
+});
+
+test("an archive the failed ingest could not remove keeps the ingest's marker", async (t) => {
+  await withTickingStore(async (store, directory, messages) => {
+    await store.ingest(container({ daily: [row("codex", 1), row("claude", 2)] }));
+    const originalRename = fs.rename;
+    const renames = t.mock.method(fs, "rename", async (...args: Parameters<typeof fs.rename>) => {
+      if (String(args[1]).endsWith("/codex.json")) throw new Error("rename failed");
+      return originalRename(...args);
+    });
+    const originalRm = fs.rm;
+    const rms = t.mock.method(fs, "rm", async (...args: Parameters<typeof fs.rm>) => {
+      if (/\/raw\.\d{4}-.+\.json$/.test(String(args[0]))) throw new Error("rm failed");
+      return originalRm(...args);
+    });
+    syncBuiltinESMExports();
+    t.after(() => { renames.mock.restore(); rms.mock.restore(); syncBuiltinESMExports(); });
+    await assert.rejects(store.ingest(container({ daily: [row("codex", 3)] }, { runId: "left-archive", generatedAt: "2026-09-18T11:50:00.000Z" })), /rename failed/);
+    renames.mock.restore();
+    rms.mock.restore();
+    syncBuiltinESMExports();
+    assert.equal((await rawArchives(directory)).length, 1);
+    assert.deepEqual(JSON.parse(await readFile(join(directory, ".pending"), "utf8")), { kind: "ingest", runId: "left-archive", generatedAt: "2026-09-18T11:50:00.000Z" });
+    assert.ok(messages.some((message) => message.includes("Could not remove the raw archive")));
+  });
+});
+
+test("the busy check comes before the ingest touches the date folder", async (t) => {
+  await withStore(async (store, root) => {
+    const directory = join(root, "my-laptop", "2026", "09", "18");
+    await mkdir(directory, { recursive: true });
+    await writeFile(join(directory, ".pending"), JSON.stringify({ kind: "revert", runId: "cold-2" }));
+    const originalChmod = fs.chmod;
+    const chmods = t.mock.method(fs, "chmod", async (...args: Parameters<typeof fs.chmod>) => {
+      if (String(args[0]) === directory) throw new Error("chmod failed");
+      return originalChmod(...args);
+    });
+    syncBuiltinESMExports();
+    t.after(() => { chmods.mock.restore(); syncBuiltinESMExports(); });
+    await assert.rejects(store.ingest(container({ daily: [row("codex", 1)] })), DateBusyError);
+    assert.equal(chmods.mock.calls.length, 0);
   });
 });
