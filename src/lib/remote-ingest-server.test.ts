@@ -286,8 +286,10 @@ test("a cold upload stores its other dates when one is being reverted, then fail
 test("a hot upload stops at a date being reverted, stores nothing after it, and records no hot run", { timeout: 60_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), "quota-remote-busy-hot-"));
   const dayDir = (date: string) => join(root, "data", "usage", "laptop", date.slice(0, 4), date.slice(5, 7), date.slice(8, 10));
-  const today = new Date().toISOString().slice(0, 10);
-  const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+  // One clock read, so midnight cannot fall between the two dates.
+  const now = Date.now();
+  const today = new Date(now).toISOString().slice(0, 10);
+  const yesterday = new Date(now - 86_400_000).toISOString().slice(0, 10);
   await mkdir(dayDir(yesterday), { recursive: true });
   await writeFile(join(dayDir(yesterday), ".pending"), JSON.stringify({ kind: "revert", runId: "cold-old" }));
   const { base, child } = await startServer(root, { REMOTE_API_TOKEN: TOKEN });
