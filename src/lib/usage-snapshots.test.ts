@@ -292,6 +292,70 @@ test("a host named run.json and run IDs differing only in a lone surrogate keep 
   });
 });
 
+test("a hot write with the run's own ID and time does not count as the run's own", async (t) => {
+  await withStore(async (store, root) => {
+    await store.ingest(cold("x", [["codex", 1]]));
+    await store.ingest(cold("z", [["codex", 2]], { generatedAt: "2026-09-18T10:30:00.000Z" }));
+    // A hot write carrying x's run ID and time is interrupted after its usage file lands.
+    const hot = { ...cold("x", [["codex", 3]]), category: "hot" };
+    await failRenames(t, (to) => to === join(dayDir(root), "raw.json"), () => assert.rejects(store.ingest(hot), /disk full/));
+    assert.equal((await readJsonFile(join(dayDir(root), ".pending"))).category, "hot");
+    await store.ingest(cold("x", [["codex", 4]], { generatedAt: "2026-09-18T11:00:00.000Z" }));
+    const entry = await readJsonFile(join(snapDir(root, "x"), "entry.json"));
+    assert.equal(entry.dir, "cap-2", "captured again");
+    assert.equal(entry.before.runId, "z");
+
+    // A hot write with x's identity, interrupted while raw.json is still x's cold one: its files are another write.
+    await store.ingest(cold("x", [["codex", 1]], { date: "2026-09-12" }));
+    await failRenames(t, (to) => to === join(dayDir(root, "2026-09-12"), "raw.json"), () =>
+      assert.rejects(store.ingest({ ...cold("x", [["codex", 3]], { date: "2026-09-12" }), category: "hot" }), /disk full/));
+    await store.ingest(cold("x", [["codex", 4]], { date: "2026-09-12", generatedAt: "2026-09-18T11:00:00.000Z" }));
+    const third = await readJsonFile(join(snapDir(root, "x", "2026-09-12"), "entry.json"));
+    assert.equal(third.dir, "cap-2", "captured again");
+    assert.equal(JSON.parse(await readFile(join(snapDir(root, "x", "2026-09-12"), "cap-2", "codex.json"), "utf8")).records[0].costUsd, 3);
+
+    // The same with a hot write that completed: its raw.json names y and y's time, but it is not y's cold write.
+    await store.ingest(cold("z", [["codex", 5]], { date: "2026-09-11" }));
+    await store.ingest(cold("y", [["codex", 6]], { date: "2026-09-11" }));
+    await store.ingest({ ...cold("y", [["codex", 7]], { date: "2026-09-11" }), category: "hot" });
+    await store.ingest(cold("y", [["codex", 8]], { date: "2026-09-11", generatedAt: "2026-09-18T11:00:00.000Z" }));
+    const second = await readJsonFile(join(snapDir(root, "y", "2026-09-11"), "entry.json"));
+    assert.equal(second.dir, "cap-2", "a hot raw.json with y's identity is another write");
+    assert.equal(JSON.parse(await readFile(join(snapDir(root, "y", "2026-09-11"), "cap-2", "codex.json"), "utf8")).records[0].costUsd, 7);
+  });
+});
+
+test("a scheduled retry over another run's raw.json captures, even under its own marker from before captures existed", async () => {
+  await withStore(async (store, root) => {
+    await store.ingest(cold("other", [["codex", 1]]));
+    // An attempt from before this change: the run's own marker (no category) over another run's raw.json.
+    await writeFile(join(dayDir(root), ".pending"), JSON.stringify({ kind: "ingest", runId: "scheduled-2026-09-10", generatedAt: "2026-09-18T09:00:00.000Z" }));
+    await store.ingest(cold("scheduled-2026-09-10", [["codex", 2]]), { scheduled: true });
+    let entry = await readJsonFile(join(snapDir(root, "scheduled-2026-09-10"), "entry.json"));
+    assert.equal(entry.before.runId, "other");
+
+    // On an empty date, a marker from before this change can only be the run's own interrupted attempt: no snapshot.
+    await mkdir(dayDir(root, "2026-09-12"), { recursive: true });
+    await writeFile(join(dayDir(root, "2026-09-12"), "codex.json"), "{}");
+    await writeFile(join(dayDir(root, "2026-09-12"), ".pending"), JSON.stringify({ kind: "ingest", runId: "scheduled-2026-09-12", generatedAt: "2026-09-18T09:00:00.000Z" }));
+    await store.ingest(cold("scheduled-2026-09-12", [["codex", 2]], { date: "2026-09-12" }), { scheduled: true });
+    assert.equal(await exists(snapDir(root, "scheduled-2026-09-12", "2026-09-12")), false);
+    // A hot marker with the same name is not the scheduled run's.
+    await mkdir(dayDir(root, "2026-09-13"), { recursive: true });
+    await writeFile(join(dayDir(root, "2026-09-13"), "codex.json"), "{}");
+    await writeFile(join(dayDir(root, "2026-09-13"), ".pending"), JSON.stringify({ kind: "ingest", runId: "scheduled-2026-09-13", generatedAt: "2026-09-18T09:00:00.000Z", category: "hot" }));
+    await store.ingest(cold("scheduled-2026-09-13", [["codex", 2]], { date: "2026-09-13" }), { scheduled: true });
+    assert.deepEqual((await readJsonFile(join(snapDir(root, "scheduled-2026-09-13", "2026-09-13"), "entry.json"))).files, ["codex.json"]);
+
+    // The same with a marker that names the run as cold.
+    await store.ingest(cold("other", [["codex", 1]], { date: "2026-09-11" }));
+    await writeFile(join(dayDir(root, "2026-09-11"), ".pending"), JSON.stringify({ kind: "ingest", runId: "scheduled-2026-09-11", generatedAt: "2026-09-18T09:00:00.000Z", category: "cold" }));
+    await store.ingest(cold("scheduled-2026-09-11", [["codex", 2]], { date: "2026-09-11" }), { scheduled: true });
+    entry = await readJsonFile(join(snapDir(root, "scheduled-2026-09-11", "2026-09-11"), "entry.json"));
+    assert.equal(entry.before.runId, "other");
+  });
+});
+
 test("a scheduled run takes no snapshot of an empty date, nor of its own earlier output", async () => {
   await withStore(async (store, root) => {
     await store.ingest(cold("scheduled-2026-09-10", [["codex", 1]]), { scheduled: true });
