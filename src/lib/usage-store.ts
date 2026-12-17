@@ -370,10 +370,11 @@ export class FilesystemUsageStore {
     const missingToolIds = [...previousToolIds].filter((toolId) => !grouped.has(toolId));
     const shouldArchive = missingToolIds.length > 0;
     const rawContents = JSON.stringify(container);
-    const tempFiles: Array<{ temp: string; target: string }> = [];
+    const tempFiles: Array<{ temp: string; target: string; namesArchive?: boolean }> = [];
     const retained: Array<{ target: string; value: Record<string, unknown> }> = [];
     let archivedRawFile: string | undefined;
-    let renaming = false;
+    // The new archive is kept once a retained file that names it, or the new raw.json, is in place.
+    let keepArchive = false;
     try {
       for (const toolId of toolIds) {
         const normalized = containerForFile(container, toolId, grouped.get(toolId) || []);
@@ -391,7 +392,7 @@ export class FilesystemUsageStore {
         }
         archivedRawFile = await archiveRaw(rawPath, directory, this.now());
         for (const file of retained) {
-          tempFiles.push({ temp: await writeTempFile(directory, `${JSON.stringify({ ...file.value, rawFile: archivedRawFile })}\n`), target: file.target });
+          tempFiles.push({ temp: await writeTempFile(directory, `${JSON.stringify({ ...file.value, rawFile: archivedRawFile })}\n`), target: file.target, namesArchive: true });
         }
       }
       // raw.json and the hot marker go last, marker after raw.json. Freshness is read from those two files, so once a
@@ -401,17 +402,20 @@ export class FilesystemUsageStore {
         const { data: _data, ...metadata } = container;
         tempFiles.push({ temp: await writeTempFile(directory, `${JSON.stringify(metadata)}\n`), target: join(directory, HOT_SNAPSHOT_FILE) });
       }
-      renaming = true;
-      for (const file of tempFiles) await renameTempFile(file.temp, file.target);
+      for (const file of tempFiles) {
+        await renameTempFile(file.temp, file.target);
+        // Once raw.json is replaced, the archive is the only copy of the old one.
+        if (file.namesArchive || file.target === rawPath) keepArchive = true;
+      }
       await pruneRawArchives(directory, this.log);
       this.toolDiscoveryRevision++;
       this.toolIdsCache = null;
       const hotRunRecorded = container.category === "hot" && await this.commitHotRun(container);
       return { written: true, hostId, date: container.date, toolIds, ...(archivedRawFile ? { archivedRawFile } : {}), ...(hotRunRecorded ? { hotRunRecorded } : {}) };
     } catch (error) {
-      // Nothing names the new archive until the renames start, and pruning runs only after them. Without this, an
-      // ingest that keeps failing would add an archive on every attempt.
-      if (archivedRawFile && !renaming) await rm(join(directory, archivedRawFile), { force: true }).catch(() => undefined);
+      // Until a retained file that names it is renamed into place, nothing refers to the new archive, and pruning runs
+      // only after a successful ingest. Without this, an ingest that keeps failing would add an archive on every attempt.
+      if (archivedRawFile && !keepArchive) await rm(join(directory, archivedRawFile), { force: true }).catch(() => undefined);
       throw error;
     } finally {
       for (const file of tempFiles) await rm(file.temp, { force: true }).catch(() => undefined);

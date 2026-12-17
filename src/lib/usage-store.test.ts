@@ -296,7 +296,7 @@ test("skips raw archive pruning when a tool file cannot be read", async () => {
   });
 });
 
-test("an ingest that fails before its renames leaves no raw archive behind", async (t) => {
+test("an ingest that fails before a retained file names its raw archive leaves no archive behind", async (t) => {
   await withTickingStore(async (store, directory) => {
     await store.ingest(container({ daily: [row("codex", 1), row("claude", 2)] }));
     // A corrupt retained file fails the ingest before raw.json changes, so every retry would archive again.
@@ -319,6 +319,14 @@ test("an ingest that fails before its renames leaves no raw archive behind", asy
     writes.mock.restore();
     syncBuiltinESMExports();
     assert.deepEqual(await rawArchives(directory), []);
+
+    // A failed rename of a present tool's file, before any retained file names the archive, removes it too.
+    await rm(join(directory, "codex.json"));
+    await mkdir(join(directory, "codex.json"));
+    await assert.rejects(store.ingest(container({ daily: [row("codex", 1)] }, { runId: "blocked-rename" })));
+    assert.deepEqual(await rawArchives(directory), []);
+    await rm(join(directory, "codex.json"), { recursive: true });
+
     await store.ingest(container({ daily: [row("codex", 1)] }, { runId: "recovered" }));
     assert.equal((await rawArchives(directory)).length, 1);
   });
