@@ -16,7 +16,7 @@ import { createQuotaCache } from "./lib/quota-cache.js";
 import { createIconCache, isIconId, isIconSlug } from "./lib/provider-icons.js";
 import { resolveOpenRouterKeys, resolveOpenRouterUsageSelection } from "./lib/openrouter.js";
 import { filterUsageRecords, summarizeUsage } from "./lib/usage.js";
-import { FilesystemUsageStore } from "./lib/usage-store.js";
+import { DateBusyError, FilesystemUsageStore } from "./lib/usage-store.js";
 import { createHotRunLedger } from "./lib/hot-run-read.js";
 import { createRemoteUsagePersistence } from "./lib/remote-usage-persistence.js";
 import { OpenRouterUsageStore } from "./lib/openrouter-usage-store.js";
@@ -1108,12 +1108,13 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
       const generatedAt = Date.parse(ingest.run!.generatedAt);
       const range = ingest.run!.range;
       let whole = Boolean(range) && dateList(range!.from, range!.to).every((date) => ingest.run!.days.some((day) => day.date === date));
-      // In a cold chunk, a date that fails does not stop the others: one a revert is restoring fails at once
-      // (DateBusyError), and the chunk's other dates still land. The upload then fails (500), and the agent retries the
-      // chunk, writing its stored dates again. A hot upload stops at its first failure instead. The agent drops a failed
-      // hot upload and the next scheduled run takes its place, so its later dates would gain little; and a later date
-      // could record the whole run as stored, clearing the host's error, although the upload failed.
-      const continueAfterFailure = ingest.run!.category !== "hot";
+      // A date a revert is restoring fails at once (DateBusyError) and the upload's other dates still land, so a stuck
+      // revert holds back only its own dates. The upload then fails (500). The agent retries a cold chunk, writing its
+      // stored dates again; it drops a failed hot upload, and the next scheduled run takes its place.
+      // A cold chunk goes on past any failed date. A hot upload goes on only past a busy date: that date fails before it
+      // writes anything, so a later date cannot record the run as stored, which would clear the host's error although
+      // the upload failed. Any other failure stops a hot upload, since it may come after the date's files landed.
+      const continuesPast = (error: unknown) => ingest.run!.category !== "hot" || error instanceof DateBusyError;
       let failure: { error: unknown } | null = null;
       for (const snapshot of usageSnapshots(ingest)) {
         // The store checks under the date's lock, so nothing can land between the check and the write. A read error
@@ -1123,7 +1124,7 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
         try {
           outcome = await remoteUsagePersistence.store(snapshot, { skipIfStoredAfter: generatedAt });
         } catch (error) {
-          if (!continueAfterFailure) throw error;
+          if (!continuesPast(error)) throw error;
           failure ??= { error };
           continue;
         }

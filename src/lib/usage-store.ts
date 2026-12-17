@@ -461,16 +461,17 @@ export class FilesystemUsageStore {
       if (!grouped.has(toolId)) grouped.set(toolId, []);
     }
     const toolIds = [...grouped.keys()].sort();
+    // A skipped write leaves the folder as it found it, so the check comes before the folder is created or chmodded.
+    if (options.skipIfStoredAfter !== undefined) {
+      const storedAt = await this.newestStoredAt(hostId, container.date, this.now().getTime() + STORED_AHEAD_TOLERANCE_MS);
+      if (storedAt !== null && storedAt > options.skipIfStoredAfter) return { written: false, hostId, date: container.date, skipped: "newer-usage-stored" };
+    }
     await ensurePrivateDirectory(this.dataRoot);
     await ensurePrivateDirectory(join(this.dataRoot, hostId));
     await ensurePrivateDirectory(join(this.dataRoot, hostId, container.date.slice(0, 4)));
     await ensurePrivateDirectory(join(this.dataRoot, hostId, container.date.slice(0, 4), container.date.slice(5, 7)));
     await ensurePrivateDirectory(directory);
 
-    if (options.skipIfStoredAfter !== undefined) {
-      const storedAt = await this.newestStoredAt(hostId, container.date, this.now().getTime() + STORED_AHEAD_TOLERANCE_MS);
-      if (storedAt !== null && storedAt > options.skipIfStoredAfter) return { written: false, hostId, date: container.date, skipped: "newer-usage-stored" };
-    }
     if (previousPending.unreadable) this.log(`Replacing an unreadable write marker ${pendingPath}`);
 
     const rawPath = join(directory, "raw.json");
@@ -531,9 +532,11 @@ export class FilesystemUsageStore {
         if (file.namesArchive || file.target === rawPath) keepArchive = true;
         await chmod(file.target, 0o600);
       }
-      // The last rename is done, so the date holds this run in full.
-      await rm(pendingPath, { force: true });
+      // The last rename is done, so the date holds this run in full. A marker that cannot be removed does not fail the
+      // write: the usage is complete, a run that went on would otherwise publish while reporting this date as failed,
+      // and the next write to the date replaces the marker.
       markerWritten = false;
+      await rm(pendingPath, { force: true }).catch((removeError) => this.log(`Could not remove the write marker ${pendingPath}: ${removeError instanceof Error ? removeError.message : String(removeError)}`));
       await pruneRawArchives(directory, this.log, archivedRawFile);
       this.toolDiscoveryRevision++;
       this.toolIdsCache = null;
