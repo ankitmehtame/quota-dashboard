@@ -237,7 +237,7 @@ printf '{"daily":[]}\n'
     await waitFor(async () => (await readLog(server.logs)).includes(`[manual-request] local enqueue deduplicated jobId=${jobId} upgraded=manual`), 10_000, "upgrade");
 
     await writeFile(join(server.root, "cold-gate"), "open");
-    const entry = join(server.root, "usage", ".snapshots", createHash("sha256").update(jobId).digest("hex"), "local-box", scheduledDate, "entry.json");
+    const entry = join(server.root, "usage", ".snapshots", createHash("sha256").update(Buffer.from(jobId, "utf16le")).digest("hex"), "hosts", "local-box", scheduledDate, "entry.json");
     await waitFor(async () => readFile(entry, "utf8").then(() => true, () => false), 15_000, "capture of the upgraded job", async () => readLog(server.logs));
     assert.deepEqual(JSON.parse(await readFile(entry, "utf8")).files, [], "the empty date is captured, as a manual run does");
 
@@ -251,8 +251,8 @@ printf '{"daily":[]}\n'
       return scheduledJobId !== "" && await readFile(join(dateDir(join(server.root, "usage")), "raw.json"), "utf8").then((text) => JSON.parse(text).runId === scheduledJobId, () => false);
     }, 15_000, "scheduled backfill stored", async () => readLog(server.logs));
     const snapshots = await readdir(join(server.root, "usage", ".snapshots"));
-    assert.ok(snapshots.includes(createHash("sha256").update("blocker").digest("hex")), "the manual blocker captured its date");
-    assert.ok(!snapshots.includes(createHash("sha256").update(scheduledJobId).digest("hex")), "no snapshot for the scheduled backfill");
+    assert.ok(snapshots.includes(createHash("sha256").update(Buffer.from("blocker", "utf16le")).digest("hex")), "the manual blocker captured its date");
+    assert.ok(!snapshots.includes(createHash("sha256").update(Buffer.from(scheduledJobId, "utf16le")).digest("hex")), "no snapshot for the scheduled backfill");
   } finally {
     await server.stop();
   }

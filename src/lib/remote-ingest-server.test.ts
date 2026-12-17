@@ -287,7 +287,7 @@ test("a cold upload stores its other dates when one is being reverted, then fail
 test("a remote scheduled run takes no snapshot of an empty date, a manual run does, and a caller cannot claim a scheduled ID", { timeout: 60_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), "quota-remote-capture-"));
   const usage = join(root, "data", "usage");
-  const entry = (runId: string) => join(usage, ".snapshots", createHash("sha256").update(runId).digest("hex"), "laptop", "2026-03-01", "entry.json");
+  const entry = (runId: string) => join(usage, ".snapshots", createHash("sha256").update(Buffer.from(runId, "utf16le")).digest("hex"), "hosts", "laptop", "2026-03-01", "entry.json");
   const { base, child, output } = await startServer(root, { REMOTE_API_TOKEN: TOKEN });
   try {
     const day = { date: "2026-03-01", data: { daily: [{ date: "2026-03-01", agent: "codex", modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: 1, cost: 1 }] }] } };

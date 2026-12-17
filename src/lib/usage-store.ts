@@ -408,12 +408,14 @@ async function writeMarkerFile(directory: string, path: string, contents: string
 /**
  * Snapshots of cold runs, so a run can be reverted. Layout under the data root:
  *
- *   .snapshots/<sha256(runId)>/run.json                       { runId, createdAt, scheduled }
- *   .snapshots/<sha256(runId)>/<hostId>/host.json             { lastWriteAt, prunedAt?, prunedDates? }
- *   .snapshots/<sha256(runId)>/<hostId>/<date>/entry.json     see SnapshotEntry
- *   .snapshots/<sha256(runId)>/<hostId>/<date>/cap-<n>/       the date's files before the run's first write
+ *   .snapshots/<run>/run.json                             { runId, createdAt, scheduled }
+ *   .snapshots/<run>/hosts/<hostId>/host.json             { lastWriteAt, prunedAt?, prunedDates? }
+ *   .snapshots/<run>/hosts/<hostId>/<date>/entry.json     see SnapshotEntry
+ *   .snapshots/<run>/hosts/<hostId>/<date>/cap-<n>/       the date's files before the run's first write
  *
- * The run folder is a hash because run IDs may hold `/` and `..`. Captured files sit in their own folder, so a tool
+ * `<run>` is the SHA-256 of the run ID's UTF-16 code units, because run IDs may hold `/` and `..`; UTF-8 would turn
+ * every lone surrogate into U+FFFD, so two valid IDs could share a folder. Hosts sit in their own folder, because
+ * `run.json` is a valid host ID. Captured files sit in their own folder, so a tool
  * named `entry` cannot collide with entry.json. `listHostIds` never lists `.snapshots`: a sanitized host ID cannot
  * start with a dot. Captures hard-link the date's files: the store never writes a file in place (every write is a
  * temp file and a rename, and deletions are `rm`), so a linked file keeps its old content.
@@ -422,6 +424,11 @@ const SNAPSHOTS_DIR = ".snapshots";
 const CAPTURE_DIR = /^cap-(\d+)$/;
 /** Errors on which a capture copies a file instead of linking it: no hard links across devices or on this filesystem. */
 const LINK_FALLBACK_CODES = new Set(["EXDEV", "EPERM", "EACCES", "EMLINK", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"]);
+
+/** The folder name of a run's snapshots. */
+export function snapshotRunFolder(runId: string): string {
+  return createHash("sha256").update(Buffer.from(runId, "utf16le")).digest("hex");
+}
 
 /** The `{ runId, generatedAt }` of a date's raw.json, or null when there is none. */
 export type RunIdentity = { runId: string; generatedAt: string } | null;
@@ -504,13 +511,25 @@ async function writeJsonFile(directory: string, path: string, value: unknown): P
   await writeMarkerFile(directory, path, `${JSON.stringify(value)}\n`);
 }
 
-async function readBytesIfExists(path: string): Promise<Buffer | null> {
+/**
+ * True when the date folder's non-hot `*.json` files are exactly `files`, each the same file (inode) as its link in
+ * the captured folder. A file captured as a copy never matches, so such a date is captured again: correct, if wasteful.
+ */
+async function unchangedSinceCapture(directory: string, captured: string, files: string[]): Promise<boolean> {
+  let names: string[];
   try {
-    return await readFile(path);
+    names = (await readdir(directory, { withFileTypes: true }))
+      .filter((entry) => entry.isFile() && entry.name.endsWith(".json") && entry.name !== HOT_SNAPSHOT_FILE).map((entry) => entry.name).sort();
   } catch (error) {
-    if (errorCode(error) === "ENOENT") return null;
-    throw error;
+    if (errorCode(error) !== "ENOENT") throw error;
+    names = [];
   }
+  if (names.length !== files.length || names.some((name, index) => name !== [...files].sort()[index])) return false;
+  for (const name of names) {
+    const [live, kept] = await Promise.all([stat(join(directory, name)), stat(join(captured, name)).catch(() => null)]);
+    if (!kept || live.ino !== kept.ino || live.dev !== kept.dev) return false;
+  }
+  return true;
 }
 
 /** The captured folders of a date's snapshot, by number. */
@@ -622,25 +641,31 @@ export class FilesystemUsageStore {
    * be undone.
    */
   private async capture(container: RawUsageContainer, directory: string, current: RunIdentity, pending: PendingFile, scheduled: boolean): Promise<void> {
-    const runDir = join(this.dataRoot, SNAPSHOTS_DIR, createHash("sha256").update(container.runId).digest("hex"));
-    const hostDir = join(runDir, container.hostId);
+    const runDir = join(this.dataRoot, SNAPSHOTS_DIR, snapshotRunFolder(container.runId));
+    const hostDir = join(runDir, "hosts", container.hostId);
     const dateDir = join(hostDir, container.date);
     const entryPath = join(dateDir, "entry.json");
     const hostPath = join(hostDir, "host.json");
     const identity = { runId: container.runId, generatedAt: container.generatedAt };
     await this.withSnapshotLock(async () => {
-      const entry = await readSnapshotEntry(entryPath);
       const host = await readSnapshotHost(hostPath);
+      // A date listed as pruned has no entry to rely on: pruning may have stopped partway through deleting it, or a
+      // capture may have stopped before taking the date off the list. Either way it is captured afresh.
+      const pruned = host?.prunedDates?.includes(container.date) ?? false;
+      const entry = pruned ? null : await readSnapshotEntry(entryPath);
       if (entry) {
-        // Another write has happened since this run's last one when the date's raw.json is neither the captured one
-        // nor one this run wrote, or when a .pending is there that this run did not write and the capture did not hold.
-        const capturedPending = await readBytesIfExists(join(dateDir, entry.dir, PENDING_FILE));
-        const knownIdentity = sameIdentity(current, entry.before) || entry.writes.some((write) => sameIdentity(write, current));
+        // Has another write happened since this run's last one? Not if this run's own marker is there: its last
+        // attempt was the last write to start, since any other would have replaced the marker. With no marker, not if
+        // raw.json is one this run wrote: its write was the last to finish. A raw.json equal to the captured one is not
+        // enough on its own, nor is a marker equal to the captured one: the run that wrote either may have written
+        // again since, with other files beside it. So the captured identity counts only while every file is still the
+        // captured one, the very same link. Capturing again when unsure costs a copy of the same state at worst.
         const marker = pending.marker;
-        const knownPending = pending.bytes === null
-          || (marker?.kind === "ingest" && entry.writes.some((write) => sameIdentity(write, { runId: marker.runId, generatedAt: marker.generatedAt })))
-          || (capturedPending !== null && capturedPending.equals(pending.bytes));
-        if (knownIdentity && knownPending) {
+        const ownMarker = marker?.kind === "ingest" && entry.writes.some((write) => sameIdentity(write, { runId: marker.runId, generatedAt: marker.generatedAt }));
+        const known = ownMarker || (pending.bytes === null && (
+          (current !== null && entry.writes.some((write) => sameIdentity(write, current)))
+          || (sameIdentity(current, entry.before) && await unchangedSinceCapture(directory, join(dateDir, entry.dir), entry.files))));
+        if (known) {
           // A chunk retry, a lease redelivery or a reused run ID with nothing in between: the capture stands.
           await this.touchSnapshotHost(runDir, hostDir, hostPath, host);
           if (!entry.writes.some((write) => sameIdentity(write, identity))) {
@@ -653,10 +678,15 @@ export class FilesystemUsageStore {
         await this.captureDate(directory, dateDir, entryPath, current, pending, identity);
         return;
       }
-      // This run wrote the date before any entry existed: a scheduled run on an empty date whose response was lost.
-      // Capturing now would save its own output. A date whose entry was pruned is captured again: its first state is
-      // gone, and this write must still be revertible.
-      if (scheduled && current?.runId === container.runId && !host?.prunedDates?.includes(container.date)) return;
+      // A scheduled run that skipped an empty date can find its own output there on a retry: complete, after a lost
+      // response (raw.json is its own and no marker), or partial, after an interrupted write (its own marker; any other
+      // write would have replaced the marker). Capturing now would save that output as the state to go back to.
+      // Another run's marker means that run wrote in between. A date whose entry was pruned is captured again: its
+      // first state is gone, and this write must still be revertible.
+      const ownOutput = pending.bytes === null
+        ? current?.runId === container.runId
+        : pending.marker?.kind === "ingest" && pending.marker.runId === container.runId;
+      if (scheduled && ownOutput && !pruned) return;
       if (scheduled && !(await this.holdsUsage(directory))) return;
       if (!(await readJsonIfExists(join(runDir, "run.json")))) {
         await ensurePrivateDirectory(join(this.dataRoot, SNAPSHOTS_DIR));
@@ -666,7 +696,7 @@ export class FilesystemUsageStore {
       if (host?.prunedAt) this.log(`Snapshot of run ${container.runId} on ${container.hostId} was pruned at ${host.prunedAt}; its earlier writes there can no longer be reverted`);
       await this.touchSnapshotHost(runDir, hostDir, hostPath, host);
       await this.captureDate(directory, dateDir, entryPath, current, pending, identity);
-      if (host?.prunedDates?.includes(container.date)) {
+      if (pruned) {
         const latest = await readSnapshotHost(hostPath);
         if (latest) await writeJsonFile(hostDir, hostPath, { ...latest, prunedDates: (latest.prunedDates ?? []).filter((date) => date !== container.date) });
       }
@@ -687,6 +717,7 @@ export class FilesystemUsageStore {
   private async touchSnapshotHost(runDir: string, hostDir: string, hostPath: string, host: SnapshotHost | null): Promise<void> {
     await ensurePrivateDirectory(join(this.dataRoot, SNAPSHOTS_DIR));
     await ensurePrivateDirectory(runDir);
+    await ensurePrivateDirectory(join(runDir, "hosts"));
     await ensurePrivateDirectory(hostDir);
     await writeJsonFile(hostDir, hostPath, { ...host, lastWriteAt: this.now().toISOString() });
   }
@@ -707,7 +738,9 @@ export class FilesystemUsageStore {
       await writeJsonFile(dateDir, entryPath, entry);
     } catch (error) {
       // The entry's rename can land and its chmod still fail: then the new folder is the snapshot and stays.
-      const adopted = await readSnapshotEntry(entryPath).then((entry) => entry?.dir === dir, () => false);
+      // If the entry cannot be read back, the folder may be the snapshot, so it stays; at worst it is an orphan, which
+      // the next capture of the date removes.
+      const adopted = await readSnapshotEntry(entryPath).then((entry) => entry?.dir === dir, () => true);
       if (!adopted) await rm(join(dateDir, dir), { recursive: true, force: true }).catch(() => undefined);
       throw error;
     }

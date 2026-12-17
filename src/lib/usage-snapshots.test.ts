@@ -1,13 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { FilesystemUsageStore, type RawUsageContainer } from "./usage-store.js";
+import { FilesystemUsageStore, snapshotRunFolder, type RawUsageContainer } from "./usage-store.js";
 
 const DATE = "2026-09-10";
 
@@ -41,8 +40,8 @@ function cold(runId: string, agents: Array<[string, number]>, overrides: Partial
 }
 
 const dayDir = (root: string, date = DATE, hostId = "my-laptop") => join(root, hostId, date.slice(0, 4), date.slice(5, 7), date.slice(8, 10));
-const runDir = (root: string, runId: string) => join(root, ".snapshots", createHash("sha256").update(runId).digest("hex"));
-const snapDir = (root: string, runId: string, date = DATE, hostId = "my-laptop") => join(runDir(root, runId), hostId, date);
+const runDir = (root: string, runId: string) => join(root, ".snapshots", snapshotRunFolder(runId));
+const snapDir = (root: string, runId: string, date = DATE, hostId = "my-laptop") => join(runDir(root, runId), "hosts", hostId, date);
 const readJsonFile = async (path: string) => JSON.parse(await readFile(path, "utf8"));
 const exists = (path: string) => stat(path).then(() => true, () => false);
 
@@ -86,7 +85,7 @@ test("a cold run captures the date's files, as links, before its first write", a
     assert.equal(await readFile(join(captured, "codex.json"), "utf8"), before, "the link keeps the old content");
     assert.notEqual(await readFile(join(dayDir(root), "codex.json"), "utf8"), before);
     assert.deepEqual(await readJsonFile(join(runDir(root, "refresh"), "run.json")), { runId: "refresh", createdAt: "2026-09-18T12:00:00.000Z", scheduled: false });
-    assert.deepEqual(await readJsonFile(join(runDir(root, "refresh"), "my-laptop", "host.json")), { lastWriteAt: "2026-09-18T12:00:00.000Z" });
+    assert.deepEqual(await readJsonFile(join(runDir(root, "refresh"), "hosts", "my-laptop", "host.json")), { lastWriteAt: "2026-09-18T12:00:00.000Z" });
     assert.equal((await stat(captured)).mode & 0o777, 0o700);
     assert.deepEqual(await store.listHostIds(), ["my-laptop"], ".snapshots is not a host");
     assert.deepEqual(await store.listToolIds(), ["codex"]);
@@ -98,7 +97,7 @@ test("hot runs and other categories take no snapshot", async () => {
     await store.ingest(cold("old", [["codex", 1]]));
     await store.ingest({ ...cold("hot-1", [["codex", 2]]), category: "hot" });
     await store.ingest({ ...cold("daily-1", [["codex", 3]]), category: "daily" });
-    assert.deepEqual(await readdir(join(root, ".snapshots")), [createHash("sha256").update("old").digest("hex")]);
+    assert.deepEqual(await readdir(join(root, ".snapshots")), [snapshotRunFolder("old")]);
   });
 });
 
@@ -174,7 +173,27 @@ test("another run's interrupted write is captured with its marker, and an unread
   });
 });
 
-test("a failed write that put the captured marker back does not count as another write", async (t) => {
+test("a marker matching the captured one still means another write: the same run may have changed files under it", async (t) => {
+  await withStore(async (store, root) => {
+    await store.ingest(cold("before", [["codex", 1]]));
+    const crashed = cold("y", [["codex", 1], ["opencode", 9]], { generatedAt: "2026-09-18T09:00:00.000Z" });
+    // y is interrupted before raw.json, and x captures that state and completes.
+    await failRenames(t, (to) => to === join(dayDir(root), "raw.json"), () => assert.rejects(store.ingest(crashed), /disk full/));
+    const marker = await readFile(join(dayDir(root), ".pending"));
+    await store.ingest(cold("x", [["codex", 2]]));
+    assert.equal(await exists(join(dayDir(root), "opencode.json")), true);
+    await rm(join(dayDir(root), "opencode.json"));
+    // y is retried with the same identity and interrupted again: it adds opencode.json under the same marker bytes.
+    await failRenames(t, (to) => to === join(dayDir(root), "raw.json"), () => assert.rejects(store.ingest(crashed), /disk full/));
+    assert.deepEqual(await readFile(join(dayDir(root), ".pending")), marker);
+    await store.ingest(cold("x", [["codex", 3]], { generatedAt: "2026-09-18T11:00:00.000Z" }));
+    const entry = await readJsonFile(join(snapDir(root, "x"), "entry.json"));
+    assert.equal(entry.dir, "cap-2", "captured again");
+    assert.ok(entry.files.includes("opencode.json"), "a revert of x keeps y's file");
+  });
+});
+
+test("a failed write that put the captured marker back is captured again, with the same state", async (t) => {
   await withStore(async (store, root) => {
     await store.ingest(cold("before", [["codex", 1]]));
     const marker = { kind: "ingest", runId: "crashed", generatedAt: "2026-09-18T09:00:00.000Z" };
@@ -185,8 +204,91 @@ test("a failed write that put the captured marker back does not count as another
     assert.deepEqual(await readJsonFile(join(dayDir(root), ".pending")), marker, "the earlier marker is back");
     await store.ingest(cold("run", [["codex", 2]], { generatedAt: "2026-09-18T11:00:00.000Z" }));
     const entry = await readJsonFile(join(snapDir(root, "run"), "entry.json"));
+    assert.equal(entry.dir, "cap-2");
+    assert.deepEqual(entry.beforePending, marker);
+    assert.equal(entry.before.runId, "before");
+    assert.equal(JSON.parse(await readFile(join(snapDir(root, "run"), "cap-2", "codex.json"), "utf8")).records[0].costUsd, 1);
+  });
+});
+
+test("a scheduled run retried after an interrupted write to an empty date does not capture its own partial output", async (t) => {
+  await withStore(async (store, root) => {
+    await failRenames(t, (to) => to === join(dayDir(root), "raw.json"), () =>
+      assert.rejects(store.ingest(cold("scheduled-2026-09-10", [["codex", 1]]), { scheduled: true }), /disk full/));
+    assert.equal(await exists(join(dayDir(root), "codex.json")), true);
+    await store.ingest(cold("scheduled-2026-09-10", [["codex", 1]], { generatedAt: "2026-09-18T11:00:00.000Z" }), { scheduled: true });
+    assert.equal(await exists(join(root, ".snapshots")), false);
+  });
+});
+
+test("a scheduled run whose output another run's interrupted write changed captures that state", async (t) => {
+  await withStore(async (store, root) => {
+    await store.ingest(cold("scheduled-2026-09-10", [["codex", 1]]), { scheduled: true });
+    await failRenames(t, (to) => to === join(dayDir(root), "raw.json"), () =>
+      assert.rejects(store.ingest(cold("manual", [["codex", 1], ["opencode", 2]], { generatedAt: "2026-09-18T10:30:00.000Z" })), /disk full/));
+    assert.equal((await readJsonFile(join(dayDir(root), "raw.json"))).runId, "scheduled-2026-09-10", "raw.json is still the scheduled run's");
+    await store.ingest(cold("scheduled-2026-09-10", [["codex", 1]], { generatedAt: "2026-09-18T11:00:00.000Z" }), { scheduled: true });
+    const entry = await readJsonFile(join(snapDir(root, "scheduled-2026-09-10"), "entry.json"));
+    assert.equal(entry.beforePending.runId, "manual");
+    assert.deepEqual(entry.files, ["codex.json", "opencode.json", "raw.json"]);
+  });
+});
+
+test("an entry for a date listed as pruned is not relied on: the date is captured afresh and taken off the list", async () => {
+  await withStore(async (store, root) => {
+    await store.ingest(cold("before", [["codex", 1]]));
+    await store.ingest(cold("run", [["codex", 2]]));
+    // A capture that stopped before taking the date off the list, or a prune that stopped before deleting the entry.
+    const hostPath = join(runDir(root, "run"), "hosts", "my-laptop", "host.json");
+    await writeFile(hostPath, JSON.stringify({ lastWriteAt: "2026-09-18T12:00:00.000Z", prunedAt: "2026-09-18T00:00:00.000Z", prunedDates: [DATE] }));
+    await store.ingest(cold("run", [["codex", 3]], { generatedAt: "2026-09-18T11:00:00.000Z" }));
+    const entry = await readJsonFile(join(snapDir(root, "run"), "entry.json"));
+    assert.equal(entry.dir, "cap-2");
+    assert.equal(entry.before.runId, "run");
+    assert.deepEqual((await readJsonFile(hostPath)).prunedDates, []);
+  });
+});
+
+test("the run that wrote the captured state writing it again since counts as another write", async () => {
+  await withStore(async (store, root) => {
+    const y = cold("y", [["codex", 1], ["opencode", 1]]);
+    await store.ingest(y);
+    await store.ingest(cold("x", [["codex", 2], ["opencode", 2], ["claude", 2]], { generatedAt: "2026-09-18T10:30:00.000Z" }));
+    // y is redelivered with the same identity: raw.json is the captured one again, but claude.json now names an archive.
+    await store.ingest(y);
+    assert.deepEqual((await readJsonFile(join(dayDir(root), "raw.json"))).runId, "y");
+    const archive = (await readdir(dayDir(root))).find((name) => /^raw\.\d{4}-/.test(name));
+    assert.ok(archive, "y's redelivery archived x's raw.json");
+    await store.ingest(cold("x", [["codex", 3]], { generatedAt: "2026-09-18T11:00:00.000Z" }));
+    const entry = await readJsonFile(join(snapDir(root, "x"), "entry.json"));
+    assert.equal(entry.dir, "cap-2", "captured again");
+    assert.ok(entry.files.includes(archive) && entry.files.includes("claude.json"), JSON.stringify(entry.files));
+  });
+});
+
+test("a retry after a failure that changed nothing keeps the capture", async (t) => {
+  await withStore(async (store, root) => {
+    await store.ingest(cold("before", [["codex", 1]]));
+    await failRenames(t, (to) => to === join(dayDir(root), "codex.json"), () =>
+      assert.rejects(store.ingest(cold("run", [["codex", 2]])), /disk full/));
+    assert.equal(await exists(join(dayDir(root), ".pending")), false, "the marker was taken back");
+    await store.ingest(cold("run", [["codex", 2]], { generatedAt: "2026-09-18T11:00:00.000Z" }));
+    const entry = await readJsonFile(join(snapDir(root, "run"), "entry.json"));
     assert.equal(entry.dir, "cap-1");
     assert.equal(entry.writes.length, 2);
+  });
+});
+
+test("a host named run.json and run IDs differing only in a lone surrogate keep separate snapshots", async () => {
+  await withStore(async (store, root) => {
+    await store.ingest(cold("run", [["codex", 1]], { hostId: "run.json" }));
+    assert.equal((await readJsonFile(join(runDir(root, "run"), "run.json"))).runId, "run");
+    assert.equal((await readJsonFile(join(snapDir(root, "run", DATE, "run.json"), "entry.json"))).dir, "cap-1");
+
+    await store.ingest(cold("a\uD800", [["codex", 1]], { date: "2026-09-11" }));
+    await store.ingest(cold("a\uFFFD", [["codex", 2]], { date: "2026-09-11" }));
+    assert.notEqual(snapshotRunFolder("a\uD800"), snapshotRunFolder("a\uFFFD"));
+    assert.equal((await readJsonFile(join(snapDir(root, "a\uFFFD", "2026-09-11"), "entry.json"))).before.runId, "a\uD800");
   });
 });
 
@@ -232,7 +334,7 @@ test("a late write after its entry was pruned is captured again, even when raw.j
     assert.equal((await readJsonFile(join(snapDir(root, "scheduled-2026-09-10"), "entry.json"))).before.runId, "other");
     // Pruning (a later step) removes the entry and records the date.
     await rm(snapDir(root, "scheduled-2026-09-10"), { recursive: true });
-    const hostPath = join(runDir(root, "scheduled-2026-09-10"), "my-laptop", "host.json");
+    const hostPath = join(runDir(root, "scheduled-2026-09-10"), "hosts", "my-laptop", "host.json");
     await writeFile(hostPath, JSON.stringify({ lastWriteAt: "2026-09-17T02:00:00.000Z", prunedAt: "2026-09-18T00:00:00.000Z", prunedDates: [DATE, "2026-09-09"] }));
 
     await store.ingest(cold("scheduled-2026-09-10", [["codex", 4]], { generatedAt: "2026-09-18T10:00:00.000Z" }), { scheduled: true });
@@ -337,9 +439,9 @@ test("dates of one run captured at the same time share one run record", async ()
     const dates = ["2026-09-01", "2026-09-02", "2026-09-03", "2026-09-04"];
     await Promise.all(dates.map((date) => store.ingest(cold("before", [["codex", 1]], { date }))));
     await Promise.all(dates.map((date) => store.ingest(cold("run", [["codex", 2]], { date }))));
-    assert.deepEqual((await readdir(join(runDir(root, "run"), "my-laptop"))).sort(), [...dates, "host.json"].sort());
+    assert.deepEqual((await readdir(join(runDir(root, "run"), "hosts", "my-laptop"))).sort(), [...dates, "host.json"].sort());
     for (const date of dates) assert.equal((await readJsonFile(join(snapDir(root, "run", date), "entry.json"))).before.runId, "before");
-    assert.deepEqual((await readdir(runDir(root, "run"))).sort(), ["my-laptop", "run.json"]);
+    assert.deepEqual((await readdir(runDir(root, "run"))).sort(), ["hosts", "run.json"]);
   });
 });
 
@@ -391,5 +493,32 @@ test("an entry whose rename landed keeps its folder when the chmod after it fail
     const entry = await readJsonFile(join(snapDir(root, "run"), "entry.json"));
     assert.equal(JSON.parse(await readFile(join(snapDir(root, "run"), entry.dir, "codex.json"), "utf8")).records[0].costUsd, 1, "the entry's folder is still there");
     assert.equal(JSON.parse(await readFile(join(dayDir(root), "codex.json"), "utf8")).records[0].costUsd, 1, "the failed ingest wrote nothing");
+  });
+});
+
+test("a capture whose entry cannot be read back after a failed chmod keeps its folder", async (t) => {
+  await withStore(async (store, root) => {
+    await store.ingest(cold("before", [["codex", 1]]));
+    const chmod = fs.chmod;
+    const readFileOriginal = fs.readFile;
+    let chmodFailed = false;
+    const chmods = t.mock.method(fs, "chmod", async (path: string, mode: number) => {
+      if (String(path).endsWith("entry.json")) { chmodFailed = true; throw Object.assign(new Error("chmod failed"), { code: "EIO" }); }
+      return chmod(path, mode);
+    });
+    const reads = t.mock.method(fs, "readFile", async (path: string, ...rest: unknown[]) => {
+      if (chmodFailed && String(path).endsWith("entry.json")) throw Object.assign(new Error("read failed"), { code: "EIO" });
+      return (readFileOriginal as (...args: unknown[]) => Promise<unknown>)(path, ...rest);
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(store.ingest(cold("run", [["codex", 2]])), /chmod failed/);
+    } finally {
+      chmods.mock.restore();
+      reads.mock.restore();
+      syncBuiltinESMExports();
+    }
+    const entry = await readJsonFile(join(snapDir(root, "run"), "entry.json"));
+    assert.equal(JSON.parse(await readFile(join(snapDir(root, "run"), entry.dir, "codex.json"), "utf8")).records[0].costUsd, 1);
   });
 });
