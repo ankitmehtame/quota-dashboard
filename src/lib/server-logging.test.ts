@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createConnection, createServer as createTcpServer } from "node:net";
 import { spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -139,7 +140,9 @@ test("server process logs hot request lifecycle, scheduled recovery, cold recove
       body: JSON.stringify({ from: scheduledDate, to: scheduledDate, requestId: "duplicate-cold-request" }),
     });
     assert.equal(duplicateResponse.status, 202);
-    await waitFor(async () => (await readLog(server.logs)).includes(`deduplicated jobId=${originalJob[1]}`));
+    // The scheduled job is already running and may have skipped capturing the date, so the manual request queues its own.
+    await waitFor(async () => (await readLog(server.logs)).includes(`[duplicate-cold-request] local enqueue range=${scheduledDate}..${scheduledDate}`));
+    assert.doesNotMatch(await readLog(server.logs), new RegExp(`deduplicated jobId=${originalJob[1]}`));
 
     await waitFor(async () => {
       const log = await readLog(server.logs);
@@ -189,6 +192,67 @@ test("server process logs hot request lifecycle, scheduled recovery, cold recove
     const fullLog = `${daily}\n${output}`;
     assert.doesNotMatch(fullLog, /TEST_CCUSAGE_SECRET_DO_NOT_LOG/);
     assert.match(fullLog, /reason=covered|reason=already-running/);
+  } finally {
+    await server.stop();
+  }
+});
+
+test("a manual cold request for a queued scheduled date makes that job manual, so it captures the date", { timeout: 40_000 }, async () => {
+  const day = (offset: number) => new Date(Date.now() - offset * 86_400_000).toISOString().slice(0, 10);
+  const scheduledDate = day(2);
+  const dateDir = (data: string) => join(data, "local-box", scheduledDate.slice(0, 4), scheduledDate.slice(5, 7), scheduledDate.slice(8, 10));
+  const server = await startServer({
+    enabled: true,
+    hotIntervalMs: 60_000,
+    coldIntervalMs: 300,
+    localHostId: "local-box",
+    // Cold (offline) runs wait for the gate; hot runs finish at once.
+    stub: `#!/bin/sh
+case " $* " in
+  *" --offline "*) while [ ! -e "$COLD_GATE" ]; do sleep 0.1; done ;;
+esac
+printf '{"daily":[]}\n'
+`,
+    // The scheduler finds every date covered until the test removes this one.
+    seed: async (data) => {
+      await mkdir(dateDir(data), { recursive: true });
+      await writeFile(join(dateDir(data), "raw.json"), JSON.stringify({ schemaVersion: 2, hostId: "local-box", date: scheduledDate, timezone: "UTC", category: "cold", runId: "seed", generatedAt: new Date().toISOString(), data: { daily: [] } }));
+    },
+  });
+  try {
+    await waitFor(async () => (await readLog(server.logs)).includes("scheduler check complete reason=covered"), 10_000, "covered check");
+    const cold = (from: string, requestId: string) => fetch(`http://127.0.0.1:${server.port}/api/v1/usage/cold`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ from, to: from, requestId, hostId: "local-box" }),
+    });
+    // A manual job holds the queue, so the scheduled job stays queued behind it.
+    assert.equal((await cold(day(10), "blocker")).status, 202);
+    await waitFor(async () => (await readLog(server.logs)).includes(`[blocker] job start`), 10_000, "blocker start");
+    await rm(join(dateDir(join(server.root, "usage")), "raw.json"));
+    let jobId = "";
+    await waitFor(async () => {
+      jobId = /scheduler check complete reason=queued jobId=(\S+)/.exec(await readLog(server.logs))?.[1] ?? "";
+      return jobId !== "";
+    }, 10_000, "scheduled job queued");
+    assert.equal((await cold(scheduledDate, "manual-request")).status, 202);
+    await waitFor(async () => (await readLog(server.logs)).includes(`[manual-request] local enqueue deduplicated jobId=${jobId} upgraded=manual`), 10_000, "upgrade");
+
+    await writeFile(join(server.root, "cold-gate"), "open");
+    const entry = join(server.root, "usage", ".snapshots", createHash("sha256").update(jobId).digest("hex"), "local-box", scheduledDate, "entry.json");
+    await waitFor(async () => readFile(entry, "utf8").then(() => true, () => false), 15_000, "capture of the upgraded job", async () => readLog(server.logs));
+    assert.deepEqual(JSON.parse(await readFile(entry, "utf8")).files, [], "the empty date is captured, as a manual run does");
+
+    // A scheduled job that stays scheduled backfills the emptied date without a snapshot.
+    await waitFor(async () => readFile(join(dateDir(join(server.root, "usage")), "raw.json")).then(() => true, () => false), 10_000, "upgraded job stored");
+    await rm(join(dateDir(join(server.root, "usage")), "raw.json"));
+    const before = (await readLog(server.logs)).length;
+    let scheduledJobId = "";
+    await waitFor(async () => {
+      scheduledJobId = /scheduler check complete reason=queued jobId=(\S+)/.exec((await readLog(server.logs)).slice(before))?.[1] ?? "";
+      return scheduledJobId !== "" && await readFile(join(dateDir(join(server.root, "usage")), "raw.json"), "utf8").then((text) => JSON.parse(text).runId === scheduledJobId, () => false);
+    }, 15_000, "scheduled backfill stored", async () => readLog(server.logs));
+    const snapshots = await readdir(join(server.root, "usage", ".snapshots"));
+    assert.ok(snapshots.includes(createHash("sha256").update("blocker").digest("hex")), "the manual blocker captured its date");
+    assert.ok(!snapshots.includes(createHash("sha256").update(scheduledJobId).digest("hex")), "no snapshot for the scheduled backfill");
   } finally {
     await server.stop();
   }
