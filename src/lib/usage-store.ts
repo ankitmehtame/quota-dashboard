@@ -9,6 +9,7 @@ export { normalizeUsageToolId } from "./usage-source-id.js";
 
 const MAX_ID_LENGTH = 128;
 const MAX_RAW_ARCHIVES = 3;
+const RAW_ARCHIVE_NAME = /^raw\.\d{4}-.+\.json$/;
 /** Metadata of the date's latest hot run. A later cold run can replace raw.json, so freshness reads this first. */
 const HOT_SNAPSHOT_FILE = "raw.hot.json";
 /** Per host: the newest hot run whose dates are all stored. Freshness comes from this file, not from one date. */
@@ -289,12 +290,14 @@ function isNormalizedFileName(name: string): boolean {
 
 /**
  * Keep every raw archive that a usage file names as its rawFile, plus the newest MAX_RAW_ARCHIVES of the rest.
- * Run it after the usage files are renamed into place, so it sees the references this ingest wrote.
+ * Run it after the usage files are renamed into place, so it sees the references this ingest wrote. Every ingest runs
+ * it, because a run that brings a dropped tool back leaves that tool's archive unreferenced without making a new one.
  * If a usage file cannot be read, its reference is unknown, so nothing is pruned.
  */
 async function pruneRawArchives(directory: string, log: (message: string) => void): Promise<void> {
   try {
     const names = await readdir(directory);
+    if (names.filter((name) => RAW_ARCHIVE_NAME.test(name)).length <= MAX_RAW_ARCHIVES) return;
     const referenced = new Set<string>();
     for (const name of names.filter(isNormalizedFileName)) {
       let value: unknown;
@@ -307,7 +310,7 @@ async function pruneRawArchives(directory: string, log: (message: string) => voi
       }
       if (isObject(value) && typeof value.rawFile === "string") referenced.add(value.rawFile);
     }
-    const unreferenced = names.filter((name) => /^raw\.\d{4}-.+\.json$/.test(name) && !referenced.has(name)).sort((a, b) => b.localeCompare(a));
+    const unreferenced = names.filter((name) => RAW_ARCHIVE_NAME.test(name) && !referenced.has(name)).sort((a, b) => b.localeCompare(a));
     await Promise.all(unreferenced.slice(MAX_RAW_ARCHIVES).map((archive) => rm(join(directory, archive), { force: true })));
   } catch (error) {
     log(`Raw archive pruning failed in ${directory}: ${error instanceof Error ? error.message : String(error)}`);
@@ -368,24 +371,27 @@ export class FilesystemUsageStore {
     const shouldArchive = missingToolIds.length > 0;
     const rawContents = JSON.stringify(container);
     const tempFiles: Array<{ temp: string; target: string }> = [];
+    const retained: Array<{ target: string; value: Record<string, unknown> }> = [];
+    let archivedRawFile: string | undefined;
+    let renaming = false;
     try {
       for (const toolId of toolIds) {
         const normalized = containerForFile(container, toolId, grouped.get(toolId) || []);
         tempFiles.push({ temp: await writeTempFile(directory, `${JSON.stringify(normalized)}\n`), target: join(directory, `${toolId}.json`) });
       }
 
-      let archivedRawFile: string | undefined;
       if (shouldArchive) {
-        archivedRawFile = await archiveRaw(rawPath, directory, this.now());
+        // Read the retained files before archiving, so a bad one fails the ingest without leaving an archive behind.
         for (const toolId of missingToolIds) {
           const target = join(directory, `${toolId}.json`);
           if (!(await fileExists(target))) continue;
-          const retained = await readJson(target);
-          if (!isObject(retained) || !Array.isArray(retained.records)) throw new Error(`Invalid normalized usage file: ${toolId}.json`);
-          tempFiles.push({
-            temp: await writeTempFile(directory, `${JSON.stringify({ ...retained, rawFile: archivedRawFile })}\n`),
-            target,
-          });
+          const value = await readJson(target);
+          if (!isObject(value) || !Array.isArray(value.records)) throw new Error(`Invalid normalized usage file: ${toolId}.json`);
+          retained.push({ target, value });
+        }
+        archivedRawFile = await archiveRaw(rawPath, directory, this.now());
+        for (const file of retained) {
+          tempFiles.push({ temp: await writeTempFile(directory, `${JSON.stringify({ ...file.value, rawFile: archivedRawFile })}\n`), target: file.target });
         }
       }
       // raw.json and the hot marker go last, marker after raw.json. Freshness is read from those two files, so once a
@@ -395,12 +401,18 @@ export class FilesystemUsageStore {
         const { data: _data, ...metadata } = container;
         tempFiles.push({ temp: await writeTempFile(directory, `${JSON.stringify(metadata)}\n`), target: join(directory, HOT_SNAPSHOT_FILE) });
       }
+      renaming = true;
       for (const file of tempFiles) await renameTempFile(file.temp, file.target);
-      if (archivedRawFile) await pruneRawArchives(directory, this.log);
+      await pruneRawArchives(directory, this.log);
       this.toolDiscoveryRevision++;
       this.toolIdsCache = null;
       const hotRunRecorded = container.category === "hot" && await this.commitHotRun(container);
       return { written: true, hostId, date: container.date, toolIds, ...(archivedRawFile ? { archivedRawFile } : {}), ...(hotRunRecorded ? { hotRunRecorded } : {}) };
+    } catch (error) {
+      // Nothing names the new archive until the renames start, and pruning runs only after them. Without this, an
+      // ingest that keeps failing would add an archive on every attempt.
+      if (archivedRawFile && !renaming) await rm(join(directory, archivedRawFile), { force: true }).catch(() => undefined);
+      throw error;
     } finally {
       for (const file of tempFiles) await rm(file.temp, { force: true }).catch(() => undefined);
     }
