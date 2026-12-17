@@ -300,6 +300,12 @@ test("a remote scheduled run takes no snapshot of an empty date, a manual run do
     assert.equal((await post(base, ingestBody({ sequence: 3, run: run("scheduled-2026-03-01", 2) }))).status, 200);
     assert.equal(JSON.parse(await readFile(entry("scheduled-2026-03-01"), "utf8")).before.runId, "manual-1");
 
+    // A run named scheduled- in another shape is a manual run (a caller could pick such a name before the prefix was
+    // refused): an empty date is captured.
+    const other = { ...run("scheduled-custom", 3), days: [{ ...day, date: "2026-03-05", data: { daily: [{ ...day.data.daily[0], date: "2026-03-05" }] } }] };
+    assert.equal((await post(base, ingestBody({ sequence: 4, run: other }))).status, 200);
+    assert.deepEqual(JSON.parse(await readFile(join(usage, ".snapshots", createHash("sha256").update(Buffer.from("scheduled-custom", "utf16le")).digest("hex"), "hosts", "laptop", "2026-03-05", "entry.json"), "utf8")).files, []);
+
     const claimed = await fetch(`${base}/api/v1/usage/cold`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ hostId: "laptop", from: "2026-03-01", to: "2026-03-01", requestId: "scheduled-2026-03-01" }) });
     assert.equal(claimed.status, 400);
     assert.match(((await claimed.json()) as { error: string }).error, /scheduled-/);

@@ -1135,8 +1135,9 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
       // host's error although the upload failed). Writing nothing now is not enough on its own: the busy date can
       // already hold this run's files from an earlier attempt.
       const continuesPast = (error: unknown) => ingest.run!.category !== "hot" || error instanceof DateBusyError;
-      // The agent names its scheduled cold runs scheduled-<date> (RemoteHttpPublisher.scheduleColdHistory).
-      const scheduled = ingest.run!.runId.startsWith("scheduled-");
+      // The agent names its scheduled cold runs scheduled-<date> (RemoteHttpPublisher.scheduleColdHistory). Only that
+      // exact shape counts: before callers were refused the prefix, a manual request could be named scheduled-<anything>.
+      const scheduled = /^scheduled-\d{4}-\d{2}-\d{2}$/.test(ingest.run!.runId);
       let failure: { error: unknown } | null = null;
       for (const snapshot of usageSnapshots(ingest)) {
         // The store checks under the date's lock, so nothing can land between the check and the write. A read error

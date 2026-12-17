@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, copyFile, link, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, copyFile, link, lstat, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { sanitizeHostId } from "../remote/protocol.js";
@@ -474,19 +474,27 @@ function isPendingMarker(value: unknown): value is PendingMarker {
     && (value.kind === "revert" || (value.kind === "ingest" && typeof value.generatedAt === "string"));
 }
 
-/** Read a JSON file, or null when it does not exist. Any other failure, including invalid JSON, throws. */
+/** Read a JSON file, or undefined when it does not exist. Any other failure, including invalid JSON, throws. */
 async function readJsonIfExists(path: string): Promise<unknown> {
   try {
     return await readJson(path);
   } catch (error) {
-    if (errorCode(error) === "ENOENT") return null;
+    if (errorCode(error) === "ENOENT") return undefined;
     throw error;
   }
 }
 
+/**
+ * A usage file a snapshot covers: a non-hot `*.json` in the date folder. Readers follow symbolic links, so a link
+ * counts too; the store itself only writes regular files.
+ */
+function isCapturedFile(entry: import("node:fs").Dirent): boolean {
+  return (entry.isFile() || entry.isSymbolicLink()) && entry.name.endsWith(".json") && entry.name !== HOT_SNAPSHOT_FILE;
+}
+
 async function readSnapshotEntry(path: string): Promise<SnapshotEntry | null> {
   const value = await readJsonIfExists(path);
-  if (value === null) return null;
+  if (value === undefined) return null;
   if (!isObject(value) || typeof value.dir !== "string" || !CAPTURE_DIR.test(value.dir)
     || !Array.isArray(value.files) || !value.files.every((name) => typeof name === "string")
     || !(value.before === null || isIdentity(value.before))
@@ -499,7 +507,7 @@ async function readSnapshotEntry(path: string): Promise<SnapshotEntry | null> {
 
 async function readSnapshotHost(path: string): Promise<SnapshotHost | null> {
   const value = await readJsonIfExists(path);
-  if (value === null) return null;
+  if (value === undefined) return null;
   if (!isObject(value) || typeof value.lastWriteAt !== "string"
     || (value.prunedAt !== undefined && typeof value.prunedAt !== "string")
     || (value.prunedDates !== undefined && !(Array.isArray(value.prunedDates) && value.prunedDates.every((date) => typeof date === "string")))) {
@@ -520,14 +528,14 @@ async function unchangedSinceCapture(directory: string, captured: string, files:
   let names: string[];
   try {
     names = (await readdir(directory, { withFileTypes: true }))
-      .filter((entry) => entry.isFile() && entry.name.endsWith(".json") && entry.name !== HOT_SNAPSHOT_FILE).map((entry) => entry.name).sort();
+      .filter(isCapturedFile).map((entry) => entry.name).sort();
   } catch (error) {
     if (errorCode(error) !== "ENOENT") throw error;
     names = [];
   }
   if (names.length !== files.length || names.some((name, index) => name !== [...files].sort()[index])) return false;
   for (const name of names) {
-    const [live, kept] = await Promise.all([stat(join(directory, name)), stat(join(captured, name)).catch(() => null)]);
+    const [live, kept] = await Promise.all([lstat(join(directory, name)), lstat(join(captured, name)).catch(() => null)]);
     if (!kept || live.ino !== kept.ino || live.dev !== kept.dev) return false;
   }
   return true;
@@ -560,7 +568,7 @@ async function captureFiles(source: string, target: string): Promise<string[]> {
     if (errorCode(error) !== "ENOENT") throw error;
     entries = [];
   }
-  const files = entries.filter((entry) => entry.isFile() && entry.name.endsWith(".json") && entry.name !== HOT_SNAPSHOT_FILE)
+  const files = entries.filter(isCapturedFile)
     .map((entry) => entry.name).sort();
   const names = [...files, ...entries.some((entry) => entry.isFile() && entry.name === PENDING_FILE) ? [PENDING_FILE] : []];
   await mkdir(target, { mode: 0o700 });
@@ -686,18 +694,18 @@ export class FilesystemUsageStore {
       // A scheduled run that skipped an empty date can find its own output there on a retry: complete, after a lost
       // response (raw.json is its own and no marker), or partial, after an interrupted write (its own cold marker, and
       // raw.json missing or its own; any other write would have replaced the marker). Capturing now would save that
-      // output as the state to go back to. Another run's marker or raw.json means that run wrote: an attempt from
-      // before captures existed can leave this run's marker over another run's raw.json. A date whose entry was pruned
+      // output as the state to go back to. Another run's marker or raw.json means that run wrote. A marker without a
+      // category is from before captures existed, when a scheduled attempt did not check that the date was empty, so
+      // it may sit over another run's partial files: it is not taken as this run's. A date whose entry was pruned
       // is captured again: its first state is gone, and this write must still be revertible.
       const ownRaw = current !== null && currentCold && current.runId === container.runId;
       const ownOutput = pending.bytes === null
         ? ownRaw
-        : pending.marker?.kind === "ingest" && pending.marker.runId === container.runId && (current === null || ownRaw)
-          // A marker from before markers named their category is this run's too: only a cold run is named scheduled-.
-          && (pending.marker.category === "cold" || pending.marker.category === undefined);
+        : pending.marker?.kind === "ingest" && pending.marker.category === "cold" && pending.marker.runId === container.runId && (current === null || ownRaw);
       if (scheduled && ownOutput && !pruned) return;
-      if (scheduled && !(await this.holdsUsage(directory))) return;
-      if (!(await readJsonIfExists(join(runDir, "run.json")))) {
+      // A pruned date is captured even when empty: the run wrote it before, so a revert must be able to clear it.
+      if (scheduled && !pruned && !(await this.holdsUsage(directory))) return;
+      if (await readJsonIfExists(join(runDir, "run.json")) === undefined) {
         await ensurePrivateDirectory(join(this.dataRoot, SNAPSHOTS_DIR));
         await ensurePrivateDirectory(runDir);
         await writeJsonFile(runDir, join(runDir, "run.json"), { runId: container.runId, createdAt: this.now().toISOString(), scheduled });
@@ -715,7 +723,7 @@ export class FilesystemUsageStore {
   /** True when the date folder holds a non-hot `*.json` file. */
   private async holdsUsage(directory: string): Promise<boolean> {
     try {
-      return (await readdir(directory, { withFileTypes: true })).some((entry) => entry.isFile() && entry.name.endsWith(".json") && entry.name !== HOT_SNAPSHOT_FILE);
+      return (await readdir(directory, { withFileTypes: true })).some(isCapturedFile);
     } catch (error) {
       if (errorCode(error) === "ENOENT") return false;
       throw error;

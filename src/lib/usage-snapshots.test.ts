@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
@@ -334,12 +334,13 @@ test("a scheduled retry over another run's raw.json captures, even under its own
     let entry = await readJsonFile(join(snapDir(root, "scheduled-2026-09-10"), "entry.json"));
     assert.equal(entry.before.runId, "other");
 
-    // On an empty date, a marker from before this change can only be the run's own interrupted attempt: no snapshot.
+    // With no raw.json, a marker from before this change may sit over another run's partial files (a scheduled
+    // attempt then did not check the date was empty), so it is not taken as the run's own: the files are captured.
     await mkdir(dayDir(root, "2026-09-12"), { recursive: true });
-    await writeFile(join(dayDir(root, "2026-09-12"), "codex.json"), "{}");
+    await writeFile(join(dayDir(root, "2026-09-12"), "opencode.json"), "{}");
     await writeFile(join(dayDir(root, "2026-09-12"), ".pending"), JSON.stringify({ kind: "ingest", runId: "scheduled-2026-09-12", generatedAt: "2026-09-18T09:00:00.000Z" }));
     await store.ingest(cold("scheduled-2026-09-12", [["codex", 2]], { date: "2026-09-12" }), { scheduled: true });
-    assert.equal(await exists(snapDir(root, "scheduled-2026-09-12", "2026-09-12")), false);
+    assert.deepEqual((await readJsonFile(join(snapDir(root, "scheduled-2026-09-12", "2026-09-12"), "entry.json"))).files, ["opencode.json"]);
     // A hot marker with the same name is not the scheduled run's.
     await mkdir(dayDir(root, "2026-09-13"), { recursive: true });
     await writeFile(join(dayDir(root, "2026-09-13"), "codex.json"), "{}");
@@ -407,6 +408,43 @@ test("a late write after its entry was pruned is captured again, even when raw.j
     assert.equal(JSON.parse(await readFile(join(snapDir(root, "scheduled-2026-09-10"), "cap-1", "codex.json"), "utf8")).records[0].costUsd, 3);
     assert.deepEqual(await readJsonFile(hostPath), { lastWriteAt: "2026-09-18T12:00:00.000Z", prunedAt: "2026-09-18T00:00:00.000Z", prunedDates: ["2026-09-09"] });
     assert.ok(logs.some((line) => line.includes("was pruned at 2026-09-18T00:00:00.000Z")), logs.join("\n"));
+  });
+});
+
+test("a scheduled write to an empty date listed as pruned is captured and taken off the list", async () => {
+  await withStore(async (store, root) => {
+    await mkdir(join(runDir(root, "scheduled-2026-09-10"), "hosts", "my-laptop"), { recursive: true });
+    const hostPath = join(runDir(root, "scheduled-2026-09-10"), "hosts", "my-laptop", "host.json");
+    await writeFile(hostPath, JSON.stringify({ lastWriteAt: "2026-09-10T00:00:00.000Z", prunedAt: "2026-09-17T00:00:00.000Z", prunedDates: [DATE] }));
+    await store.ingest(cold("scheduled-2026-09-10", [["codex", 1]]), { scheduled: true });
+    assert.deepEqual((await readJsonFile(join(snapDir(root, "scheduled-2026-09-10"), "entry.json"))).files, []);
+    assert.deepEqual((await readJsonFile(hostPath)).prunedDates, []);
+  });
+});
+
+test("a usage file that is a symbolic link is captured as one, and an unchanged link keeps the capture", async () => {
+  await withStore(async (store, root) => {
+    await store.ingest(cold("before", [["claude", 1]]));
+    const target = join(root, "elsewhere.json");
+    await writeFile(target, JSON.stringify({ records: [] }));
+    await symlink(target, join(dayDir(root), "codex.json"));
+    await store.ingest(cold("run", [["claude", 2]]));
+    const entry = await readJsonFile(join(snapDir(root, "run"), "entry.json"));
+    assert.deepEqual(entry.files, ["claude.json", "codex.json", "raw.json"]);
+    assert.equal(await readFile(join(snapDir(root, "run"), "cap-1", "codex.json"), "utf8"), JSON.stringify({ records: [] }));
+    // The run's retry finds the link where it was (the run did not touch codex.json), and its own raw.json.
+    await store.ingest(cold("run", [["claude", 3]], { generatedAt: "2026-09-18T11:00:00.000Z" }));
+    assert.equal((await readJsonFile(join(snapDir(root, "run"), "entry.json"))).dir, "cap-1");
+  });
+});
+
+test("an entry.json holding JSON null is invalid, not missing", async () => {
+  await withStore(async (store, root) => {
+    await store.ingest(cold("before", [["codex", 1]]));
+    await store.ingest(cold("run", [["codex", 2]]));
+    await writeFile(join(snapDir(root, "run"), "entry.json"), "null");
+    await assert.rejects(store.ingest(cold("run", [["codex", 3]], { generatedAt: "2026-09-18T11:00:00.000Z" })), /Invalid snapshot entry/);
+    assert.deepEqual(await readdir(snapDir(root, "run")), ["cap-1", "entry.json"]);
   });
 });
 
