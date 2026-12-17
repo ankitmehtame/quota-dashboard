@@ -425,6 +425,11 @@ const SNAPSHOTS_DIR = ".snapshots";
 const CAPTURE_DIR = /^cap-(\d+)$/;
 /** Errors on which a capture copies a file instead of linking it: no hard links across devices or on this filesystem. */
 const LINK_FALLBACK_CODES = new Set(["EXDEV", "EPERM", "EACCES", "EMLINK", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"]);
+/**
+ * Errors on which a capture leaves out a symbolic link: it points to nothing, to a folder, to itself or through a file,
+ * so it holds no usage to restore. Other errors, such as EACCES or EIO, fail the capture.
+ */
+const NO_CONTENT_LINK_CODES = new Set(["ENOENT", "EISDIR", "ELOOP", "ENOTDIR"]);
 
 /** The folder name of a run's snapshots. */
 export function snapshotRunFolder(runId: string): string {
@@ -586,7 +591,7 @@ async function captureFiles(source: string, target: string): Promise<string[]> {
       try {
         await copy();
       } catch (error) {
-        if (errorCode(error) !== "ENOENT") throw error;
+        if (!NO_CONTENT_LINK_CODES.has(errorCode(error) as string)) throw error;
         continue;
       }
     } else {
@@ -732,20 +737,33 @@ export class FilesystemUsageStore {
     });
   }
 
-  /** True when the date folder holds a non-hot `*.json` file. */
+  /**
+   * True when the date folder holds a non-hot `*.json` file a capture would keep: a regular file, or a symbolic link
+   * to one. A link with no content (see NO_CONTENT_LINK_CODES) does not count, as capture leaves it out.
+   */
   private async holdsUsage(directory: string): Promise<boolean> {
+    let entries: import("node:fs").Dirent[];
     try {
-      return (await readdir(directory, { withFileTypes: true })).some(isCapturedFile);
+      entries = await readdir(directory, { withFileTypes: true });
     } catch (error) {
       if (errorCode(error) === "ENOENT") return false;
       throw error;
     }
+    for (const entry of entries.filter(isCapturedFile)) {
+      if (!entry.isSymbolicLink()) return true;
+      try {
+        if ((await stat(join(directory, entry.name))).isFile()) return true;
+      } catch (error) {
+        if (!NO_CONTENT_LINK_CODES.has(errorCode(error) as string)) throw error;
+      }
+    }
+    return false;
   }
 
   /**
    * Record a write by this run on this host, creating host.json for its first one. Every capture path comes through
-   * here, so it also writes run.json afresh when it is missing or unreadable: unlike an entry, it holds nothing that
-   * cannot be rebuilt.
+   * here, so it also writes run.json afresh when it is missing, unreadable, invalid or another run's: unlike an entry,
+   * it holds nothing that cannot be rebuilt.
    */
   private async touchSnapshotHost(runId: string, scheduled: boolean, runDir: string, hostDir: string, hostPath: string, host: SnapshotHost | null): Promise<void> {
     await ensurePrivateDirectory(join(this.dataRoot, SNAPSHOTS_DIR));
@@ -754,7 +772,7 @@ export class FilesystemUsageStore {
       if (error instanceof SyntaxError) return undefined;
       throw error;
     });
-    if (!isObject(run) || run.runId !== runId) {
+    if (!isObject(run) || run.runId !== runId || typeof run.createdAt !== "string" || !Number.isFinite(Date.parse(run.createdAt)) || typeof run.scheduled !== "boolean") {
       await writeJsonFile(runDir, join(runDir, "run.json"), { runId, createdAt: this.now().toISOString(), scheduled });
     }
     await ensurePrivateDirectory(join(runDir, "hosts"));

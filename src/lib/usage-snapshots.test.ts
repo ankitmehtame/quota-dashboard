@@ -422,7 +422,7 @@ test("a scheduled write to an empty date listed as pruned is captured and taken 
   });
 });
 
-test("a usage file that is a symbolic link is captured as the content it points to, and a dangling one is left out", async () => {
+test("a usage file that is a symbolic link is captured as the content it points to, and one with no content is left out", async () => {
   await withStore(async (store, root) => {
     await store.ingest(cold("before", [["claude", 1]]));
     await writeFile(join(dayDir(root), "codex-target.data"), JSON.stringify({ records: ["relative"] }));
@@ -431,9 +431,13 @@ test("a usage file that is a symbolic link is captured as the content it points 
     await writeFile(absolute, JSON.stringify({ records: ["absolute"] }));
     await symlink(absolute, join(dayDir(root), "opencode.json"));
     await symlink(join(root, "missing.data"), join(dayDir(root), "grok.json"));
+    await mkdir(join(root, "folder"));
+    await symlink(join(root, "folder"), join(dayDir(root), "folder.json"));
+    await symlink("loop.json", join(dayDir(root), "loop.json"));
+    await symlink(join(absolute, "inside"), join(dayDir(root), "through.json"));
     await store.ingest(cold("run", [["claude", 2]]));
     const entry = await readJsonFile(join(snapDir(root, "run"), "entry.json"));
-    assert.deepEqual(entry.files, ["claude.json", "codex.json", "opencode.json", "raw.json"], "the dangling link is left out");
+    assert.deepEqual(entry.files, ["claude.json", "codex.json", "opencode.json", "raw.json"], "links to nothing, a folder, themselves or through a file are left out");
     const captured = join(snapDir(root, "run"), "cap-1");
     assert.equal((await lstat(join(captured, "codex.json"))).isSymbolicLink(), false, "a copy, not a link");
     assert.deepEqual(await readJsonFile(join(captured, "codex.json")), { records: ["relative"] }, "a relative link's content");
@@ -450,14 +454,17 @@ test("a run record holding JSON null or invalid JSON is written afresh on every 
     await store.ingest(cold("run", [["codex", 1]]));
     let hour = 10;
     for (const path of ["new entry", "retry", "re-capture"]) {
-      for (const contents of ["null", "{broken"]) {
+      for (const contents of ["null", "{broken", '{"runId":"run","createdAt":"2026-09-18T09:00:00.000Z"}', '{"runId":"run","createdAt":1,"scheduled":false}', '{"runId":"run","createdAt":"soon","scheduled":false}']) {
         await writeFile(join(runDir(root, "run"), "run.json"), contents);
         if (path === "new entry") await rm(join(snapDir(root, "run")), { recursive: true });
         if (path === "re-capture") await store.ingest(cold("other", [["codex", hour]]));
         const before = path === "new entry" ? null : (await readJsonFile(join(snapDir(root, "run"), "entry.json"))).dir;
         hour += 1;
-        await store.ingest(cold("run", [["codex", 1]], { generatedAt: `2026-09-18T${hour}:00:00.000Z` }));
-        assert.equal((await readJsonFile(join(runDir(root, "run"), "run.json"))).runId, "run", `${path}, ${contents}`);
+        await store.ingest(cold("run", [["codex", 1]], { generatedAt: `2026-09-18T11:${String(hour).padStart(2, "0")}:00.000Z` }));
+        const record = await readJsonFile(join(runDir(root, "run"), "run.json"));
+        assert.equal(record.runId, "run", `${path}, ${contents}`);
+        assert.ok(typeof record.createdAt === "string" && Number.isFinite(Date.parse(record.createdAt)), `${path}, ${contents}`);
+        assert.equal(record.scheduled, false, `${path}, ${contents}`);
         const after = (await readJsonFile(join(snapDir(root, "run"), "entry.json"))).dir;
         if (path === "retry") assert.equal(after, before, "a retry keeps its capture");
         if (path === "re-capture") assert.notEqual(after, before, "another run's write is captured again");
@@ -528,6 +535,40 @@ test("a file that cannot be linked is copied", async (t) => {
     assert.notEqual((await stat(captured)).ino, (await stat(join(dayDir(root), "codex.json"))).ino);
     assert.equal(JSON.parse(await readFile(captured, "utf8")).records[0].costUsd, 1);
     assert.equal((await stat(captured)).mode & 0o777, 0o600);
+  });
+});
+
+test("a scheduled run treats a date holding only links with no content as empty", async () => {
+  await withStore(async (store, root) => {
+    await mkdir(dayDir(root), { recursive: true });
+    await mkdir(join(root, "folder"));
+    await symlink(join(root, "missing.data"), join(dayDir(root), "codex.json"));
+    await symlink(join(root, "folder"), join(dayDir(root), "claude.json"));
+    await store.ingest(cold("scheduled-2026-09-10", [["opencode", 1]]), { scheduled: true });
+    assert.equal(await exists(join(root, ".snapshots")), false);
+    // A link to a file holds usage, so the next scheduled run over that date is captured.
+    await writeFile(join(root, "target.data"), JSON.stringify({ records: [] }));
+    for (const entry of await readdir(dayDir(root), { withFileTypes: true })) if (!entry.isSymbolicLink()) await rm(join(dayDir(root), entry.name));
+    await symlink(join(root, "target.data"), join(dayDir(root), "grok.json"));
+    await store.ingest(cold("scheduled-2026-09-11", [["opencode", 2]]), { scheduled: true });
+    assert.ok((await readJsonFile(join(snapDir(root, "scheduled-2026-09-11"), "entry.json"))).files.includes("grok.json"));
+  });
+});
+
+test("a symbolic link that cannot be read for another reason fails the ingest", async (t) => {
+  await withStore(async (store, root) => {
+    await store.ingest(cold("before", [["claude", 1]]));
+    await writeFile(join(root, "elsewhere.data"), JSON.stringify({ records: [] }));
+    await symlink(join(root, "elsewhere.data"), join(dayDir(root), "codex.json"));
+    const copies = t.mock.method(fs, "copyFile", async () => { throw Object.assign(new Error("permission denied"), { code: "EACCES" }); });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(store.ingest(cold("run", [["claude", 2]])), /permission denied/);
+    } finally {
+      copies.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual(await readdir(snapDir(root, "run")), []);
   });
 });
 
