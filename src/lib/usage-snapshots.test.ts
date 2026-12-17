@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
@@ -422,19 +422,38 @@ test("a scheduled write to an empty date listed as pruned is captured and taken 
   });
 });
 
-test("a usage file that is a symbolic link is captured as one, and an unchanged link keeps the capture", async () => {
+test("a usage file that is a symbolic link is captured as the content it points to, and a dangling one is left out", async () => {
   await withStore(async (store, root) => {
     await store.ingest(cold("before", [["claude", 1]]));
-    const target = join(root, "elsewhere.json");
-    await writeFile(target, JSON.stringify({ records: [] }));
-    await symlink(target, join(dayDir(root), "codex.json"));
+    await writeFile(join(dayDir(root), "codex-target.data"), JSON.stringify({ records: ["relative"] }));
+    await symlink("codex-target.data", join(dayDir(root), "codex.json"));
+    const absolute = join(root, "elsewhere.data");
+    await writeFile(absolute, JSON.stringify({ records: ["absolute"] }));
+    await symlink(absolute, join(dayDir(root), "opencode.json"));
+    await symlink(join(root, "missing.data"), join(dayDir(root), "grok.json"));
     await store.ingest(cold("run", [["claude", 2]]));
     const entry = await readJsonFile(join(snapDir(root, "run"), "entry.json"));
-    assert.deepEqual(entry.files, ["claude.json", "codex.json", "raw.json"]);
-    assert.equal(await readFile(join(snapDir(root, "run"), "cap-1", "codex.json"), "utf8"), JSON.stringify({ records: [] }));
-    // The run's retry finds the link where it was (the run did not touch codex.json), and its own raw.json.
+    assert.deepEqual(entry.files, ["claude.json", "codex.json", "opencode.json", "raw.json"], "the dangling link is left out");
+    const captured = join(snapDir(root, "run"), "cap-1");
+    assert.equal((await lstat(join(captured, "codex.json"))).isSymbolicLink(), false, "a copy, not a link");
+    assert.deepEqual(await readJsonFile(join(captured, "codex.json")), { records: ["relative"] }, "a relative link's content");
+    await writeFile(absolute, JSON.stringify({ records: ["later"] }));
+    assert.deepEqual(await readJsonFile(join(captured, "opencode.json")), { records: ["absolute"] }, "the target's later content does not leak in");
+    // A copied link never matches its capture, so a retry captures again: wasteful, never wrong.
     await store.ingest(cold("run", [["claude", 3]], { generatedAt: "2026-09-18T11:00:00.000Z" }));
-    assert.equal((await readJsonFile(join(snapDir(root, "run"), "entry.json"))).dir, "cap-1");
+    assert.equal((await readJsonFile(join(snapDir(root, "run"), "entry.json"))).dir, "cap-1", "the run's own raw.json keeps the capture");
+  });
+});
+
+test("a run record holding JSON null or invalid JSON is written afresh", async () => {
+  await withStore(async (store, root) => {
+    await store.ingest(cold("run", [["codex", 1]]));
+    for (const contents of ["null", "{broken"]) {
+      await writeFile(join(runDir(root, "run"), "run.json"), contents);
+      await rm(join(snapDir(root, "run")), { recursive: true });
+      await store.ingest(cold("run", [["codex", 1]], { generatedAt: "2026-09-18T11:00:00.000Z" }));
+      assert.equal((await readJsonFile(join(runDir(root, "run"), "run.json"))).runId, "run");
+    }
   });
 });
 

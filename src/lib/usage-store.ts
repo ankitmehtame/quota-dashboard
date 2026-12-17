@@ -486,7 +486,7 @@ async function readJsonIfExists(path: string): Promise<unknown> {
 
 /**
  * A usage file a snapshot covers: a non-hot `*.json` in the date folder. Readers follow symbolic links, so a link
- * counts too; the store itself only writes regular files.
+ * counts too, and its target's content is what gets captured; the store itself only writes regular files.
  */
 function isCapturedFile(entry: import("node:fs").Dirent): boolean {
   return (entry.isFile() || entry.isSymbolicLink()) && entry.name.endsWith(".json") && entry.name !== HOT_SNAPSHOT_FILE;
@@ -558,7 +558,10 @@ async function captureDirs(dateDir: string): Promise<Array<{ name: string; n: nu
 
 /**
  * Link the date folder's non-hot `*.json` files, and its `.pending`, into `target`, and return the `*.json` names.
- * raw.hot.json stays out: a revert never touches it. A file that cannot be linked is copied instead.
+ * raw.hot.json stays out: a revert never touches it. A file that cannot be linked is copied instead. A symbolic link
+ * is copied too, as the content it points to: that is what a reader saw, and a captured link would point elsewhere
+ * from the capture folder, or show its target's later content. A link whose target is gone holds no usage a reader
+ * could see, so it is left out.
  */
 async function captureFiles(source: string, target: string): Promise<string[]> {
   let entries: import("node:fs").Dirent[];
@@ -568,19 +571,33 @@ async function captureFiles(source: string, target: string): Promise<string[]> {
     if (errorCode(error) !== "ENOENT") throw error;
     entries = [];
   }
-  const files = entries.filter(isCapturedFile)
-    .map((entry) => entry.name).sort();
-  const names = [...files, ...entries.some((entry) => entry.isFile() && entry.name === PENDING_FILE) ? [PENDING_FILE] : []];
+  const captured = entries.filter(isCapturedFile);
+  const links = new Set(captured.filter((entry) => entry.isSymbolicLink()).map((entry) => entry.name));
+  const names = [...captured.map((entry) => entry.name).sort(), ...entries.some((entry) => entry.isFile() && entry.name === PENDING_FILE) ? [PENDING_FILE] : []];
+  const files: string[] = [];
   await mkdir(target, { mode: 0o700 });
   await chmod(target, 0o700);
   for (const name of names) {
-    try {
-      await link(join(source, name), join(target, name));
-    } catch (error) {
-      if (!LINK_FALLBACK_CODES.has(errorCode(error) as string)) throw error;
+    const copy = async () => {
       await copyFile(join(source, name), join(target, name));
       await chmod(join(target, name), 0o600);
+    };
+    if (links.has(name)) {
+      try {
+        await copy();
+      } catch (error) {
+        if (errorCode(error) !== "ENOENT") throw error;
+        continue;
+      }
+    } else {
+      try {
+        await link(join(source, name), join(target, name));
+      } catch (error) {
+        if (!LINK_FALLBACK_CODES.has(errorCode(error) as string)) throw error;
+        await copy();
+      }
     }
+    if (name !== PENDING_FILE) files.push(name);
   }
   return files;
 }
@@ -705,7 +722,12 @@ export class FilesystemUsageStore {
       if (scheduled && ownOutput && !pruned) return;
       // A pruned date is captured even when empty: the run wrote it before, so a revert must be able to clear it.
       if (scheduled && !pruned && !(await this.holdsUsage(directory))) return;
-      if (await readJsonIfExists(join(runDir, "run.json")) === undefined) {
+      // A missing or unreadable run record is written afresh: unlike an entry, it holds nothing that cannot be rebuilt.
+      const run = await readJsonIfExists(join(runDir, "run.json")).catch((error) => {
+        if (error instanceof SyntaxError) return undefined;
+        throw error;
+      });
+      if (!isObject(run) || run.runId !== container.runId) {
         await ensurePrivateDirectory(join(this.dataRoot, SNAPSHOTS_DIR));
         await ensurePrivateDirectory(runDir);
         await writeJsonFile(runDir, join(runDir, "run.json"), { runId: container.runId, createdAt: this.now().toISOString(), scheduled });
