@@ -323,19 +323,31 @@ test("a failed ingest removes its raw archive until a renamed file needs it", as
     // A chmod that fails after a retained file is renamed keeps the archive that file now names.
     await store.ingest(container({ daily: [row("codex", 1), row("claude", 2)] }, { runId: "restored" }));
     const originalChmod = fs.chmod;
+    let failChmodOn = "/claude.json";
     const chmods = t.mock.method(fs, "chmod", async (...args: Parameters<typeof fs.chmod>) => {
-      if (String(args[0]).endsWith("claude.json")) throw new Error("chmod failed");
+      if (String(args[0]).endsWith(failChmodOn)) throw new Error("chmod failed");
       return originalChmod(...args);
     });
     syncBuiltinESMExports();
     t.after(() => { chmods.mock.restore(); syncBuiltinESMExports(); });
     await assert.rejects(store.ingest(container({ daily: [row("codex", 1)] }, { runId: "chmod-fails" })), /chmod failed/);
-    chmods.mock.restore();
-    syncBuiltinESMExports();
     const claudeArchive = JSON.parse(await readFile(join(directory, "claude.json"), "utf8")).rawFile;
     assert.deepEqual(await rawArchives(directory), [claudeArchive]);
+    failChmodOn = "/no-such-file";
     await store.ingest(container({ daily: [row("codex", 1), row("claude", 2)] }, { runId: "restored-again" }));
     await rm(join(directory, claudeArchive));
+
+    // With no retained file, a chmod that fails after raw.json is replaced keeps the archive: it is the only copy left.
+    await rm(join(directory, "claude.json"));
+    failChmodOn = "/raw.json";
+    await assert.rejects(store.ingest(container({ daily: [row("codex", 1)] }, { runId: "raw-chmod-fails" })), /chmod failed/);
+    chmods.mock.restore();
+    syncBuiltinESMExports();
+    const [rawArchive] = await rawArchives(directory);
+    assert.ok(rawArchive);
+    assert.ok(JSON.parse(await readFile(join(directory, rawArchive), "utf8")).data.daily.some((entry: { agent: string }) => entry.agent === "claude"));
+    await store.ingest(container({ daily: [row("codex", 1), row("claude", 2)] }, { runId: "restored-third" }));
+    await rm(join(directory, rawArchive));
 
     // A failed rename of a present tool's file, before any retained file names the archive, removes it too.
     await rm(join(directory, "codex.json"));
