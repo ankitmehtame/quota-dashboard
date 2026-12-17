@@ -301,7 +301,8 @@ function isNormalizedFileName(name: string): boolean {
  * it, because a run that brings a dropped tool back leaves that tool's archive unreferenced without making a new one.
  * If a usage file cannot be read, its reference is unknown, so nothing is pruned.
  * `keep` is the archive this ingest made. It may be the only copy of the raw.json the ingest replaced, and archive
- * names sort by time only while the clock moves forward, so it is never pruned by its own ingest.
+ * names sort by time only while the clock moves forward, so its own ingest never prunes it. Unless a file names it, it
+ * takes one of the MAX_RAW_ARCHIVES places, ahead of the rest.
  */
 async function pruneRawArchives(directory: string, log: (message: string) => void, keep?: string): Promise<void> {
   try {
@@ -319,8 +320,8 @@ async function pruneRawArchives(directory: string, log: (message: string) => voi
       }
       if (isObject(value) && typeof value.rawFile === "string") referenced.add(value.rawFile);
     }
-    if (keep) referenced.add(keep);
-    const unreferenced = names.filter((name) => RAW_ARCHIVE_NAME.test(name) && !referenced.has(name)).sort((a, b) => b.localeCompare(a));
+    const unreferenced = names.filter((name) => RAW_ARCHIVE_NAME.test(name) && !referenced.has(name))
+      .sort((a, b) => Number(b === keep) - Number(a === keep) || b.localeCompare(a));
     await Promise.all(unreferenced.slice(MAX_RAW_ARCHIVES).map((archive) => rm(join(directory, archive), { force: true })));
   } catch (error) {
     log(`Raw archive pruning failed in ${directory}: ${error instanceof Error ? error.message : String(error)}`);

@@ -420,6 +420,8 @@ test("an ingest never prunes the raw archive it made, even when the clock went b
 
     // Successful ingest: with no retained file, the new archive is the only copy of the replaced raw.json.
     await store.ingest(container({ daily: [row("codex", 1)] }, { runId: "drop-claude" }));
+    // The new archive takes one of the three places for unreferenced archives, ahead of the later-stamped ones.
+    assert.equal((await rawArchives(directory)).length, 3);
     const kept = (await rawArchives(directory)).filter(isNewArchive);
     assert.equal(kept.length, 1);
     assert.ok(JSON.parse(await readFile(join(directory, kept[0]), "utf8")).data.daily.some((entry: { agent: string }) => entry.agent === "claude"));
@@ -439,6 +441,7 @@ test("an ingest never prunes the raw archive it made, even when the clock went b
     syncBuiltinESMExports();
     const archived = await Promise.all((await rawArchives(directory)).filter(isNewArchive).map(async (name) => JSON.parse(await readFile(join(directory, name), "utf8"))));
     assert.ok(archived.some((raw) => raw.data.daily.some((entry: { agent: string }) => entry.agent === "hermes")));
+    assert.equal((await rawArchives(directory)).length, 3);
   });
 });
 
