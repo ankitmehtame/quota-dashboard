@@ -283,7 +283,7 @@ test("a cold upload stores its other dates when one is being reverted, then fail
   }
 });
 
-test("a hot upload stops at a date being reverted, stores nothing after it, and records no hot run", { timeout: 60_000 }, async () => {
+test("a hot upload goes on past a date being reverted, stores the other date, and records no hot run", { timeout: 60_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), "quota-remote-busy-hot-"));
   const dayDir = (date: string) => join(root, "data", "usage", "laptop", date.slice(0, 4), date.slice(5, 7), date.slice(8, 10));
   // One clock read, so midnight cannot fall between the two dates.
@@ -298,7 +298,16 @@ test("a hot upload stops at a date being reverted, stores nothing after it, and 
     const hot = { category: "hot", runId: "hot-busy", generatedAt: new Date().toISOString(), range: { from: yesterday, to: today }, days: [day(yesterday), day(today)] };
     assert.equal((await post(base, ingestBody({ sequence: 1, run: hot }))).status, 500);
     assert.ok(!(await readdir(dayDir(yesterday))).includes("raw.json"));
-    assert.ok(!(await readdir(dayDir(today)).catch(() => [] as string[])).includes("raw.json"), "the date after the failure is not stored");
+    // A stuck revert holds back only its own date: today is stored, but the run is not recorded.
+    assert.equal(JSON.parse(await readFile(join(dayDir(today), "raw.json"), "utf8")).runId, "hot-busy");
+    assert.ok(!(await readdir(join(root, "data", "usage", "laptop"))).includes("hot-run.json"));
+
+    // Any other failure stops a hot upload: yesterday's folder is a file, so writing it fails, and today is not reached.
+    await rm(dayDir(yesterday), { recursive: true });
+    await writeFile(dayDir(yesterday), "not a folder");
+    const other = { ...hot, runId: "hot-broken", generatedAt: new Date(now + 1_000).toISOString() };
+    assert.equal((await post(base, ingestBody({ sequence: 2, run: other }))).status, 500);
+    assert.equal(JSON.parse(await readFile(join(dayDir(today), "raw.json"), "utf8")).runId, "hot-busy", "today is left as it was");
     assert.ok(!(await readdir(join(root, "data", "usage", "laptop"))).includes("hot-run.json"));
   } finally {
     await stopServer(child);

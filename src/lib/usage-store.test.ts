@@ -1414,3 +1414,29 @@ test("a restored marker keeps its exact bytes, and an archive whose chmod and re
     assert.ok(messages.some((message) => message.includes("Could not remove the raw archive")));
   });
 });
+
+test("a complete write whose marker cannot be removed still succeeds, and a skipped write leaves the folder alone", async (t) => {
+  await withTickingStore(async (store, directory, messages) => {
+    await store.ingest(container({ daily: [row("codex", 1)] }, { runId: "first", generatedAt: "2026-09-18T11:00:00.000Z" }));
+    const originalRm = fs.rm;
+    const rms = t.mock.method(fs, "rm", async (...args: Parameters<typeof fs.rm>) => {
+      if (String(args[0]).endsWith("/.pending")) throw new Error("rm failed");
+      return originalRm(...args);
+    });
+    const originalChmod = fs.chmod;
+    const chmods = t.mock.method(fs, "chmod", async (...args: Parameters<typeof fs.chmod>) => originalChmod(...args));
+    syncBuiltinESMExports();
+    t.after(() => { rms.mock.restore(); chmods.mock.restore(); syncBuiltinESMExports(); });
+    const result = await store.ingest(container({ daily: [row("codex", 2)] }, { category: "hot", runId: "hot-1", generatedAt: "2026-09-18T11:30:00.000Z", range: { from: "2026-09-18", to: "2026-09-18" } }));
+    assert.equal(result.written, true);
+    assert.equal(result.hotRunRecorded, true);
+    assert.ok((await readdir(directory)).includes(".pending"));
+    assert.ok(messages.some((message) => message.includes("Could not remove the write marker")));
+
+    // An older upload is skipped before the date folder is touched.
+    chmods.mock.resetCalls();
+    const skipped = await store.ingest(container({ daily: [row("codex", 3)] }, { runId: "stale", generatedAt: "2026-09-18T10:00:00.000Z" }), { skipIfStoredAfter: Date.parse("2026-09-18T10:00:00.000Z") });
+    assert.equal(skipped.skipped, "newer-usage-stored");
+    assert.equal(chmods.mock.calls.length, 0);
+  });
+});
