@@ -410,6 +410,38 @@ test("archiveRaw removes an archive whose chmod fails", async (t) => {
   });
 });
 
+test("an ingest never prunes the raw archive it made, even when the clock went back", async (t) => {
+  await withTickingStore(async (store, directory) => {
+    await store.ingest(container({ daily: [row("codex", 1), row("claude", 2)] }));
+    await rm(join(directory, "claude.json"));
+    // Unreferenced archives stamped later than the clock now reads, as after a clock rollback.
+    for (const suffix of ["", "-1", "-2"]) await writeFile(join(directory, `raw.2099-01-01T00-00-00-000Z${suffix}.json`), "{}");
+    const isNewArchive = (name: string) => !name.startsWith("raw.2099");
+
+    // Successful ingest: with no retained file, the new archive is the only copy of the replaced raw.json.
+    await store.ingest(container({ daily: [row("codex", 1)] }, { runId: "drop-claude" }));
+    const kept = (await rawArchives(directory)).filter(isNewArchive);
+    assert.equal(kept.length, 1);
+    assert.ok(JSON.parse(await readFile(join(directory, kept[0]), "utf8")).data.daily.some((entry: { agent: string }) => entry.agent === "claude"));
+
+    // Failed ingest: raw.json is replaced, then its chmod fails, so the catch prunes.
+    await store.ingest(container({ daily: [row("codex", 1), row("hermes", 2)] }, { runId: "add-hermes" }));
+    await rm(join(directory, "hermes.json"));
+    const originalChmod = fs.chmod;
+    const chmods = t.mock.method(fs, "chmod", async (...args: Parameters<typeof fs.chmod>) => {
+      if (String(args[0]).endsWith("/raw.json")) throw new Error("chmod failed");
+      return originalChmod(...args);
+    });
+    syncBuiltinESMExports();
+    t.after(() => { chmods.mock.restore(); syncBuiltinESMExports(); });
+    await assert.rejects(store.ingest(container({ daily: [row("codex", 1)] }, { runId: "drop-hermes" })), /chmod failed/);
+    chmods.mock.restore();
+    syncBuiltinESMExports();
+    const archived = await Promise.all((await rawArchives(directory)).filter(isNewArchive).map(async (name) => JSON.parse(await readFile(join(directory, name), "utf8"))));
+    assert.ok(archived.some((raw) => raw.data.daily.some((entry: { agent: string }) => entry.agent === "hermes")));
+  });
+});
+
 test("skips corrupted normalized files while reading the remaining records", async () => {
   await withStore(async (store, root) => {
     await store.ingest(container({ daily: [row("codex", 1)] }));

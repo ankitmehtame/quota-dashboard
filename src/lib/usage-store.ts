@@ -300,8 +300,10 @@ function isNormalizedFileName(name: string): boolean {
  * Run it after the usage files are renamed into place, so it sees the references this ingest wrote. Every ingest runs
  * it, because a run that brings a dropped tool back leaves that tool's archive unreferenced without making a new one.
  * If a usage file cannot be read, its reference is unknown, so nothing is pruned.
+ * `keep` is the archive this ingest made. It may be the only copy of the raw.json the ingest replaced, and archive
+ * names sort by time only while the clock moves forward, so it is never pruned by its own ingest.
  */
-async function pruneRawArchives(directory: string, log: (message: string) => void): Promise<void> {
+async function pruneRawArchives(directory: string, log: (message: string) => void, keep?: string): Promise<void> {
   try {
     const names = await readdir(directory);
     if (names.filter((name) => RAW_ARCHIVE_NAME.test(name)).length <= MAX_RAW_ARCHIVES) return;
@@ -317,6 +319,7 @@ async function pruneRawArchives(directory: string, log: (message: string) => voi
       }
       if (isObject(value) && typeof value.rawFile === "string") referenced.add(value.rawFile);
     }
+    if (keep) referenced.add(keep);
     const unreferenced = names.filter((name) => RAW_ARCHIVE_NAME.test(name) && !referenced.has(name)).sort((a, b) => b.localeCompare(a));
     await Promise.all(unreferenced.slice(MAX_RAW_ARCHIVES).map((archive) => rm(join(directory, archive), { force: true })));
   } catch (error) {
@@ -416,7 +419,7 @@ export class FilesystemUsageStore {
         if (file.namesArchive || file.target === rawPath) keepArchive = true;
         await chmod(file.target, 0o600);
       }
-      await pruneRawArchives(directory, this.log);
+      await pruneRawArchives(directory, this.log, archivedRawFile);
       this.toolDiscoveryRevision++;
       this.toolIdsCache = null;
       const hotRunRecorded = container.category === "hot" && await this.commitHotRun(container);
@@ -426,7 +429,7 @@ export class FilesystemUsageStore {
       // it stays, and pruning keeps the count bounded. Without this, an ingest that keeps failing would add an archive
       // on every attempt.
       if (archivedRawFile && !keepArchive) await rm(join(directory, archivedRawFile), { force: true }).catch(() => undefined);
-      else if (archivedRawFile) await pruneRawArchives(directory, this.log);
+      else if (archivedRawFile) await pruneRawArchives(directory, this.log, archivedRawFile);
       throw error;
     } finally {
       for (const file of tempFiles) await rm(file.temp, { force: true }).catch(() => undefined);
