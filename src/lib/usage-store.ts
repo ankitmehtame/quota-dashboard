@@ -697,14 +697,14 @@ export class FilesystemUsageStore {
             || (sameIdentity(current, entry.before) && await unchangedSinceCapture(directory, join(dateDir, entry.dir), entry.files))));
         if (known) {
           // A chunk retry, a lease redelivery or a reused run ID with nothing in between: the capture stands.
-          await this.touchSnapshotHost(runDir, hostDir, hostPath, host);
+          await this.touchSnapshotHost(container.runId, scheduled, runDir, hostDir, hostPath, host);
           if (!entry.writes.some((write) => sameIdentity(write, identity))) {
             await writeJsonFile(dateDir, entryPath, { ...entry, writes: [...entry.writes, identity] });
           }
           return;
         }
         // Capture again, so a revert restores the state just before this write and keeps the other write's changes.
-        await this.touchSnapshotHost(runDir, hostDir, hostPath, host);
+        await this.touchSnapshotHost(container.runId, scheduled, runDir, hostDir, hostPath, host);
         await this.captureDate(directory, dateDir, entryPath, current, pending, identity);
         return;
       }
@@ -722,18 +722,8 @@ export class FilesystemUsageStore {
       if (scheduled && ownOutput && !pruned) return;
       // A pruned date is captured even when empty: the run wrote it before, so a revert must be able to clear it.
       if (scheduled && !pruned && !(await this.holdsUsage(directory))) return;
-      // A missing or unreadable run record is written afresh: unlike an entry, it holds nothing that cannot be rebuilt.
-      const run = await readJsonIfExists(join(runDir, "run.json")).catch((error) => {
-        if (error instanceof SyntaxError) return undefined;
-        throw error;
-      });
-      if (!isObject(run) || run.runId !== container.runId) {
-        await ensurePrivateDirectory(join(this.dataRoot, SNAPSHOTS_DIR));
-        await ensurePrivateDirectory(runDir);
-        await writeJsonFile(runDir, join(runDir, "run.json"), { runId: container.runId, createdAt: this.now().toISOString(), scheduled });
-      }
       if (host?.prunedAt) this.log(`Snapshot of run ${container.runId} on ${container.hostId} was pruned at ${host.prunedAt}; its earlier writes there can no longer be reverted`);
-      await this.touchSnapshotHost(runDir, hostDir, hostPath, host);
+      await this.touchSnapshotHost(container.runId, scheduled, runDir, hostDir, hostPath, host);
       await this.captureDate(directory, dateDir, entryPath, current, pending, identity);
       if (pruned) {
         const latest = await readSnapshotHost(hostPath);
@@ -752,10 +742,21 @@ export class FilesystemUsageStore {
     }
   }
 
-  /** Record a write by this run on this host, creating host.json for its first one. */
-  private async touchSnapshotHost(runDir: string, hostDir: string, hostPath: string, host: SnapshotHost | null): Promise<void> {
+  /**
+   * Record a write by this run on this host, creating host.json for its first one. Every capture path comes through
+   * here, so it also writes run.json afresh when it is missing or unreadable: unlike an entry, it holds nothing that
+   * cannot be rebuilt.
+   */
+  private async touchSnapshotHost(runId: string, scheduled: boolean, runDir: string, hostDir: string, hostPath: string, host: SnapshotHost | null): Promise<void> {
     await ensurePrivateDirectory(join(this.dataRoot, SNAPSHOTS_DIR));
     await ensurePrivateDirectory(runDir);
+    const run = await readJsonIfExists(join(runDir, "run.json")).catch((error) => {
+      if (error instanceof SyntaxError) return undefined;
+      throw error;
+    });
+    if (!isObject(run) || run.runId !== runId) {
+      await writeJsonFile(runDir, join(runDir, "run.json"), { runId, createdAt: this.now().toISOString(), scheduled });
+    }
     await ensurePrivateDirectory(join(runDir, "hosts"));
     await ensurePrivateDirectory(hostDir);
     await writeJsonFile(hostDir, hostPath, { ...host, lastWriteAt: this.now().toISOString() });

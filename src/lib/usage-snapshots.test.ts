@@ -445,14 +445,23 @@ test("a usage file that is a symbolic link is captured as the content it points 
   });
 });
 
-test("a run record holding JSON null or invalid JSON is written afresh", async () => {
+test("a run record holding JSON null or invalid JSON is written afresh on every capture path", async () => {
   await withStore(async (store, root) => {
     await store.ingest(cold("run", [["codex", 1]]));
-    for (const contents of ["null", "{broken"]) {
-      await writeFile(join(runDir(root, "run"), "run.json"), contents);
-      await rm(join(snapDir(root, "run")), { recursive: true });
-      await store.ingest(cold("run", [["codex", 1]], { generatedAt: "2026-09-18T11:00:00.000Z" }));
-      assert.equal((await readJsonFile(join(runDir(root, "run"), "run.json"))).runId, "run");
+    let hour = 10;
+    for (const path of ["new entry", "retry", "re-capture"]) {
+      for (const contents of ["null", "{broken"]) {
+        await writeFile(join(runDir(root, "run"), "run.json"), contents);
+        if (path === "new entry") await rm(join(snapDir(root, "run")), { recursive: true });
+        if (path === "re-capture") await store.ingest(cold("other", [["codex", hour]]));
+        const before = path === "new entry" ? null : (await readJsonFile(join(snapDir(root, "run"), "entry.json"))).dir;
+        hour += 1;
+        await store.ingest(cold("run", [["codex", 1]], { generatedAt: `2026-09-18T${hour}:00:00.000Z` }));
+        assert.equal((await readJsonFile(join(runDir(root, "run"), "run.json"))).runId, "run", `${path}, ${contents}`);
+        const after = (await readJsonFile(join(snapDir(root, "run"), "entry.json"))).dir;
+        if (path === "retry") assert.equal(after, before, "a retry keeps its capture");
+        if (path === "re-capture") assert.notEqual(after, before, "another run's write is captured again");
+      }
     }
   });
 });
