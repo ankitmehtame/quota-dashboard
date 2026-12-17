@@ -236,6 +236,64 @@ test("does not archive when only values inside a present tool change, and rotate
   });
 });
 
+/** A store whose clock moves one second per call, so each archive gets its own timestamp. */
+async function withTickingStore(run: (store: FilesystemUsageStore, directory: string, messages: string[]) => Promise<void>): Promise<void> {
+  const root = await mkdtemp(join(tmpdir(), "quota-dashboard-store-"));
+  const messages: string[] = [];
+  let tick = 0;
+  try {
+    const now = () => new Date(Date.parse("2026-09-18T12:00:00.000Z") + 1000 * tick++);
+    await run(new FilesystemUsageStore({ dataRoot: root, now, log: (message) => messages.push(message) }), join(root, "my-laptop", "2026", "09", "18"), messages);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+async function rawArchives(directory: string): Promise<string[]> {
+  return (await readdir(directory)).filter((name) => /^raw\.\d{4}-.+\.json$/.test(name)).sort();
+}
+
+test("never prunes a raw archive that a retained tool file names, and caps only the unreferenced archives", async () => {
+  await withTickingStore(async (store, directory) => {
+    const rawFileOf = async (toolId: string) => JSON.parse(await readFile(join(directory, `${toolId}.json`), "utf8")).rawFile as string;
+    // Each pair adds a tool and then drops it, so each dropped tool keeps its own archive.
+    const dropped = ["opencode", "claude", "hermes", "gemini"];
+    for (const [index, toolId] of dropped.entries()) {
+      await store.ingest(container({ daily: [row("codex", 1), row(toolId, 2)] }, { runId: `add-${index}` }));
+      await store.ingest(container({ daily: [row("codex", 1)] }, { runId: `drop-${index}` }));
+    }
+    const referenced = await Promise.all(dropped.map(rawFileOf));
+    assert.equal(new Set(referenced).size, 4);
+    assert.deepEqual(await rawArchives(directory), [...referenced].sort());
+    const opencode = (await store.readRecords("my-laptop", "2026-09-18", "2026-09-18")).find((record) => record.provider === "opencode");
+    assert.equal(opencode?.costUsd, 2);
+
+    // Bringing the tools back leaves their archives unreferenced. Only the newest three of those stay.
+    await store.ingest(container({ daily: [row("codex", 1), ...dropped.map((toolId) => row(toolId, 3))] }, { runId: "all-back" }));
+    await store.ingest(container({ daily: [row("codex", 1), row("opencode", 3), row("claude", 3), row("hermes", 3)] }, { runId: "drop-gemini" }));
+    const geminiArchive = await rawFileOf("gemini");
+    const kept = await rawArchives(directory);
+    assert.ok(kept.includes(geminiArchive));
+    assert.deepEqual(kept.filter((name) => name !== geminiArchive), referenced.slice(1).sort());
+  });
+});
+
+test("skips raw archive pruning when a tool file cannot be read", async () => {
+  await withTickingStore(async (store, directory, messages) => {
+    for (let index = 0; index < 4; index += 1) {
+      await store.ingest(container({ daily: [row("codex", 1), row("opencode", 2)] }, { runId: `add-${index}` }));
+      await store.ingest(container({ daily: [row("codex", 1)] }, { runId: `drop-${index}` }));
+    }
+    // opencode names only the newest archive, and the three newest unreferenced ones stay.
+    assert.equal((await rawArchives(directory)).length, 4);
+    await writeFile(join(directory, "broken.json"), "not json");
+    await store.ingest(container({ daily: [row("codex", 1), row("opencode", 2)] }, { runId: "add-4" }));
+    await store.ingest(container({ daily: [row("codex", 1)] }, { runId: "drop-4" }));
+    assert.equal((await rawArchives(directory)).length, 5);
+    assert.ok(messages.some((message) => message.includes("Raw archive pruning skipped") && message.includes("broken.json")));
+  });
+});
+
 test("skips corrupted normalized files while reading the remaining records", async () => {
   await withStore(async (store, root) => {
     await store.ingest(container({ daily: [row("codex", 1)] }));
@@ -406,7 +464,8 @@ test("the hot snapshot file is neither a tool nor a raw archive", async () => {
     }
     const names = await readdir(directory);
     assert.ok(names.includes("raw.hot.json"));
-    assert.equal(names.filter((name) => /^raw\.\d{4}-/.test(name)).length, 3);
+    // codex.json names the newest archive, which is kept on top of the three newest unreferenced ones.
+    assert.equal(names.filter((name) => /^raw\.\d{4}-/.test(name)).length, 4);
     assert.deepEqual(await store.listToolIds(), ["claude", "codex"]);
     assert.equal((await store.readSnapshot("my-laptop", "2026-09-18"))?.generatedAt, "2026-09-18T11:04:00.000Z");
   });
