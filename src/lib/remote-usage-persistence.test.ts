@@ -103,3 +103,17 @@ test("passes the options to the ingest, reports a skipped message, and reports a
   assert.deepEqual(failed, ["2026-09-16"]);
   assert.equal(persistence.error("mac"), "EIO: read failed");
 });
+
+test("a message the ingest did not write is not counted as stored, so the date keeps its error", async () => {
+  let fail = true;
+  const persistence = createRemoteUsagePersistence({
+    ingest: async () => {
+      if (fail) throw new Error("disk full");
+      return { written: false };
+    },
+  });
+  await assert.rejects(persistence.store(message("mac", "2026-09-18")), /disk full/);
+  fail = false;
+  assert.equal(await persistence.store(message("mac", "2026-09-18")), "skipped");
+  assert.equal(persistence.error("mac"), "disk full");
+});

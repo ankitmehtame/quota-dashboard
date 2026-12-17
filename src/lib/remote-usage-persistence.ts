@@ -9,7 +9,7 @@ export type RemoteUsagePersistenceOptions<T extends RawUsageContainer> = {
 export type RemoteUsagePersistence<T extends RawUsageContainer> = {
   /**
    * Store one message after every earlier message for the same host. Rejects when the ingest fails. The options go to
-   * the ingest; a message the ingest skips (see IngestOptions) resolves "skipped".
+   * the ingest; a message the ingest does not write, such as one it skips (see IngestOptions), resolves "skipped".
    */
   store: (message: T, options?: IngestOptions) => Promise<"stored" | "skipped">;
   /** The host's persistence error, if any of its dates failed since its last recorded hot run. */
@@ -29,7 +29,8 @@ export function createRemoteUsagePersistence<T extends RawUsageContainer>(option
       const hostId = message.hostId;
       const previous = chains.get(hostId) || Promise.resolve();
       const next = previous.catch(() => undefined).then(() => options.ingest(message, storeOptions)).then((result): "stored" | "skipped" => {
-        if (result.skipped) return "skipped";
+        // Not written, for whatever reason: not "stored", so the date's error is kept.
+        if (!result.written) return "skipped";
         if (result.hotRunRecorded) errors.delete(hostId);
         else errors.get(hostId)?.delete(message.date);
         if (errors.get(hostId)?.size === 0) errors.delete(hostId);
