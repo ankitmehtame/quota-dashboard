@@ -585,17 +585,18 @@ export type RevertResult = {
   /** When not refused: conflicting dates left as they are. */
   skipped: RevertConflict[];
   /**
-   * Dates another run's revert is restoring, not changed by this call. Unless `retrying`, ask again once that revert
-   * finishes; with `retrying`, the replay restores them once they are free.
+   * Dates another run's revert is restoring, not changed by this call. Ask again once that revert finishes; with
+   * `retrying`, the replay may have restored them by then, if they were free when it ran, and asking again is harmless.
    */
   busy: Array<RevertDate & { runId: string }>;
   /** Dates whose snapshot was pruned, or lost captured files, so they cannot be restored. */
   missing: RevertDate[];
   /**
    * True when a date's write marker could not be read. That date may be this revert's own, half-restored, so the request
-   * stays journaled and the replay finishes all of it, as for a revert that throws: `busy` dates are restored once they
-   * are free, and what `skipped` and `missing` say may still change. When false, the request is done, or kept only for a
-   * date no attempt can finish (stuck), which no replay touches.
+   * stays journaled and the replay runs all of it again, as after a revert that throws: it restores `busy` dates that are
+   * free by then, and what `skipped` and `missing` say may still change. Once a replay returns, the request leaves the
+   * journal as a returned call's would. When false, the request is done, or kept only for a date no attempt can finish
+   * (stuck), which no replay touches.
    */
   retrying: boolean;
 };
@@ -1141,10 +1142,10 @@ export class FilesystemUsageStore {
       attempt = (await this.revertRun(request, false))!;
     } catch (error) {
       // The journal entry stays, so the replay finishes what this attempt started.
-      this.scheduleReplay(this.replayDelayMs);
+      this.replaySoon(revertRequestKey(request));
       throw error;
     }
-    if (attempt.retry) this.scheduleReplay(this.replayDelayMs);
+    if (attempt.retry) this.replaySoon(revertRequestKey(request));
     return attempt.result;
   }
 
@@ -1276,16 +1277,20 @@ export class FilesystemUsageStore {
     }
     this.replaying = (async () => {
       let pass = timed;
-      for (;;) {
-        this.replayAgain = false;
-        this.replayAgainForced = false;
-        await this.replayJournal(pass);
-        if (!this.replayAgain) break;
-        pass = !this.replayAgainForced;
+      try {
+        for (;;) {
+          this.replayAgain = false;
+          this.replayAgainForced = false;
+          await this.replayJournal(pass);
+          if (!this.replayAgain) break;
+          pass = !this.replayAgainForced;
+        }
+      } finally {
+        // In the same step as the last check, with no wait between: a call from here on starts a new pass, never joins
+        // one that will not run again.
+        this.replaying = null;
       }
-    })().finally(() => {
-      this.replaying = null;
-    });
+    })();
     return this.replaying;
   }
 
@@ -1365,6 +1370,15 @@ export class FilesystemUsageStore {
     if (nextDue < Infinity) this.scheduleReplay(Math.max(0, nextDue - Date.now()));
   }
 
+  /**
+   * After an explicit attempt failed: replay its entry after the base wait, whatever wait its earlier failed replays left.
+   * Its failure count stays, so a replay that fails again waits longer.
+   */
+  private replaySoon(key: string): void {
+    this.replayDue.delete(key);
+    this.scheduleReplay(this.replayDelayMs);
+  }
+
   /** Replay the journal after `delay` ms, unless a replay is already due sooner. The timer does not keep the process up. */
   private scheduleReplay(delay: number): void {
     if (this.closed) return;
@@ -1394,10 +1408,10 @@ export class FilesystemUsageStore {
     try {
       attempt = (await this.abandonRun(runId, false))!;
     } catch (error) {
-      this.scheduleReplay(this.replayDelayMs);
+      this.replaySoon(JSON.stringify(["abandon", runId]));
       throw error;
     }
-    if (attempt.result.unreadable.length > 0) this.scheduleReplay(this.replayDelayMs);
+    if (attempt.result.unreadable.length > 0) this.replaySoon(JSON.stringify(["abandon", runId]));
     return attempt.result;
   }
 
@@ -1412,12 +1426,16 @@ export class FilesystemUsageStore {
         // Before the record: a write that lands and then fails must still count. Also when this abandon joins one already
         // journaled: the dates it finds may be more, so it is now the one that removes the record.
         this.abandons.set(runId, (this.abandons.get(runId) ?? 0) + 1);
+        let converted: RevertJournalEntry[] = [];
         await this.journalUpdate((entries) => {
-          if (entries.some((entry) => entry.runId === runId && !entry.abandoning)) {
+          converted = entries.filter((entry) => entry.runId === runId && !entry.abandoning);
+          if (converted.length > 0) {
             return entries.map((entry) => entry.runId === runId ? { ...withoutStuck(entry), abandoning: true } : entry);
           }
           return entries.some(ours) ? null : [...entries, { runId, hostIds: [], skipConflicts: false, attempts: 0, abandoning: true }];
         });
+        // Those reverts have left the journal: the same request journaled again starts its failure count afresh.
+        for (const entry of converted) this.forgetReplayFailures(revertRequestKey(entry));
       }
       abandons = this.abandons.get(runId) ?? 0;
       return this.runDatesNotDone(runDir);
