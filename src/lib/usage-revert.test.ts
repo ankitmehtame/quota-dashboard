@@ -1837,6 +1837,41 @@ test("an abandon whose journal write did not land leaves the revert's failure co
   });
 });
 
+test("an abandon record journaled again starts its failure count afresh, also when the old one's removal landed and then failed", async (t) => {
+  await withStore(async (store, root, logs) => {
+    await halfRestored(t, store, root);
+    store.close();
+    // A second entry keeps the journal file when the record leaves it, so that the removal is a write that can land and
+    // then fail. It is stuck: no replay runs it.
+    const journal = await readJsonFile(journalPath(root));
+    journal.reverts.push({ runId: "other", hostIds: [HOST], skipConflicts: false, attempts: 0, stuck: true });
+    await rm(journalPath(root));
+    await writeFile(journalPath(root), JSON.stringify(journal));
+    const replaying = new FilesystemUsageStore({ dataRoot: root, now: () => new Date("2026-09-18T12:00:00.000Z"), log: (line) => logs.push(line) });
+    try {
+      const unreadable = (path: string) => path === entryPath(root, "run");
+      // An abandon that cannot read the date, and three failed replays of it.
+      await failing(t, "readFile", unreadable, async () => {
+        assert.deepEqual((await replaying.abandonRevert("run")).unreadable, [{ hostId: HOST, date: DATE }]);
+        for (let pass = 0; pass < 3; pass++) await replaying.replayReverts();
+      });
+      assert.ok(logs.some((line) => line.endsWith("(attempt 3)")), logs.join("\n"));
+      // The abandon asked for again finishes the date; the record's removal lands, then the chmod after it fails.
+      await failing(t, "chmod", (path) => path === journalPath(root), () => assert.rejects(replaying.abandonRevert("run")));
+      assert.deepEqual((await readJsonFile(journalPath(root))).reverts.map((entry: { runId: string }) => entry.runId), ["other"]);
+      // A new abandon of the run cannot read the date either, and its first replay fails.
+      await failing(t, "readFile", unreadable, async () => {
+        await replaying.abandonRevert("run");
+        logs.length = 0;
+        await replaying.replayReverts();
+      });
+      assert.ok(logs.some((line) => line.startsWith("Replay of the abandon of the revert of run run") && line.endsWith("(attempt 1)")), logs.join("\n"));
+    } finally {
+      replaying.close();
+    }
+  });
+});
+
 test("an explicit attempt that fails is replayed after the base wait, whatever wait its failed replays left", async (t) => {
   await withStore(async (store, root, logs) => {
     await halfRestored(t, store, root);

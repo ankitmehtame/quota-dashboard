@@ -1214,6 +1214,8 @@ export class FilesystemUsageStore {
     if (entries.some((entry) => entry.abandoning && entry.runId === request.runId)) throw new RevertAbandoningError(request.runId);
     if (entries.some((entry) => sameRevertRequest(entry, request) && !entry.stuck)) return true;
     // Not there yet, or kept as stuck: this attempt may change dates again, so a replay must finish it if it fails.
+    // A request not there yet starts its failure count afresh: a count still in memory is from an entry that left.
+    if (!entries.some((entry) => sameRevertRequest(entry, request))) this.forgetReplayFailures(revertRequestKey(request));
     await this.journalUpdate((current) => current.some((entry) => sameRevertRequest(entry, request))
       ? current.map((entry) => sameRevertRequest(entry, request) ? withoutStuck(entry) : entry)
       : [...current, { ...request, attempts: 0 }]);
@@ -1427,27 +1429,19 @@ export class FilesystemUsageStore {
         // journaled: the dates it finds may be more, so it is now the one that removes the record.
         this.abandons.set(runId, (this.abandons.get(runId) ?? 0) + 1);
         let converted: RevertJournalEntry[] = [];
-        try {
-          await this.journalUpdate((entries) => {
-            converted = entries.filter((entry) => entry.runId === runId && !entry.abandoning);
-            if (converted.length > 0) {
-              // The abandon starts its own count: the revert's failed replays say nothing about it.
-              return entries.map((entry) => entry.runId === runId ? { ...withoutStuck(entry), attempts: 0, abandoning: true } : entry);
-            }
-            return entries.some(ours) ? null : [...entries, { runId, hostIds: [], skipConflicts: false, attempts: 0, abandoning: true }];
-          });
-        } catch (error) {
-          // The write may have landed before it failed (the chmod after the rename): a revert it took out of the journal
-          // starts its count afresh, and one still journaled keeps its wait. If the journal cannot be read, all keep it.
-          const still = await readJournalFile(this.journalPath()).catch(() => null);
-          if (still) {
-            for (const entry of converted) {
-              if (!still.some((other) => sameRevertRequest(other, entry))) this.forgetReplayFailures(revertRequestKey(entry));
-            }
+        // A write that fails forgets no count: a revert it took out of the journal, and a record it added, start afresh
+        // when journaled again, and a revert still journaled keeps its wait.
+        await this.journalUpdate((entries) => {
+          // A record not there yet starts its failure count afresh: a count still in memory is from a record that left.
+          if (!entries.some(ours)) this.forgetReplayFailures(JSON.stringify(["abandon", runId]));
+          converted = entries.filter((entry) => entry.runId === runId && !entry.abandoning);
+          if (converted.length > 0) {
+            // The abandon starts its own count: the revert's failed replays say nothing about it.
+            return entries.map((entry) => entry.runId === runId ? { ...withoutStuck(entry), attempts: 0, abandoning: true } : entry);
           }
-          throw error;
-        }
-        // Those reverts have left the journal: the same request journaled again starts its failure count afresh.
+          return entries.some(ours) ? null : [...entries, { runId, hostIds: [], skipConflicts: false, attempts: 0, abandoning: true }];
+        });
+        // Those reverts have left the journal.
         for (const entry of converted) this.forgetReplayFailures(revertRequestKey(entry));
       }
       abandons = this.abandons.get(runId) ?? 0;
