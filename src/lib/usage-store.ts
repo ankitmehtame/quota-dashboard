@@ -1060,6 +1060,9 @@ export class FilesystemUsageStore {
   private async revertLocked(runId: string, runDir: string, dates: RevertDate[], skipConflicts: boolean, startedBefore: boolean, result: RevertResult): Promise<RevertResult> {
     const plan: Array<RevertDate & { entry: SnapshotEntry; finishOnly: boolean }> = [];
     let started = startedBefore;
+    // A marker that could not be read may be this revert's own, from an attempt that changed the date. Until one is
+    // read, the call cannot say that no date changed, so it fails with the read error instead of refusing.
+    let unreadMarker: unknown = null;
     for (const { hostId, date } of dates) {
       const dateDir = join(runDir, "hosts", hostId, date);
       // Read again under the locks. Nothing can have captured since the stop, but an earlier attempt may have moved on.
@@ -1079,7 +1082,13 @@ export class FilesystemUsageStore {
         pending = await readPendingFile(join(directory, PENDING_FILE));
       } catch (error) {
         this.log(`Could not read the write marker of ${hostId} on ${date}: ${error instanceof Error ? error.message : String(error)}`);
-        result.conflicts.push({ hostId, date, reason: "interrupted-write", runId: null, category: null });
+        unreadMarker ??= error;
+        // A capture that lost files cannot be restored whatever the marker says, and `missing` never refuses a first
+        // attempt, so it is reported as that. Not for a date already restored: its marker says how to finish.
+        const lost = entry.revertPhase !== "files" && await (async () => !(await this.capturedFilesPresent(captured,
+          await entryHasPending(entry, captured) ? [...entry.files, PENDING_FILE] : entry.files)))().catch(() => false);
+        if (lost) result.missing.push({ hostId, date });
+        else result.conflicts.push({ hostId, date, reason: "interrupted-write", runId: null, category: null });
         continue;
       }
       const ownMarker = pending.marker?.kind === "revert" && pending.marker.runId === runId;
@@ -1110,11 +1119,16 @@ export class FilesystemUsageStore {
         plan.push({ hostId, date, entry, finishOnly: false });
         continue;
       }
-      const conflict = await this.revertConflict(hostId, date, directory, join(dateDir, entry.dir), entry, pending);
+      // Any error while checking a date is a conflict for that date alone: it is not known to be unchanged.
+      const conflict = await this.revertConflict(hostId, date, directory, captured, entry, pending).catch((error): RevertConflict => {
+        this.log(`Could not check ${hostId} on ${date} for later writes: ${error instanceof Error ? error.message : String(error)}`);
+        return { hostId, date, reason: "newer-write", runId: null, category: null };
+      });
       if (conflict) result.conflicts.push(conflict);
       else plan.push({ hostId, date, entry, finishOnly: false });
     }
     if (result.conflicts.length > 0 && !started && !skipConflicts) {
+      if (unreadMarker !== null) throw unreadMarker;
       return { ...result, refused: true, restorable: plan.map(({ hostId, date }) => ({ hostId, date })) };
     }
     result.skipped = result.conflicts;
