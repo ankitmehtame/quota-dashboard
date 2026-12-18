@@ -821,8 +821,6 @@ export class FilesystemUsageStore {
   private replayAgain = false;
   /** Failed reads of the revert journal in a row, for the wait before the next replay. */
   private journalReadFailures = 0;
-  /** Reverts that returned but whose journal entry could not be removed: the replay removes it without running them. */
-  private readonly finishedReverts = new Set<string>();
   /**
    * Failed replays of each journal entry in this process. The wait goes by the larger of this and the entry's
    * `attempts`, so it still grows when the journal cannot record a failure.
@@ -1165,23 +1163,20 @@ export class FilesystemUsageStore {
       if (entries.some((entry) => entry.abandoning && entry.runId === request.runId)) throw new RevertAbandoningError(request.runId);
       return entries.some((entry) => sameRevertRequest(entry, request)) ? null : [...entries, { ...request, attempts: 0 }];
     });
-    // A new attempt: its entry is the replay's to run again if it fails.
-    this.finishedReverts.delete(revertRequestKey(request));
     return true;
   }
 
   /**
-   * Take a revert out of the journal once an attempt returns. The caller holds the snapshot lock. A failure is logged and
-   * remembered: the replay then only removes the entry, and never runs the revert again (after a restart it does, and
-   * a date written since is then a conflict, as on any retry).
+   * Take a revert out of the journal once an attempt returns. The caller holds the snapshot lock. If that fails, the
+   * attempt fails too: the entry stays, so the replay runs the revert again, and the caller is told so rather than
+   * given a result (restored, refused or busy) that the replay may later change.
    */
   private async journalRemove(request: RevertJournalEntry): Promise<void> {
     try {
       await this.journalUpdate((entries) => entries.some((entry) => sameRevertRequest(entry, request)) ? entries.filter((entry) => !sameRevertRequest(entry, request)) : null);
     } catch (error) {
       this.log(`Could not remove the revert of run ${request.runId} from the revert journal: ${error instanceof Error ? error.message : String(error)}`);
-      this.finishedReverts.add(revertRequestKey(request));
-      this.scheduleReplay(this.replayDelayMs);
+      throw error;
     }
   }
 
@@ -1241,12 +1236,6 @@ export class FilesystemUsageStore {
           const result = await this.abandonRun(entry.runId, true);
           this.replayFailures.delete(key);
           if (result) this.log(`Finished the ${what}`);
-          continue;
-        }
-        if (this.finishedReverts.has(revertRequestKey(entry))) {
-          // The revert returned; only its journal entry is left to remove.
-          await this.withSnapshotLock(() => this.journalUpdate((current) => current.some((other) => sameRevertRequest(other, entry)) ? current.filter((other) => !sameRevertRequest(other, entry)) : null));
-          this.finishedReverts.delete(revertRequestKey(entry));
           continue;
         }
         const attempt = await this.revertRun(entry, true);
