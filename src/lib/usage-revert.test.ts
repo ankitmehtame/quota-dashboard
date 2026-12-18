@@ -382,6 +382,20 @@ test("a symbolic link with no content, which capture leaves out, is neither a ch
   });
 });
 
+test("a dangling link to a file the run then writes stays after the revert", async () => {
+  await withStore(async (store, root) => {
+    // Tool files without raw.json, and a link to the raw.json the run is about to write.
+    await mkdir(dayDir(root), { recursive: true });
+    await writeFile(join(dayDir(root), "codex.json"), JSON.stringify({ toolId: "codex", records: [] }));
+    await symlink("raw.json", join(dayDir(root), "alias.json"));
+    const before = await folder(dayDir(root));
+    await store.ingest(cold("run", [["codex", 5]]));
+    assert.deepEqual((await readJsonFile(entryPath(root, "run"))).files, ["codex.json"]);
+    assert.deepEqual((await store.revert("run", { hostIds: [HOST] })).restored, [at(DATE)]);
+    assert.deepEqual(await folder(dayDir(root)), before);
+  });
+});
+
 test("a retry removes the empty folder an earlier attempt could not", async (t) => {
   await withStore(async (store, root) => {
     await store.ingest(cold("run", [["codex", 5]]));

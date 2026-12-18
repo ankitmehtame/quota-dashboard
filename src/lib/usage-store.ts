@@ -1195,9 +1195,9 @@ export class FilesystemUsageStore {
       const keep = new Set(entry.files);
       for (const name of entry.files.filter((name) => name !== "raw.json").sort()) await put(name);
       for (const found of await readdir(directory, { withFileTypes: true })) {
-        if (!isCapturedFile(found) || found.name === "raw.json" || keep.has(found.name)) continue;
-        // A symbolic link with no content was never captured, nor written by a run: it stays as it was.
-        if (found.isSymbolicLink() && !(await linksToFile(join(directory, found.name)))) continue;
+        // A symbolic link is never deleted: no run writes one, so it is not a run's output. One that held content at
+        // capture is replaced by its captured copy above; one that did not, or points at a file a run wrote, stays.
+        if (!isCapturedFile(found) || found.isSymbolicLink() || found.name === "raw.json" || keep.has(found.name)) continue;
         await rm(join(directory, found.name), { force: true });
       }
       if (keep.has("raw.json")) await put("raw.json");
