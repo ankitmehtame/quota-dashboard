@@ -103,7 +103,7 @@ test("a revert puts every date of a multi-chunk run back as it was and stops the
     assert.notDeepEqual(await folder(dayDir(root)), before);
 
     const result = await store.revert("run", { hostIds: [HOST] });
-    assert.deepEqual(result, { refused: false, restored: [at(DATE), at("2026-09-11")], restorable: [], conflicts: [], skipped: [], busy: [], missing: [] });
+    assert.deepEqual(result, { refused: false, restored: [at(DATE), at("2026-09-11")], restorable: [], conflicts: [], skipped: [], busy: [], missing: [], retrying: false });
     // Hot snapshot, archives, tool files and raw.json all as they were; no marker or temp file left.
     assert.deepEqual(await folder(dayDir(root)), before);
     assert.equal(await exists(dayDir(root, "2026-09-11")), false, "a date with nothing before is removed");
@@ -1079,6 +1079,7 @@ test("a revert that throws stays in the journal, and a replay finishes it while 
     assert.deepEqual([await folder(dayDir(root)), await folder(dayDir(root, "2026-09-11"))], before);
     assert.equal(await exists(journalPath(root)), false);
     assert.ok(logs.some((line) => line === `Replayed the revert of run run on ${HOST}: 2 restored, 0 skipped, 0 busy, 0 missing`), logs.join("\n"));
+    assert.equal((await store.revert("run", { hostIds: [HOST] })).retrying, false);
     assert.equal((await store.ingest(cold("next", [["codex", 9]]))).written, true);
   });
 });
@@ -1330,6 +1331,7 @@ test("a replay that cannot read a date's marker keeps the revert journaled and t
       await failing(t, "readFile", (path) => path === join(dayDir(root, "2026-09-11"), ".pending"), async () => {
         const result = await retrying.revert("run", { hostIds: [HOST] });
         assert.deepEqual(result.skipped.map(({ date }) => date), ["2026-09-11"]);
+        assert.equal(result.retrying, true, "the caller is told a replay follows");
       }, "EACCES");
       for (let wait = 0; await exists(journalPath(root)); wait++) {
         assert.ok(wait < 500, "replayed within 5 s");
@@ -1459,4 +1461,161 @@ test("failed replays count up even when the journal cannot record them", async (
     assert.equal((await readJsonFile(journalPath(root))).reverts[0].attempts, 0, "the journal recorded none");
     assert.ok(logs.some((line) => line.endsWith("failed: rename failed (attempt 3)")), logs.join("\n"));
   });
+});
+
+test("a revert that waited for its locks while an abandon came and finished fails without undoing it", async (t) => {
+  await withStore(async (store, root) => {
+    await halfRestored(t, store, root);
+    const go = join(root, "go");
+    await writeFile(`${go}.tmp`, "");
+    // Another run's ingest holds 2026-09-11, so the retry waits for it after its first check.
+    await gated(t, join(dayDir(root, "2026-09-11"), ".pending"), go, async ({ held }) => {
+      const ingest = store.ingest(cold("other", [["codex", 8]], { date: "2026-09-11" }));
+      await held;
+      await afterCall(t, "readFile", (path) => path === entryPath(root, "run", "2026-09-11"), async (read) => {
+        const retry = store.revert("run", { hostIds: [HOST] });
+        await read;
+        // What a finished abandon leaves: no journal entry, the date "abandoned", its marker gone.
+        await rm(journalPath(root));
+        await writeFile(entryPath(root, "run"), JSON.stringify({ ...(await readJsonFile(entryPath(root, "run"))), revertPhase: "abandoned" }));
+        await rm(join(dayDir(root), ".pending"));
+        const state = await folder(dayDir(root));
+        await fs.rename(`${go}.tmp`, go);
+        await assert.rejects(retry, RevertAbandoningError);
+        await ingest;
+        assert.deepEqual(await folder(dayDir(root)), state, "not restored");
+      });
+    });
+    assert.equal((await readJsonFile(entryPath(root, "run"))).revertPhase, "abandoned");
+    assert.equal(await exists(journalPath(root)), false);
+  });
+});
+
+test("an abandon replay that waited for its locks while its abandon finished leaves a newer revert alone", async (t) => {
+  await withStore(async (store, root) => {
+    // An abandon cut off before it removed the marker: its record stays for the replay.
+    await halfRestored(t, store, root);
+    await failing(t, "rm", (path) => path === join(dayDir(root), ".pending"), () => assert.rejects(store.abandonRevert("run")));
+    const go = join(root, "go");
+    await writeFile(`${go}.tmp`, "");
+    await gated(t, join(dayDir(root, "2026-09-11"), ".pending"), go, async ({ held }) => {
+      const ingest = store.ingest(cold("other", [["codex", 8]], { date: "2026-09-11" }));
+      await held;
+      await afterCall(t, "readFile", (path) => path === entryPath(root, "run", "2026-09-11"), async (read) => {
+        const replay = store.replayReverts();
+        await read;
+        // Meanwhile the abandon finished and a new revert of the run started on the date and failed: its marker and its
+        // journal entry are there, and the date is no longer "abandoned".
+        const live = { runId: "run", hostIds: [HOST], skipConflicts: true, attempts: 0 };
+        await writeFile(journalPath(root), JSON.stringify({ reverts: [live] }));
+        const { revertPhase: _phase, ...entry } = await readJsonFile(entryPath(root, "run"));
+        await writeFile(entryPath(root, "run"), JSON.stringify(entry));
+        await fs.rename(`${go}.tmp`, go);
+        await Promise.all([replay, ingest]);
+        assert.deepEqual(await readJsonFile(join(dayDir(root), ".pending")), { kind: "revert", runId: "run" }, "the new revert's marker stays");
+        assert.equal((await readJsonFile(entryPath(root, "run"))).revertPhase, undefined);
+        assert.deepEqual((await readJsonFile(journalPath(root))).reverts, [live]);
+      });
+    });
+    // The new revert's replay then finishes the date.
+    await store.replayReverts();
+    assert.equal((await readJsonFile(entryPath(root, "run"))).revertPhase, "done");
+  });
+});
+
+test("an old failure does not hold back the replay of a new one", async (t) => {
+  await withStore(async (store, root) => {
+    await halfRestored(t, store, root);
+    await store.ingest(cold("old", [["codex", 1]], { date: "2026-09-13", generatedAt: "2026-09-17T00:00:00.000Z" }));
+    await store.ingest(cold("run-2", [["codex", 4]], { date: "2026-09-13" }));
+    const failingRaw = (path: string) => path === join(dayDir(root), "raw.json") || path === join(dayDir(root, "2026-09-13"), "raw.json");
+    await failing(t, "rename", failingRaw, () => assert.rejects(store.revert("run-2", { hostIds: [HOST] })));
+    // The first revert has failed many times before.
+    const journal = await readJsonFile(journalPath(root));
+    journal.reverts[0].attempts = 12;
+    await writeFile(journalPath(root), JSON.stringify(journal));
+    store.close();
+    const logs: string[] = [];
+    const restarted = new FilesystemUsageStore({ dataRoot: root, now: () => new Date("2026-09-18T12:00:00.000Z"), log: (line) => logs.push(line), revertReplayDelayMs: 5 });
+    try {
+      await failing(t, "rename", failingRaw, async () => {
+        await restarted.replayReverts();
+        // The next replay is due after the new failure's wait, not the old one's (which is the 30 minute cap).
+        for (let wait = 0; !logs.some((line) => line.includes("run-2") && line.endsWith("(attempt 2)")); wait++) {
+          assert.ok(wait < 300, logs.join("\n"));
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+      });
+    } finally {
+      restarted.close();
+    }
+  });
+});
+
+test("an abandon leaves out a date it cannot read and finishes the rest, on every host and journal entry of the run", async (t) => {
+  await withStore(async (store, root, logs) => {
+    await halfRestored(t, store, root);
+    // The run also wrote two dates on another host; its revert there is cut off too, under its own journal entry.
+    const desk = "desk";
+    for (const date of ["2026-09-12", "2026-09-13"]) {
+      await store.ingest(cold("old", [["codex", 1]], { hostId: desk, date, generatedAt: "2026-09-17T00:00:00.000Z" }));
+      await store.ingest(cold("run", [["codex", 5]], { hostId: desk, date }));
+    }
+    await failing(t, "rename", (path) => path === join(dayDir(root, "2026-09-12", desk), "raw.json"), () => assert.rejects(store.revert("run", { hostIds: [desk] })));
+    assert.equal((await readJsonFile(journalPath(root))).reverts.length, 2);
+    await writeFile(entryPath(root, "run", "2026-09-13", desk), "{broken");
+    // Cut off first: both entries become abandon records, and the replay finishes them.
+    await failing(t, "rm", (path) => path === join(dayDir(root), ".pending"), () => assert.rejects(store.abandonRevert("run")));
+    assert.deepEqual((await readJsonFile(journalPath(root))).reverts.map((entry: { abandoning?: boolean }) => entry.abandoning), [true, true]);
+    await store.replayReverts();
+    assert.equal(await exists(journalPath(root)), false);
+    for (const [hostId, date] of [[HOST, DATE], [desk, "2026-09-12"]]) {
+      assert.equal(await exists(join(dayDir(root, date, hostId), ".pending")), false, `${hostId} ${date}`);
+      assert.equal((await readJsonFile(entryPath(root, "run", date, hostId))).revertPhase, "abandoned", `${hostId} ${date}`);
+    }
+    assert.ok(logs.some((line) => line.startsWith(`Could not abandon the revert of run run on ${desk} for 2026-09-13`)), logs.join("\n"));
+    // An explicit abandon reports the date it could not read.
+    await writeFile(join(dayDir(root, "2026-09-13", desk), ".pending"), JSON.stringify({ kind: "revert", runId: "run" }));
+    const result = await store.abandonRevert("run");
+    assert.deepEqual([result.abandoned, result.unreadable], [[], [{ hostId: desk, date: "2026-09-13" }]]);
+    assert.equal(await exists(journalPath(root)), false, "the revert is not locked out");
+  });
+});
+
+test("a failure count starts afresh for a new journal entry of the same request", async (t) => {
+  await withStore(async (store, root, logs) => {
+    await halfRestored(t, store, root);
+    store.close();
+    const replaying = new FilesystemUsageStore({ dataRoot: root, now: () => new Date("2026-09-18T12:00:00.000Z"), log: (line) => logs.push(line) });
+    try {
+      const failRaw = (path: string) => path === join(dayDir(root), "raw.json");
+      await failing(t, "rename", (path) => failRaw(path) || path === journalPath(root), async () => {
+        for (let pass = 0; pass < 3; pass++) await replaying.replayReverts();
+      });
+      // An explicit retry finishes the revert and takes the entry out; a new revert of the same request then fails.
+      await replaying.revert("run", { hostIds: [HOST] });
+      await store.ingest(cold("run-b", [["codex", 9]], { date: "2026-09-14" }));
+      await replaying.replayReverts();
+      await rm(join(hostDir(root, "run"), "reverted.json"));
+      await writeFile(join(dayDir(root), ".pending"), JSON.stringify({ kind: "revert", runId: "run" }));
+      await writeFile(journalPath(root), JSON.stringify({ reverts: [{ runId: "run", hostIds: [HOST], skipConflicts: false, attempts: 0 }] }));
+      const entry = await readJsonFile(entryPath(root, "run"));
+      await writeFile(entryPath(root, "run"), JSON.stringify({ ...entry, revertPhase: undefined }));
+      logs.length = 0;
+      await failing(t, "rename", failRaw, () => replaying.replayReverts());
+      assert.ok(logs.some((line) => line.endsWith("(attempt 1)")), logs.join("\n"));
+    } finally {
+      replaying.close();
+    }
+  });
+});
+
+test("close() cancels a replay already scheduled", async (t) => {
+  await withStore(async (store, root) => {
+    await halfRestored(t, store, root);
+    store.close();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal((await readJsonFile(journalPath(root))).reverts.length, 1, "no replay ran");
+    assert.deepEqual(await readJsonFile(join(dayDir(root), ".pending")), { kind: "revert", runId: "run" });
+  }, { revertReplayDelayMs: 5 });
 });
