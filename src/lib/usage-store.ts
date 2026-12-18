@@ -1741,6 +1741,9 @@ export class FilesystemUsageStore {
     // A marker that could not be read may be this revert's own, from an attempt that changed the date. Until one is
     // read, the call cannot say that no date changed, so it fails with the read error instead of refusing.
     let unreadMarker: unknown = null;
+    // Dates with a provisional save, as read here, and whose restore has not started (no marker of this revert): if the
+    // attempt does not plan one, its save goes at the end (see below). Read once, under the locks held to the end.
+    const unstarted = new Map<string, RevertDate & { entry: SnapshotEntry }>();
     for (const { hostId, date } of dates) {
       const dateDir = join(runDir, "hosts", hostId, date);
       // Read again under the locks. Nothing can have captured since the stop, but an earlier attempt may have moved on.
@@ -1773,6 +1776,7 @@ export class FilesystemUsageStore {
       const ownMarker = pending.marker?.kind === "revert" && pending.marker.runId === runId;
       // This revert's own marker means an earlier attempt changed the date, even if it cannot go on now.
       if (ownMarker) started = true;
+      else if (entry.forced?.provisional) unstarted.set(`${hostId}/${date}`, { hostId, date, entry });
       if (entry.revertPhase === "files") {
         // An earlier attempt restored the files; only putting the marker back is left. That needs the captured marker
         // while this revert's marker is still there; once it was swapped, finishing touches neither usage nor snapshot.
@@ -1911,17 +1915,12 @@ export class FilesystemUsageStore {
       // or not checkable): an earlier attempt's provisional save of such a date goes, as on an abandon. A plain request
       // of the run is a separate journal entry and leaves the forced one's saves alone.
       if (force) {
-        const planned = new Set(plan.map(({ hostId, date }) => `${hostId}/${date}`));
-        for (const { hostId, date } of dates) {
-          if (planned.has(`${hostId}/${date}`)) continue;
+        // A date this revert's marker is on is not among them: left out because it cannot be finished, its restore
+        // started, and the save holds what it overwrote. The abandon settles it.
+        for (const target of plan) unstarted.delete(`${target.hostId}/${target.date}`);
+        for (const { hostId, date, entry } of unstarted.values()) {
           const dateDir = join(runDir, "hosts", hostId, date);
-          const entry = await readSnapshotEntry(join(dateDir, "entry.json"));
-          if (!entry?.forced?.provisional) continue;
-          // A date this revert's marker is on, left out because it cannot be finished (also one whose files are back):
-          // its restore started, and the save holds what it overwrote. The abandon settles it.
-          const pending = await readPendingFile(join(datePath(this.dataRoot, hostId, date), PENDING_FILE)).catch(() => null);
-          if (!pending || (pending.marker?.kind === "revert" && pending.marker.runId === runId)) continue;
-          await this.dropUndoDate(entry.forced.undoRunId, hostId, date);
+          await this.dropUndoDate(entry.forced!.undoRunId, hostId, date);
           await writeJsonFile(dateDir, join(dateDir, "entry.json"), withoutProvisional(entry));
         }
       }

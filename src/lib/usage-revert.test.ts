@@ -2552,9 +2552,11 @@ test("a forced request that finishes without restoring a date removes its provis
     await store.ingest(cold("run", [["codex", 5]]));
     await store.ingest(cold("newer", [["codex", 6]]));
     await failing(t, "rename", (path) => path === join(dayDir(root), ".pending"), () => assert.rejects(store.revert("run", { hostIds: [HOST], force: true })));
-    // Another revert takes the date before the replay: the replay reports it busy and leaves the journal.
+    // Another revert takes the date before the replay: the replay reports it busy and leaves the journal. The marker is
+    // read once: a read after the first one fails, and nothing depends on it.
     await writeFile(join(dayDir(root), ".pending"), JSON.stringify({ kind: "revert", runId: "other" }));
-    await store.replayReverts();
+    let reads = 0;
+    await failing(t, "readFile", (path) => path === join(dayDir(root), ".pending") && ++reads >= 2, () => store.replayReverts());
     assert.equal(await exists(journalPath(root)), false);
     assert.equal(await exists(entryPath(root, UNDO)), false);
     assert.equal((await readJsonFile(entryPath(root, "run"))).forced, undefined);
