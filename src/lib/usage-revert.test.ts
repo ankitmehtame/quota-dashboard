@@ -895,55 +895,81 @@ test("an invalid refill hold fails the revert before any date changes", async ()
   });
 });
 
+/** Start `first`, then `second` after `delay` ms, and wait for both. Returns their results in call order. */
+async function staggered<A, B>(first: () => Promise<A>, second: () => Promise<B>, delay: number): Promise<[A, B]> {
+  const a = first();
+  const b = new Promise((resolve) => setTimeout(resolve, delay)).then(second);
+  return Promise.all([a, b]);
+}
+
 test("a chunk of the run that arrives while the revert starts is either reverted or skipped", async () => {
+  // Even attempts send the chunk first, odd ones start the revert first, so both outcomes come up.
+  const outcomes = new Set<string>();
   for (let attempt = 0; attempt < 8; attempt++) {
     await withStore(async (store, root) => {
       await store.ingest(cold("old", [["codex", 1]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
       const before = await folder(dayDir(root));
       await store.ingest(cold("run", [["codex", 5]]));
-      const chunk = store.ingest(cold("run", [["codex", 6], ["claude", 1]], { generatedAt: "2026-09-18T10:05:00.000Z" }));
-      const revert = new Promise((resolve) => setTimeout(resolve, attempt)).then(() => store.revert("run", { hostIds: [HOST] }));
-      const [written, result] = await Promise.all([chunk, revert]);
+      const chunk = () => store.ingest(cold("run", [["codex", 6], ["claude", 1]], { generatedAt: "2026-09-18T10:05:00.000Z" }));
+      const revert = () => store.revert("run", { hostIds: [HOST] });
+      const [written, result] = attempt % 2 === 0
+        ? await staggered(chunk, revert, attempt >> 1)
+        : (await staggered(revert, chunk, attempt >> 1)).reverse() as [Awaited<ReturnType<typeof chunk>>, Awaited<ReturnType<typeof revert>>];
       assert.ok(written.written || written.skipped === "run-stopped", `attempt ${attempt}`);
+      outcomes.add(written.written ? "written" : "run-stopped");
       assert.deepEqual(result.restored, [at(DATE)], `attempt ${attempt}`);
       assert.deepEqual(await folder(dayDir(root)), before, `attempt ${attempt}`);
     });
   }
+  assert.deepEqual([...outcomes].sort(), ["run-stopped", "written"]);
   // A chunk for a date the run has not written yet: captured and reverted, or skipped. Either way nothing stays.
+  outcomes.clear();
   for (let attempt = 0; attempt < 8; attempt++) {
     await withStore(async (store, root) => {
       await store.ingest(cold("run", [["codex", 5]]));
-      const chunk = store.ingest(cold("run", [["codex", 6]], { date: "2026-09-11" }));
-      const revert = new Promise((resolve) => setTimeout(resolve, attempt)).then(() => store.revert("run", { hostIds: [HOST] }));
-      const [written] = await Promise.all([chunk, revert]);
+      const chunk = () => store.ingest(cold("run", [["codex", 6]], { date: "2026-09-11" }));
+      const revert = () => store.revert("run", { hostIds: [HOST] });
+      const [written] = attempt % 2 === 0
+        ? await staggered(chunk, revert, attempt >> 1)
+        : (await staggered(revert, chunk, attempt >> 1)).reverse() as [Awaited<ReturnType<typeof chunk>>, Awaited<ReturnType<typeof revert>>];
       assert.ok(written.written || written.skipped === "run-stopped", `new date, attempt ${attempt}`);
+      outcomes.add(written.written ? "written" : "run-stopped");
       assert.equal(await exists(dayDir(root, "2026-09-11")), false, `new date, attempt ${attempt}`);
       if (written.written) assert.equal((await readJsonFile(entryPath(root, "run", "2026-09-11"))).revertPhase, "done");
     });
   }
+  assert.deepEqual([...outcomes].sort(), ["run-stopped", "written"]);
 });
 
 test("a revert that fails at any file operation is finished by a retry", async (t) => {
-  const names = ["rename", "rm", "writeFile", "chmod", "rmdir", "mkdir", "readFile", "copyFile", "stat", "lstat", "readdir"] as const;
+  // Every file operation a revert makes; each must be failed at least once.
+  const names = ["rename", "rm", "writeFile", "chmod", "rmdir", "mkdir", "readFile", "stat", "lstat", "readdir"] as const;
+  const failedNames = new Set<string>();
   let k = 0;
   for (;;) {
     k++;
     let failed = false;
     await withStore(async (store, root) => {
-      // One date with usage and an archive, one empty before the run, one with another write's interrupted marker.
+      // One date with usage and an archive, one empty before the run, one with another write's interrupted marker, and
+      // one with a dangling link where the run's write failed before changing anything (its check compares files).
       await store.ingest(cold("old", [["codex", 1], ["claude", 2]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
       await store.ingest(cold("old", [["codex", 1]], { generatedAt: "2026-09-17T01:00:00.000Z" }));
       await store.ingest(cold("old", [["codex", 1]], { date: "2026-09-12", generatedAt: "2026-09-17T00:00:00.000Z" }));
       await writeFile(join(dayDir(root, "2026-09-12"), ".pending"), JSON.stringify({ kind: "ingest", runId: "crashed", generatedAt: "2026-09-17T05:00:00.000Z", category: "cold" }));
-      const dates = [DATE, "2026-09-11", "2026-09-12"];
+      await store.ingest(cold("old", [["codex", 1]], { date: "2026-09-13", generatedAt: "2026-09-17T00:00:00.000Z" }));
+      await symlink(join(root, "nowhere.json"), join(dayDir(root, "2026-09-13"), "unused.json"));
+      const dates = [DATE, "2026-09-11", "2026-09-12", "2026-09-13"];
       const before = await Promise.all(dates.map((date) => folder(dayDir(root, date))));
-      for (const date of dates) await store.ingest(cold("run", [["codex", 5]], { date }));
+      for (const date of dates.slice(0, 3)) await store.ingest(cold("run", [["codex", 5]], { date }));
+      await failing(t, "rename", (path) => path.startsWith(dayDir(root, "2026-09-13")) && path.endsWith("codex.json"), () =>
+        assert.rejects(store.ingest(cold("run", [["codex", 5]], { date: "2026-09-13" }))));
       let calls = 0;
       const mocks = names.map((name) => {
         const original = fs[name] as (...args: unknown[]) => Promise<unknown>;
         return t.mock.method(fs, name, async (...args: unknown[]) => {
           if (++calls === k) {
             failed = true;
+            failedNames.add(name);
             throw Object.assign(new Error(`${name} failed`), { code: "EIO" });
           }
           return original(...args);
@@ -962,7 +988,7 @@ test("a revert that fails at any file operation is finished by a retry", async (
     });
     if (!failed) break;
   }
-  assert.ok(k > 20, `only ${k} calls`);
+  assert.deepEqual([...failedNames].sort(), [...names].sort());
 });
 
 test("a run ID with path characters stays inside .snapshots", async () => {
