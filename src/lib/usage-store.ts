@@ -584,13 +584,18 @@ export type RevertResult = {
   conflicts: RevertConflict[];
   /** When not refused: conflicting dates left as they are. */
   skipped: RevertConflict[];
-  /** Dates another run's revert is restoring. Never changed; retry once that revert finishes. */
+  /**
+   * Dates another run's revert is restoring, not changed by this call. Unless `retrying`, ask again once that revert
+   * finishes; with `retrying`, the replay restores them once they are free.
+   */
   busy: Array<RevertDate & { runId: string }>;
   /** Dates whose snapshot was pruned, or lost captured files, so they cannot be restored. */
   missing: RevertDate[];
   /**
-   * True when a date's write marker could not be read. That date may be this revert's own, half-restored, so the revert
-   * stays journaled and a replay tries again: what `skipped` and `missing` say about such a date may still change.
+   * True when a date's write marker could not be read. That date may be this revert's own, half-restored, so the request
+   * stays journaled and the replay finishes all of it, as for a revert that throws: `busy` dates are restored once they
+   * are free, and what `skipped` and `missing` say may still change. When false, the request is done, or kept only for a
+   * date no attempt can finish (stuck), which no replay touches.
    */
   retrying: boolean;
 };
