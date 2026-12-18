@@ -540,6 +540,9 @@ export type RevertJournalEntry = {
 /** An attempt's result, and whether the journal entry was kept for a replay to try again (a marker it could not read). */
 type RevertAttempt = { result: RevertResult; retry: boolean };
 
+/** An abandon's result, and whether it removed the abandon record from the journal. */
+type AbandonAttempt = { result: AbandonResult; finished: boolean };
+
 /**
  * A revert of a run whose abandon is journaled and not finished, or finished while the revert waited for its locks.
  * Nothing was changed; a new revert, once the abandon is done, checks the abandoned dates from scratch.
@@ -555,8 +558,8 @@ export type AbandonResult = {
   /** Dates the revert had started and that are left as they are, half-restored, with no revert marker. */
   abandoned: RevertDate[];
   /**
-   * Dates whose snapshot entry or write marker could not be read, so the abandon left them as they are (logged). One
-   * that still carries the revert's marker stays busy; abandon again once it can be read.
+   * Dates whose snapshot entry or write marker could not be read, so the abandon left them as they are (logged). The
+   * abandon stays journaled and the replay tries them again; until it can, a revert of the run fails.
    */
   unreadable: RevertDate[];
 };
@@ -839,6 +842,12 @@ export class FilesystemUsageStore {
    * `attempts`, so it still grows when the journal cannot record a failure.
    */
   private readonly replayFailures = new Map<string, number>();
+  /**
+   * Explicit abandons of each run in this process. A revert or abandon that waited for its locks compares the count it
+   * saw before with the count under them: a change means a newer abandon came, even one that has finished since. Every
+   * attempt that can be waiting is in this process, since the locks are too.
+   */
+  private readonly abandons = new Map<string, number>();
   private closed = false;
 
   constructor(options: UsageStoreOptions) {
@@ -1126,8 +1135,10 @@ export class FilesystemUsageStore {
   private async revertRun(request: RevertJournalEntry, replay: boolean): Promise<RevertAttempt | null> {
     const { runId, hostIds } = request;
     const runDir = join(this.dataRoot, SNAPSHOTS_DIR, snapshotRunFolder(runId));
+    let abandons = 0;
     const found = await this.withSnapshotLock(async () => {
       if (!(await this.journalHas(request, replay))) return null;
+      abandons = this.abandons.get(runId) ?? 0;
       await this.stopRun(runId, runDir, hostIds);
       return this.revertDates(runDir, hostIds);
     });
@@ -1141,11 +1152,14 @@ export class FilesystemUsageStore {
     }
     // A date an earlier attempt finished means this revert has already changed the run's dates on these hosts.
     const started = open.length < found.dates.length;
-    // The phases this attempt saw, so that under its locks it can tell whether an abandon came and went meanwhile.
-    const seen = new Map(open.map((target) => [`${target.hostId}/${target.date}`, target.entry.revertPhase]));
     return this.withDateLocks(open, () => this.withSnapshotLock(async () => {
-      // Again under every lock: an abandon may have come in while this attempt waited for them.
-      if (!(await this.journalHas(request, replay, { runDir, seen }))) return null;
+      // Again under every lock: an abandon may have come in while this attempt waited for them, and may have finished,
+      // taking the entry with it. This attempt must not undo it.
+      if ((this.abandons.get(runId) ?? 0) !== abandons) {
+        if (replay) return null;
+        throw new RevertAbandoningError(runId);
+      }
+      if (!(await this.journalHas(request, replay))) return null;
       return this.revertLocked(request, runDir, open, started, result);
     }));
   }
@@ -1172,20 +1186,11 @@ export class FilesystemUsageStore {
    * abandon of the run is journaled, throw RevertAbandoningError instead, before anything changes. For a replay, true
    * only while its entry is still there and not turned into an abandon. The caller holds the snapshot lock.
    */
-  private async journalHas(request: RevertJournalEntry, replay: boolean, waited?: { runDir: string; seen: Map<string, SnapshotEntry["revertPhase"]> }): Promise<boolean> {
+  private async journalHas(request: RevertJournalEntry, replay: boolean): Promise<boolean> {
     const entries = await readJournalFile(this.journalPath());
     if (replay) return entries.some((entry) => sameRevertRequest(entry, request));
     if (entries.some((entry) => entry.abandoning && entry.runId === request.runId)) throw new RevertAbandoningError(request.runId);
     if (entries.some((entry) => sameRevertRequest(entry, request))) return true;
-    if (waited) {
-      // The entry went while this attempt waited for its locks: the same request returned, or an abandon of the run came
-      // and finished. A date it saw that is "abandoned" now says it was the abandon, which this attempt must not undo.
-      for (const [key, phase] of waited.seen) {
-        const [hostId, date] = key.split("/");
-        const entry = await readSnapshotEntry(join(waited.runDir, "hosts", hostId, date, "entry.json"));
-        if (entry?.revertPhase === "abandoned" && phase !== "abandoned") throw new RevertAbandoningError(request.runId);
-      }
-    }
     await this.journalUpdate((current) => current.some((entry) => sameRevertRequest(entry, request)) ? null : [...current, { ...request, attempts: 0 }]);
     return true;
   }
@@ -1246,7 +1251,13 @@ export class FilesystemUsageStore {
     const keys = new Set(entries.map((entry) => entry.abandoning ? JSON.stringify(["abandon", entry.runId]) : revertRequestKey(entry)));
     for (const key of [...this.replayFailures.keys()]) if (!keys.has(key)) this.replayFailures.delete(key);
     let failedAttempts = 0;
+    // An abandon covers the whole run, so a run with several abandon records is abandoned once a pass.
+    const abandoned = new Set<string>();
     for (const entry of entries) {
+      if (entry.abandoning) {
+        if (abandoned.has(entry.runId)) continue;
+        abandoned.add(entry.runId);
+      }
       const what = entry.abandoning ? `abandon of the revert of run ${entry.runId}` : `revert of run ${entry.runId} on ${entry.hostIds.join(", ")}`;
       const key = entry.abandoning ? JSON.stringify(["abandon", entry.runId]) : revertRequestKey(entry);
       const failed = async (reason: string) => {
@@ -1262,9 +1273,13 @@ export class FilesystemUsageStore {
       };
       try {
         if (entry.abandoning) {
-          const result = await this.abandonRun(entry.runId, true);
-          this.replayFailures.delete(key);
-          if (result) this.log(`Finished the ${what}`);
+          const attempt = await this.abandonRun(entry.runId, true);
+          if (attempt?.finished) {
+            this.replayFailures.delete(key);
+            this.log(`Finished the ${what}`);
+          } else if (attempt && attempt.result.unreadable.length > 0) {
+            await failed(`left ${attempt.result.unreadable.length} date(s) it could not read`);
+          }
           continue;
         }
         const attempt = await this.revertRun(entry, true);
@@ -1304,22 +1319,26 @@ export class FilesystemUsageStore {
    * marked "abandoned", so a later revert checks it from scratch. Each such date is logged. The run stays stopped.
    *
    * Crash-safe: the journal first records the abandon (turning any journaled revert of the run into it), so a replay
-   * finishes the abandon and never the revert; the record goes once every date is done. Takes the same locks as a
-   * revert.
+   * finishes the abandon and never the revert; the record goes once every date is done. A date that cannot be read
+   * keeps the record, and the replay tries it again. Takes the same locks as a revert.
    */
   async abandonRevert(runId: string): Promise<AbandonResult> {
     assertText(runId, "runId");
+    let attempt: AbandonAttempt;
     try {
-      return (await this.abandonRun(runId, false))!;
+      attempt = (await this.abandonRun(runId, false))!;
     } catch (error) {
       this.scheduleReplay(this.replayDelayMs);
       throw error;
     }
+    if (attempt.result.unreadable.length > 0) this.scheduleReplay(this.replayDelayMs);
+    return attempt.result;
   }
 
-  private async abandonRun(runId: string, replay: boolean): Promise<AbandonResult | null> {
+  private async abandonRun(runId: string, replay: boolean): Promise<AbandonAttempt | null> {
     const runDir = join(this.dataRoot, SNAPSHOTS_DIR, snapshotRunFolder(runId));
     const ours = (entry: RevertJournalEntry) => entry.abandoning === true && entry.runId === runId;
+    let abandons = 0;
     const dates = await this.withSnapshotLock(async () => {
       if (replay) {
         if (!(await readJournalFile(this.journalPath())).some(ours)) return null;
@@ -1330,22 +1349,26 @@ export class FilesystemUsageStore {
           }
           return entries.some(ours) ? null : [...entries, { runId, hostIds: [], skipConflicts: false, attempts: 0, abandoning: true }];
         });
+        // Also when it joins an abandon already journaled: the dates this one finds may be more, so it is now the one
+        // that removes the record.
+        this.abandons.set(runId, (this.abandons.get(runId) ?? 0) + 1);
       }
+      abandons = this.abandons.get(runId) ?? 0;
       return this.runDatesNotDone(runDir);
     });
     if (!dates) return null;
     return this.withDateLocks(dates, () => this.withSnapshotLock(async () => {
       // Again under every lock: another abandon of the run may have finished while this one waited, and a revert started
       // since then may own the markers now.
-      if (!(await readJournalFile(this.journalPath())).some(ours)) return replay ? null : { abandoned: [], unreadable: [] };
+      if (!(await readJournalFile(this.journalPath())).some(ours)) return replay ? null : { result: { abandoned: [], unreadable: [] }, finished: false };
       const abandoned: RevertDate[] = [];
       const unreadable: RevertDate[] = [];
       for (const { hostId, date } of dates) {
         const dateDir = join(runDir, "hosts", hostId, date);
         const directory = datePath(this.dataRoot, hostId, date);
         const pendingPath = join(directory, PENDING_FILE);
-        // A date whose entry or marker cannot be read is left out, not the whole abandon: abandon is the way out of a
-        // stuck revert, so one bad file must not block it. Writes that fail still fail the abandon, for the replay.
+        // A date whose entry or marker cannot be read is left for the replay, and the rest go on: abandon is the way out
+        // of a stuck revert, so one bad file must not hold back the others. Writes that fail fail the abandon.
         let entry: SnapshotEntry | null;
         let pending: PendingFile;
         try {
@@ -1353,7 +1376,7 @@ export class FilesystemUsageStore {
           if (!entry || entry.revertPhase === "done") continue;
           pending = await readPendingFile(pendingPath);
         } catch (error) {
-          this.log(`Could not abandon the revert of run ${runId} on ${hostId} for ${date}: ${error instanceof Error ? error.message : String(error)}; abandon again once it can be read`);
+          this.log(`Could not abandon the revert of run ${runId} on ${hostId} for ${date}: ${error instanceof Error ? error.message : String(error)}; the replay tries it again`);
           unreadable.push({ hostId, date });
           continue;
         }
@@ -1368,8 +1391,11 @@ export class FilesystemUsageStore {
         this.log(`Abandoned the revert of run ${runId} on ${hostId} for ${date}: the date is left half-restored`);
         abandoned.push({ hostId, date });
       }
-      await this.journalUpdate((entries) => entries.some(ours) ? entries.filter((entry) => !ours(entry)) : null);
-      return { abandoned, unreadable };
+      // The record stays for a date not done yet, and for a newer abandon of the run, which found every date this one
+      // found and maybe more.
+      const finished = unreadable.length === 0 && (this.abandons.get(runId) ?? 0) === abandons;
+      if (finished) await this.journalUpdate((entries) => entries.some(ours) ? entries.filter((entry) => !ours(entry)) : null);
+      return { result: { abandoned, unreadable }, finished };
     }));
   }
 
