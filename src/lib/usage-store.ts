@@ -2005,12 +2005,20 @@ export class FilesystemUsageStore {
       if (!isCapturedFile(found) || !found.isSymbolicLink() || source.files.includes(found.name)) continue;
       // A link to a usage file of this date, or to its `.pending`, shows what the restore leaves there, whether or not
       // it has content now: the captured copy, or nothing. Any other link shows what it shows now, if anything.
+      // Through any links of this folder the restore keeps (those the capture does not cover), which still point where
+      // they do now.
       const linkPath = join(directory, found.name);
-      const pointed = resolve(directory, await readlink(linkPath));
+      const realDirectory = await realpath(directory);
+      const inFolder = (path: string) => dirname(path) === directory || dirname(path) === realDirectory;
+      let pointed = resolve(directory, await readlink(linkPath));
+      for (let hops = 0; hops < 40 && inFolder(pointed) && !source.files.includes(basename(pointed)); hops++) {
+        const next = await lstat(pointed).catch(() => null);
+        if (!next?.isSymbolicLink()) break;
+        pointed = resolve(directory, await readlink(pointed));
+      }
       const name = basename(pointed);
       let from = linkPath;
-      if ((dirname(pointed) === directory || dirname(pointed) === await realpath(directory))
-        && ((name.endsWith(".json") && name !== HOT_SNAPSHOT_FILE) || name === PENDING_FILE)) {
+      if (inFolder(pointed) && ((name.endsWith(".json") && name !== HOT_SNAPSHOT_FILE) || name === PENDING_FILE)) {
         from = join(sourceDateDir, source.dir, name);
         if (!(await fileExists(from))) continue;
       } else if (!(await linksToFile(linkPath))) continue;

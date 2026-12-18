@@ -2859,6 +2859,21 @@ test("an undo run expects a link to .pending that the forced restore's captured 
   });
 });
 
+test("an undo run expects a chain of links the forced restore keeps", async () => {
+  await withStore(async (store, root) => {
+    await store.ingest(cold("old", [["codex", 1]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
+    // Both links have no content when the run captures the date; a hot write fills the end of the chain later.
+    await symlink(join(dayDir(root), "raw.hot.json"), join(dayDir(root), "hop.json"));
+    await symlink(join(dayDir(root), "hop.json"), join(dayDir(root), "alias.json"));
+    await store.ingest(cold("run", [["codex", 5]]));
+    await store.ingest(cold("newer", [["codex", 6]]));
+    await store.ingest(hot("hot-1", [["codex", 9]], { generatedAt: "2026-09-18T11:00:00.000Z" }));
+    assert.deepEqual((await store.revert("run", { hostIds: [HOST], force: true })).restored, [at(DATE)]);
+    const undone = await store.revert(UNDO, { hostIds: [HOST] });
+    assert.deepEqual([undone.refused, undone.restored], [false, [at(DATE)]]);
+  });
+});
+
 test("an undo run expects a link the forced restore keeps", async () => {
   await withStore(async (store, root) => {
     await store.ingest(cold("old", [["codex", 1]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
