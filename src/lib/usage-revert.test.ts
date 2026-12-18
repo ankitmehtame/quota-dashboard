@@ -534,6 +534,26 @@ test("a finish-only retry whose live marker cannot be read skips that date and g
   });
 });
 
+test("a finish-only retry after the marker swap does not read the snapshot", async (t) => {
+  await withStore(async (store, root) => {
+    for (const date of [DATE, "2026-09-11"]) {
+      await store.ingest(cold("old", [["codex", 1]], { date, generatedAt: "2026-09-17T00:00:00.000Z" }));
+      await store.ingest(cold("run", [["codex", 5]], { date }));
+    }
+    // The swap lands and the "done" write fails; the entry is then made one from before capturedPending.
+    let entryWrites = 0;
+    await failing(t, "rename", (path) => path === entryPath(root, "run") && ++entryWrites === 2, () => assert.rejects(store.revert("run", { hostIds: [HOST] })));
+    const entry = await readJsonFile(entryPath(root, "run"));
+    assert.equal(entry.revertPhase, "files");
+    delete entry.capturedPending;
+    await writeFile(entryPath(root, "run"), JSON.stringify(entry));
+    const captured = join(hostDir(root, "run"), DATE, entry.dir);
+    await failing(t, "lstat", (path) => path.startsWith(captured), async () => {
+      assert.deepEqual((await store.revert("run", { hostIds: [HOST] })).restored, [at(DATE), at("2026-09-11")]);
+    }, "EACCES");
+  });
+});
+
 test("a marker or raw.json that cannot be read is a conflict for its date alone", async (t) => {
   await withStore(async (store, root) => {
     for (const date of [DATE, "2026-09-11", "2026-09-12"]) {

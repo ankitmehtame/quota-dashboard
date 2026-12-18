@@ -1085,11 +1085,10 @@ export class FilesystemUsageStore {
       const ownMarker = pending.marker?.kind === "revert" && pending.marker.runId === runId;
       // This revert's own marker means an earlier attempt changed the date, even if it cannot go on now.
       if (ownMarker) started = true;
-      const hasPending = await entryHasPending(entry, captured);
       if (entry.revertPhase === "files") {
         // An earlier attempt restored the files; only putting the marker back is left. That needs the captured marker
-        // while this revert's marker is still there; once it was swapped, finishing touches no usage.
-        if (ownMarker && hasPending && !(await this.capturedFilesPresent(captured, [PENDING_FILE]))) {
+        // while this revert's marker is still there; once it was swapped, finishing touches neither usage nor snapshot.
+        if (ownMarker && await entryHasPending(entry, captured) && !(await this.capturedFilesPresent(captured, [PENDING_FILE]))) {
           this.log(`Snapshot of run ${runId} on ${hostId} for ${date} has lost its captured write marker; the date stays half-restored and busy`);
           result.missing.push({ hostId, date });
           continue;
@@ -1097,7 +1096,7 @@ export class FilesystemUsageStore {
         plan.push({ hostId, date, entry, finishOnly: true });
         continue;
       }
-      if (!(await this.capturedFilesPresent(captured, hasPending ? [...entry.files, PENDING_FILE] : entry.files))) {
+      if (!(await this.capturedFilesPresent(captured, await entryHasPending(entry, captured) ? [...entry.files, PENDING_FILE] : entry.files))) {
         this.log(`Snapshot of run ${runId} on ${hostId} for ${date} has lost captured files; the date cannot be restored`);
         result.missing.push({ hostId, date });
         continue;
