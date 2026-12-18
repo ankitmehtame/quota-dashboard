@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
 import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
@@ -49,7 +49,7 @@ const readJsonFile = async (path: string) => JSON.parse(await readFile(path, "ut
 const exists = (path: string) => stat(path).then(() => true, () => false);
 const at = (date: string, hostId = HOST) => ({ hostId, date });
 
-/** Every file in a date folder, by name, with its contents. Missing folder: empty. */
+/** Every file in a date folder, by name, with its contents (a link: its target). Missing folder: empty. */
 async function folder(directory: string): Promise<Record<string, string>> {
   let names: string[];
   try {
@@ -58,7 +58,10 @@ async function folder(directory: string): Promise<Record<string, string>> {
     return {};
   }
   const files: Record<string, string> = {};
-  for (const name of names.sort()) files[name] = await readFile(join(directory, name), "utf8");
+  for (const name of names.sort()) {
+    const path = join(directory, name);
+    files[name] = (await lstat(path)).isSymbolicLink() ? `link to ${await readlink(path)}` : await readFile(path, "utf8");
+  }
   return files;
 }
 
@@ -330,6 +333,52 @@ test("a capture whose .pending is gone is missing, not restored without its mark
     assert.deepEqual(result.missing, [at(DATE), at("2026-09-11")]);
     assert.deepEqual(result.restored, []);
     assert.deepEqual(await Promise.all([DATE, "2026-09-11"].map((date) => folder(dayDir(root, date)))), states);
+  });
+});
+
+test("a retry after the files were restored keeps the date busy if its captured marker is gone, unless the swap was done", async (t) => {
+  await withStore(async (store, root) => {
+    const marker = JSON.stringify({ kind: "ingest", runId: "crashed", generatedAt: "2026-09-17T05:00:00.000Z", category: "cold" });
+    for (const [runId, date] of [["run", DATE], ["run2", "2026-09-11"]]) {
+      await store.ingest(cold("old", [["codex", 1]], { date, generatedAt: "2026-09-17T00:00:00.000Z" }));
+      await writeFile(join(dayDir(root, date), ".pending"), marker);
+      await store.ingest(cold(runId, [["codex", 5]], { date }));
+    }
+    // run: the swap to the captured marker fails. run2: the swap lands and the "done" write fails.
+    let swaps = 0;
+    await failing(t, "rename", (path) => path === join(dayDir(root), ".pending") && ++swaps === 2, () => assert.rejects(store.revert("run", { hostIds: [HOST] })));
+    let entryWrites = 0;
+    await failing(t, "rename", (path) => path === entryPath(root, "run2", "2026-09-11") && ++entryWrites === 2, () => assert.rejects(store.revert("run2", { hostIds: [HOST] })));
+    assert.deepEqual(await readJsonFile(join(dayDir(root), ".pending")), { kind: "revert", runId: "run" });
+    assert.equal(await readFile(join(dayDir(root, "2026-09-11"), ".pending"), "utf8"), marker);
+    for (const [runId, date] of [["run", DATE], ["run2", "2026-09-11"]]) {
+      const entry = await readJsonFile(entryPath(root, runId, date));
+      assert.equal(entry.revertPhase, "files", date);
+      await rm(join(hostDir(root, runId), date, entry.dir, ".pending"));
+    }
+    const stuck = await store.revert("run", { hostIds: [HOST] });
+    assert.deepEqual([stuck.missing, stuck.restored], [[at(DATE)], []]);
+    assert.deepEqual(await readJsonFile(join(dayDir(root), ".pending")), { kind: "revert", runId: "run" }, "still busy, not finished without its marker");
+    assert.equal((await readJsonFile(entryPath(root, "run"))).revertPhase, "files");
+    const swapped = await store.revert("run2", { hostIds: [HOST] });
+    assert.deepEqual([swapped.missing, swapped.restored], [[], [at("2026-09-11")]]);
+    assert.equal(await readFile(join(dayDir(root, "2026-09-11"), ".pending"), "utf8"), marker);
+    assert.equal((await readJsonFile(entryPath(root, "run2", "2026-09-11"))).revertPhase, "done");
+  });
+});
+
+test("a symbolic link with no content, which capture leaves out, is neither a change nor removed by the restore", async (t) => {
+  await withStore(async (store, root) => {
+    await store.ingest(cold("old", [["codex", 1]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
+    await symlink(join(root, "nowhere.json"), join(dayDir(root), "unused.json"));
+    const before = await folder(dayDir(root));
+    await failing(t, "rename", (path) => path.startsWith(dayDir(root)) && path.endsWith("codex.json"), () =>
+      assert.rejects(store.ingest(cold("run", [["codex", 5]]))));
+    assert.deepEqual((await readJsonFile(entryPath(root, "run"))).files, ["codex.json", "raw.json"]);
+    const result = await store.revert("run", { hostIds: [HOST] });
+    assert.deepEqual([result.conflicts, result.restored], [[], [at(DATE)]]);
+    assert.deepEqual(await folder(dayDir(root)), before);
+    assert.equal(await readlink(join(dayDir(root), "unused.json")), join(root, "nowhere.json"));
   });
 });
 

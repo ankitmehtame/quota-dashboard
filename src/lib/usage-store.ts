@@ -610,14 +610,19 @@ async function writeJsonFile(directory: string, path: string, value: unknown): P
  * the captured folder or, where the capture had to copy, a regular file with the same bytes as the copy.
  */
 async function unchangedSinceCapture(directory: string, captured: string, files: string[]): Promise<boolean> {
-  let names: string[];
+  let entries: import("node:fs").Dirent[];
   try {
-    names = (await readdir(directory, { withFileTypes: true }))
-      .filter(isCapturedFile).map((entry) => entry.name).sort();
+    entries = (await readdir(directory, { withFileTypes: true })).filter(isCapturedFile);
   } catch (error) {
     if (errorCode(error) !== "ENOENT") throw error;
-    names = [];
+    entries = [];
   }
+  // The files a capture would keep: a symbolic link with no content is left out there, so it is left out here too.
+  const names: string[] = [];
+  for (const entry of entries) {
+    if (!entry.isSymbolicLink() || await linksToFile(join(directory, entry.name))) names.push(entry.name);
+  }
+  names.sort();
   if (names.length !== files.length || names.some((name, index) => name !== [...files].sort()[index])) return false;
   for (const name of names) {
     const [live, kept] = await Promise.all([lstat(join(directory, name)), lstat(join(captured, name)).catch(() => null)]);
@@ -1053,8 +1058,17 @@ export class FilesystemUsageStore {
         continue;
       }
       if (entry.revertPhase === "files") {
-        // An earlier attempt restored the files; only putting the marker back is left.
+        // An earlier attempt restored the files; only putting the marker back is left. That needs the captured marker
+        // while this revert's marker is still there; once it was swapped, finishing touches no usage.
         started = true;
+        if ((entry.capturedPending ?? entry.beforePending !== null) && !(await this.capturedFilesPresent(join(dateDir, entry.dir), [PENDING_FILE]))) {
+          const live = await readPendingFile(join(datePath(this.dataRoot, hostId, date), PENDING_FILE));
+          if (live.marker?.kind === "revert" && live.marker.runId === runId) {
+            this.log(`Snapshot of run ${runId} on ${hostId} for ${date} has lost its captured write marker; the date stays half-restored and busy`);
+            result.missing.push({ hostId, date });
+            continue;
+          }
+        }
         plan.push({ hostId, date, entry, finishOnly: true });
         continue;
       }
@@ -1181,7 +1195,10 @@ export class FilesystemUsageStore {
       const keep = new Set(entry.files);
       for (const name of entry.files.filter((name) => name !== "raw.json").sort()) await put(name);
       for (const found of await readdir(directory, { withFileTypes: true })) {
-        if (isCapturedFile(found) && found.name !== "raw.json" && !keep.has(found.name)) await rm(join(directory, found.name), { force: true });
+        if (!isCapturedFile(found) || found.name === "raw.json" || keep.has(found.name)) continue;
+        // A symbolic link with no content was never captured, nor written by a run: it stays as it was.
+        if (found.isSymbolicLink() && !(await linksToFile(join(directory, found.name)))) continue;
+        await rm(join(directory, found.name), { force: true });
       }
       if (keep.has("raw.json")) await put("raw.json");
       else await rm(join(directory, "raw.json"), { force: true });
