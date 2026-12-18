@@ -285,6 +285,33 @@ test("the local scheduler leaves held dates empty, and fills a date once its hol
   }
 });
 
+test("a local cold job of a stopped run logs each skipped date with its reason", { timeout: 40_000 }, async () => {
+  const day = new Date(Date.now() - 10 * 86_400_000).toISOString().slice(0, 10);
+  const stopped = (data: string) => join(data, ".snapshots", createHash("sha256").update(Buffer.from("stopped-request", "utf16le")).digest("hex"), "hosts", "local-box");
+  const server = await startServer({
+    enabled: true,
+    hotIntervalMs: 60_000,
+    coldIntervalMs: 60_000,
+    localHostId: "local-box",
+    stub: "#!/bin/sh\nprintf '{\"daily\":[]}\\n'\n",
+    seed: async (data) => {
+      await mkdir(stopped(data), { recursive: true });
+      await writeFile(join(stopped(data), "reverted.json"), JSON.stringify({ revertedAt: new Date().toISOString() }));
+    },
+  });
+  try {
+    const response = await fetch(`http://127.0.0.1:${server.port}/api/v1/usage/cold`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ from: day, to: day, requestId: "stopped-request", hostId: "local-box" }),
+    });
+    assert.equal(response.status, 202);
+    await waitFor(async () => (await readLog(server.logs)).includes(`[stopped-request] day ${day} skipped reason=run-stopped`), 20_000, "skip logged", async () => readLog(server.logs));
+    const dayDir = join(server.root, "usage", "local-box", day.slice(0, 4), day.slice(5, 7), day.slice(8, 10));
+    assert.equal(await readdir(dayDir).then(() => true, () => false), false, "nothing written");
+  } finally {
+    await server.stop();
+  }
+});
+
 test("disabled scheduled checks are traced without running ccusage", { timeout: 10_000 }, async () => {
   const server = await startServer({ enabled: false, hotIntervalMs: 1000, coldIntervalMs: 1000 });
   try {
