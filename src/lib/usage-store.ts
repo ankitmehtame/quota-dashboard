@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, copyFile, link, lstat, mkdir, readFile, readdir, realpath, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { chmod, copyFile, link, lstat, mkdir, readFile, readdir, readlink, realpath, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 
 import { sanitizeHostId } from "../remote/protocol.js";
 import { parseCcusage, type UsageRecord } from "./usage.js";
@@ -520,7 +520,9 @@ export type SnapshotEntry = {
    *   restores it plainly, removes the save, and so do abandonRevert and a forced request that finishes without
    *   restoring the date. Cleared once the date is done, or by abandonRevert when it stops a restore that started.
    * - `replaces`: with `provisional`, the earlier save this one supersedes once its restore starts: a save whose restore
-   *   was abandoned. If the provisional save is removed instead, the entry names the earlier save again.
+   *   was abandoned. If the provisional save is removed by abandonRevert or by its request finishing, the entry names
+   *   the earlier save again. A plain restore of the date leaves the entry naming no save, spent or not: what it
+   *   overwrites was no forced revert's to save, and the earlier save's undo run then skips the date as superseded.
    */
   forced?: { undoRunId: string; provisional?: true; replaces?: string };
   /**
@@ -1741,7 +1743,7 @@ export class FilesystemUsageStore {
     // `dropUndo`: an undo run an earlier forced attempt saved the date in, before stopping short of any change to it. It
     // no longer holds what the date has, and no restore followed it, so its entry for the date goes, before the date's
     // entry stops naming it: once it does, no later attempt would know to remove it.
-    // `strip`: the entry no longer names its provisional save, written before the restore starts.
+    // `strip`: the entry no longer names a save, written before the restore starts.
     const plan: Array<RevertDate & { entry: SnapshotEntry; finishOnly: boolean; dropUndo?: string; strip?: boolean }> = [];
     // With force: conflicting dates to save in an undo run before any date changes.
     const toForce: Array<RevertDate & { entry: SnapshotEntry; dateDir: string; dropUndo?: string }> = [];
@@ -1865,8 +1867,10 @@ export class FilesystemUsageStore {
       // Only a provisional save goes: once a restore started after a save, its undo run holds what that restore overwrote.
       const dropUndo = entry.forced?.provisional ? entry.forced.undoRunId : undefined;
       if (!conflict) {
-        // Nothing to overwrite. Without a spent save (an abandoned date with one conflicts above), the entry names none.
-        plan.push({ hostId, date, entry: withoutProvisional(entry), finishOnly: false, dropUndo, strip: dropUndo !== undefined });
+        // Nothing to overwrite. The entry then names no save: a provisional one goes, and a spent one (an abandoned
+        // restore's) no longer holds what this restore overwrites, so its undo run skips the date as superseded.
+        const { forced: _saved, ...plain } = entry;
+        plan.push({ hostId, date, entry: plain, finishOnly: false, dropUndo, strip: entry.forced !== undefined });
       } else if (force && checked) toForce.push({ hostId, date, entry, dateDir, dropUndo });
       else result.conflicts.push(conflict);
     }
@@ -1998,16 +2002,18 @@ export class FilesystemUsageStore {
       if (errorCode(error) === "ENOENT") return [];
       throw error;
     })) {
-      if (!isCapturedFile(found) || !found.isSymbolicLink() || source.files.includes(found.name) || !(await linksToFile(join(directory, found.name)))) continue;
-      // A link to a usage file of this date, or to its `.pending`, shows what the restore leaves there: the captured
-      // copy, or nothing.
-      const target = await realpath(join(directory, found.name));
-      let from = join(directory, found.name);
-      const name = basename(target);
-      if (dirname(target) === await realpath(directory) && ((name.endsWith(".json") && name !== HOT_SNAPSHOT_FILE) || name === PENDING_FILE)) {
+      if (!isCapturedFile(found) || !found.isSymbolicLink() || source.files.includes(found.name)) continue;
+      // A link to a usage file of this date, or to its `.pending`, shows what the restore leaves there, whether or not
+      // it has content now: the captured copy, or nothing. Any other link shows what it shows now, if anything.
+      const linkPath = join(directory, found.name);
+      const pointed = resolve(directory, await readlink(linkPath));
+      const name = basename(pointed);
+      let from = linkPath;
+      if ((dirname(pointed) === directory || dirname(pointed) === await realpath(directory))
+        && ((name.endsWith(".json") && name !== HOT_SNAPSHOT_FILE) || name === PENDING_FILE)) {
         from = join(sourceDateDir, source.dir, name);
         if (!(await fileExists(from))) continue;
-      }
+      } else if (!(await linksToFile(linkPath))) continue;
       try {
         await copyFile(from, join(dateDir, LEFT_DIR, found.name));
       } catch (error) {
@@ -2111,7 +2117,8 @@ export class FilesystemUsageStore {
     const ours = (identity: RunIdentity, cold: boolean) => cold && identity !== null && entry.writes.some((write) => sameIdentity(write, identity));
     const currentOurs = ours(current, category === "cold");
     const rawKnown = readable && (currentOurs || sameIdentity(current, entry.before));
-    if (!rawKnown) return { hostId, date, reason: "newer-write", runId, category };
+    // An abandoned forced restore's marker says more than raw.json: the date is a mix, not another run's finished write.
+    if (!rawKnown) return { hostId, date, reason: pending.marker?.kind === "abandoned" ? "interrupted-write" : "newer-write", runId, category };
     if (pending.bytes === null) {
       // The captured state counts only with no marker in it either: one that had a marker which is gone since was
       // followed by a write that finished.
