@@ -1371,8 +1371,8 @@ export class FilesystemUsageStore {
   }
 
   /**
-   * After an explicit attempt failed: replay its entry after the base wait, whatever wait its earlier failed replays left.
-   * Its failure count stays, so a replay that fails again waits longer.
+   * After an explicit attempt failed: replay its entry within the base wait (sooner if another replay is due first),
+   * whatever wait its earlier failed replays left. Its failure count stays, so a replay that fails again waits longer.
    */
   private replaySoon(key: string): void {
     this.replayDue.delete(key);
@@ -1427,15 +1427,20 @@ export class FilesystemUsageStore {
         // journaled: the dates it finds may be more, so it is now the one that removes the record.
         this.abandons.set(runId, (this.abandons.get(runId) ?? 0) + 1);
         let converted: RevertJournalEntry[] = [];
-        await this.journalUpdate((entries) => {
-          converted = entries.filter((entry) => entry.runId === runId && !entry.abandoning);
-          if (converted.length > 0) {
-            return entries.map((entry) => entry.runId === runId ? { ...withoutStuck(entry), abandoning: true } : entry);
-          }
-          return entries.some(ours) ? null : [...entries, { runId, hostIds: [], skipConflicts: false, attempts: 0, abandoning: true }];
-        });
-        // Those reverts have left the journal: the same request journaled again starts its failure count afresh.
-        for (const entry of converted) this.forgetReplayFailures(revertRequestKey(entry));
+        try {
+          await this.journalUpdate((entries) => {
+            converted = entries.filter((entry) => entry.runId === runId && !entry.abandoning);
+            if (converted.length > 0) {
+              // The abandon starts its own count: the revert's failed replays say nothing about it.
+              return entries.map((entry) => entry.runId === runId ? { ...withoutStuck(entry), attempts: 0, abandoning: true } : entry);
+            }
+            return entries.some(ours) ? null : [...entries, { runId, hostIds: [], skipConflicts: false, attempts: 0, abandoning: true }];
+          });
+        } finally {
+          // Those reverts have left the journal, also when the write landed and then failed: the same request journaled
+          // again starts its failure count afresh. If the write did not land, a still-journaled one is only tried sooner.
+          for (const entry of converted) this.forgetReplayFailures(revertRequestKey(entry));
+        }
       }
       abandons = this.abandons.get(runId) ?? 0;
       return this.runDatesNotDone(runDir);
