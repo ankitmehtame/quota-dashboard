@@ -1224,8 +1224,9 @@ export class FilesystemUsageStore {
     if (entries.some((entry) => entry.abandoning && entry.runId === request.runId)) throw new RevertAbandoningError(request.runId);
     if (entries.some((entry) => sameRevertRequest(entry, request) && !entry.stuck)) return true;
     // Not there yet, or kept as stuck: this attempt may change dates again, so a replay must finish it if it fails.
-    // A request not there yet starts its failure count afresh: a count still in memory is from an entry that left.
-    if (!entries.some((entry) => sameRevertRequest(entry, request))) this.forgetReplayFailures(revertRequestKey(request));
+    // Either way it starts its failure count afresh: a count still in memory is from an entry that left, or from
+    // before the mark (one that landed and then failed is not forgotten there).
+    this.forgetReplayFailures(revertRequestKey(request));
     await this.journalUpdate((current) => current.some((entry) => sameRevertRequest(entry, request))
       ? current.map((entry) => sameRevertRequest(entry, request) ? withoutStuck(entry) : entry)
       : [...current, { ...request, attempts: 0 }]);
@@ -1249,12 +1250,13 @@ export class FilesystemUsageStore {
 
   /**
    * Keep a revert in the journal only for a date no attempt can finish, so that a replay leaves it alone. The caller
-   * holds the snapshot lock. If that fails, the attempt fails too, as for journalRemove.
+   * holds the snapshot lock. If that fails, the attempt fails too, as for journalRemove. Its failure count starts
+   * afresh, in the journal too, since a replay pass loads the count from there.
    */
   private async journalMarkStuck(request: RevertJournalEntry): Promise<void> {
     try {
       await this.journalUpdate((entries) => entries.some((entry) => sameRevertRequest(entry, request) && !entry.stuck)
-        ? entries.map((entry) => sameRevertRequest(entry, request) ? { ...entry, stuck: true } : entry)
+        ? entries.map((entry) => sameRevertRequest(entry, request) ? { ...entry, attempts: 0, stuck: true } : entry)
         : null);
     } catch (error) {
       this.log(`Could not record the revert of run ${request.runId} as stuck in the revert journal: ${error instanceof Error ? error.message : String(error)}`);
@@ -1359,7 +1361,10 @@ export class FilesystemUsageStore {
         nextDue = Math.min(nextDue, next);
         this.log(`Replay of the ${what} ${reason} (attempt ${attempts})`);
         const same = (other: RevertJournalEntry) => entry.abandoning ? other.abandoning === true && other.runId === entry.runId : sameRevertRequest(other, entry);
-        await this.withSnapshotLock(() => this.journalUpdate((current) => current.some(same) ? current.map((other) => same(other) ? { ...other, attempts: other.attempts + 1 } : other) : null))
+        // Only for the entry that failed: one journaled since, or marked stuck, forgot the count under this lock.
+        await this.withSnapshotLock(() => this.journalUpdate((current) => this.replayFailures.get(key) === attempts && current.some(same)
+          ? current.map((other) => same(other) ? { ...other, attempts: other.attempts + 1 } : other)
+          : null))
           .catch((journalError) => this.log(`Could not record the failed replay in the revert journal: ${journalError instanceof Error ? journalError.message : String(journalError)}`));
       };
       try {

@@ -1245,6 +1245,42 @@ test("an explicit retry of a stuck revert is replayed if it fails", async (t) =>
   });
 });
 
+/**
+ * Three failed replays, then an explicit attempt that marks the revert stuck (with `markFault`, the mark's write lands
+ * and then fails), then an explicit retry that clears the mark and fails: the replay of it counts from 1.
+ */
+async function countAfterStuck(t: import("node:test").TestContext, markFault: boolean): Promise<void> {
+  await withStore(async (store, root, logs) => {
+    await halfRestored(t, store, root);
+    store.close();
+    const replaying = new FilesystemUsageStore({ dataRoot: root, now: () => new Date("2026-09-18T12:00:00.000Z"), log: (line) => logs.push(line) });
+    try {
+      await failing(t, "rename", (path) => path === join(dayDir(root), "raw.json"), async () => {
+        for (let pass = 0; pass < 3; pass++) await replaying.replayReverts();
+      });
+      assert.equal((await readJsonFile(journalPath(root))).reverts[0].attempts, 3);
+      const captured = join(hostDir(root, "run"), DATE, (await readJsonFile(entryPath(root, "run"))).dir);
+      await rm(join(captured, "codex.json"));
+      if (markFault) {
+        await failing(t, "chmod", (path) => path === journalPath(root), () => assert.rejects(replaying.revert("run", { hostIds: [HOST] })));
+      } else {
+        await replaying.revert("run", { hostIds: [HOST] });
+      }
+      assert.deepEqual((await readJsonFile(journalPath(root))).reverts.map((entry: { attempts: number; stuck?: boolean }) => [entry.attempts, entry.stuck]), [[0, true]]);
+      await failing(t, "chmod", (path) => path === journalPath(root), () => assert.rejects(replaying.revert("run", { hostIds: [HOST] })));
+      logs.length = 0;
+      await failing(t, "readFile", (path) => path === entryPath(root, "run"), () => replaying.replayReverts());
+      assert.ok(logs.some((line) => line.startsWith("Replay of the revert of run run") && line.endsWith("(attempt 1)")), logs.join("\n"));
+    } finally {
+      replaying.close();
+    }
+  });
+}
+
+test("a revert marked stuck starts its failure count afresh", (t) => countAfterStuck(t, false));
+
+test("a revert marked stuck starts its failure count afresh also when the mark's journal write landed and then failed", (t) => countAfterStuck(t, true));
+
 test("an abandon cut off partway is finished by the replay, never the revert", async (t) => {
   await withStore(async (store, root, logs) => {
     await halfRestored(t, store, root);
@@ -1911,6 +1947,46 @@ test("an entry journaled again while a replay pass waits starts its failure coun
         await pass;
       });
       assert.ok(logs.some((line) => line.startsWith("Replay of the revert of run b") && line.endsWith("(attempt 1)")), logs.join("\n"));
+    } finally {
+      replaying.close();
+    }
+  });
+});
+
+test("a failed replay's count is not written to an entry journaled again before the write", async (t) => {
+  await withStore(async (store, root, logs) => {
+    await halfRestored(t, store, root);
+    store.close();
+    let replaced: Promise<void> | undefined;
+    const replaying: FilesystemUsageStore = new FilesystemUsageStore({
+      dataRoot: root,
+      now: () => new Date("2026-09-18T12:00:00.000Z"),
+      log: (line) => {
+        logs.push(line);
+        // As the failure is logged, before its count is written to the journal: the request leaves the journal and
+        // joins it again, ahead of that write on the snapshot lock.
+        if (!replaced && line.startsWith("Replay of the revert of run run")) {
+          const internals = replaying as unknown as {
+            withSnapshotLock(run: () => Promise<void>): Promise<void>;
+            journalRemove(request: object): Promise<void>;
+            journalHas(request: object, replay: boolean): Promise<boolean>;
+          };
+          const request = { runId: "run", hostIds: [HOST], skipConflicts: false, attempts: 0 };
+          replaced = internals.withSnapshotLock(async () => {
+            await internals.journalRemove(request);
+            await internals.journalHas(request, false);
+          });
+        }
+      },
+    });
+    try {
+      const unreadable = (path: string) => path === entryPath(root, "run");
+      await failing(t, "readFile", unreadable, () => replaying.replayReverts());
+      await replaced;
+      assert.equal((await readJsonFile(journalPath(root))).reverts[0].attempts, 0, "the new entry is not charged");
+      logs.length = 0;
+      await failing(t, "readFile", unreadable, () => replaying.replayReverts());
+      assert.ok(logs.some((line) => line.startsWith("Replay of the revert of run run") && line.endsWith("(attempt 1)")), logs.join("\n"));
     } finally {
       replaying.close();
     }
