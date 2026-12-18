@@ -637,6 +637,11 @@ async function unchangedSinceCapture(directory: string, captured: string, files:
   return true;
 }
 
+/** True when an entry's captured folder should hold the date's `.pending` (see `SnapshotEntry.capturedPending`). */
+function entryHasPending(entry: SnapshotEntry): boolean {
+  return entry.capturedPending ?? entry.beforePending !== null;
+}
+
 /** The captured folders of a date's snapshot, by number. */
 async function captureDirs(dateDir: string): Promise<Array<{ name: string; n: number }>> {
   let names: string[];
@@ -790,15 +795,15 @@ export class FilesystemUsageStore {
         // replaced the marker. With no marker, not if raw.json is this run's: its write was the last to finish. A
         // raw.json equal to the captured one is not enough on its own, nor is a marker equal to the captured one: the
         // run that wrote either may have written again since, with other files beside it. So the captured identity
-        // counts only while every file is still the captured one, the very same link. Capturing again when unsure
-        // costs a copy of the same state at worst.
+        // counts only while every file is still the captured one, and the marker too: a date with no marker matches a
+        // capture that had none. Capturing again when unsure costs a copy of the same state at worst.
         const marker = pending.marker;
         const ours = (identity: RunIdentity, cold: boolean) => cold && identity !== null && entry.writes.some((write) => sameIdentity(write, identity));
         const currentOurs = ours(current, currentCold);
         const ownMarker = marker?.kind === "ingest" && ours({ runId: marker.runId, generatedAt: marker.generatedAt }, marker.category === "cold");
         const known = (ownMarker && (currentOurs || sameIdentity(current, entry.before)))
           || (pending.bytes === null && (currentOurs
-            || (sameIdentity(current, entry.before) && await unchangedSinceCapture(directory, join(dateDir, entry.dir), entry.files))));
+            || (sameIdentity(current, entry.before) && !entryHasPending(entry) && await unchangedSinceCapture(directory, join(dateDir, entry.dir), entry.files))));
         if (known) {
           // A chunk retry, a lease redelivery or a reused run ID with nothing in between: the capture stands.
           await this.touchSnapshotHost(container.runId, scheduled, runDir, hostDir, hostPath, host);
@@ -1061,7 +1066,7 @@ export class FilesystemUsageStore {
         // An earlier attempt restored the files; only putting the marker back is left. That needs the captured marker
         // while this revert's marker is still there; once it was swapped, finishing touches no usage.
         started = true;
-        if ((entry.capturedPending ?? entry.beforePending !== null) && !(await this.capturedFilesPresent(join(dateDir, entry.dir), [PENDING_FILE]))) {
+        if (entryHasPending(entry) && !(await this.capturedFilesPresent(join(dateDir, entry.dir), [PENDING_FILE]))) {
           const live = await readPendingFile(join(datePath(this.dataRoot, hostId, date), PENDING_FILE));
           if (live.marker?.kind === "revert" && live.marker.runId === runId) {
             this.log(`Snapshot of run ${runId} on ${hostId} for ${date} has lost its captured write marker; the date stays half-restored and busy`);
@@ -1072,21 +1077,29 @@ export class FilesystemUsageStore {
         plan.push({ hostId, date, entry, finishOnly: true });
         continue;
       }
-      const capturedPending = entry.capturedPending ?? entry.beforePending !== null;
-      if (!(await this.capturedFilesPresent(join(dateDir, entry.dir), capturedPending ? [...entry.files, PENDING_FILE] : entry.files))) {
+      const directory = datePath(this.dataRoot, hostId, date);
+      // A marker that cannot be read is a conflict for its date alone: the other dates can still be restored.
+      let pending: PendingFile;
+      try {
+        pending = await readPendingFile(join(directory, PENDING_FILE));
+      } catch (error) {
+        this.log(`Could not read the write marker of ${hostId} on ${date}: ${error instanceof Error ? error.message : String(error)}`);
+        result.conflicts.push({ hostId, date, reason: "interrupted-write", runId: null, category: null });
+        continue;
+      }
+      // This revert's own marker means an earlier attempt changed the date, even if it cannot go on now.
+      if (pending.marker?.kind === "revert" && pending.marker.runId === runId) started = true;
+      if (!(await this.capturedFilesPresent(join(dateDir, entry.dir), entryHasPending(entry) ? [...entry.files, PENDING_FILE] : entry.files))) {
         this.log(`Snapshot of run ${runId} on ${hostId} for ${date} has lost captured files; the date cannot be restored`);
         result.missing.push({ hostId, date });
         continue;
       }
-      const directory = datePath(this.dataRoot, hostId, date);
-      const pending = await readPendingFile(join(directory, PENDING_FILE));
       if (pending.marker?.kind === "revert") {
         if (pending.marker.runId !== runId) {
           result.busy.push({ hostId, date, runId: pending.marker.runId });
           continue;
         }
         // This revert's own marker: an earlier attempt stopped partway through the files. Restore them again.
-        started = true;
         plan.push({ hostId, date, entry, finishOnly: false });
         continue;
       }
@@ -1099,6 +1112,9 @@ export class FilesystemUsageStore {
     }
     result.skipped = result.conflicts;
     result.conflicts = [];
+    // Read each host's refill hold before changing any date. An invalid one fails the revert here, not after a date's
+    // revert marker is written, which would leave that date busy on every attempt.
+    for (const hostId of new Set(plan.filter((target) => !target.finishOnly).map((target) => target.hostId))) await readHoldFile(this.holdPath(hostId));
     try {
       for (const target of plan) {
         const dateDir = join(runDir, "hosts", target.hostId, target.date);
@@ -1145,7 +1161,8 @@ export class FilesystemUsageStore {
       raw = await readJson(rawPath);
     } catch (error) {
       if (errorCode(error) !== "ENOENT") {
-        if (!(error instanceof SyntaxError)) throw error;
+        // Unreadable, or invalid JSON: whoever wrote it, it is not known to be this run's or the captured one.
+        if (!(error instanceof SyntaxError)) this.log(`Could not read ${rawPath}: ${error instanceof Error ? error.message : String(error)}`);
         readable = false;
       }
     }
@@ -1157,7 +1174,9 @@ export class FilesystemUsageStore {
     const rawKnown = readable && (currentOurs || sameIdentity(current, entry.before));
     if (!rawKnown) return { hostId, date, reason: "newer-write", runId, category };
     if (pending.bytes === null) {
-      if (currentOurs || await unchangedSinceCapture(directory, captured, entry.files)) return null;
+      // The captured state counts only with no marker in it either: one that had a marker which is gone since was
+      // followed by a write that finished.
+      if (currentOurs || (!entryHasPending(entry) && await unchangedSinceCapture(directory, captured, entry.files))) return null;
       return { hostId, date, reason: "newer-write", runId, category };
     }
     const marker = pending.marker;
@@ -1201,7 +1220,7 @@ export class FilesystemUsageStore {
         await rm(join(directory, found.name), { force: true });
       }
       if (keep.has("raw.json")) await put("raw.json");
-      else await rm(join(directory, "raw.json"), { force: true });
+      else if (!(await lstat(join(directory, "raw.json")).then((found) => found.isSymbolicLink(), () => false))) await rm(join(directory, "raw.json"), { force: true });
     } finally {
       for (const temp of temps) await rm(temp, { force: true }).catch(() => undefined);
     }

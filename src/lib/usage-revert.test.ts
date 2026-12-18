@@ -66,7 +66,7 @@ async function folder(directory: string): Promise<Record<string, string>> {
 }
 
 /** Run `body` with the given fs function failing for matching paths. */
-async function failing(t: import("node:test").TestContext, name: "rename" | "readFile" | "rm" | "link" | "rmdir" | "chmod", matches: (path: string) => boolean, body: () => Promise<unknown>, code = "EIO"): Promise<void> {
+async function failing(t: import("node:test").TestContext, name: "rename" | "readFile" | "rm" | "link" | "rmdir" | "chmod" | "open", matches: (path: string) => boolean, body: () => Promise<unknown>, code = "EIO"): Promise<void> {
   const original = fs[name] as (...args: unknown[]) => Promise<unknown>;
   const mock = t.mock.method(fs, name, async (...args: unknown[]) => {
     const path = String(name === "rename" || name === "link" ? args[1] : args[0]);
@@ -382,6 +382,20 @@ test("a symbolic link with no content, which capture leaves out, is neither a ch
   });
 });
 
+test("a dangling raw.json link, which capture leaves out, stays after the revert", async (t) => {
+  await withStore(async (store, root) => {
+    await mkdir(dayDir(root), { recursive: true });
+    await writeFile(join(dayDir(root), "codex.json"), JSON.stringify({ toolId: "codex", records: [] }));
+    await symlink(join(root, "nowhere.json"), join(dayDir(root), "raw.json"));
+    const before = await folder(dayDir(root));
+    await failing(t, "rename", (path) => path.startsWith(dayDir(root)) && path.endsWith("codex.json"), () =>
+      assert.rejects(store.ingest(cold("run", [["codex", 5]]))));
+    assert.deepEqual((await readJsonFile(entryPath(root, "run"))).files, ["codex.json"]);
+    assert.deepEqual((await store.revert("run", { hostIds: [HOST] })).restored, [at(DATE)]);
+    assert.deepEqual(await folder(dayDir(root)), before);
+  });
+});
+
 test("a dangling link to a file the run then writes stays after the revert", async () => {
   await withStore(async (store, root) => {
     // Tool files without raw.json, and a link to the raw.json the run is about to write.
@@ -393,6 +407,86 @@ test("a dangling link to a file the run then writes stays after the revert", asy
     assert.deepEqual((await readJsonFile(entryPath(root, "run"))).files, ["codex.json"]);
     assert.deepEqual((await store.revert("run", { hostIds: [HOST] })).restored, [at(DATE)]);
     assert.deepEqual(await folder(dayDir(root)), before);
+  });
+});
+
+test("a retry that finds its own marker on a date it cannot finish still counts as started", async (t) => {
+  await withStore(async (store, root) => {
+    const dates = [DATE, "2026-09-11", "2026-09-12"];
+    for (const date of dates) {
+      await store.ingest(cold("old", [["codex", 1]], { date, generatedAt: "2026-09-17T00:00:00.000Z" }));
+      await store.ingest(cold("run", [["codex", 5]], { date }));
+    }
+    // The first date stops at raw.json; then its capture loses a file and the second date gets a newer write.
+    await failing(t, "rename", (path) => path === join(dayDir(root), "raw.json"), () => assert.rejects(store.revert("run", { hostIds: [HOST] })));
+    const entry = await readJsonFile(entryPath(root, "run"));
+    await rm(join(hostDir(root, "run"), DATE, entry.dir, "codex.json"));
+    await store.ingest(hot("hot-2", [["codex", 9]], { date: "2026-09-11" }));
+    const result = await store.revert("run", { hostIds: [HOST] });
+    assert.equal(result.refused, false);
+    assert.deepEqual(result.missing, [at(DATE)]);
+    assert.deepEqual(result.skipped.map(({ date }) => date), ["2026-09-11"]);
+    assert.deepEqual(result.restored, [at("2026-09-12")]);
+    assert.deepEqual(await readJsonFile(join(dayDir(root), ".pending")), { kind: "revert", runId: "run" }, "the half-restored date stays busy");
+  });
+});
+
+test("a marker gone since the capture is a later finished write, for revert and for capture", async (t) => {
+  await withStore(async (store, root) => {
+    for (const date of [DATE, "2026-09-11"]) {
+      // a finishes its write but cannot remove its marker; b captures that, then fails before changing anything.
+      await store.ingest(cold("old", [["codex", 1]], { date, generatedAt: "2026-09-17T00:00:00.000Z" }));
+      const a = cold("a", [["codex", 2]], { date, generatedAt: "2026-09-17T01:00:00.000Z" });
+      await failing(t, "rm", (path) => path === join(dayDir(root, date), ".pending"), () => store.ingest(a));
+      assert.equal((await readJsonFile(join(dayDir(root, date), ".pending"))).runId, "a");
+      await failing(t, "rename", (path) => path.startsWith(dayDir(root, date)) && path.endsWith("codex.json"), () =>
+        assert.rejects(store.ingest(cold("b", [["codex", 3]], { date }))));
+      // A retry of a writes the same bytes and clears its marker.
+      await store.ingest(a);
+      assert.equal(await exists(join(dayDir(root, date), ".pending")), false);
+    }
+    // Revert b now: the date changed since b's capture, so a stale marker must not come back.
+    const state = await folder(dayDir(root));
+    const result = await store.revert("b", { hostIds: [HOST] });
+    assert.deepEqual(result.conflicts.map(({ date, reason, runId }) => [date, reason, runId]), [[DATE, "newer-write", "a"], ["2026-09-11", "newer-write", "a"]]);
+    assert.deepEqual(await folder(dayDir(root)), state);
+  });
+  await withStore(async (store, root) => {
+    await store.ingest(cold("old", [["codex", 1]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
+    const a = cold("a", [["codex", 2]], { generatedAt: "2026-09-17T01:00:00.000Z" });
+    await failing(t, "rm", (path) => path === join(dayDir(root), ".pending"), () => store.ingest(a));
+    await failing(t, "rename", (path) => path.startsWith(dayDir(root)) && path.endsWith("codex.json"), () =>
+      assert.rejects(store.ingest(cold("b", [["codex", 3]]))));
+    await store.ingest(a);
+    const clean = await folder(dayDir(root));
+    // b retries instead: it captures again, so its revert goes back to a's finished write, with no marker.
+    await store.ingest(cold("b", [["codex", 3]]));
+    const entry = await readJsonFile(entryPath(root, "b"));
+    assert.deepEqual([entry.dir, entry.capturedPending], ["cap-2", false]);
+    assert.deepEqual((await store.revert("b", { hostIds: [HOST] })).restored, [at(DATE)]);
+    assert.deepEqual(await folder(dayDir(root)), clean);
+  });
+});
+
+test("a marker or raw.json that cannot be read is a conflict for its date alone", async (t) => {
+  await withStore(async (store, root) => {
+    for (const date of [DATE, "2026-09-11", "2026-09-12"]) {
+      await store.ingest(cold("old", [["codex", 1]], { date, generatedAt: "2026-09-17T00:00:00.000Z" }));
+      await store.ingest(cold("run", [["codex", 5]], { date }));
+    }
+    await writeFile(join(dayDir(root), ".pending"), JSON.stringify({ kind: "ingest", runId: "run", generatedAt: "2026-09-18T10:00:00.000Z", category: "cold" }));
+    const unreadable = (path: string) => path === join(dayDir(root), ".pending") || path === join(dayDir(root, "2026-09-11"), "raw.json");
+    await failing(t, "readFile", unreadable, async () => {
+      const refused = await store.revert("run", { hostIds: [HOST] });
+      assert.equal(refused.refused, true);
+      assert.deepEqual(refused.conflicts, [
+        { ...at(DATE), reason: "interrupted-write", runId: null, category: null },
+        { ...at("2026-09-11"), reason: "newer-write", runId: null, category: null },
+      ]);
+      const partial = await store.revert("run", { hostIds: [HOST], skipConflicts: true });
+      assert.deepEqual(partial.restored, [at("2026-09-12")]);
+    }, "EACCES");
+    assert.equal((await readJsonFile(join(dayDir(root, "2026-09-12"), "raw.json"))).runId, "old");
   });
 });
 
@@ -631,6 +725,80 @@ test("a scheduled run that filled an empty date has nothing to restore there, an
     assert.deepEqual(await folder(dayDir(root)), state);
     assert.deepEqual([...await store.readRefillHold(HOST)], []);
   });
+});
+
+test("an invalid refill hold fails the revert before any date changes", async () => {
+  await withStore(async (store, root) => {
+    await store.ingest(cold("old", [["codex", 1]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
+    await store.ingest(cold("run", [["codex", 5]]));
+    const state = await folder(dayDir(root));
+    const holdFile = join(root, ".snapshots", "holds", `${HOST}.json`);
+    await mkdir(join(root, ".snapshots", "holds"), { recursive: true });
+    await writeFile(holdFile, "{broken");
+    await assert.rejects(store.revert("run", { hostIds: [HOST] }), /Invalid refill hold|JSON/);
+    assert.deepEqual(await folder(dayDir(root)), state, "no marker, nothing changed");
+    assert.equal(await exists(join(dayDir(root), ".pending")), false, "the date is not busy");
+    await rm(holdFile);
+    assert.deepEqual((await store.revert("run", { hostIds: [HOST] })).restored, [at(DATE)]);
+  });
+});
+
+test("a chunk of the run that arrives while the revert starts is either reverted or skipped", async () => {
+  for (let attempt = 0; attempt < 8; attempt++) {
+    await withStore(async (store, root) => {
+      await store.ingest(cold("old", [["codex", 1]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
+      const before = await folder(dayDir(root));
+      await store.ingest(cold("run", [["codex", 5]]));
+      const chunk = store.ingest(cold("run", [["codex", 6], ["claude", 1]], { generatedAt: "2026-09-18T10:05:00.000Z" }));
+      const revert = new Promise((resolve) => setTimeout(resolve, attempt)).then(() => store.revert("run", { hostIds: [HOST] }));
+      const [written, result] = await Promise.all([chunk, revert]);
+      assert.ok(written.written || written.skipped === "run-stopped", `attempt ${attempt}`);
+      assert.deepEqual(result.restored, [at(DATE)], `attempt ${attempt}`);
+      assert.deepEqual(await folder(dayDir(root)), before, `attempt ${attempt}`);
+    });
+  }
+});
+
+test("a revert that fails at any file operation is finished by a retry", async (t) => {
+  const names = ["rename", "rm", "writeFile", "chmod", "rmdir", "mkdir", "readFile", "copyFile"] as const;
+  let k = 0;
+  for (;;) {
+    k++;
+    let failed = false;
+    await withStore(async (store, root) => {
+      // One date with usage and an archive, one empty before the run, one with another write's interrupted marker.
+      await store.ingest(cold("old", [["codex", 1], ["claude", 2]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
+      await store.ingest(cold("old", [["codex", 1]], { generatedAt: "2026-09-17T01:00:00.000Z" }));
+      await store.ingest(cold("old", [["codex", 1]], { date: "2026-09-12", generatedAt: "2026-09-17T00:00:00.000Z" }));
+      await writeFile(join(dayDir(root, "2026-09-12"), ".pending"), JSON.stringify({ kind: "ingest", runId: "crashed", generatedAt: "2026-09-17T05:00:00.000Z", category: "cold" }));
+      const dates = [DATE, "2026-09-11", "2026-09-12"];
+      const before = await Promise.all(dates.map((date) => folder(dayDir(root, date))));
+      for (const date of dates) await store.ingest(cold("run", [["codex", 5]], { date }));
+      let calls = 0;
+      const mocks = names.map((name) => {
+        const original = fs[name] as (...args: unknown[]) => Promise<unknown>;
+        return t.mock.method(fs, name, async (...args: unknown[]) => {
+          if (++calls === k) {
+            failed = true;
+            throw Object.assign(new Error(`${name} failed`), { code: "EIO" });
+          }
+          return original(...args);
+        });
+      });
+      syncBuiltinESMExports();
+      try {
+        await store.revert("run", { hostIds: [HOST] }).catch(() => undefined);
+      } finally {
+        for (const mock of mocks) mock.mock.restore();
+        syncBuiltinESMExports();
+      }
+      const retry = await store.revert("run", { hostIds: [HOST] });
+      assert.deepEqual(retry.restored, dates.map((date) => at(date)), `call ${k}`);
+      assert.deepEqual(await Promise.all(dates.map((date) => folder(dayDir(root, date)))), before, `call ${k}`);
+    });
+    if (!failed) break;
+  }
+  assert.ok(k > 20, `only ${k} calls`);
 });
 
 test("a run ID with path characters stays inside .snapshots", async () => {
