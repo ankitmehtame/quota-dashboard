@@ -4,6 +4,7 @@ import { lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile 
 import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { execFileSync } from "node:child_process";
+import { constants as fsConstants } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -561,7 +562,14 @@ test("a symbolic link to a named pipe is left out instead of blocking the captur
     await store.ingest(cold("before", [["claude", 1]]));
     execFileSync("mkfifo", [join(root, "pipe")]);
     await symlink(join(root, "pipe"), join(dayDir(root), "codex.json"));
-    await store.ingest(cold("run", [["claude", 2]]));
+    // Should the capture ever read the pipe, opening and closing it as a writer lets that read end, so the test fails
+    // on the files below instead of hanging the test run.
+    const unblock = setTimeout(() => void fs.open(join(root, "pipe"), fsConstants.O_RDWR | fsConstants.O_NONBLOCK).then((handle) => handle.close()), 5_000);
+    try {
+      await store.ingest(cold("run", [["claude", 2]]));
+    } finally {
+      clearTimeout(unblock);
+    }
     assert.deepEqual((await readJsonFile(join(snapDir(root, "run"), "entry.json"))).files, ["claude.json", "raw.json"]);
   });
 });

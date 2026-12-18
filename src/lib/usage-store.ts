@@ -997,6 +997,20 @@ export class FilesystemUsageStore {
     return true;
   }
 
+  /**
+   * True when a run has a snapshot on a host for a date other than `date`. A scheduled run writes only the date its
+   * ID names, so such a snapshot shows that a run with that ID wrote other dates: a manual one.
+   */
+  async hasSnapshotOtherThan(runId: string, hostId: string, date: string): Promise<boolean> {
+    try {
+      const entries = await readdir(join(this.dataRoot, SNAPSHOTS_DIR, snapshotRunFolder(runId), "hosts", hostId), { withFileTypes: true });
+      return entries.some((entry) => entry.isDirectory() && isCalendarDate(entry.name) && entry.name !== date);
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") return false;
+      throw error;
+    }
+  }
+
   /** Read the host's newest hot run whose dates are all stored, or null before its first one. */
   async readHotRun(hostId: string): Promise<StoredHotRun | null> {
     const safeHostId = sanitizeHostId(hostId);

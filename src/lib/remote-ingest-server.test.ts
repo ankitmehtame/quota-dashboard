@@ -320,6 +320,13 @@ test("a remote scheduled run takes no snapshot of an empty date, a manual run do
     const twoDays = { ...onDate("scheduled-2026-03-08", 6, "2026-03-08"), days: [onDate("x", 0, "2026-03-08").days[0], onDate("x", 0, "2026-03-09").days[0]] };
     assert.equal((await post(base, ingestBody({ sequence: 7, run: twoDays }))).status, 200);
     for (const date of ["2026-03-08", "2026-03-09"]) assert.deepEqual(JSON.parse(await readFile(entry("scheduled-2026-03-08", date), "utf8")).files, [], date);
+    // And a one-date upload whose range spans more dates.
+    assert.equal((await post(base, ingestBody({ sequence: 8, run: { ...onDate("scheduled-2026-03-10", 7, "2026-03-10"), range: { from: "2026-03-10", to: "2026-03-11" } } }))).status, 200);
+    assert.deepEqual(JSON.parse(await readFile(entry("scheduled-2026-03-10", "2026-03-10"), "utf8")).files, []);
+    // And the named date alone in the last upload of a longer run, which sent its newer dates first.
+    assert.equal((await post(base, ingestBody({ sequence: 9, run: onDate("scheduled-2026-03-12", 8, "2026-03-13") }))).status, 200);
+    assert.equal((await post(base, ingestBody({ sequence: 10, run: onDate("scheduled-2026-03-12", 8, "2026-03-12") }))).status, 200);
+    assert.deepEqual(JSON.parse(await readFile(entry("scheduled-2026-03-12", "2026-03-12"), "utf8")).files, []);
 
     const claimed = await fetch(`${base}/api/v1/usage/cold`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ hostId: "laptop", from: "2026-03-01", to: "2026-03-01", requestId: "scheduled-2026-03-01" }) });
     assert.equal(claimed.status, 400);
