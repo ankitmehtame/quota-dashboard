@@ -6,12 +6,15 @@ export type RemoteUsagePersistenceOptions<T extends RawUsageContainer> = {
   onFailed?: (message: T, error: unknown) => void;
 };
 
+export type RemoteStoreOutcome = "stored" | NonNullable<IngestResult["skipped"]> | "skipped";
+
 export type RemoteUsagePersistence<T extends RawUsageContainer> = {
   /**
    * Store one message after every earlier message for the same host. Rejects when the ingest fails. The options go to
-   * the ingest; a message the ingest does not write, such as one it skips (see IngestOptions), resolves "skipped".
+   * the ingest; a message the ingest does not write resolves with the reason the ingest gave (see IngestResult), or
+   * "skipped" when it gave none.
    */
-  store: (message: T, options?: IngestOptions) => Promise<"stored" | "skipped">;
+  store: (message: T, options?: IngestOptions) => Promise<RemoteStoreOutcome>;
   /** The host's persistence error, if any of its dates failed since its last recorded hot run. */
   error: (hostId: string) => string | null;
 };
@@ -28,9 +31,9 @@ export function createRemoteUsagePersistence<T extends RawUsageContainer>(option
     store(message, storeOptions = {}) {
       const hostId = message.hostId;
       const previous = chains.get(hostId) || Promise.resolve();
-      const next = previous.catch(() => undefined).then(() => options.ingest(message, storeOptions)).then((result): "stored" | "skipped" => {
+      const next = previous.catch(() => undefined).then(() => options.ingest(message, storeOptions)).then((result): RemoteStoreOutcome => {
         // Not written, for whatever reason: not "stored", so the date's error is kept.
-        if (!result.written) return "skipped";
+        if (!result.written) return result.skipped ?? "skipped";
         if (result.hotRunRecorded) errors.delete(hostId);
         else errors.get(hostId)?.delete(message.date);
         if (errors.get(hostId)?.size === 0) errors.delete(hostId);

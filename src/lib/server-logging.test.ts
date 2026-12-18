@@ -258,6 +258,33 @@ printf '{"daily":[]}\n'
   }
 });
 
+test("the local scheduler leaves held dates empty, and fills a date once its hold ends", { timeout: 40_000 }, async () => {
+  const day = (offset: number) => new Date(Date.now() - offset * 86_400_000).toISOString().slice(0, 10);
+  const held = Array.from({ length: 60 }, (_, offset) => day(offset));
+  const holdFile = (data: string) => join(data, ".snapshots", "holds", "local-box.json");
+  const server = await startServer({
+    enabled: true,
+    hotIntervalMs: 60_000,
+    coldIntervalMs: 300,
+    localHostId: "local-box",
+    stub: "#!/bin/sh\nprintf '{\"daily\":[]}\\n'\n",
+    seed: async (data) => {
+      await mkdir(join(data, ".snapshots", "holds"), { recursive: true });
+      await writeFile(holdFile(data), JSON.stringify({ dates: held }));
+    },
+  });
+  try {
+    await waitFor(async () => (await readLog(server.logs)).includes("scheduler check complete reason=covered"), 10_000, "covered check", async () => readLog(server.logs));
+    assert.doesNotMatch(await readLog(server.logs), /scheduler check complete reason=queued/);
+    // Ending the hold of one date lets the scheduler fill it.
+    const free = day(2);
+    await writeFile(holdFile(join(server.root, "usage")), JSON.stringify({ dates: held.filter((date) => date !== free) }));
+    await waitFor(async () => (await readLog(server.logs)).includes(`job start range=${free}..${free}`), 10_000, "scheduled job for the freed date", async () => readLog(server.logs));
+  } finally {
+    await server.stop();
+  }
+});
+
 test("disabled scheduled checks are traced without running ccusage", { timeout: 10_000 }, async () => {
   const server = await startServer({ enabled: false, hotIntervalMs: 1000, coldIntervalMs: 1000 });
   try {
