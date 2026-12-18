@@ -1448,6 +1448,8 @@ const server = createServer(async (request, response) => {
 server.listen(port, process.env.HOST || "127.0.0.1", () => {
   console.log(`Quota dashboard listening on http://${process.env.HOST || "127.0.0.1"}:${port}`);
 });
+// Finish any revert a stop of the process cut off. Its failures are logged and retried by the store.
+void usageStore.replayReverts();
 
 let shuttingDown = false;
 async function shutdown(): Promise<void> {
@@ -1457,6 +1459,7 @@ async function shutdown(): Promise<void> {
   if (localColdTimer) clearInterval(localColdTimer);
   localHotTimer = null;
   localColdTimer = null;
+  usageStore.close();
   await localHotSchedulePromise?.catch(() => undefined);
   await localColdSchedulePromise?.catch(() => undefined);
   await Promise.all([localHotPromise, localColdPromise].map((job) => job?.catch(() => undefined)));
