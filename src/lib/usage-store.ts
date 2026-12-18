@@ -80,6 +80,11 @@ export type UsageStoreOptions = {
   revertReplayDelayMs?: number;
 };
 
+/** The wait before the next replay after `attempts` failed ones in a row: `base`, doubled each time, at most the cap. */
+export function revertReplayDelay(base: number, attempts: number): number {
+  return Math.min(base * 2 ** Math.max(0, attempts - 1), REVERT_REPLAY_MAX_DELAY_MS);
+}
+
 /** The first wait before replaying a revert that threw. */
 export const REVERT_REPLAY_DELAY_MS = 30_000;
 /** The longest wait between replays. */
@@ -532,6 +537,17 @@ export type RevertJournalEntry = {
   abandoning?: boolean;
 };
 
+/** An attempt's result, and whether the journal entry was kept for a replay to try again (a marker it could not read). */
+type RevertAttempt = { result: RevertResult; retry: boolean };
+
+/** A revert of a run whose abandon is journaled and not finished. Nothing was changed; try again once it is. */
+export class RevertAbandoningError extends Error {
+  constructor(readonly runId: string) {
+    super(`The revert of run ${runId} is being abandoned; try again once that is done`);
+    this.name = "RevertAbandoningError";
+  }
+}
+
 export type AbandonResult = {
   /** Dates the revert had started and that are left as they are, half-restored, with no revert marker. */
   abandoned: RevertDate[];
@@ -639,13 +655,20 @@ async function readJournalFile(path: string): Promise<RevertJournalEntry[]> {
   if (value === undefined) return [];
   if (!isObject(value) || !Array.isArray(value.reverts) || !value.reverts.every((entry) => isObject(entry)
     && typeof entry.runId === "string" && entry.runId !== ""
-    && Array.isArray(entry.hostIds) && entry.hostIds.every((hostId) => typeof hostId === "string" && hostId !== "" && sanitizeHostId(hostId) === hostId)
+    // Sorted and without repeats: a repeated host would have a replay wait for the same date lock twice.
+    && Array.isArray(entry.hostIds) && entry.hostIds.every((hostId, index, all) => typeof hostId === "string" && hostId !== "" && sanitizeHostId(hostId) === hostId
+      && (index === 0 || (all[index - 1] as string) < hostId))
     && typeof entry.skipConflicts === "boolean"
     && Number.isSafeInteger(entry.attempts) && (entry.attempts as number) >= 0
     && (entry.abandoning === undefined || typeof entry.abandoning === "boolean"))) {
     throw new Error(`Invalid revert journal ${path}`);
   }
   return value.reverts as RevertJournalEntry[];
+}
+
+/** Identifies a revert request: a retry with the same options shares its journal entry. */
+function revertRequestKey(entry: RevertJournalEntry): string {
+  return JSON.stringify([entry.runId, entry.hostIds, entry.skipConflicts]);
 }
 
 /** The same revert request: a retry of it shares its journal entry. An abandon is never the same as a revert. */
@@ -794,6 +817,17 @@ export class FilesystemUsageStore {
   private replayTimer: { timer: NodeJS.Timeout; due: number } | null = null;
   /** The replay running now, if any. */
   private replaying: Promise<void> | null = null;
+  /** Set when a replay is asked for while one runs: that one reads the journal again when it is done. */
+  private replayAgain = false;
+  /** Failed reads of the revert journal in a row, for the wait before the next replay. */
+  private journalReadFailures = 0;
+  /** Reverts that returned but whose journal entry could not be removed: the replay removes it without running them. */
+  private readonly finishedReverts = new Set<string>();
+  /**
+   * Failed replays of each journal entry in this process. The wait goes by the larger of this and the entry's
+   * `attempts`, so it still grows when the journal cannot record a failure.
+   */
+  private readonly replayFailures = new Map<string, number>();
   private closed = false;
 
   constructor(options: UsageStoreOptions) {
@@ -1024,7 +1058,9 @@ export class FilesystemUsageStore {
 
   /** Run `run` holding the date locks of `dates`, taken one at a time in ascending order, so two reverts cannot deadlock. */
   private async withDateLocks<T>(dates: RevertDate[], run: () => Promise<T>): Promise<T> {
-    const sorted = [...dates].sort((a, b) => `${a.hostId}/${a.date}`.localeCompare(`${b.hostId}/${b.date}`));
+    // Each date once: taking a date's lock twice would wait for itself.
+    const sorted = [...new Map(dates.map((target) => [`${target.hostId}/${target.date}`, target])).values()]
+      .sort((a, b) => `${a.hostId}/${a.date}`.localeCompare(`${b.hostId}/${b.date}`));
     const take = (index: number): Promise<T> => index === sorted.length
       ? run()
       : this.withDateLock(sorted[index].hostId, sorted[index].date, () => take(index + 1));
@@ -1059,13 +1095,16 @@ export class FilesystemUsageStore {
       return hostId;
     }))].sort();
     const request: RevertJournalEntry = { runId, hostIds, skipConflicts: options.skipConflicts === true, attempts: 0 };
+    let attempt: RevertAttempt;
     try {
-      return (await this.revertRun(request, false))!;
+      attempt = (await this.revertRun(request, false))!;
     } catch (error) {
       // The journal entry stays, so the replay finishes what this attempt started.
       this.scheduleReplay(this.replayDelayMs);
       throw error;
     }
+    if (attempt.retry) this.scheduleReplay(this.replayDelayMs);
+    return attempt.result;
   }
 
   /**
@@ -1073,7 +1112,7 @@ export class FilesystemUsageStore {
    * when the attempt returns, under the same locks as its last change, so it is there whenever a date may be left
    * half-restored. A replay does nothing once its entry is gone or turned into an abandon, and returns null.
    */
-  private async revertRun(request: RevertJournalEntry, replay: boolean): Promise<RevertResult | null> {
+  private async revertRun(request: RevertJournalEntry, replay: boolean): Promise<RevertAttempt | null> {
     const { runId, hostIds } = request;
     const runDir = join(this.dataRoot, SNAPSHOTS_DIR, snapshotRunFolder(runId));
     const found = await this.withSnapshotLock(async () => {
@@ -1087,7 +1126,7 @@ export class FilesystemUsageStore {
     for (const target of found.dates) if (target.entry.revertPhase === "done") result.restored.push({ hostId: target.hostId, date: target.date });
     if (open.length === 0) {
       await this.withSnapshotLock(() => this.journalRemove(request));
-      return result;
+      return { result, retry: false };
     }
     // A date an earlier attempt finished means this revert has already changed the run's dates on these hosts.
     const started = open.length < found.dates.length;
@@ -1116,77 +1155,115 @@ export class FilesystemUsageStore {
   }
 
   /**
-   * For an explicit attempt, record the request in the journal if it is not there yet, and return true. For a replay,
-   * true only while its entry is still there and not turned into an abandon. The caller holds the snapshot lock.
+   * For an explicit attempt, record the request in the journal if it is not there yet, and return true; while an
+   * abandon of the run is journaled, throw RevertAbandoningError instead, before anything changes. For a replay, true
+   * only while its entry is still there and not turned into an abandon. The caller holds the snapshot lock.
    */
   private async journalHas(request: RevertJournalEntry, replay: boolean): Promise<boolean> {
     if (replay) return (await readJournalFile(this.journalPath())).some((entry) => sameRevertRequest(entry, request));
-    await this.journalUpdate((entries) => entries.some((entry) => sameRevertRequest(entry, request)) ? null : [...entries, { ...request, attempts: 0 }]);
+    await this.journalUpdate((entries) => {
+      if (entries.some((entry) => entry.abandoning && entry.runId === request.runId)) throw new RevertAbandoningError(request.runId);
+      return entries.some((entry) => sameRevertRequest(entry, request)) ? null : [...entries, { ...request, attempts: 0 }];
+    });
+    // A new attempt: its entry is the replay's to run again if it fails.
+    this.finishedReverts.delete(revertRequestKey(request));
     return true;
   }
 
   /**
    * Take a revert out of the journal once an attempt returns. The caller holds the snapshot lock. A failure is logged and
-   * leaves the entry for the next replay, which finds nothing left to do and removes it: the attempt itself succeeded.
+   * remembered: the replay then only removes the entry, and never runs the revert again (after a restart it does, and
+   * a date written since is then a conflict, as on any retry).
    */
   private async journalRemove(request: RevertJournalEntry): Promise<void> {
     try {
       await this.journalUpdate((entries) => entries.some((entry) => sameRevertRequest(entry, request)) ? entries.filter((entry) => !sameRevertRequest(entry, request)) : null);
     } catch (error) {
       this.log(`Could not remove the revert of run ${request.runId} from the revert journal: ${error instanceof Error ? error.message : String(error)}`);
+      this.finishedReverts.add(revertRequestKey(request));
       this.scheduleReplay(this.replayDelayMs);
     }
   }
 
   /**
    * Replay the revert journal now: finish every journaled revert with its recorded options, and every journaled abandon.
-   * The server calls this once at start. A replay that throws adds one to its entry's `attempts`, is logged, and is
-   * tried again after a wait that doubles with each attempt. Ingests never wait for a replay: a date it is restoring
+   * The server calls this once at start. A replay that throws, or leaves a date whose marker it could not read, adds one
+   * to its entry's `attempts`, is logged, and is tried again after a wait that doubles with each attempt. A call while a
+   * replay runs makes it read the journal again once it is done. Ingests never wait for a replay: a date it is restoring
    * fails at once (DateBusyError), and every other date is written as usual.
    */
   replayReverts(): Promise<void> {
-    if (this.replaying) return this.replaying;
-    this.replaying = this.replayJournal().finally(() => {
+    if (this.replaying) {
+      this.replayAgain = true;
+      return this.replaying;
+    }
+    this.replaying = (async () => {
+      do {
+        this.replayAgain = false;
+        await this.replayJournal();
+      } while (this.replayAgain);
+    })().finally(() => {
       this.replaying = null;
     });
     return this.replaying;
+  }
+
+  private replayBackoff(attempts: number): number {
+    return revertReplayDelay(this.replayDelayMs, attempts);
   }
 
   private async replayJournal(): Promise<void> {
     let entries: RevertJournalEntry[];
     try {
       entries = await this.withSnapshotLock(() => readJournalFile(this.journalPath()));
+      this.journalReadFailures = 0;
     } catch (error) {
-      this.log(`Could not read the revert journal: ${error instanceof Error ? error.message : String(error)}`);
-      this.scheduleReplay(this.replayDelayMs);
+      this.journalReadFailures++;
+      this.log(`Could not read the revert journal (attempt ${this.journalReadFailures}): ${error instanceof Error ? error.message : String(error)}`);
+      this.scheduleReplay(this.replayBackoff(this.journalReadFailures));
       return;
     }
     let failedAttempts = 0;
     for (const entry of entries) {
       const what = entry.abandoning ? `abandon of the revert of run ${entry.runId}` : `revert of run ${entry.runId} on ${entry.hostIds.join(", ")}`;
+      const key = entry.abandoning ? JSON.stringify(["abandon", entry.runId]) : revertRequestKey(entry);
+      const failed = async (reason: string) => {
+        const attempts = Math.max(entry.attempts, this.replayFailures.get(key) ?? 0) + 1;
+        this.replayFailures.set(key, attempts);
+        failedAttempts = Math.max(failedAttempts, attempts);
+        this.log(`Replay of the ${what} ${reason} (attempt ${attempts})`);
+        const same = (other: RevertJournalEntry) => entry.abandoning ? other.abandoning === true && other.runId === entry.runId : sameRevertRequest(other, entry);
+        await this.withSnapshotLock(() => this.journalUpdate((current) => current.some(same) ? current.map((other) => same(other) ? { ...other, attempts: other.attempts + 1 } : other) : null))
+          .catch((journalError) => this.log(`Could not record the failed replay in the revert journal: ${journalError instanceof Error ? journalError.message : String(journalError)}`));
+      };
       try {
         if (entry.abandoning) {
           const result = await this.abandonRun(entry.runId, true);
+          this.replayFailures.delete(key);
           if (result) this.log(`Finished the ${what}`);
           continue;
         }
-        const result = await this.revertRun(entry, true);
-        if (!result) continue;
+        if (this.finishedReverts.has(revertRequestKey(entry))) {
+          // The revert returned; only its journal entry is left to remove.
+          await this.withSnapshotLock(() => this.journalUpdate((current) => current.some((other) => sameRevertRequest(other, entry)) ? current.filter((other) => !sameRevertRequest(other, entry)) : null));
+          this.finishedReverts.delete(revertRequestKey(entry));
+          continue;
+        }
+        const attempt = await this.revertRun(entry, true);
+        if (!attempt) continue;
+        if (!attempt.retry) this.replayFailures.delete(key);
+        const { result } = attempt;
         if (result.refused) {
           this.log(`Replayed the ${what}: refused, no date changed; ${result.conflicts.length} conflicting date(s)`);
         } else {
           this.log(`Replayed the ${what}: ${result.restored.length} restored, ${result.skipped.length} skipped, ${result.busy.length} busy, ${result.missing.length} missing`);
         }
+        if (attempt.retry) await failed("left a date whose write marker could not be read");
       } catch (error) {
-        const attempts = entry.attempts + 1;
-        failedAttempts = Math.max(failedAttempts, attempts);
-        this.log(`Replay of the ${what} failed (attempt ${attempts}): ${error instanceof Error ? error.message : String(error)}`);
-        const same = (other: RevertJournalEntry) => entry.abandoning ? other.abandoning === true && other.runId === entry.runId : sameRevertRequest(other, entry);
-        await this.withSnapshotLock(() => this.journalUpdate((current) => current.some(same) ? current.map((other) => same(other) ? { ...other, attempts: other.attempts + 1 } : other) : null))
-          .catch((journalError) => this.log(`Could not record the failed replay in the revert journal: ${journalError instanceof Error ? journalError.message : String(journalError)}`));
+        await failed(`failed: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
-    if (failedAttempts > 0) this.scheduleReplay(Math.min(this.replayDelayMs * 2 ** (failedAttempts - 1), REVERT_REPLAY_MAX_DELAY_MS));
+    if (failedAttempts > 0) this.scheduleReplay(this.replayBackoff(failedAttempts));
   }
 
   /** Replay the journal after `delay` ms, unless a replay is already due sooner. The timer does not keep the process up. */
@@ -1338,7 +1415,7 @@ export class FilesystemUsageStore {
    * when the attempt returns, unless a date is left busy with this revert's marker that no attempt can finish (its
    * captured files are lost): that takes an abandon, which removes the entry.
    */
-  private async revertLocked(request: RevertJournalEntry, runDir: string, dates: RevertDate[], startedBefore: boolean, result: RevertResult): Promise<RevertResult> {
+  private async revertLocked(request: RevertJournalEntry, runDir: string, dates: RevertDate[], startedBefore: boolean, result: RevertResult): Promise<RevertAttempt> {
     const { runId, skipConflicts } = request;
     let leftBusy = false;
     const plan: Array<RevertDate & { entry: SnapshotEntry; finishOnly: boolean }> = [];
@@ -1416,7 +1493,7 @@ export class FilesystemUsageStore {
     if (result.conflicts.length > 0 && !started && !skipConflicts) {
       if (unreadMarker !== null) throw unreadMarker;
       await this.journalRemove(request);
-      return { ...result, refused: true, restorable: plan.map(({ hostId, date }) => ({ hostId, date })) };
+      return { result: { ...result, refused: true, restorable: plan.map(({ hostId, date }) => ({ hostId, date })) }, retry: false };
     }
     result.skipped = result.conflicts;
     result.conflicts = [];
@@ -1436,8 +1513,10 @@ export class FilesystemUsageStore {
       this.toolDiscovery = null;
     }
     result.restored.sort((a, b) => `${a.hostId}/${a.date}`.localeCompare(`${b.hostId}/${b.date}`));
-    if (!leftBusy) await this.journalRemove(request);
-    return result;
+    // A date whose marker could not be read may be this revert's own, half-restored: the entry stays for the replay.
+    const retry = unreadMarker !== null;
+    if (!leftBusy && !retry) await this.journalRemove(request);
+    return { result, retry };
   }
 
   private async capturedFilesPresent(captured: string, files: string[]): Promise<boolean> {
