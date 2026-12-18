@@ -79,6 +79,7 @@ test("a cold run captures the date's files, as links, before its first write", a
       files: ["codex.json", "raw.json"],
       before: { runId: "before", generatedAt: "2026-09-17T00:00:00.000Z" },
       beforePending: null,
+      capturedPending: false,
       writes: [{ runId: "refresh", generatedAt: "2026-09-18T10:00:00.000Z" }],
     });
     const captured = join(snapDir(root, "refresh"), "cap-1");
@@ -135,6 +136,7 @@ test("a run captures again after another run writes the date, and keeps one comp
       files: ["codex.json", "raw.json"],
       before: { runId: "other", generatedAt: "2026-09-18T10:30:00.000Z" },
       beforePending: null,
+      capturedPending: false,
       writes: [{ runId: "run", generatedAt: "2026-09-18T11:00:00.000Z" }],
     });
     assert.deepEqual(await readdir(snapDir(root, "run")), ["cap-2", "entry.json"], "the old capture is gone");
@@ -161,6 +163,7 @@ test("another run's interrupted write is captured with its marker, and an unread
     await store.ingest(cold("run", [["codex", 2]]));
     let entry = await readJsonFile(join(snapDir(root, "run"), "entry.json"));
     assert.deepEqual(entry.beforePending, marker);
+    assert.equal(entry.capturedPending, true);
     assert.deepEqual(await readJsonFile(join(snapDir(root, "run"), "cap-1", ".pending")), marker);
     assert.deepEqual(entry.files, ["codex.json", "raw.json"], ".pending is not a usage file");
 
@@ -170,6 +173,7 @@ test("another run's interrupted write is captured with its marker, and an unread
     entry = await readJsonFile(join(snapDir(root, "run"), "entry.json"));
     assert.equal(entry.dir, "cap-2");
     assert.equal(entry.beforePending, null);
+    assert.equal(entry.capturedPending, true, "an unreadable marker is captured too");
     assert.equal(await readFile(join(snapDir(root, "run"), "cap-2", ".pending"), "utf8"), "{not json");
     assert.equal(await exists(join(dayDir(root), ".pending")), false);
   });
@@ -384,7 +388,7 @@ test("a manual run captures an empty date, and a date its own earlier write hold
   await withStore(async (store, root) => {
     await store.ingest(cold("manual", [["codex", 1]]));
     assert.deepEqual(await readJsonFile(join(snapDir(root, "manual"), "entry.json")), {
-      dir: "cap-1", files: [], before: null, beforePending: null, writes: [{ runId: "manual", generatedAt: "2026-09-18T10:00:00.000Z" }],
+      dir: "cap-1", files: [], before: null, beforePending: null, capturedPending: false, writes: [{ runId: "manual", generatedAt: "2026-09-18T10:00:00.000Z" }],
     });
     // A write from before snapshots existed (no entry) is captured too: only a scheduled run skips its own output.
     await store.ingest(cold("legacy", [["codex", 1]], { date: "2026-09-11" }), { scheduled: true });

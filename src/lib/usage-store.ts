@@ -272,10 +272,17 @@ async function ensurePrivateDirectory(path: string): Promise<void> {
   await chmod(path, 0o700);
 }
 
+/** Write `contents` to a new temp file in `directory`. A failure after the file was created removes it. */
 async function writeTempFile(directory: string, contents: string | Buffer): Promise<string> {
   const path = join(directory, `.tmp-${randomUUID()}`);
-  await writeFile(path, contents, { encoding: "utf8", mode: 0o600, flag: "wx" });
-  await chmod(path, 0o600);
+  try {
+    await writeFile(path, contents, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    await chmod(path, 0o600);
+  } catch (error) {
+    // EEXIST: the name was taken, so the file is not this call's to remove.
+    if (errorCode(error) !== "EEXIST") await rm(path, { force: true }).catch(() => undefined);
+    throw error;
+  }
   return path;
 }
 
@@ -468,6 +475,11 @@ export type SnapshotEntry = {
    * (as `.pending`) whenever the date had one, including an unreadable one, whose parsed marker here is null.
    */
   beforePending: PendingMarker | null;
+  /**
+   * True when the captured folder holds the date's `.pending`. Entries written before this field lack it; for them a
+   * non-null `beforePending` says the same, and an unreadable captured marker cannot be told from none.
+   */
+  capturedPending?: boolean;
   /** Every identity this run has started writing to the date since the capture. */
   writes: Array<NonNullable<RunIdentity>>;
   /** Set by a revert: "files" once the captured files are back, "done" when the date is finished. */
@@ -562,6 +574,7 @@ async function readSnapshotEntry(path: string): Promise<SnapshotEntry | null> {
     || !Array.isArray(value.files) || !value.files.every((name) => typeof name === "string")
     || !(value.before === null || isIdentity(value.before))
     || !(value.beforePending === null || isPendingMarker(value.beforePending))
+    || (value.capturedPending !== undefined && typeof value.capturedPending !== "boolean")
     || !Array.isArray(value.writes) || !value.writes.every(isIdentity)
     || (value.revertPhase !== undefined && value.revertPhase !== "files" && value.revertPhase !== "done")) {
     throw new Error(`Invalid snapshot entry ${path}`);
@@ -594,7 +607,7 @@ async function writeJsonFile(directory: string, path: string, value: unknown): P
 
 /**
  * True when the date folder's non-hot `*.json` files are exactly `files`, each the same file (inode) as its link in
- * the captured folder. A file captured as a copy never matches, so such a date is captured again: correct, if wasteful.
+ * the captured folder or, where the capture had to copy, a regular file with the same bytes as the copy.
  */
 async function unchangedSinceCapture(directory: string, captured: string, files: string[]): Promise<boolean> {
   let names: string[];
@@ -608,7 +621,13 @@ async function unchangedSinceCapture(directory: string, captured: string, files:
   if (names.length !== files.length || names.some((name, index) => name !== [...files].sort()[index])) return false;
   for (const name of names) {
     const [live, kept] = await Promise.all([lstat(join(directory, name)), lstat(join(captured, name)).catch(() => null)]);
-    if (!kept || live.ino !== kept.ino || live.dev !== kept.dev) return false;
+    if (!kept) return false;
+    if (live.ino === kept.ino && live.dev === kept.dev) continue;
+    // A copy, or a file written since. Compare contents, reading only regular files: a pipe or device could block.
+    const target = live.isSymbolicLink() ? await stat(join(directory, name)).catch(() => null) : live;
+    if (!target?.isFile() || !kept.isFile() || target.size !== kept.size) return false;
+    const [liveBytes, keptBytes] = await Promise.all([readFile(join(directory, name)), readFile(join(captured, name))]);
+    if (!liveBytes.equals(keptBytes)) return false;
   }
   return true;
 }
@@ -635,7 +654,7 @@ async function captureDirs(dateDir: string): Promise<Array<{ name: string; n: nu
  * from the capture folder, or show its target's later content. A link whose target is gone holds no usage a reader
  * could see, so it is left out.
  */
-async function captureFiles(source: string, target: string): Promise<string[]> {
+async function captureFiles(source: string, target: string): Promise<{ files: string[]; pending: boolean }> {
   let entries: import("node:fs").Dirent[];
   try {
     entries = await readdir(source, { withFileTypes: true });
@@ -647,6 +666,7 @@ async function captureFiles(source: string, target: string): Promise<string[]> {
   const links = new Set(captured.filter((entry) => entry.isSymbolicLink()).map((entry) => entry.name));
   const names = [...captured.map((entry) => entry.name).sort(), ...entries.some((entry) => entry.isFile() && entry.name === PENDING_FILE) ? [PENDING_FILE] : []];
   const files: string[] = [];
+  let pending = false;
   await mkdir(target, { mode: 0o700 });
   await chmod(target, 0o700);
   for (const name of names) {
@@ -670,9 +690,10 @@ async function captureFiles(source: string, target: string): Promise<string[]> {
         await copy();
       }
     }
-    if (name !== PENDING_FILE) files.push(name);
+    if (name === PENDING_FILE) pending = true;
+    else files.push(name);
   }
-  return files;
+  return { files, pending };
 }
 
 function newestSnapshot<T extends { generatedAt: string }>(snapshots: Array<T | null>): T | null {
@@ -859,9 +880,9 @@ export class FilesystemUsageStore {
     const existing = await captureDirs(dateDir);
     const dir = `cap-${Math.max(0, ...existing.map((folder) => folder.n)) + 1}`;
     try {
-      const files = await captureFiles(directory, join(dateDir, dir));
+      const { files, pending: capturedPending } = await captureFiles(directory, join(dateDir, dir));
       // An unreadable marker is null here; the captured folder keeps the file itself.
-      const entry: SnapshotEntry = { dir, files, before: current, beforePending: pending.marker, writes: [identity] };
+      const entry: SnapshotEntry = { dir, files, before: current, beforePending: pending.marker, capturedPending, writes: [identity] };
       await writeJsonFile(dateDir, entryPath, entry);
     } catch (error) {
       // The entry's rename can land and its chmod still fail: then the new folder is the snapshot and stays.
@@ -1037,7 +1058,8 @@ export class FilesystemUsageStore {
         plan.push({ hostId, date, entry, finishOnly: true });
         continue;
       }
-      if (!(await this.capturedFilesPresent(join(dateDir, entry.dir), entry.files))) {
+      const capturedPending = entry.capturedPending ?? entry.beforePending !== null;
+      if (!(await this.capturedFilesPresent(join(dateDir, entry.dir), capturedPending ? [...entry.files, PENDING_FILE] : entry.files))) {
         this.log(`Snapshot of run ${runId} on ${hostId} for ${date} has lost captured files; the date cannot be restored`);
         result.missing.push({ hostId, date });
         continue;
@@ -1092,10 +1114,14 @@ export class FilesystemUsageStore {
   }
 
   /**
-   * Has something other than this run written the date since its capture? Not when raw.json is the captured one or
-   * one of this run's cold writes, and the date's marker is none, this run's own cold ingest marker, or the captured
-   * marker with every file still the captured one (an earlier write of this run that failed before changing anything
-   * puts the captured marker back).
+   * Has something other than this run written the date since its capture? The same rule as a capture's (see capture):
+   * - no marker: not if raw.json is one of this run's cold writes (its write was the last to finish), or the captured
+   *   identity with every file still the captured one. The captured identity alone is not enough: the run that wrote
+   *   it may have written again since, keeping other runs' files beside it.
+   * - this run's own cold ingest marker: not if raw.json is this run's or the captured one (its attempt was the last
+   *   to start, since any other would have replaced the marker).
+   * - any other marker: not if it is the captured marker and raw.json and every file are still the captured ones (an
+   *   earlier write of this run that failed before changing anything puts the captured marker back).
    */
   private async revertConflict(hostId: string, date: string, directory: string, captured: string, entry: SnapshotEntry, pending: PendingFile): Promise<RevertConflict | null> {
     const rawPath = join(directory, "raw.json");
@@ -1113,9 +1139,13 @@ export class FilesystemUsageStore {
     const runId = readable && isObject(raw) && typeof raw.runId === "string" ? raw.runId : null;
     const category = readable && isObject(raw) && typeof raw.category === "string" ? raw.category : null;
     const ours = (identity: RunIdentity, cold: boolean) => cold && identity !== null && entry.writes.some((write) => sameIdentity(write, identity));
-    const rawKnown = readable && (ours(current, category === "cold") || sameIdentity(current, entry.before));
+    const currentOurs = ours(current, category === "cold");
+    const rawKnown = readable && (currentOurs || sameIdentity(current, entry.before));
     if (!rawKnown) return { hostId, date, reason: "newer-write", runId, category };
-    if (pending.bytes === null) return null;
+    if (pending.bytes === null) {
+      if (currentOurs || await unchangedSinceCapture(directory, captured, entry.files)) return null;
+      return { hostId, date, reason: "newer-write", runId, category };
+    }
     const marker = pending.marker;
     if (marker?.kind === "ingest" && ours({ runId: marker.runId, generatedAt: marker.generatedAt }, marker.category === "cold")) return null;
     const capturedPending = await readFile(join(captured, PENDING_FILE)).catch((error) => {
@@ -1128,7 +1158,7 @@ export class FilesystemUsageStore {
   }
 
   /**
-   * Revert step 5 up to the files: hold the date, write this revert's marker, put the captured files back (usage files
+   * Revert step 5 up to the files: write this revert's marker, hold the date, put the captured files back (usage files
    * and archives first, raw.json last, as an ingest commits), delete the others, then record the phase. Each file is
    * copied to a temp file and renamed into place: renaming a link of the same inode over the target would do nothing.
    * raw.hot.json and `.tmp-*` files are never touched. Repeating it after a stop partway gives the same result.
@@ -1136,9 +1166,11 @@ export class FilesystemUsageStore {
   private async restoreDate(runId: string, hostId: string, date: string, dateDir: string, entry: SnapshotEntry): Promise<void> {
     const directory = datePath(this.dataRoot, hostId, date);
     const captured = join(dateDir, entry.dir);
-    await this.addHold(hostId, date);
+    // The marker first: a stop after it leaves the date busy, and a retry restores it again, hold included. A hold
+    // written first would outlive a failed marker write and keep scheduled runs off a date the revert never changed.
     await this.ensureDateDirectory(hostId, date);
     await writeMarkerFile(directory, join(directory, PENDING_FILE), `${JSON.stringify({ kind: "revert", runId } satisfies PendingMarker)}\n`);
+    await this.addHold(hostId, date);
     const temps: string[] = [];
     const put = async (name: string) => {
       const temp = await writeTempFile(directory, await readFile(join(captured, name)));
@@ -1163,7 +1195,7 @@ export class FilesystemUsageStore {
    * Revert step 5, the rest: put back the marker the captured state had (an interrupted write's, kept so it stays
    * detectable), or remove this revert's, then remove the folder if it is empty and record the date as done. If the
    * marker is no longer this revert's, an earlier attempt already swapped it and a later write may have followed; the
-   * date is left as it is.
+   * date's files are left as they are.
    */
   private async finishRestore(runId: string, hostId: string, date: string, dateDir: string, entry: SnapshotEntry): Promise<void> {
     const directory = datePath(this.dataRoot, hostId, date);
@@ -1176,10 +1208,12 @@ export class FilesystemUsageStore {
       });
       if (capturedPending) await writeMarkerFile(directory, pendingPath, capturedPending);
       else await rm(pendingPath, { force: true });
-      await rmdir(directory).catch((error) => {
-        if (errorCode(error) !== "ENOTEMPTY" && errorCode(error) !== "EEXIST" && errorCode(error) !== "ENOENT") throw error;
-      });
     }
+    // On every attempt, as an earlier one may have stopped between the marker and here. A folder a later write filled
+    // is not empty and stays.
+    await rmdir(directory).catch((error) => {
+      if (errorCode(error) !== "ENOTEMPTY" && errorCode(error) !== "EEXIST" && errorCode(error) !== "ENOENT") throw error;
+    });
     await writeJsonFile(dateDir, join(dateDir, "entry.json"), { ...entry, revertPhase: "done" } satisfies SnapshotEntry);
   }
 
