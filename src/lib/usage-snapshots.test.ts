@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
+import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -552,6 +553,16 @@ test("a scheduled run treats a date holding only links with no content as empty"
     await symlink(join(root, "target.data"), join(dayDir(root), "grok.json"));
     await store.ingest(cold("scheduled-2026-09-11", [["opencode", 2]]), { scheduled: true });
     assert.ok((await readJsonFile(join(snapDir(root, "scheduled-2026-09-11"), "entry.json"))).files.includes("grok.json"));
+  });
+});
+
+test("a symbolic link to a named pipe is left out instead of blocking the capture", { skip: process.platform === "win32", timeout: 20_000 }, async () => {
+  await withStore(async (store, root) => {
+    await store.ingest(cold("before", [["claude", 1]]));
+    execFileSync("mkfifo", [join(root, "pipe")]);
+    await symlink(join(root, "pipe"), join(dayDir(root), "codex.json"));
+    await store.ingest(cold("run", [["claude", 2]]));
+    assert.deepEqual((await readJsonFile(join(snapDir(root, "run"), "entry.json"))).files, ["claude.json", "raw.json"]);
   });
 });
 
