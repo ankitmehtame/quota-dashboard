@@ -509,11 +509,14 @@ export type SnapshotEntry = {
   /**
    * Set by a forced revert before it changes a conflicting date: the undo run that saved the date as the revert found
    * it. A later attempt reuses it only while the date is still exactly what the undo run saved; once anything was
-   * written there since, the date is saved again in a new undo run. Until a restore of the date starts, the save is
-   * provisional: a later attempt that saves the date again, or restores it plainly, removes it, and so does abandonRevert.
-   * With `revertPhase` "abandoned", a restore did start after the save, so the undo run keeps it.
+   * written there since, the date is saved again in a new undo run.
+   * - `provisional`: no restore of the date has started since the save. A later attempt that saves the date again, or
+   *   restores it plainly, removes the save, and so do abandonRevert and a forced request that finishes without
+   *   restoring the date. Cleared once the date is done, or by abandonRevert when it stops a restore that started.
+   * - `replaces`: with `provisional`, the earlier save this one supersedes once its restore starts: a save whose restore
+   *   was abandoned. If the provisional save is removed instead, the entry names the earlier save again.
    */
-  forced?: { undoRunId: string };
+  forced?: { undoRunId: string; provisional?: true; replaces?: string };
   /**
    * Undo entries only: the date as the forced restore of `runId` leaves it, linked into the `left` folder (`files` and
    * whether it holds a `.pending`). Reverting the undo run conflicts unless the date is still exactly that, and leaves
@@ -540,8 +543,12 @@ export type RevertDate = { hostId: string; date: string };
 
 /** A date written since the run's capture by something other than the run. */
 export type RevertConflict = RevertDate & {
-  /** "newer-write": raw.json is another run's. "interrupted-write": another write's marker is there, or an unreadable one. */
-  reason: "newer-write" | "interrupted-write";
+  /**
+   * "newer-write": raw.json is another run's. "interrupted-write": another write's marker is there, or an unreadable
+   * one, or a forced restore of the date was abandoned partway. "superseded", reverting an undo run only: a later forced
+   * attempt of the same revert saved the date again and restored it, so that later undo run comes first.
+   */
+  reason: "newer-write" | "interrupted-write" | "superseded";
   /** The date's current raw.json run and category, null when there is none or it cannot be read. */
   runId: string | null;
   category: string | null;
@@ -611,7 +618,8 @@ export type RevertResult = {
   conflicts: RevertConflict[];
   /**
    * When not refused: conflicting dates left as they are. With `force`, only dates that could not be saved first: one
-   * whose write marker could not be read, or that could not be checked.
+   * whose write marker could not be read, or that could not be checked. Reverting an undo run, also each "superseded"
+   * date without `force`, refused or not: such a date never refuses the revert.
    */
   skipped: RevertConflict[];
   /**
@@ -639,6 +647,27 @@ export type RevertResult = {
 };
 
 type SnapshotHost = { lastWriteAt: string; prunedAt?: string; prunedDates?: string[] };
+
+function isUndoRunId(value: unknown): value is string {
+  return typeof value === "string" && value.startsWith(UNDO_RUN_PREFIX);
+}
+
+/** The save an entry names whose restore started, if any: a provisional save's `replaces`, or a settled one. */
+function spentSave(entry: SnapshotEntry): string | undefined {
+  return entry.forced?.provisional ? entry.forced.replaces : entry.forced?.undoRunId;
+}
+
+/** The entry without the save it names, provisional or not, as it stands once a restore of the date has started. */
+function settled(entry: SnapshotEntry): SnapshotEntry {
+  return entry.forced ? { ...entry, forced: { undoRunId: entry.forced.undoRunId } } : entry;
+}
+
+/** The entry once its provisional save is removed: it names the save that one would have replaced, or none. */
+function withoutProvisional(entry: SnapshotEntry): SnapshotEntry {
+  const { forced: _provisional, ...rest } = entry;
+  const spent = spentSave(entry);
+  return spent ? { ...rest, forced: { undoRunId: spent } } : rest;
+}
 
 function errorCode(error: unknown): unknown {
   return error && typeof error === "object" && "code" in error ? error.code : undefined;
@@ -691,7 +720,9 @@ async function readSnapshotEntry(path: string): Promise<SnapshotEntry | null> {
     || (value.capturedPending !== undefined && typeof value.capturedPending !== "boolean")
     || !Array.isArray(value.writes) || !value.writes.every(isIdentity)
     || (value.revertPhase !== undefined && value.revertPhase !== "files" && value.revertPhase !== "done" && value.revertPhase !== "abandoned")
-    || (value.forced !== undefined && !(isObject(value.forced) && typeof value.forced.undoRunId === "string" && value.forced.undoRunId.startsWith(UNDO_RUN_PREFIX)))
+    || (value.forced !== undefined && !(isObject(value.forced) && isUndoRunId(value.forced.undoRunId)
+      && (value.forced.provisional === undefined || value.forced.provisional === true)
+      && (value.forced.replaces === undefined || (value.forced.provisional === true && isUndoRunId(value.forced.replaces)))))
     || (value.left !== undefined && !(isObject(value.left) && typeof value.left.runId === "string"
       && Array.isArray(value.left.files) && value.left.files.every((name) => typeof name === "string") && typeof value.left.pending === "boolean"))) {
     throw new Error(`Invalid snapshot entry ${path}`);
@@ -1565,15 +1596,23 @@ export class FilesystemUsageStore {
           // A date a forced attempt saved and never started to restore: nothing will restore it now, so its undo run
           // must not put back what it saved. The save goes first; a stop between the two leaves an entry naming an
           // undo run with nothing for the date, which a later forced attempt treats as stale.
-          if (entry.forced && entry.revertPhase === undefined) {
-            await this.dropUndoDate(entry.forced.undoRunId, hostId, date);
-            const { forced: _provisional, ...plain } = entry;
-            await writeJsonFile(dateDir, join(dateDir, "entry.json"), plain);
+          // The entry then names the save this one would have replaced, if any. A save that cannot be read is left,
+          // with the entry, for the replay, and the other dates go on.
+          if (entry.forced?.provisional) {
+            try {
+              await this.dropUndoDate(entry.forced.undoRunId, hostId, date);
+            } catch (error) {
+              this.log(`Could not remove the save of ${hostId} for ${date} in undo run ${entry.forced.undoRunId}: ${error instanceof Error ? error.message : String(error)}; the replay tries it again`);
+              unreadable.push({ hostId, date });
+              continue;
+            }
+            await writeJsonFile(dateDir, join(dateDir, "entry.json"), withoutProvisional(entry));
           }
           continue;
         }
-        // The phase first: a stop between the two leaves the marker, so the date is still found by the next attempt.
-        if (entry.revertPhase !== "abandoned") await writeJsonFile(dateDir, join(dateDir, "entry.json"), { ...entry, revertPhase: "abandoned" } satisfies SnapshotEntry);
+        // The phase first: a stop between the two leaves the marker, so the date is still found by the next attempt. A
+        // provisional save stops being one: the restore started, so its undo run holds what it overwrote.
+        if (entry.revertPhase !== "abandoned" || entry.forced?.provisional) await writeJsonFile(dateDir, join(dateDir, "entry.json"), { ...settled(entry), revertPhase: "abandoned" } satisfies SnapshotEntry);
         if (ownMarker) await rm(pendingPath, { force: true });
         await rmdir(directory).catch((error) => {
           if (errorCode(error) !== "ENOTEMPTY" && errorCode(error) !== "EEXIST" && errorCode(error) !== "ENOENT") throw error;
@@ -1684,7 +1723,7 @@ export class FilesystemUsageStore {
     // `dropUndo`: an undo run an earlier forced attempt saved the date in, before stopping short of any change to it. It
     // no longer holds what the date has, and no restore followed it, so its entry for the date goes, before the date's
     // entry stops naming it: once it does, no later attempt would know to remove it.
-    // `strip`: the entry no longer names its undo run, written before the restore starts.
+    // `strip`: the entry no longer names its provisional save, written before the restore starts.
     const plan: Array<RevertDate & { entry: SnapshotEntry; finishOnly: boolean; dropUndo?: string; strip?: boolean }> = [];
     // With force: conflicting dates to save in an undo run before any date changes.
     const toForce: Array<RevertDate & { entry: SnapshotEntry; dateDir: string; dropUndo?: string }> = [];
@@ -1753,16 +1792,28 @@ export class FilesystemUsageStore {
         plan.push({ hostId, date, entry, finishOnly: false });
         continue;
       }
+      let superseded = false;
       if (entry.left) {
-        // An undo run's save whose forced restore has not started: that revert may still restore the date, or remove the
-        // save. Until then the undo run leaves the date alone, as if that revert were restoring it.
-        const provisional = await this.provisionalSave(entry.left.runId, runId, hostId, date).catch((error) => {
+        // An undo run's save whose forced restore has not started, or that a newer provisional save may still replace:
+        // that revert may still restore the date, or remove the save. Until then the undo run leaves the date alone, as
+        // if that revert were restoring it. A save a later restore superseded is skipped unless forced: undoing the
+        // later undo run comes first, and this one would put back an older state over it.
+        const source = await this.saveSource(entry.left.runId, runId, hostId, date).catch((error) => {
           this.log(`Could not read the entry of run ${entry.left!.runId} on ${hostId} for ${date}: ${error instanceof Error ? error.message : String(error)}`);
-          return true;
+          return "pending" as const;
         });
-        if (provisional) {
+        if (source === "pending") {
           result.busy.push({ hostId, date, runId: entry.left.runId });
           continue;
+        }
+        if (source === "superseded") {
+          const conflict: RevertConflict = { hostId, date, reason: "superseded", runId: null, category: null };
+          if (!force) {
+            // Straight to `skipped`: an older save is no reason to refuse the dates this undo run can restore.
+            result.skipped.push(conflict);
+            continue;
+          }
+          superseded = true;
         }
       }
       if (force && entry.forced) {
@@ -1781,17 +1832,20 @@ export class FilesystemUsageStore {
       // Any error while checking a date is a conflict for that date alone: it is not known to be unchanged. Force does not
       // take such a date either: what it holds could not be checked, so it is not known to be safe to save.
       let checked = true;
-      const conflict = await this.revertConflict(hostId, date, directory, captured, entry, pending).catch((error): RevertConflict => {
-        this.log(`Could not check ${hostId} on ${date} for later writes: ${error instanceof Error ? error.message : String(error)}`);
-        checked = false;
-        return { hostId, date, reason: "newer-write", runId: null, category: null };
-      });
-      // An abandoned date had a restore start after the save: the undo run then holds what that restore overwrote.
-      const dropUndo = entry.forced && entry.revertPhase !== "abandoned" ? entry.forced.undoRunId : undefined;
+      // A forced restore abandoned partway may have left the date a mix of what it found and what it restored, which no
+      // check of raw.json can tell from this run's own write: it is a conflict, and force saves it again.
+      const conflict = superseded ? { hostId, date, reason: "superseded" as const, runId: null, category: null }
+        : entry.revertPhase === "abandoned" && spentSave(entry) ? { hostId, date, reason: "interrupted-write" as const, runId: null, category: null }
+        : await this.revertConflict(hostId, date, directory, captured, entry, pending).catch((error): RevertConflict => {
+          this.log(`Could not check ${hostId} on ${date} for later writes: ${error instanceof Error ? error.message : String(error)}`);
+          checked = false;
+          return { hostId, date, reason: "newer-write", runId: null, category: null };
+        });
+      // Only a provisional save goes: once a restore started after a save, its undo run holds what that restore overwrote.
+      const dropUndo = entry.forced?.provisional ? entry.forced.undoRunId : undefined;
       if (!conflict) {
-        // Nothing to overwrite.
-        const { forced: _stale, ...plain } = entry;
-        plan.push({ hostId, date, entry: plain, finishOnly: false, dropUndo, strip: entry.forced !== undefined });
+        // Nothing to overwrite. Without a spent save (an abandoned date with one conflicts above), the entry names none.
+        plan.push({ hostId, date, entry: withoutProvisional(entry), finishOnly: false, dropUndo, strip: dropUndo !== undefined });
       } else if (force && checked) toForce.push({ hostId, date, entry, dateDir, dropUndo });
       else result.conflicts.push(conflict);
     }
@@ -1800,7 +1854,8 @@ export class FilesystemUsageStore {
       await this.journalRemove(request);
       return { result: { ...result, refused: true, restorable: plan.map(({ hostId, date }) => ({ hostId, date })) }, retry: false };
     }
-    result.skipped = result.conflicts;
+    // With any superseded dates of an undo run, which went straight to `skipped`.
+    result.skipped = [...result.conflicts, ...result.skipped].sort((a, b) => `${a.hostId}/${a.date}`.localeCompare(`${b.hostId}/${b.date}`));
     result.conflicts = [];
     // Read each host's refill hold before changing any date. An invalid one fails the revert here, not after a date's
     // revert marker is written, which would leave that date busy on every attempt.
@@ -1814,9 +1869,10 @@ export class FilesystemUsageStore {
       // The stale save first: a removal that fails then leaves no empty undo run behind.
       if (target.dropUndo) await this.dropUndoDate(target.dropUndo, target.hostId, target.date);
       undoRunId ??= await this.newUndoRun(runId);
-      // Without "abandoned": the new save is provisional until this restore starts, whatever happened to the last one.
-      const { revertPhase: _abandoned, ...rest } = target.entry;
-      const entry: SnapshotEntry = { ...rest, forced: { undoRunId } };
+      // Provisional until this restore starts. "abandoned" stays: the date may still be a mix of what an earlier restore
+      // left. A spent save stays named, as the one this replaces.
+      const spent = spentSave(target.entry);
+      const entry: SnapshotEntry = { ...target.entry, forced: { undoRunId, provisional: true, ...(spent ? { replaces: spent } : {}) } };
       await writeJsonFile(target.dateDir, join(target.dateDir, "entry.json"), entry);
       await this.captureUndo(undoRunId, runId, target.hostId, target.date, target.dateDir, target.entry);
       plan.push({ hostId: target.hostId, date: target.date, entry, finishOnly: false });
@@ -1842,6 +1898,20 @@ export class FilesystemUsageStore {
     // A date whose marker could not be read may be this revert's own, half-restored: the entry stays for the replay.
     const retry = unreadMarker !== null;
     if (!retry) {
+      // A forced request leaves the journal now, so no attempt of it will restore a date it did not plan (busy, missing,
+      // or not checkable): an earlier attempt's provisional save of such a date goes, as on an abandon. A plain request
+      // of the run is a separate journal entry and leaves the forced one's saves alone.
+      if (force) {
+        const planned = new Set(plan.map(({ hostId, date }) => `${hostId}/${date}`));
+        for (const { hostId, date } of dates) {
+          if (planned.has(`${hostId}/${date}`)) continue;
+          const dateDir = join(runDir, "hosts", hostId, date);
+          const entry = await readSnapshotEntry(join(dateDir, "entry.json"));
+          if (!entry?.forced?.provisional) continue;
+          await this.dropUndoDate(entry.forced.undoRunId, hostId, date);
+          await writeJsonFile(dateDir, join(dateDir, "entry.json"), withoutProvisional(entry));
+        }
+      }
       if (!leftBusy) await this.journalRemove(request);
       // Kept only for the date no attempt can finish: no replay restores what this call reported busy or skipped.
       else await this.journalMarkStuck(request);
@@ -1902,6 +1972,23 @@ export class FilesystemUsageStore {
       saved.pending = true;
     }
     const left = await captureFiles(join(sourceDateDir, source.dir), join(dateDir, LEFT_DIR));
+    // The restore keeps a symbolic link the capture does not cover (see restoreDate), so its content is part of what
+    // it leaves, read now as captureFiles reads one.
+    for (const found of await readdir(directory, { withFileTypes: true }).catch((error) => {
+      if (errorCode(error) === "ENOENT") return [];
+      throw error;
+    })) {
+      if (!isCapturedFile(found) || !found.isSymbolicLink() || source.files.includes(found.name) || !(await linksToFile(join(directory, found.name)))) continue;
+      try {
+        await copyFile(join(directory, found.name), join(dateDir, LEFT_DIR, found.name));
+      } catch (error) {
+        if (!NO_CONTENT_LINK_CODES.has(errorCode(error) as string)) throw error;
+        continue;
+      }
+      await chmod(join(dateDir, LEFT_DIR, found.name), 0o600);
+      left.files.push(found.name);
+    }
+    left.files.sort();
     const entry: SnapshotEntry = {
       dir: "cap-1", files: saved.files, before: identityOf(raw), beforePending: pending.marker, capturedPending: saved.pending,
       writes: [], left: { runId, files: left.files, pending: left.pending },
@@ -1931,13 +2018,18 @@ export class FilesystemUsageStore {
   }
 
   /**
-   * True when `runId`'s entry for the date names `undoRunId` and no restore of the date has started: the save is
-   * provisional. A restore that started leaves the entry's `revertPhase` set, or its marker on the date, which a revert
-   * of the undo run reports as busy anyway. The caller holds the date's lock and the snapshot lock.
+   * Where `undoRunId`'s save of the date stands with the forced revert of `runId` that made it:
+   * - "pending": the save is provisional, or a provisional save may still replace it. A restore that has started but
+   *   not recorded its files leaves that revert's marker on the date, which a revert of the undo run reports as busy.
+   * - "current": the entry names it, settled.
+   * - "superseded": the entry no longer names it: a later save replaced it and that restore started. (A save removed as
+   *   stale or abandoned has no entry left to revert.)
+   * The caller holds the date's lock and the snapshot lock.
    */
-  private async provisionalSave(runId: string, undoRunId: string, hostId: string, date: string): Promise<boolean> {
+  private async saveSource(runId: string, undoRunId: string, hostId: string, date: string): Promise<"pending" | "current" | "superseded"> {
     const source = await readSnapshotEntry(join(this.dataRoot, SNAPSHOTS_DIR, snapshotRunFolder(runId), "hosts", hostId, date, "entry.json"));
-    return source?.forced?.undoRunId === undoRunId && source.revertPhase === undefined;
+    if (source?.forced?.provisional && (source.forced.undoRunId === undoRunId || source.forced.replaces === undoRunId)) return "pending";
+    return source?.forced?.undoRunId === undoRunId ? "current" : "superseded";
   }
 
   /**
@@ -2074,7 +2166,7 @@ export class FilesystemUsageStore {
     await rmdir(directory).catch((error) => {
       if (errorCode(error) !== "ENOTEMPTY" && errorCode(error) !== "EEXIST" && errorCode(error) !== "ENOENT") throw error;
     });
-    await writeJsonFile(dateDir, join(dateDir, "entry.json"), { ...entry, revertPhase: "done" } satisfies SnapshotEntry);
+    await writeJsonFile(dateDir, join(dateDir, "entry.json"), { ...settled(entry), revertPhase: "done" } satisfies SnapshotEntry);
   }
 
   private async ingestLocked(container: RawUsageContainer, options: IngestOptions): Promise<IngestResult> {
