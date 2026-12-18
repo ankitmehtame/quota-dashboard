@@ -1192,11 +1192,56 @@ test("a date whose captured files are lost keeps the revert journaled and busy u
     const result = await store.revert("run", { hostIds: [HOST] });
     assert.deepEqual(result.missing, [at(DATE)]);
     assert.deepEqual(result.restored, [at("2026-09-11")]);
-    assert.equal((await readJsonFile(journalPath(root))).reverts.length, 1, "kept: the date is still busy");
+    assert.deepEqual((await readJsonFile(journalPath(root))).reverts.map((entry: { stuck?: boolean }) => entry.stuck), [true], "kept: the date is still busy");
     await assert.rejects(store.ingest(cold("next", [["codex", 9]])), DateBusyError);
     assert.deepEqual((await store.abandonRevert("run")).abandoned, [at(DATE)]);
     assert.equal(await exists(journalPath(root)), false);
     assert.equal((await store.ingest(cold("next", [["codex", 9]]))).written, true);
+  });
+});
+
+test("a revert kept only for a date no attempt can finish is left alone by the replay, so a busy date is not restored unasked", async (t) => {
+  await withStore(async (store, root) => {
+    await halfRestored(t, store, root);
+    // Run b wrote 2026-09-11 after the run, and b's revert there is cut off: the date is busy for the run's revert.
+    const second = "2026-09-11";
+    await store.ingest(cold("b", [["codex", 7]], { date: second }));
+    await failing(t, "rename", (path) => path === join(dayDir(root, second), "raw.json"), () => assert.rejects(store.revert("b", { hostIds: [HOST] })));
+    // And DATE, half-restored by the run's revert, has lost a captured file.
+    const captured = join(hostDir(root, "run"), DATE, (await readJsonFile(entryPath(root, "run"))).dir);
+    await rm(join(captured, "codex.json"));
+    const result = await store.revert("run", { hostIds: [HOST] });
+    assert.deepEqual([result.missing, result.busy, result.retrying], [[at(DATE)], [{ ...at(second), runId: "b" }], false]);
+    const stuck = (entries: Array<{ runId: string; stuck?: boolean }>) => entries.map((entry) => [entry.runId, entry.stuck]);
+    assert.deepEqual(stuck((await readJsonFile(journalPath(root))).reverts), [["run", true], ["b", undefined]]);
+    // The replay finishes b's revert, and leaves the date as b's revert put it back, also in a second pass, which would
+    // find the date free.
+    await store.replayReverts();
+    await store.replayReverts();
+    assert.equal((await readJsonFile(join(dayDir(root, second), "raw.json"))).runId, "run", "not restored by the run's revert");
+    assert.deepEqual(stuck((await readJsonFile(journalPath(root))).reverts), [["run", true]]);
+    // Asked again, the run's revert restores it; the entry stays, stuck, for DATE until it is abandoned.
+    assert.deepEqual((await store.revert("run", { hostIds: [HOST] })).restored, [at(second)]);
+    assert.deepEqual(stuck((await readJsonFile(journalPath(root))).reverts), [["run", true]]);
+    assert.deepEqual((await store.abandonRevert("run")).abandoned, [at(DATE)]);
+    assert.equal(await exists(journalPath(root)), false);
+  });
+});
+
+test("an explicit retry of a stuck revert is replayed if it fails", async (t) => {
+  await withStore(async (store, root, logs) => {
+    await halfRestored(t, store, root);
+    const captured = join(hostDir(root, "run"), DATE, (await readJsonFile(entryPath(root, "run"))).dir);
+    await rm(join(captured, "codex.json"));
+    await store.revert("run", { hostIds: [HOST] });
+    assert.equal((await readJsonFile(journalPath(root))).reverts[0].stuck, true);
+    // A retry may change dates again, so it clears the flag before anything else; here it fails right after.
+    await failing(t, "chmod", (path) => path === journalPath(root), () => assert.rejects(store.revert("run", { hostIds: [HOST] })));
+    assert.equal((await readJsonFile(journalPath(root))).reverts[0].stuck, undefined, "the failed retry is replayed");
+    logs.length = 0;
+    await store.replayReverts();
+    assert.ok(logs.some((line) => line.startsWith("Replayed the revert of run run")), logs.join("\n"));
+    assert.equal((await readJsonFile(journalPath(root))).reverts[0].stuck, true);
   });
 });
 
@@ -1293,7 +1338,7 @@ test("a restored date whose captured write marker is lost before the swap keeps 
     const captured = join(hostDir(root, "run"), DATE, (await readJsonFile(entryPath(root, "run"))).dir);
     await rm(join(captured, ".pending"));
     assert.deepEqual((await store.revert("run", { hostIds: [HOST] })).missing, [at(DATE)]);
-    assert.equal((await readJsonFile(journalPath(root))).reverts.length, 1, "kept: the date is still busy");
+    assert.deepEqual((await readJsonFile(journalPath(root))).reverts.map((entry: { stuck?: boolean }) => entry.stuck), [true], "kept: the date is still busy");
     await assert.rejects(store.ingest(cold("next", [["codex", 9]])), DateBusyError);
     assert.deepEqual((await store.abandonRevert("run")).abandoned, [at(DATE)]);
     assert.equal(await exists(journalPath(root)), false);
@@ -1621,11 +1666,13 @@ test("an old failure does not hold back the replay of a new one", async (t) => {
     try {
       await failing(t, "rename", failingRaw, async () => {
         await restarted.replayReverts();
-        // The next replay is due after the new failure's wait, not the old one's (which is the 30 minute cap).
-        for (let wait = 0; !logs.some((line) => line.includes("run-2") && line.endsWith("(attempt 2)")); wait++) {
+        // The next replay is due after the new failure's wait, not the old one's (about 20 seconds by now).
+        for (let wait = 0; !logs.some((line) => line.includes("run-2") && line.endsWith("(attempt 3)")); wait++) {
           assert.ok(wait < 300, logs.join("\n"));
           await new Promise((resolve) => setTimeout(resolve, 10));
         }
+        // Nor do the new one's passes bring the old one back before its own wait has run out.
+        assert.deepEqual(logs.filter((line) => line.startsWith("Replay of the revert of run run on")).map((line) => line.slice(-12)), ["(attempt 13)"]);
       });
     } finally {
       restarted.close();
@@ -1714,8 +1761,7 @@ test("a failure count starts afresh for a new journal entry of the same request"
       });
       // An explicit retry finishes the revert and takes the entry out; a new revert of the same request then fails.
       await replaying.revert("run", { hostIds: [HOST] });
-      await store.ingest(cold("run-b", [["codex", 9]], { date: "2026-09-14" }));
-      await replaying.replayReverts();
+      // No replay runs in between, so only the removal itself can reset the count.
       await rm(join(hostDir(root, "run"), "reverted.json"));
       await writeFile(join(dayDir(root), ".pending"), JSON.stringify({ kind: "revert", runId: "run" }));
       await writeFile(journalPath(root), JSON.stringify({ reverts: [{ runId: "run", hostIds: [HOST], skipConflicts: false, attempts: 0 }] }));
