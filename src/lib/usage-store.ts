@@ -450,6 +450,10 @@ async function writeMarkerFile(directory: string, path: string, contents: string
  */
 const SNAPSHOTS_DIR = ".snapshots";
 const CAPTURE_DIR = /^cap-(\d+)$/;
+/** An undo entry's folder holding the date as the forced restore leaves it. */
+const LEFT_DIR = "left";
+/** Run IDs of undo runs start with this; no ingest may use it. */
+const UNDO_RUN_PREFIX = "undo:";
 /** Errors on which a capture copies a file instead of linking it: no hard links across devices or on this filesystem. */
 const LINK_FALLBACK_CODES = new Set(["EXDEV", "EPERM", "EACCES", "EMLINK", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"]);
 /**
@@ -502,6 +506,17 @@ export type SnapshotEntry = {
    * abandonRevert on a date it left half-restored; a later revert checks such a date as if it had never been touched.
    */
   revertPhase?: "files" | "done" | "abandoned";
+  /**
+   * Set by a forced revert before it changes a conflicting date: the undo run that saved the date as the revert found
+   * it. A later attempt reuses it only while the date is still exactly what the undo run saved; once anything was
+   * written there since, the date is saved again in a new undo run.
+   */
+  forced?: { undoRunId: string };
+  /**
+   * Undo entries only: the date as the forced restore leaves it, linked into the `left` folder (`files` and whether it
+   * holds a `.pending`). Reverting the undo run conflicts unless the date is still exactly that.
+   */
+  left?: { files: string[]; pending: boolean };
 };
 
 export type RevertOptions = {
@@ -509,6 +524,12 @@ export type RevertOptions = {
   hostIds: string[];
   /** Restore the dates that do not conflict and leave the others as they are, instead of refusing. */
   skipConflicts?: boolean;
+  /**
+   * Restore conflicting dates too. Each is first saved in an undo run, `undo:<runId>:<time>`, which the result names and
+   * which can be reverted like any run to put those dates back. Dates another revert is restoring are still left alone.
+   * With `force`, `skipConflicts` changes nothing.
+   */
+  force?: boolean;
 };
 
 export type RevertDate = { hostId: string; date: string };
@@ -531,6 +552,8 @@ export type RevertJournalEntry = {
   /** Sorted. Empty for an abandon recorded for a run with no revert journaled. */
   hostIds: string[];
   skipConflicts: boolean;
+  /** Set only when true. */
+  force?: boolean;
   /** Failed replays so far. */
   attempts: number;
   /** Set by abandonRevert before it changes any date: a replay finishes the abandon, never the revert. */
@@ -582,7 +605,10 @@ export type RevertResult = {
   restorable: RevertDate[];
   /** When refused: the dates that conflict. */
   conflicts: RevertConflict[];
-  /** When not refused: conflicting dates left as they are. */
+  /**
+   * When not refused: conflicting dates left as they are. With `force`, only dates that could not be saved first: one
+   * whose write marker could not be read, or that could not be checked.
+   */
   skipped: RevertConflict[];
   /**
    * Dates another run's revert is restoring, not changed by this call. Ask again once that revert finishes; with
@@ -591,6 +617,11 @@ export type RevertResult = {
   busy: Array<RevertDate & { runId: string }>;
   /** Dates whose snapshot was pruned, or lost captured files, so they cannot be restored. */
   missing: RevertDate[];
+  /**
+   * The undo runs holding what forced dates had before the revert overwrote them, for every restored date that was
+   * forced, also by an earlier attempt. Sorted; empty without `force`.
+   */
+  undoRunIds: string[];
   /**
    * True when a date's write marker could not be read. That date may be this revert's own, half-restored, so the request
    * stays journaled and the replay runs all of it again, as after a revert that throws: it restores `busy` dates that are
@@ -653,7 +684,10 @@ async function readSnapshotEntry(path: string): Promise<SnapshotEntry | null> {
     || !(value.beforePending === null || isPendingMarker(value.beforePending))
     || (value.capturedPending !== undefined && typeof value.capturedPending !== "boolean")
     || !Array.isArray(value.writes) || !value.writes.every(isIdentity)
-    || (value.revertPhase !== undefined && value.revertPhase !== "files" && value.revertPhase !== "done" && value.revertPhase !== "abandoned")) {
+    || (value.revertPhase !== undefined && value.revertPhase !== "files" && value.revertPhase !== "done" && value.revertPhase !== "abandoned")
+    || (value.forced !== undefined && !(isObject(value.forced) && typeof value.forced.undoRunId === "string" && value.forced.undoRunId.startsWith(UNDO_RUN_PREFIX)))
+    || (value.left !== undefined && !(isObject(value.left) && Array.isArray(value.left.files) && value.left.files.every((name) => typeof name === "string")
+      && typeof value.left.pending === "boolean"))) {
     throw new Error(`Invalid snapshot entry ${path}`);
   }
   return value as SnapshotEntry;
@@ -687,6 +721,7 @@ async function readJournalFile(path: string): Promise<RevertJournalEntry[]> {
     && Array.isArray(entry.hostIds) && entry.hostIds.every((hostId, index, all) => typeof hostId === "string" && hostId !== "" && sanitizeHostId(hostId) === hostId
       && (index === 0 || (all[index - 1] as string) < hostId))
     && typeof entry.skipConflicts === "boolean"
+    && (entry.force === undefined || entry.force === true)
     && Number.isSafeInteger(entry.attempts) && (entry.attempts as number) >= 0
     && (entry.abandoning === undefined || typeof entry.abandoning === "boolean")
     && (entry.stuck === undefined || typeof entry.stuck === "boolean"))) {
@@ -702,7 +737,7 @@ function withoutStuck(entry: RevertJournalEntry): RevertJournalEntry {
 
 /** Identifies a revert request: a retry with the same options shares its journal entry. */
 function revertRequestKey(entry: RevertJournalEntry): string {
-  return JSON.stringify([entry.runId, entry.hostIds, entry.skipConflicts]);
+  return JSON.stringify([entry.runId, entry.hostIds, entry.skipConflicts, entry.force === true]);
 }
 
 /** The key of a run's abandon record, for its replay failure count: one for all of a run's abandon records. */
@@ -717,7 +752,7 @@ function replayKey(entry: RevertJournalEntry): string {
 
 /** The same revert request: a retry of it shares its journal entry. An abandon is never the same as a revert. */
 function sameRevertRequest(a: RevertJournalEntry, b: RevertJournalEntry): boolean {
-  return !a.abandoning && !b.abandoning && a.runId === b.runId && a.skipConflicts === b.skipConflicts
+  return !a.abandoning && !b.abandoning && a.runId === b.runId && a.skipConflicts === b.skipConflicts && (a.force === true) === (b.force === true)
     && a.hostIds.length === b.hostIds.length && a.hostIds.every((hostId, index) => hostId === b.hostIds[index]);
 }
 
@@ -768,6 +803,24 @@ async function entryHasPending(entry: SnapshotEntry, captured: string): Promise<
     if (errorCode(error) === "ENOENT") return false;
     throw error;
   });
+}
+
+/**
+ * True when the date folder holds exactly what `captured` does: the same `files` (see unchangedSinceCapture), and the
+ * same `.pending` bytes when `hasPending`, or no `.pending` at all.
+ */
+async function sameAsCaptured(directory: string, captured: string, files: string[], hasPending: boolean, pending: PendingFile): Promise<boolean> {
+  if (hasPending) {
+    if (pending.bytes === null) return false;
+    const kept = await readFile(join(captured, PENDING_FILE)).catch((error) => {
+      if (errorCode(error) === "ENOENT") return null;
+      throw error;
+    });
+    if (!kept || !kept.equals(pending.bytes)) return false;
+  } else if (pending.bytes !== null) {
+    return false;
+  }
+  return unchangedSinceCapture(directory, captured, files);
 }
 
 /** The captured folders of a date's snapshot, by number. */
@@ -941,6 +994,8 @@ export class FilesystemUsageStore {
     const entryPath = join(dateDir, "entry.json");
     const hostPath = join(hostDir, "host.json");
     const identity = { runId: container.runId, generatedAt: container.generatedAt };
+    // An undo run is never written to: its entries say what a forced revert overwrote and what it left.
+    if (container.runId.startsWith(UNDO_RUN_PREFIX)) throw new Error(`Run IDs starting with "${UNDO_RUN_PREFIX}" are kept for undo runs: ${container.runId}`);
     return this.withSnapshotLock(async () => {
       if (await fileExists(join(hostDir, "reverted.json"))) return "run-stopped";
       if (scheduled && (await readHoldFile(this.holdPath(container.hostId))).includes(container.date)) return "refill-hold";
@@ -1130,7 +1185,8 @@ export class FilesystemUsageStore {
    * 3. Check every date before changing any. A date written since the capture by something other than this run
    *    conflicts; a date another revert is restoring is `busy` and never changed. On a first attempt without
    *    `skipConflicts`, any conflict refuses the whole revert and nothing changes. Once a date has been changed, later
-   *    attempts finish what was started and leave new conflicts as `skipped`.
+   *    attempts finish what was started and leave new conflicts as `skipped`. With `force`, conflicts are restored
+   *    too: each is first saved in an undo run (see captureUndo), which can be reverted to put it back.
    * 4. Restore each date in phases (see restoreDate), so an attempt that stops partway can be retried.
    *
    * The revert is recorded in the revert journal (`.snapshots/reverts.json`) before step 1 and removed when the call
@@ -1146,7 +1202,7 @@ export class FilesystemUsageStore {
       if (typeof hostId !== "string" || sanitizeHostId(hostId) !== hostId) throw new Error(`Invalid host ID: ${String(hostId)}`);
       return hostId;
     }))].sort();
-    const request: RevertJournalEntry = { runId, hostIds, skipConflicts: options.skipConflicts === true, attempts: 0 };
+    const request: RevertJournalEntry = { runId, hostIds, skipConflicts: options.skipConflicts === true, ...(options.force === true ? { force: true } : {}), attempts: 0 };
     let attempt: RevertAttempt;
     try {
       attempt = (await this.revertRun(request, false))!;
@@ -1175,9 +1231,13 @@ export class FilesystemUsageStore {
       return this.revertDates(runDir, hostIds);
     });
     if (!found) return null;
-    const result: RevertResult = { refused: false, restored: [], restorable: [], conflicts: [], skipped: [], busy: [], missing: found.missing, retrying: false };
+    const result: RevertResult = { refused: false, restored: [], restorable: [], conflicts: [], skipped: [], busy: [], missing: found.missing, undoRunIds: [], retrying: false };
     const open = found.dates.filter((target) => target.entry.revertPhase !== "done");
-    for (const target of found.dates) if (target.entry.revertPhase === "done") result.restored.push({ hostId: target.hostId, date: target.date });
+    for (const target of found.dates) {
+      if (target.entry.revertPhase !== "done") continue;
+      result.restored.push({ hostId: target.hostId, date: target.date });
+      if (target.entry.forced) result.undoRunIds = [...new Set([...result.undoRunIds, target.entry.forced.undoRunId])].sort();
+    }
     if (open.length === 0) {
       await this.withSnapshotLock(() => this.journalRemove(request));
       return { result, retry: false };
@@ -1599,8 +1659,14 @@ export class FilesystemUsageStore {
    */
   private async revertLocked(request: RevertJournalEntry, runDir: string, dates: RevertDate[], startedBefore: boolean, result: RevertResult): Promise<RevertAttempt> {
     const { runId, skipConflicts } = request;
+    const force = request.force === true;
     let leftBusy = false;
-    const plan: Array<RevertDate & { entry: SnapshotEntry; finishOnly: boolean }> = [];
+    // `dropUndo`: an undo run an earlier forced attempt saved the date in, before stopping short of any change to it. It
+    // no longer holds what the date has, and no restore followed it, so its entry for the date goes once this one is done.
+    const plan: Array<RevertDate & { entry: SnapshotEntry; finishOnly: boolean; dropUndo?: string }> = [];
+    // With force: conflicting dates to save in an undo run before any date changes.
+    const toForce: Array<RevertDate & { entry: SnapshotEntry; dateDir: string; dropUndo?: string }> = [];
+    const undoRunIds = new Set(result.undoRunIds);
     let started = startedBefore;
     // A marker that could not be read may be this revert's own, from an attempt that changed the date. Until one is
     // read, the call cannot say that no date changed, so it fails with the read error instead of refusing.
@@ -1613,6 +1679,7 @@ export class FilesystemUsageStore {
       if (entry.revertPhase === "done") {
         started = true;
         result.restored.push({ hostId, date });
+        if (entry.forced) undoRunIds.add(entry.forced.undoRunId);
         continue;
       }
       if (entry.revertPhase === "files") started = true;
@@ -1664,15 +1731,37 @@ export class FilesystemUsageStore {
         plan.push({ hostId, date, entry, finishOnly: false });
         continue;
       }
-      // Any error while checking a date is a conflict for that date alone: it is not known to be unchanged.
+      if (force && entry.forced) {
+        // An earlier forced attempt saved the date in its undo run and stopped before this revert's marker. While the
+        // date is still exactly what the undo run saved, that undo run holds it; a write since, even one that stopped
+        // before raw.json, makes it stale, and the date is saved again below.
+        const saved = await this.forcedStillCurrent(entry.forced.undoRunId, hostId, date, directory, pending).catch((error) => {
+          this.log(`Could not compare ${hostId} on ${date} with undo run ${entry.forced!.undoRunId}: ${error instanceof Error ? error.message : String(error)}`);
+          return false;
+        });
+        if (saved) {
+          plan.push({ hostId, date, entry, finishOnly: false });
+          continue;
+        }
+      }
+      // Any error while checking a date is a conflict for that date alone: it is not known to be unchanged. Force does not
+      // take such a date either: what it holds could not be checked, so it is not known to be safe to save.
+      let checked = true;
       const conflict = await this.revertConflict(hostId, date, directory, captured, entry, pending).catch((error): RevertConflict => {
         this.log(`Could not check ${hostId} on ${date} for later writes: ${error instanceof Error ? error.message : String(error)}`);
+        checked = false;
         return { hostId, date, reason: "newer-write", runId: null, category: null };
       });
-      if (conflict) result.conflicts.push(conflict);
-      else plan.push({ hostId, date, entry, finishOnly: false });
+      // An abandoned date had a restore start after the save: the undo run then holds what that restore overwrote.
+      const dropUndo = entry.forced && entry.revertPhase !== "abandoned" ? entry.forced.undoRunId : undefined;
+      if (!conflict) {
+        // Nothing to overwrite.
+        const { forced: _stale, ...plain } = entry;
+        plan.push({ hostId, date, entry: plain, finishOnly: false, dropUndo });
+      } else if (force && checked) toForce.push({ hostId, date, entry, dateDir, dropUndo });
+      else result.conflicts.push(conflict);
     }
-    if (result.conflicts.length > 0 && !started && !skipConflicts) {
+    if (result.conflicts.length > 0 && !started && !skipConflicts && !force) {
       if (unreadMarker !== null) throw unreadMarker;
       await this.journalRemove(request);
       return { result: { ...result, refused: true, restorable: plan.map(({ hostId, date }) => ({ hostId, date })) }, retry: false };
@@ -1681,13 +1770,27 @@ export class FilesystemUsageStore {
     result.conflicts = [];
     // Read each host's refill hold before changing any date. An invalid one fails the revert here, not after a date's
     // revert marker is written, which would leave that date busy on every attempt.
-    for (const hostId of new Set(plan.filter((target) => !target.finishOnly).map((target) => target.hostId))) await readHoldFile(this.holdPath(hostId));
+    for (const hostId of new Set([...plan.filter((target) => !target.finishOnly), ...toForce].map((target) => target.hostId))) await readHoldFile(this.holdPath(hostId));
+    // Save every forced date before changing any, all in one undo run for this attempt. The date's entry names the undo
+    // run first: a stop before the undo entry is written leaves it naming an undo run with nothing for the date, which
+    // the next attempt treats as stale and saves the date again. Written the other way round, a stop would leave an
+    // undo entry no date names, and reverting that undo run would put back a date it never overwrote.
+    let undoRunId: string | null = null;
+    for (const target of toForce) {
+      undoRunId ??= await this.newUndoRun(runId);
+      const entry: SnapshotEntry = { ...target.entry, forced: { undoRunId } };
+      await writeJsonFile(target.dateDir, join(target.dateDir, "entry.json"), entry);
+      await this.captureUndo(undoRunId, target.hostId, target.date, target.dateDir, target.entry);
+      plan.push({ hostId: target.hostId, date: target.date, entry, finishOnly: false, dropUndo: target.dropUndo });
+    }
     try {
       for (const target of plan) {
         const dateDir = join(runDir, "hosts", target.hostId, target.date);
         if (!target.finishOnly) await this.restoreDate(runId, target.hostId, target.date, dateDir, target.entry);
         await this.finishRestore(runId, target.hostId, target.date, dateDir, { ...target.entry, revertPhase: "files" });
         result.restored.push({ hostId: target.hostId, date: target.date });
+        if (target.entry.forced) undoRunIds.add(target.entry.forced.undoRunId);
+        if (target.dropUndo) await this.dropUndoDate(target.dropUndo, target.hostId, target.date);
       }
     } finally {
       this.toolDiscoveryRevision++;
@@ -1702,7 +1805,7 @@ export class FilesystemUsageStore {
       // Kept only for the date no attempt can finish: no replay restores what this call reported busy or skipped.
       else await this.journalMarkStuck(request);
     }
-    return { result: { ...result, retrying: retry }, retry };
+    return { result: { ...result, undoRunIds: [...undoRunIds].sort(), retrying: retry }, retry };
   }
 
   private async capturedFilesPresent(captured: string, files: string[]): Promise<boolean> {
@@ -1715,6 +1818,71 @@ export class FilesystemUsageStore {
       }
     }
     return true;
+  }
+
+  /**
+   * A new undo run for a forced attempt of `runId`'s revert: `undo:<runId>:<time>`, with a counter if that is taken.
+   * The caller holds the snapshot lock.
+   */
+  private async newUndoRun(runId: string): Promise<string> {
+    const base = `${UNDO_RUN_PREFIX}${runId}:${this.now().toISOString()}`;
+    for (let n = 1; ; n++) {
+      const undoRunId = n === 1 ? base : `${base}:${n}`;
+      const undoDir = join(this.dataRoot, SNAPSHOTS_DIR, snapshotRunFolder(undoRunId));
+      if (await fileExists(undoDir)) continue;
+      await ensurePrivateDirectory(join(this.dataRoot, SNAPSHOTS_DIR));
+      await ensurePrivateDirectory(undoDir);
+      await writeJsonFile(undoDir, join(undoDir, "run.json"), { runId: undoRunId, createdAt: this.now().toISOString(), scheduled: false });
+      return undoRunId;
+    }
+  }
+
+  /**
+   * Save a conflicting date in the undo run before a forced revert overwrites it: its files and its `.pending` as they
+   * are, kept as bytes, so even an unreadable marker comes back with them. The state the restore will leave, the
+   * reverted run's captured files, is linked into the `left` folder. The caller holds the date's lock and the snapshot
+   * lock.
+   */
+  private async captureUndo(undoRunId: string, hostId: string, date: string, sourceDateDir: string, source: SnapshotEntry): Promise<void> {
+    const undoDir = join(this.dataRoot, SNAPSHOTS_DIR, snapshotRunFolder(undoRunId));
+    const hostDir = join(undoDir, "hosts", hostId);
+    const hostPath = join(hostDir, "host.json");
+    await this.touchSnapshotHost(undoRunId, false, undoDir, hostDir, hostPath, await readSnapshotHost(hostPath));
+    const dateDir = join(hostDir, date);
+    await ensurePrivateDirectory(dateDir);
+    const directory = datePath(this.dataRoot, hostId, date);
+    const pending = await readPendingFile(join(directory, PENDING_FILE));
+    // Unreadable or invalid: the files are saved all the same, and no identity is known.
+    const raw = await readJson(join(directory, "raw.json")).catch(() => null);
+    const saved = await captureFiles(directory, join(dateDir, "cap-1"));
+    const left = await captureFiles(join(sourceDateDir, source.dir), join(dateDir, LEFT_DIR));
+    const entry: SnapshotEntry = {
+      dir: "cap-1", files: saved.files, before: identityOf(raw), beforePending: pending.marker, capturedPending: saved.pending,
+      writes: [], left: { files: left.files, pending: left.pending },
+    };
+    await writeJsonFile(dateDir, join(dateDir, "entry.json"), entry);
+  }
+
+  /**
+   * Remove a stale undo run's entry for a date: the save of a forced attempt that stopped before changing the date,
+   * replaced since. A failure is only logged: the entry is left over, and reverting it conflicts or puts back a state
+   * the date had.
+   */
+  private async dropUndoDate(undoRunId: string, hostId: string, date: string): Promise<void> {
+    const dateDir = join(this.dataRoot, SNAPSHOTS_DIR, snapshotRunFolder(undoRunId), "hosts", hostId, date);
+    // The entry first, so a stop partway leaves no entry pointing at a half-removed folder.
+    await rm(join(dateDir, "entry.json"), { force: true })
+      .then(() => rm(dateDir, { recursive: true, force: true }))
+      .catch((error) => this.log(`Could not remove the stale undo save ${dateDir}: ${error instanceof Error ? error.message : String(error)}`));
+  }
+
+  /** True when the date is still exactly what `undoRunId` saved: the same files and the same `.pending`, or none. */
+  private async forcedStillCurrent(undoRunId: string, hostId: string, date: string, directory: string, pending: PendingFile): Promise<boolean> {
+    const dateDir = join(this.dataRoot, SNAPSHOTS_DIR, snapshotRunFolder(undoRunId), "hosts", hostId, date);
+    const undo = await readSnapshotEntry(join(dateDir, "entry.json"));
+    if (!undo) return false;
+    const captured = join(dateDir, undo.dir);
+    return sameAsCaptured(directory, captured, undo.files, await entryHasPending(undo, captured), pending);
   }
 
   /**
@@ -1743,6 +1911,15 @@ export class FilesystemUsageStore {
     const current = readable ? identityOf(raw) : null;
     const runId = readable && isObject(raw) && typeof raw.runId === "string" ? raw.runId : null;
     const category = readable && isObject(raw) && typeof raw.category === "string" ? raw.category : null;
+    if (entry.left) {
+      // An undo entry: the date must still be exactly as the forced restore left it. Its identity says little on its
+      // own, since the restore put another run's raw.json back.
+      const left = join(captured, "..", LEFT_DIR);
+      if (await sameAsCaptured(directory, left, entry.left.files, entry.left.pending, pending)) return null;
+      const leftPending = entry.left.pending ? await readFile(join(left, PENDING_FILE)).catch(() => null) : null;
+      const otherMarker = pending.bytes !== null && !(leftPending !== null && leftPending.equals(pending.bytes));
+      return { hostId, date, reason: otherMarker ? "interrupted-write" : "newer-write", runId, category };
+    }
     const ours = (identity: RunIdentity, cold: boolean) => cold && identity !== null && entry.writes.some((write) => sameIdentity(write, identity));
     const currentOurs = ours(current, category === "cold");
     const rawKnown = readable && (currentOurs || sameIdentity(current, entry.before));

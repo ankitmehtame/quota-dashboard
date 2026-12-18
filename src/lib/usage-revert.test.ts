@@ -103,7 +103,7 @@ test("a revert puts every date of a multi-chunk run back as it was and stops the
     assert.notDeepEqual(await folder(dayDir(root)), before);
 
     const result = await store.revert("run", { hostIds: [HOST] });
-    assert.deepEqual(result, { refused: false, restored: [at(DATE), at("2026-09-11")], restorable: [], conflicts: [], skipped: [], busy: [], missing: [], retrying: false });
+    assert.deepEqual(result, { refused: false, restored: [at(DATE), at("2026-09-11")], restorable: [], conflicts: [], skipped: [], busy: [], missing: [], undoRunIds: [], retrying: false });
     // Hot snapshot, archives, tool files and raw.json all as they were; no marker or temp file left.
     assert.deepEqual(await folder(dayDir(root)), before);
     assert.equal(await exists(dayDir(root, "2026-09-11")), false, "a date with nothing before is removed");
@@ -2145,4 +2145,318 @@ test("close() cancels a replay already scheduled", async (t) => {
     assert.equal((await readJsonFile(journalPath(root))).reverts.length, 1, "no replay ran");
     assert.deepEqual(await readJsonFile(join(dayDir(root), ".pending")), { kind: "revert", runId: "run" });
   }, { revertReplayDelayMs: 5 });
+});
+
+// Force and undo runs.
+
+const UNDO = "undo:run:2026-09-18T12:00:00.000Z";
+/** A date folder's files without raw.hot.json, which no revert touches. */
+const withoutHot = ({ "raw.hot.json": _hot, ...files }: Record<string, string>) => files;
+
+test("force saves conflicting dates in an undo run and restores them; reverting the undo run puts them back", async () => {
+  await withStore(async (store, root) => {
+    const dates = [DATE, "2026-09-11", "2026-09-12", "2026-09-13"];
+    for (const date of dates) await store.ingest(cold("old", [["codex", 1]], { date, generatedAt: "2026-09-17T00:00:00.000Z" }));
+    const before = await Promise.all(dates.map((date) => folder(dayDir(root, date))));
+    for (const date of dates) await store.ingest(cold("run", [["codex", 5]], { date }));
+    // Since the run: a newer cold run, a newer hot run, and another run's interrupted write.
+    await store.ingest(cold("newer", [["codex", 6]], { date: "2026-09-11" }));
+    await store.ingest(hot("hot-2", [["codex", 7]], { date: "2026-09-12" }));
+    await writeFile(join(dayDir(root, "2026-09-13"), ".pending"), JSON.stringify({ kind: "ingest", runId: "other", generatedAt: "2026-09-18T11:00:00.000Z", category: "cold" }));
+    const conflicted = await Promise.all(dates.map((date) => folder(dayDir(root, date))));
+
+    // skipConflicts first: only the free date. Force then takes the skipped dates and leaves the restored one alone.
+    assert.deepEqual((await store.revert("run", { hostIds: [HOST], skipConflicts: true })).restored, [at(DATE)]);
+    const forced = await store.revert("run", { hostIds: [HOST], skipConflicts: true, force: true });
+    assert.deepEqual([forced.refused, forced.restored, forced.skipped, forced.conflicts], [false, dates.map((date) => at(date)), [], []]);
+    assert.deepEqual(forced.undoRunIds, [UNDO]);
+    assert.deepEqual((await Promise.all(dates.map((date) => folder(dayDir(root, date))))).map(withoutHot), before);
+    assert.equal((await readJsonFile(entryPath(root, "run"))).forced, undefined, "the free date was not forced");
+    for (const date of dates.slice(1)) assert.deepEqual((await readJsonFile(entryPath(root, "run", date))).forced, { undoRunId: UNDO });
+    assert.equal(await exists(journalPath(root)), false);
+    // Asked again: the forced dates are done, and the result still names their undo run.
+    assert.deepEqual((await store.revert("run", { hostIds: [HOST], force: true })).undoRunIds, [UNDO]);
+
+    const undone = await store.revert(UNDO, { hostIds: [HOST] });
+    assert.deepEqual([undone.refused, undone.restored, undone.undoRunIds], [false, dates.slice(1).map((date) => at(date)), []]);
+    assert.deepEqual(await Promise.all(dates.slice(1).map((date) => folder(dayDir(root, date)))), conflicted.slice(1));
+  });
+});
+
+test("force restores a date the run found empty and one with an interrupted write's marker, and the undo run puts both back", async () => {
+  await withStore(async (store, root) => {
+    // DATE was empty before the run; 2026-09-11 had another write's marker.
+    const marker = JSON.stringify({ kind: "ingest", runId: "crashed", generatedAt: "2026-09-17T05:00:00.000Z", category: "cold" });
+    await store.ingest(cold("old", [["codex", 1]], { date: "2026-09-11", generatedAt: "2026-09-17T00:00:00.000Z" }));
+    await writeFile(join(dayDir(root, "2026-09-11"), ".pending"), marker);
+    const before = await folder(dayDir(root, "2026-09-11"));
+    for (const date of [DATE, "2026-09-11"]) await store.ingest(cold("run", [["codex", 5]], { date }));
+    for (const date of [DATE, "2026-09-11"]) await store.ingest(cold("newer", [["codex", 6]], { date }));
+    const conflicted = await Promise.all([DATE, "2026-09-11"].map((date) => folder(dayDir(root, date))));
+
+    const forced = await store.revert("run", { hostIds: [HOST], force: true });
+    assert.deepEqual([forced.restored, forced.undoRunIds], [[at(DATE), at("2026-09-11")], [UNDO]]);
+    assert.equal(await exists(dayDir(root)), false, "raw.json and the folder are gone");
+    assert.deepEqual(await folder(dayDir(root, "2026-09-11")), before);
+
+    // The undo run finds each date as the forced restore left it, the captured marker included.
+    const undone = await store.revert(UNDO, { hostIds: [HOST] });
+    assert.deepEqual([undone.refused, undone.restored], [false, [at(DATE), at("2026-09-11")]]);
+    assert.deepEqual(await Promise.all([DATE, "2026-09-11"].map((date) => folder(dayDir(root, date)))), conflicted);
+  });
+});
+
+test("force saves an unparsable write marker as it is, and the undo run puts it back", async () => {
+  await withStore(async (store, root) => {
+    await store.ingest(cold("old", [["codex", 1]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
+    const before = await folder(dayDir(root));
+    await store.ingest(cold("run", [["codex", 5]]));
+    await store.ingest(cold("newer", [["codex", 6], ["claude", 2]]));
+    await writeFile(join(dayDir(root), ".pending"), "{broken");
+    const conflicted = await folder(dayDir(root));
+    assert.equal((await store.revert("run", { hostIds: [HOST] })).refused, true);
+
+    assert.deepEqual((await store.revert("run", { hostIds: [HOST], force: true })).restored, [at(DATE)]);
+    assert.deepEqual(await folder(dayDir(root)), before);
+    assert.deepEqual((await store.revert(UNDO, { hostIds: [HOST] })).restored, [at(DATE)]);
+    assert.deepEqual(await folder(dayDir(root)), conflicted);
+    assert.equal(await readFile(join(dayDir(root), ".pending"), "utf8"), "{broken");
+  });
+});
+
+test("force leaves a date whose marker cannot be read, one that cannot be checked, and one another revert is restoring", async (t) => {
+  await withStore(async (store, root) => {
+    const dates = [DATE, "2026-09-11", "2026-09-12", "2026-09-13"];
+    for (const date of dates) await store.ingest(cold("old", [["codex", 1]], { date, generatedAt: "2026-09-17T00:00:00.000Z" }));
+    // 2026-09-11 is checked by its bytes: a copied capture, then a write of the run that changed nothing.
+    await failing(t, "link", () => true, () =>
+      failing(t, "rename", (path) => path.startsWith(dayDir(root, "2026-09-11")) && path.endsWith("codex.json"), () =>
+        assert.rejects(store.ingest(cold("run", [["codex", 5]], { date: "2026-09-11" })))), "EXDEV");
+    for (const date of [DATE, "2026-09-12", "2026-09-13"]) await store.ingest(cold("run", [["codex", 5]], { date }));
+    for (const date of [DATE, "2026-09-13"]) await store.ingest(cold("newer", [["codex", 6]], { date }));
+    await writeFile(join(dayDir(root, "2026-09-12"), ".pending"), JSON.stringify({ kind: "revert", runId: "other" }));
+    const states = await Promise.all(dates.slice(0, 3).map((date) => folder(dayDir(root, date))));
+    let reads = 0;
+    const unreadable = (path: string) => path === join(dayDir(root), ".pending") || (path === join(dayDir(root, "2026-09-11"), "raw.json") && ++reads === 2);
+    await failing(t, "readFile", unreadable, async () => {
+      const result = await store.revert("run", { hostIds: [HOST], force: true });
+      assert.deepEqual(result.skipped, [
+        { ...at(DATE), reason: "interrupted-write", runId: null, category: null },
+        { ...at("2026-09-11"), reason: "newer-write", runId: null, category: null },
+      ]);
+      assert.deepEqual(result.busy, [{ ...at("2026-09-12"), runId: "other" }]);
+      assert.deepEqual([result.restored, result.undoRunIds, result.retrying], [[at("2026-09-13")], [UNDO], true]);
+    }, "EACCES");
+    assert.deepEqual(await Promise.all(dates.slice(0, 3).map((date) => folder(dayDir(root, date)))), states);
+    assert.deepEqual((await readJsonFile(journalPath(root))).reverts, [{ runId: "run", hostIds: [HOST], skipConflicts: false, force: true, attempts: 0 }]);
+  });
+});
+
+/**
+ * A forced revert that saved DATE in its undo run and stopped before its marker; then `between` runs, and the replay
+ * finishes the revert.
+ */
+async function forcedThenStopped(t: import("node:test").TestContext, between: (store: FilesystemUsageStore, root: string) => Promise<void>): Promise<{ root: string; before: Record<string, string>; between: Record<string, string>; result: Awaited<ReturnType<FilesystemUsageStore["revert"]>> }> {
+  const root = await mkdtemp(join(tmpdir(), "quota-dashboard-revert-"));
+  const store = new FilesystemUsageStore({ dataRoot: root, now: () => new Date("2026-09-18T12:00:00.000Z"), log: () => undefined });
+  try {
+    await store.ingest(cold("old", [["codex", 1]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
+    const before = await folder(dayDir(root));
+    await store.ingest(cold("run", [["codex", 5]]));
+    await store.ingest(cold("newer", [["codex", 6]]));
+    await failing(t, "rename", (path) => path === join(dayDir(root), ".pending"), () => assert.rejects(store.revert("run", { hostIds: [HOST], force: true })));
+    assert.deepEqual((await readJsonFile(entryPath(root, "run"))).forced, { undoRunId: UNDO });
+    assert.equal(await exists(join(dayDir(root), ".pending")), false, "the date was not changed");
+    await between(store, root);
+    const state = await folder(dayDir(root));
+    await store.replayReverts();
+    // The replay ran the journaled request, force included; a call now finds it done and reports the same.
+    const result = await store.revert("run", { hostIds: [HOST], force: true });
+    return { root, before, between: state, result };
+  } finally {
+    store.close();
+  }
+}
+
+test("a forced revert stopped before its marker reuses its undo run while the date is unchanged", async (t) => {
+  const { root, before, between, result } = await forcedThenStopped(t, async () => undefined);
+  try {
+    assert.deepEqual([result.restored, result.undoRunIds], [[at(DATE)], [UNDO]]);
+    assert.deepEqual(await folder(dayDir(root)), before);
+    assert.equal(await exists(runDir(root, `${UNDO}:2`)), false, "no second undo run");
+    const store = new FilesystemUsageStore({ dataRoot: root, now: () => new Date("2026-09-18T12:00:00.000Z"), log: () => undefined });
+    try {
+      assert.deepEqual((await store.revert(UNDO, { hostIds: [HOST] })).restored, [at(DATE)]);
+      assert.deepEqual(await folder(dayDir(root)), between);
+    } finally {
+      store.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a forced revert stopped before its marker saves a partial write that came since in a new undo run", async (t) => {
+  // Another run's write changed a tool file and stopped before raw.json: raw.json is still what the undo run saved.
+  const { root, before, between, result } = await forcedThenStopped(t, (store, root) =>
+    failing(t, "rename", (path) => path === join(dayDir(root), "raw.json"), () =>
+      assert.rejects(store.ingest(cold("partial", [["codex", 7], ["claude", 3]], { generatedAt: "2026-09-18T11:30:00.000Z" })))));
+  try {
+    assert.equal(JSON.parse(between[".pending"]).runId, "partial");
+    assert.equal(JSON.parse(between["raw.json"]).runId, "newer");
+    assert.deepEqual([result.restored, result.undoRunIds], [[at(DATE)], [`${UNDO}:2`]]);
+    assert.deepEqual(await folder(dayDir(root)), before);
+    assert.equal(await exists(join(hostDir(root, UNDO), DATE)), false, "the stale save is gone");
+    const store = new FilesystemUsageStore({ dataRoot: root, now: () => new Date("2026-09-18T12:00:00.000Z"), log: () => undefined });
+    try {
+      assert.deepEqual((await store.revert(`${UNDO}:2`, { hostIds: [HOST] })).restored, [at(DATE)]);
+      assert.deepEqual(await folder(dayDir(root)), between, "the partial write is back, its marker included");
+    } finally {
+      store.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a forced revert stopped before its marker does not name its undo run once the date needs no force", async (t) => {
+  // The newer run is reverted itself, so the date is the run's own write again: a plain restore.
+  const { root, before, result } = await forcedThenStopped(t, async (store) => {
+    assert.deepEqual((await store.revert("newer", { hostIds: [HOST] })).restored, [at(DATE)]);
+  });
+  try {
+    assert.deepEqual([result.restored, result.undoRunIds], [[at(DATE)], []]);
+    assert.deepEqual(await folder(dayDir(root)), before);
+    assert.equal(await exists(join(hostDir(root, UNDO), DATE)), false, "the stale save is gone");
+    assert.equal((await readJsonFile(entryPath(root, "run"))).forced, undefined);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("reverting an undo run conflicts once the date was written after the forced restore", async () => {
+  await withStore(async (store, root) => {
+    for (const date of [DATE, "2026-09-11"]) {
+      await store.ingest(cold("old", [["codex", 1]], { date, generatedAt: "2026-09-17T00:00:00.000Z" }));
+      await store.ingest(cold("run", [["codex", 5]], { date }));
+      await store.ingest(cold("newer", [["codex", 6]], { date }));
+    }
+    assert.deepEqual((await store.revert("run", { hostIds: [HOST], force: true })).undoRunIds, [UNDO]);
+    await store.ingest(cold("later", [["codex", 8]], { generatedAt: "2026-09-18T12:30:00.000Z" }));
+    await writeFile(join(dayDir(root, "2026-09-11"), ".pending"), JSON.stringify({ kind: "ingest", runId: "crashed", generatedAt: "2026-09-18T12:30:00.000Z", category: "cold" }));
+    const refused = await store.revert(UNDO, { hostIds: [HOST] });
+    assert.deepEqual([refused.refused, refused.conflicts], [true, [
+      { ...at(DATE), reason: "newer-write", runId: "later", category: "cold" },
+      { ...at("2026-09-11"), reason: "interrupted-write", runId: "old", category: "cold" },
+    ]]);
+  });
+});
+
+test("an ingest cannot use an undo run's ID, and an invalid force in the journal fails a revert", async () => {
+  await withStore(async (store, root) => {
+    await assert.rejects(store.ingest(cold(UNDO, [["codex", 5]])), /kept for undo runs/);
+    assert.equal(await exists(dayDir(root)), false);
+    await mkdir(join(root, ".snapshots"), { recursive: true });
+    await writeFile(journalPath(root), JSON.stringify({ reverts: [{ runId: "run", hostIds: [HOST], skipConflicts: false, force: false, attempts: 0 }] }));
+    await assert.rejects(store.revert("run", { hostIds: [HOST] }), /Invalid revert journal/);
+  });
+});
+
+test("a forced and a plain revert of the same run are separate journal entries", async (t) => {
+  await withStore(async (store, root) => {
+    await store.ingest(cold("old", [["codex", 1]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
+    await store.ingest(cold("run", [["codex", 5]]));
+    for (const force of [false, true]) {
+      await failing(t, "rename", (path) => path === join(dayDir(root), "raw.json"), () => assert.rejects(store.revert("run", { hostIds: [HOST], force })));
+    }
+    assert.deepEqual((await readJsonFile(journalPath(root))).reverts.map((entry: { force?: boolean }) => entry.force), [undefined, true]);
+  });
+});
+
+test("two forced reverts of the same run at once both name the one undo run that saved the date", async () => {
+  await withStore(async (store, root) => {
+    await store.ingest(cold("old", [["codex", 1]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
+    const before = await folder(dayDir(root));
+    await store.ingest(cold("run", [["codex", 5]]));
+    await store.ingest(cold("newer", [["codex", 6]]));
+    // The second finds the date open, waits for its lock, and finds it done by the first.
+    const results = await Promise.all([1, 2].map(() => store.revert("run", { hostIds: [HOST], force: true })));
+    assert.deepEqual(results.map((result) => [result.restored, result.undoRunIds]), [[[at(DATE)], [UNDO]], [[at(DATE)], [UNDO]]]);
+    assert.deepEqual(await folder(dayDir(root)), before);
+    assert.equal(await exists(runDir(root, `${UNDO}:2`)), false);
+  });
+});
+
+test("a forced revert that fails at any file operation is finished by a retry, and its undo runs put the dates back", async (t) => {
+  // Every file operation a forced revert makes, the undo run's links included; each must be failed at least once.
+  const names = ["rename", "rm", "writeFile", "chmod", "rmdir", "mkdir", "readFile", "stat", "lstat", "readdir", "link"] as const;
+  const failedNames = new Set<string>();
+  let k = 0;
+  for (;;) {
+    k++;
+    let failed = false;
+    await withStore(async (store, root) => {
+      // One free date, one with a newer write, and one with another write's unparsable marker.
+      const dates = [DATE, "2026-09-11", "2026-09-12"];
+      for (const date of dates) await store.ingest(cold("old", [["codex", 1], ["claude", 2]], { date, generatedAt: "2026-09-17T00:00:00.000Z" }));
+      const before = await Promise.all(dates.map((date) => folder(dayDir(root, date))));
+      for (const date of dates) await store.ingest(cold("run", [["codex", 5]], { date }));
+      await store.ingest(cold("newer", [["codex", 6]], { date: "2026-09-11" }));
+      await writeFile(join(dayDir(root, "2026-09-12"), ".pending"), "{broken");
+      const conflicted = await Promise.all(dates.map((date) => folder(dayDir(root, date))));
+      let calls = 0;
+      const mocks = names.map((name) => {
+        const original = fs[name] as (...args: unknown[]) => Promise<unknown>;
+        return t.mock.method(fs, name, async (...args: unknown[]) => {
+          if (++calls === k) {
+            failed = true;
+            failedNames.add(name);
+            throw Object.assign(new Error(`${name} failed`), { code: "EIO" });
+          }
+          return original(...args);
+        });
+      });
+      syncBuiltinESMExports();
+      try {
+        await store.revert("run", { hostIds: [HOST], force: true }).catch(() => undefined);
+      } finally {
+        for (const mock of mocks) mock.mock.restore();
+        syncBuiltinESMExports();
+      }
+      const retry = await store.revert("run", { hostIds: [HOST], force: true });
+      assert.deepEqual(retry.restored, dates.map((date) => at(date)), `call ${k}`);
+      assert.deepEqual(await Promise.all(dates.map((date) => folder(dayDir(root, date)))), before, `call ${k}`);
+      assert.equal(await exists(journalPath(root)), false, `call ${k}: nothing left in the journal`);
+      // Each forced date is named once: by the undo run its entry records.
+      const named = await Promise.all(dates.slice(1).map(async (date) => (await readJsonFile(entryPath(root, "run", date))).forced.undoRunId));
+      assert.deepEqual(retry.undoRunIds, [...new Set(named)].sort(), `call ${k}`);
+      for (const undoRunId of retry.undoRunIds) assert.equal((await store.revert(undoRunId, { hostIds: [HOST] })).refused, false, `call ${k}`);
+      assert.deepEqual(await Promise.all(dates.slice(1).map((date) => folder(dayDir(root, date)))), conflicted.slice(1), `call ${k}`);
+    });
+    if (!failed) break;
+  }
+  assert.deepEqual([...failedNames].sort(), [...names].sort());
+});
+
+test("after an abandon, a forced revert saves the half-restored date in a new undo run and keeps the old one's save", async (t) => {
+  await withStore(async (store, root) => {
+    await store.ingest(cold("old", [["codex", 1], ["claude", 2]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
+    const before = await folder(dayDir(root));
+    await store.ingest(cold("run", [["codex", 5]]));
+    await store.ingest(cold("newer", [["codex", 6]]));
+    const conflicted = await folder(dayDir(root));
+    // The forced restore stops after its first file: the date is half-restored, then abandoned.
+    await failing(t, "rename", (path) => path === join(dayDir(root), "raw.json"), () => assert.rejects(store.revert("run", { hostIds: [HOST], force: true })));
+    assert.deepEqual((await store.abandonRevert("run")).abandoned, [at(DATE)]);
+    const half = await folder(dayDir(root));
+    assert.notDeepEqual(half, conflicted);
+
+    const again = await store.revert("run", { hostIds: [HOST], force: true });
+    assert.deepEqual([again.restored, again.undoRunIds], [[at(DATE)], [`${UNDO}:2`]]);
+    assert.deepEqual(await folder(dayDir(root)), before);
+    // The first save holds what the abandoned restore overwrote: it stays, and puts the date back once the second is undone.
+    assert.equal(await exists(entryPath(root, UNDO)), true);
+    assert.deepEqual((await store.revert(`${UNDO}:2`, { hostIds: [HOST] })).restored, [at(DATE)]);
+    assert.deepEqual(await folder(dayDir(root)), half);
+  });
 });
