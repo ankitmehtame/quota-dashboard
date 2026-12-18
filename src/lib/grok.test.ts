@@ -46,7 +46,7 @@ test("Grok weekly pool keeps fractions, period dates, and the per-product split"
   assert.equal(parseGrokQuota({ config: { ...billing.config, creditUsagePercent: 0 } })[0].usedPercent, 0);
 });
 
-test("Grok reads a subscription period with no usage yet as 0%, since the endpoint leaves out zero fields", () => {
+test("Grok reads a subscription period with no usage yet as 0%, since the endpoint leaves out zero numbers", () => {
   // Shape of a live response at the start of a period, before any usage: no creditUsagePercent and no productUsage.
   const { creditUsagePercent: _percent, productUsage: _products, ...fresh } = billing.config;
   const [window] = parseGrokQuota({ config: fresh });
@@ -54,6 +54,10 @@ test("Grok reads a subscription period with no usage yet as 0%, since the endpoi
   assert.equal(window.usedPercent, 0);
   assert.equal(window.resetAt, "2026-12-04T01:20:13.017Z");
   assert.equal(window.valueLabel, null);
+  // Products listed with no usage, or with their zero usage left out, still mean an unused period.
+  const [listed] = parseGrokQuota({ config: { ...fresh, productUsage: [{ product: "Cursor", usagePercent: 0 }, { product: "GrokBuild" }] } });
+  assert.equal(listed.usedPercent, 0);
+  assert.equal(listed.valueLabel, "Cursor 0%");
 });
 
 test("Grok periods without valid dates or a known type stay unknown instead of guessed", () => {
@@ -88,8 +92,16 @@ test("Grok null, absent, and malformed usage never becomes zero", () => {
   for (const payload of [null, {}, { config: {} }, { config: { creditUsagePercent: null } }, { config: { creditUsagePercent: "3" } }, { config: { creditUsagePercent: Number.NaN } }]) {
     assert.deepEqual(parseGrokQuota(payload), []);
   }
-  // Without a subscription flag and period, an absent percentage is not read as an empty pool.
-  for (const config of [{ isUnifiedBillingUser: true }, { currentPeriod: billing.config.currentPeriod }, { isUnifiedBillingUser: "true", currentPeriod: billing.config.currentPeriod }]) {
+  // Without a subscription flag and a valid period, or with products that report usage, an absent percentage is not
+  // read as an empty pool.
+  const { currentPeriod } = billing.config;
+  for (const config of [{ isUnifiedBillingUser: true }, { currentPeriod }, { isUnifiedBillingUser: "true", currentPeriod },
+    { isUnifiedBillingUser: true, currentPeriod: { type: "USAGE_PERIOD_TYPE_WEEKLY" } },
+    { isUnifiedBillingUser: true, currentPeriod: { ...currentPeriod, end: "bad" } },
+    { isUnifiedBillingUser: true, currentPeriod: { ...currentPeriod, start: currentPeriod.end, end: currentPeriod.start } },
+    { isUnifiedBillingUser: true, currentPeriod, productUsage: [{ product: "Cursor", usagePercent: 2 }] },
+    { isUnifiedBillingUser: true, currentPeriod, productUsage: [{ product: "Cursor", usagePercent: "0" }] },
+    { isUnifiedBillingUser: true, currentPeriod, productUsage: "none" }]) {
     assert.deepEqual(parseGrokQuota({ config }), [], JSON.stringify(config));
   }
   const products = parseGrokQuota({ config: { creditUsagePercent: 5, productUsage: [{ product: "", usagePercent: 1 }, { product: "Cursor", usagePercent: "2" }, null] } });
@@ -170,7 +182,7 @@ test("Grok requests use the CLI billing endpoint and safe structured failures wi
   assert.equal(unused.windows[0].usedPercent, 0);
   body = JSON.stringify({ config: { isUnifiedBillingUser: false, monthlyLimit: { val: 0 } } });
   assert.match((await fetchGrok(credentials)).error!, /not on The X Subscription/);
-  // A login outside The X Subscription can still report creditUsagePercent: 0, and must not show a 0% pool.
+  // A response marked outside The X Subscription must not show a 0% pool, even with a usage percentage.
   body = JSON.stringify({ config: { ...billing.config, isUnifiedBillingUser: false, creditUsagePercent: 0 } });
   const outside = await fetchGrok(credentials);
   assert.equal(outside.errorKind, "response");
