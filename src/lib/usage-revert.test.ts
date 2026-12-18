@@ -2360,24 +2360,62 @@ for (const how of ["saved again", "restored plainly"] as const) {
   });
 }
 
-test("a save whose undo run was reverted before the retry is not reused, and stays", async (t) => {
+test("an undo run leaves a date alone while the forced revert that saved it has not started to restore it", async (t) => {
+  await withStore(async (store, root) => {
+    const B = "2026-09-11";
+    for (const date of [DATE, B]) {
+      await store.ingest(cold("old", [["codex", 1]], { date, generatedAt: "2026-09-17T00:00:00.000Z" }));
+      await store.ingest(cold("run", [["codex", 5]], { date }));
+      await store.ingest(cold("newer", [["codex", 6]], { date }));
+    }
+    const conflicted = await Promise.all([DATE, B].map((date) => folder(dayDir(root, date))));
+    await failing(t, "rename", (path) => path === join(dayDir(root, B), ".pending"), () => assert.rejects(store.revert("run", { hostIds: [HOST], force: true })));
+    assert.equal((await readJsonFile(entryPath(root, UNDO, B))).left.runId, "run");
+
+    // B's save is provisional: the undo run restores DATE and reports B busy, even with force.
+    const undone = await store.revert(UNDO, { hostIds: [HOST], force: true });
+    assert.deepEqual([undone.restored, undone.busy, undone.undoRunIds], [[at(DATE)], [{ ...at(B), runId: "run" }], []]);
+    assert.deepEqual(await Promise.all([DATE, B].map((date) => folder(dayDir(root, date)))), conflicted);
+    assert.equal((await readJsonFile(entryPath(root, UNDO, B))).revertPhase, undefined);
+
+    // The abandon then removes B's save, and B takes writes again.
+    await store.abandonRevert("run");
+    assert.equal(await exists(entryPath(root, UNDO, B)), false);
+    assert.equal((await store.ingest(cold("latest", [["codex", 7]], { date: B, generatedAt: "2026-09-18T11:30:00.000Z" }))).written, true);
+    assert.deepEqual((await store.revert(UNDO, { hostIds: [HOST] })).restored, [at(DATE)], "nothing new for B");
+  });
+});
+
+test("an undo run leaves a date alone when it cannot read the forced revert's entry for it", async (t) => {
+  await withStore(async (store, root) => {
+    await store.ingest(cold("old", [["codex", 1]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
+    await store.ingest(cold("run", [["codex", 5]]));
+    await store.ingest(cold("newer", [["codex", 6]]));
+    assert.deepEqual((await store.revert("run", { hostIds: [HOST], force: true })).undoRunIds, [UNDO]);
+    const state = await folder(dayDir(root));
+    await failing(t, "readFile", (path) => path === entryPath(root, "run"), async () => {
+      const result = await store.revert(UNDO, { hostIds: [HOST] });
+      assert.deepEqual([result.restored, result.busy], [[], [{ ...at(DATE), runId: "run" }]]);
+    }, "EACCES");
+    assert.deepEqual(await folder(dayDir(root)), state);
+  });
+});
+
+test("a stale save that cannot be read fails the attempt and stays, and the next one removes it", async (t) => {
   await withStore(async (store, root) => {
     await store.ingest(cold("old", [["codex", 1]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
     const before = await folder(dayDir(root));
     await store.ingest(cold("run", [["codex", 5]]));
     await store.ingest(cold("newer", [["codex", 6]]));
-    const conflicted = await folder(dayDir(root));
     await failing(t, "rename", (path) => path === join(dayDir(root), ".pending"), () => assert.rejects(store.revert("run", { hostIds: [HOST], force: true })));
-    // The undo run is reverted before the retry: the date is unchanged, but its save is now spent.
-    assert.deepEqual((await store.revert(UNDO, { hostIds: [HOST], force: true })).restored, [at(DATE)]);
-    assert.equal((await readJsonFile(entryPath(root, UNDO))).revertPhase, "done");
-    const result = await store.revert("run", { hostIds: [HOST], force: true });
-    assert.equal(result.undoRunIds.length, 1);
-    assert.notEqual(result.undoRunIds[0], UNDO);
+    await store.ingest(cold("later", [["codex", 7]], { generatedAt: "2026-09-18T11:30:00.000Z" }));
+    const state = await folder(dayDir(root));
+    await failing(t, "readFile", (path) => path === entryPath(root, UNDO), () => assert.rejects(store.revert("run", { hostIds: [HOST], force: true })));
+    assert.equal(await exists(entryPath(root, UNDO)), true);
+    assert.deepEqual(await folder(dayDir(root)), state, "nothing changed");
+    assert.deepEqual((await store.revert("run", { hostIds: [HOST], force: true })).undoRunIds, [`${UNDO}:2`]);
     assert.deepEqual(await folder(dayDir(root)), before);
-    assert.equal((await readJsonFile(entryPath(root, UNDO))).revertPhase, "done", "the spent save stays");
-    assert.deepEqual((await store.revert(result.undoRunIds[0], { hostIds: [HOST] })).restored, [at(DATE)]);
-    assert.deepEqual(await folder(dayDir(root)), conflicted);
+    assert.equal(await exists(entryPath(root, UNDO)), false);
   });
 });
 
@@ -2404,7 +2442,8 @@ test("a stale save that cannot be removed fails the attempt, and the next one re
     await failing(t, "rm", (path) => path === entryPath(root, UNDO), () => assert.rejects(store.revert("run", { hostIds: [HOST], force: true })));
     assert.deepEqual((await readJsonFile(entryPath(root, "run"))).forced, { undoRunId: UNDO }, "the date still names the stale save");
     assert.deepEqual(await folder(dayDir(root)), state, "nothing changed");
-    assert.deepEqual((await store.revert("run", { hostIds: [HOST], force: true })).restored, [at(DATE)]);
+    assert.equal(await exists(runDir(root, `${UNDO}:2`)), false, "no empty undo run");
+    assert.deepEqual((await store.revert("run", { hostIds: [HOST], force: true })).undoRunIds, [`${UNDO}:2`]);
     assert.deepEqual(await folder(dayDir(root)), before);
     assert.equal(await exists(entryPath(root, UNDO)), false);
   });
