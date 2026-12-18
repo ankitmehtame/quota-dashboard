@@ -138,7 +138,13 @@ const STORED_AHEAD_TOLERANCE_MS = 60_000;
 export type PendingMarker =
   /** `category` tells a cold write from a hot one with the same run ID. Markers written before it existed have none. */
   | { kind: "ingest"; runId: string; generatedAt: string; category?: string }
-  | { kind: "revert"; runId: string };
+  | { kind: "revert"; runId: string }
+  /**
+   * Left by abandonRevert in place of a forced revert's marker: the date may mix what that revert found with what it
+   * restored, which no check of raw.json can see. It does not make the date busy. Like an interrupted ingest's marker,
+   * it makes the date conflict for every revert until a write replaces it, and a forced one saves it with the date.
+   */
+  | { kind: "abandoned"; runId: string };
 
 /** An ingest for a date that a revert is restoring. It fails at once instead of waiting; the caller retries later. */
 export class DateBusyError extends Error {
@@ -698,7 +704,7 @@ function identityOf(raw: unknown): RunIdentity {
 
 function isPendingMarker(value: unknown): value is PendingMarker {
   return isObject(value) && typeof value.runId === "string"
-    && (value.kind === "revert" || (value.kind === "ingest" && typeof value.generatedAt === "string"));
+    && (value.kind === "revert" || value.kind === "abandoned" || (value.kind === "ingest" && typeof value.generatedAt === "string"));
 }
 
 /** Read a JSON file, or undefined when it does not exist. Any other failure, including invalid JSON, throws. */
@@ -1622,7 +1628,10 @@ export class FilesystemUsageStore {
         // The phase first: a stop between the two leaves the marker, so the date is still found by the next attempt. A
         // provisional save stops being one: the restore started, so its undo run holds what it overwrote.
         if (entry.revertPhase !== "abandoned" || entry.forced?.provisional) await writeJsonFile(dateDir, join(dateDir, "entry.json"), { ...settled(entry), revertPhase: "abandoned" } satisfies SnapshotEntry);
-        if (ownMarker) await rm(pendingPath, { force: true });
+        // A forced restore's date may now mix what it found, which only its undo run holds, with what it restored: the
+        // marker says so to every later revert. Any other date's mix holds nothing a revert of this run did not capture.
+        if (ownMarker && entry.forced) await writeMarkerFile(directory, pendingPath, `${JSON.stringify({ kind: "abandoned", runId } satisfies PendingMarker)}\n`);
+        else if (ownMarker) await rm(pendingPath, { force: true });
         await rmdir(directory).catch((error) => {
           if (errorCode(error) !== "ENOTEMPTY" && errorCode(error) !== "EEXIST" && errorCode(error) !== "ENOENT") throw error;
         });
@@ -1845,10 +1854,9 @@ export class FilesystemUsageStore {
       // Any error while checking a date is a conflict for that date alone: it is not known to be unchanged. Force does not
       // take such a date either: what it holds could not be checked, so it is not known to be safe to save.
       let checked = true;
-      // A forced restore abandoned partway may have left the date a mix of what it found and what it restored, which no
-      // check of raw.json can tell from this run's own write: it is a conflict, and force saves it again.
+      // A forced restore abandoned partway, by this revert or another, may have left the date a mix of what it found and
+      // what it restored. The marker the abandon leaves makes it conflict (see PendingMarker), and force saves it again.
       const conflict = superseded ? { hostId, date, reason: "superseded" as const, ...await rawRun(directory) }
-        : entry.revertPhase === "abandoned" && spentSave(entry) ? { hostId, date, reason: "interrupted-write" as const, ...await rawRun(directory) }
         : await this.revertConflict(hostId, date, directory, captured, entry, pending).catch((error): RevertConflict => {
           this.log(`Could not check ${hostId} on ${date} for later writes: ${error instanceof Error ? error.message : String(error)}`);
           checked = false;
@@ -1991,12 +1999,14 @@ export class FilesystemUsageStore {
       throw error;
     })) {
       if (!isCapturedFile(found) || !found.isSymbolicLink() || source.files.includes(found.name) || !(await linksToFile(join(directory, found.name)))) continue;
-      // A link to a usage file of this date shows what the restore leaves there: the captured copy, or nothing.
+      // A link to a usage file of this date, or to its `.pending`, shows what the restore leaves there: the captured
+      // copy, or nothing.
       const target = await realpath(join(directory, found.name));
       let from = join(directory, found.name);
-      if (dirname(target) === await realpath(directory) && basename(target).endsWith(".json") && basename(target) !== HOT_SNAPSHOT_FILE) {
-        if (!source.files.includes(basename(target))) continue;
-        from = join(sourceDateDir, source.dir, basename(target));
+      const name = basename(target);
+      if (dirname(target) === await realpath(directory) && ((name.endsWith(".json") && name !== HOT_SNAPSHOT_FILE) || name === PENDING_FILE)) {
+        from = join(sourceDateDir, source.dir, name);
+        if (!(await fileExists(from))) continue;
       }
       try {
         await copyFile(from, join(dateDir, LEFT_DIR, found.name));
