@@ -1436,11 +1436,19 @@ export class FilesystemUsageStore {
             }
             return entries.some(ours) ? null : [...entries, { runId, hostIds: [], skipConflicts: false, attempts: 0, abandoning: true }];
           });
-        } finally {
-          // Those reverts have left the journal, also when the write landed and then failed: the same request journaled
-          // again starts its failure count afresh. If the write did not land, a still-journaled one is only tried sooner.
-          for (const entry of converted) this.forgetReplayFailures(revertRequestKey(entry));
+        } catch (error) {
+          // The write may have landed before it failed (the chmod after the rename): a revert it took out of the journal
+          // starts its count afresh, and one still journaled keeps its wait. If the journal cannot be read, all keep it.
+          const still = await readJournalFile(this.journalPath()).catch(() => null);
+          if (still) {
+            for (const entry of converted) {
+              if (!still.some((other) => sameRevertRequest(other, entry))) this.forgetReplayFailures(revertRequestKey(entry));
+            }
+          }
+          throw error;
         }
+        // Those reverts have left the journal: the same request journaled again starts its failure count afresh.
+        for (const entry of converted) this.forgetReplayFailures(revertRequestKey(entry));
       }
       abandons = this.abandons.get(runId) ?? 0;
       return this.runDatesNotDone(runDir);
