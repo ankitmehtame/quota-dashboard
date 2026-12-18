@@ -895,50 +895,75 @@ test("an invalid refill hold fails the revert before any date changes", async ()
   });
 });
 
-/** Start `first`, then `second` after `delay` ms, and wait for both. Returns their results in call order. */
-async function staggered<A, B>(first: () => Promise<A>, second: () => Promise<B>, delay: number): Promise<[A, B]> {
-  const a = first();
-  const b = new Promise((resolve) => setTimeout(resolve, delay)).then(second);
-  return Promise.all([a, b]);
+/**
+ * Run `body` with the first rename onto `hold` held until a rename onto `release` has landed. `held` resolves once that
+ * rename is waiting, `released` once the release rename has landed.
+ */
+async function gated(t: import("node:test").TestContext, hold: string, release: string, body: (gate: { held: Promise<void>; released: Promise<void> }) => Promise<void>): Promise<void> {
+  const original = fs.rename;
+  let reach!: () => void;
+  let open!: () => void;
+  const held = new Promise<void>((resolve) => { reach = resolve; });
+  const released = new Promise<void>((resolve) => { open = resolve; });
+  let armed = true;
+  const mock = t.mock.method(fs, "rename", async (from: Parameters<typeof fs.rename>[0], to: Parameters<typeof fs.rename>[1]) => {
+    if (armed && String(to) === hold) {
+      armed = false;
+      reach();
+      await released;
+    }
+    await original(from, to);
+    if (String(to) === release) open();
+  });
+  syncBuiltinESMExports();
+  try {
+    await body({ held, released });
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
 }
 
-test("a chunk of the run that arrives while the revert starts is either reverted or skipped", async () => {
-  // Even attempts send the chunk first, odd ones start the revert first, so both outcomes come up.
-  const outcomes = new Set<string>();
-  for (let attempt = 0; attempt < 8; attempt++) {
+test("a chunk of the run that arrives while the revert starts is either reverted or skipped", async (t) => {
+  // Each ordering is forced. "captured": the chunk has captured the date and waits at its first rename into the date
+  // until the revert has stopped the run; its write lands, then the revert puts it back. "stopped": the chunk is sent
+  // once the stop marker is in place and is skipped. Either way nothing of the chunk stays.
+  for (const order of ["captured", "stopped"] as const) {
     await withStore(async (store, root) => {
       await store.ingest(cold("old", [["codex", 1]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
       const before = await folder(dayDir(root));
       await store.ingest(cold("run", [["codex", 5]]));
       const chunk = () => store.ingest(cold("run", [["codex", 6], ["claude", 1]], { generatedAt: "2026-09-18T10:05:00.000Z" }));
       const revert = () => store.revert("run", { hostIds: [HOST] });
-      const [written, result] = attempt % 2 === 0
-        ? await staggered(chunk, revert, attempt >> 1)
-        : (await staggered(revert, chunk, attempt >> 1)).reverse() as [Awaited<ReturnType<typeof chunk>>, Awaited<ReturnType<typeof revert>>];
-      assert.ok(written.written || written.skipped === "run-stopped", `attempt ${attempt}`);
-      outcomes.add(written.written ? "written" : "run-stopped");
-      assert.deepEqual(result.restored, [at(DATE)], `attempt ${attempt}`);
-      assert.deepEqual(await folder(dayDir(root)), before, `attempt ${attempt}`);
+      await gated(t, join(dayDir(root), ".pending"), join(hostDir(root, "run"), "reverted.json"), async ({ held, released }) => {
+        const [written, result] = order === "captured"
+          ? await (async () => { const pending = chunk(); await held; return Promise.all([pending, revert()]); })()
+          : await (async () => { const pending = revert(); await released; return Promise.all([chunk(), pending]); })();
+        assert.equal(written.written, order === "captured", order);
+        if (order === "stopped") assert.equal(written.skipped, "run-stopped");
+        assert.deepEqual(result.restored, [at(DATE)], order);
+      });
+      assert.deepEqual(await folder(dayDir(root)), before, order);
     });
   }
-  assert.deepEqual([...outcomes].sort(), ["run-stopped", "written"]);
   // A chunk for a date the run has not written yet: captured and reverted, or skipped. Either way nothing stays.
-  outcomes.clear();
-  for (let attempt = 0; attempt < 8; attempt++) {
+  for (const order of ["captured", "stopped"] as const) {
     await withStore(async (store, root) => {
       await store.ingest(cold("run", [["codex", 5]]));
       const chunk = () => store.ingest(cold("run", [["codex", 6]], { date: "2026-09-11" }));
       const revert = () => store.revert("run", { hostIds: [HOST] });
-      const [written] = attempt % 2 === 0
-        ? await staggered(chunk, revert, attempt >> 1)
-        : (await staggered(revert, chunk, attempt >> 1)).reverse() as [Awaited<ReturnType<typeof chunk>>, Awaited<ReturnType<typeof revert>>];
-      assert.ok(written.written || written.skipped === "run-stopped", `new date, attempt ${attempt}`);
-      outcomes.add(written.written ? "written" : "run-stopped");
-      assert.equal(await exists(dayDir(root, "2026-09-11")), false, `new date, attempt ${attempt}`);
-      if (written.written) assert.equal((await readJsonFile(entryPath(root, "run", "2026-09-11"))).revertPhase, "done");
+      await gated(t, join(dayDir(root, "2026-09-11"), ".pending"), join(hostDir(root, "run"), "reverted.json"), async ({ held, released }) => {
+        const [written, result] = order === "captured"
+          ? await (async () => { const pending = chunk(); await held; return Promise.all([pending, revert()]); })()
+          : await (async () => { const pending = revert(); await released; return Promise.all([chunk(), pending]); })();
+        assert.equal(written.written, order === "captured", `new date, ${order}`);
+        if (order === "stopped") assert.equal(written.skipped, "run-stopped");
+        assert.deepEqual(result.restored.map((date) => date.date).sort(), order === "captured" ? ["2026-09-11", DATE].sort() : [DATE], `new date, ${order}`);
+      });
+      assert.equal(await exists(dayDir(root, "2026-09-11")), false, `new date, ${order}`);
+      if (order === "captured") assert.equal((await readJsonFile(entryPath(root, "run", "2026-09-11"))).revertPhase, "done");
     });
   }
-  assert.deepEqual([...outcomes].sort(), ["run-stopped", "written"]);
 });
 
 test("a revert that fails at any file operation is finished by a retry", async (t) => {
