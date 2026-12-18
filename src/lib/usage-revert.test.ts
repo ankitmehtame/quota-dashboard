@@ -1872,6 +1872,51 @@ test("an abandon record journaled again starts its failure count afresh, also wh
   });
 });
 
+test("an entry journaled again while a replay pass waits starts its failure count afresh in that pass", async (t) => {
+  await withStore(async (store, root, logs) => {
+    // Run a on DATE and run b on 2026-09-11, each left half-restored and journaled, a first; b has failed three times.
+    const other = "2026-09-11";
+    await store.ingest(cold("old", [["codex", 1]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
+    await store.ingest(cold("old", [["codex", 2]], { date: other, generatedAt: "2026-09-17T00:00:00.000Z" }));
+    await store.ingest(cold("a", [["codex", 5]]));
+    await store.ingest(cold("b", [["codex", 6]], { date: other }));
+    await failing(t, "rename", (path) => path === join(dayDir(root), "raw.json"), () => assert.rejects(store.revert("a", { hostIds: [HOST] })));
+    await failing(t, "rename", (path) => path === join(dayDir(root, other), "raw.json"), () => assert.rejects(store.revert("b", { hostIds: [HOST] })));
+    const journal = await readJsonFile(journalPath(root));
+    assert.deepEqual(journal.reverts.map((entry: { runId: string }) => entry.runId), ["a", "b"]);
+    journal.reverts[1].attempts = 3;
+    await rm(journalPath(root));
+    await writeFile(journalPath(root), JSON.stringify(journal));
+    store.close();
+    const replaying = new FilesystemUsageStore({ dataRoot: root, now: () => new Date("2026-09-18T12:00:00.000Z"), log: (line) => logs.push(line) });
+    try {
+      // a's date is held, so the pass, having read both entries, waits on a.
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const holding = (replaying as unknown as { withDateLocks(dates: Array<{ hostId: string; date: string }>, run: () => Promise<void>): Promise<void> })
+        .withDateLocks([{ hostId: HOST, date: DATE }], () => gate);
+      let pass!: Promise<void>;
+      await afterCall(t, "readFile", (path) => path === journalPath(root), async (read) => {
+        pass = replaying.replayReverts();
+        await read;
+      });
+      // Meanwhile b leaves the journal and the same request joins it again; the replay of the new entry fails.
+      await replaying.abandonRevert("b");
+      await failing(t, "readFile", (path) => path === entryPath(root, "b", other), async () => {
+        await assert.rejects(replaying.revert("b", { hostIds: [HOST] }));
+        assert.deepEqual((await readJsonFile(journalPath(root))).reverts.map((entry: { runId: string; attempts: number }) => [entry.runId, entry.attempts]), [["a", 0], ["b", 0]]);
+        logs.length = 0;
+        release();
+        await holding;
+        await pass;
+      });
+      assert.ok(logs.some((line) => line.startsWith("Replay of the revert of run b") && line.endsWith("(attempt 1)")), logs.join("\n"));
+    } finally {
+      replaying.close();
+    }
+  });
+});
+
 test("an explicit attempt that fails is replayed after the base wait, whatever wait its failed replays left", async (t) => {
   await withStore(async (store, root, logs) => {
     await halfRestored(t, store, root);
