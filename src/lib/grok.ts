@@ -162,9 +162,12 @@ function percentLabel(value: number): string {
 
 export function parseGrokQuota(payload: unknown): QuotaWindow[] {
   const config = object(object(payload).config);
-  const percent = config.creditUsagePercent;
-  if (typeof percent !== "number" || !Number.isFinite(percent)) return [];
   const period = object(config.currentPeriod);
+  // The endpoint leaves out zero-valued fields, so a subscription period with no usage yet has no creditUsagePercent.
+  // Only that case reads as 0%; a present but malformed value, or a response without a subscription period, does not.
+  const percent = config.creditUsagePercent === undefined && config.isUnifiedBillingUser === true && Object.keys(period).length
+    ? 0 : config.creditUsagePercent;
+  if (typeof percent !== "number" || !Number.isFinite(percent)) return [];
   const [name, nominalSeconds] = typeof period.type === "string" && Object.hasOwn(periodNames, period.type) ? periodNames[period.type] : ["Usage", null];
   const start = timestamp(period.start);
   const end = timestamp(period.end);
@@ -215,7 +218,7 @@ export async function fetchGrok(credentials?: GrokCredentials): Promise<Provider
     return error instanceof SyntaxError ? fail("response", "Grok usage response was not valid JSON", cooldown)
       : fail("network", "Grok usage response could not be received", cooldown);
   }
-  // Zero values are serialized for absent data, so a login outside The X Subscription can still report creditUsagePercent: 0.
+  // A login outside The X Subscription can still report creditUsagePercent: 0, so this check comes before parsing.
   if (object(object(payload).config).isUnifiedBillingUser === false) return fail("response", "This Grok login is not on The X Subscription, so it has no shared usage pool", cooldown);
   const windows = parseGrokQuota(payload);
   if (!windows.length) return fail("response", "Grok usage response did not include a usage percentage", cooldown);
