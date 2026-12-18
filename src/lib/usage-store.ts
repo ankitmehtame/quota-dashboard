@@ -705,6 +705,16 @@ function revertRequestKey(entry: RevertJournalEntry): string {
   return JSON.stringify([entry.runId, entry.hostIds, entry.skipConflicts]);
 }
 
+/** The key of a run's abandon record, for its replay failure count: one for all of a run's abandon records. */
+function abandonReplayKey(runId: string): string {
+  return JSON.stringify(["abandon", runId]);
+}
+
+/** The key of a journal entry's replay failure count. */
+function replayKey(entry: RevertJournalEntry): string {
+  return entry.abandoning ? abandonReplayKey(entry.runId) : revertRequestKey(entry);
+}
+
 /** The same revert request: a retry of it shares its journal entry. An abandon is never the same as a revert. */
 function sameRevertRequest(a: RevertJournalEntry, b: RevertJournalEntry): boolean {
   return !a.abandoning && !b.abandoning && a.runId === b.runId && a.skipConflicts === b.skipConflicts
@@ -1303,7 +1313,18 @@ export class FilesystemUsageStore {
   private async replayJournal(timed: boolean): Promise<void> {
     let entries: RevertJournalEntry[];
     try {
-      entries = await this.withSnapshotLock(() => readJournalFile(this.journalPath()));
+      entries = await this.withSnapshotLock(async () => {
+        const read = await readJournalFile(this.journalPath());
+        // Under the lock, so that no entry joins in between. Counts of entries no longer journaled go: a new entry for
+        // the same request starts afresh. The count in memory starts from the journal's, and an entry that joins later
+        // in this pass forgets it, so a failure is counted for the entry journaled then, not for the one read here.
+        const keys = new Set(read.map(replayKey));
+        for (const key of [...this.replayFailures.keys(), ...this.replayDue.keys()]) if (!keys.has(key)) this.forgetReplayFailures(key);
+        for (const entry of read) {
+          if (entry.attempts > (this.replayFailures.get(replayKey(entry)) ?? 0)) this.replayFailures.set(replayKey(entry), entry.attempts);
+        }
+        return read;
+      });
       this.journalReadFailures = 0;
     } catch (error) {
       this.journalReadFailures++;
@@ -1311,9 +1332,6 @@ export class FilesystemUsageStore {
       this.scheduleReplay(this.replayBackoff(this.journalReadFailures));
       return;
     }
-    // Counts of entries no longer journaled go: a new entry for the same request starts afresh.
-    const keys = new Set(entries.map((entry) => entry.abandoning ? JSON.stringify(["abandon", entry.runId]) : revertRequestKey(entry)));
-    for (const key of [...this.replayFailures.keys(), ...this.replayDue.keys()]) if (!keys.has(key)) this.forgetReplayFailures(key);
     // The next timed pass comes when the first entry is due again: an old failure must not hold back a new one, and a
     // new one must not bring an old one back before its own wait has run out.
     let nextDue = Infinity;
@@ -1327,14 +1345,14 @@ export class FilesystemUsageStore {
         abandoned.add(entry.runId);
       }
       const what = entry.abandoning ? `abandon of the revert of run ${entry.runId}` : `revert of run ${entry.runId} on ${entry.hostIds.join(", ")}`;
-      const key = entry.abandoning ? JSON.stringify(["abandon", entry.runId]) : revertRequestKey(entry);
+      const key = replayKey(entry);
       const due = this.replayDue.get(key);
       if (timed && due !== undefined && due > Date.now()) {
         nextDue = Math.min(nextDue, due);
         continue;
       }
       const failed = async (reason: string) => {
-        const attempts = Math.max(entry.attempts, this.replayFailures.get(key) ?? 0) + 1;
+        const attempts = (this.replayFailures.get(key) ?? 0) + 1;
         this.replayFailures.set(key, attempts);
         const next = Date.now() + this.replayBackoff(attempts);
         this.replayDue.set(key, next);
@@ -1410,10 +1428,10 @@ export class FilesystemUsageStore {
     try {
       attempt = (await this.abandonRun(runId, false))!;
     } catch (error) {
-      this.replaySoon(JSON.stringify(["abandon", runId]));
+      this.replaySoon(abandonReplayKey(runId));
       throw error;
     }
-    if (attempt.result.unreadable.length > 0) this.replaySoon(JSON.stringify(["abandon", runId]));
+    if (attempt.result.unreadable.length > 0) this.replaySoon(abandonReplayKey(runId));
     return attempt.result;
   }
 
@@ -1428,21 +1446,17 @@ export class FilesystemUsageStore {
         // Before the record: a write that lands and then fails must still count. Also when this abandon joins one already
         // journaled: the dates it finds may be more, so it is now the one that removes the record.
         this.abandons.set(runId, (this.abandons.get(runId) ?? 0) + 1);
-        let converted: RevertJournalEntry[] = [];
-        // A write that fails forgets no count: a revert it took out of the journal, and a record it added, start afresh
-        // when journaled again, and a revert still journaled keeps its wait.
+        // No count is forgotten for a revert this takes out of the journal: it starts afresh if journaled again, and one
+        // still journaled because the write failed keeps its wait.
         await this.journalUpdate((entries) => {
           // A record not there yet starts its failure count afresh: a count still in memory is from a record that left.
-          if (!entries.some(ours)) this.forgetReplayFailures(JSON.stringify(["abandon", runId]));
-          converted = entries.filter((entry) => entry.runId === runId && !entry.abandoning);
-          if (converted.length > 0) {
+          if (!entries.some(ours)) this.forgetReplayFailures(abandonReplayKey(runId));
+          if (entries.some((entry) => entry.runId === runId && !entry.abandoning)) {
             // The abandon starts its own count: the revert's failed replays say nothing about it.
             return entries.map((entry) => entry.runId === runId ? { ...withoutStuck(entry), attempts: 0, abandoning: true } : entry);
           }
           return entries.some(ours) ? null : [...entries, { runId, hostIds: [], skipConflicts: false, attempts: 0, abandoning: true }];
         });
-        // Those reverts have left the journal.
-        for (const entry of converted) this.forgetReplayFailures(revertRequestKey(entry));
       }
       abandons = this.abandons.get(runId) ?? 0;
       return this.runDatesNotDone(runDir);
@@ -1487,7 +1501,7 @@ export class FilesystemUsageStore {
       const finished = unreadable.length === 0 && (this.abandons.get(runId) ?? 0) === abandons;
       if (finished) {
         await this.journalUpdate((entries) => entries.some(ours) ? entries.filter((entry) => !ours(entry)) : null);
-        this.forgetReplayFailures(JSON.stringify(["abandon", runId]));
+        this.forgetReplayFailures(abandonReplayKey(runId));
       }
       return { result: { abandoned, unreadable }, finished };
     }));
