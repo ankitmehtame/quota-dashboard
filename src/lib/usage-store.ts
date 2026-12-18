@@ -637,9 +637,17 @@ async function unchangedSinceCapture(directory: string, captured: string, files:
   return true;
 }
 
-/** True when an entry's captured folder should hold the date's `.pending` (see `SnapshotEntry.capturedPending`). */
-function entryHasPending(entry: SnapshotEntry): boolean {
-  return entry.capturedPending ?? entry.beforePending !== null;
+/**
+ * True when an entry's capture holds the date's `.pending` (see `SnapshotEntry.capturedPending`). An entry written
+ * before that field says so only for a readable marker; for an unreadable one, the captured folder itself is asked.
+ */
+async function entryHasPending(entry: SnapshotEntry, captured: string): Promise<boolean> {
+  if (entry.capturedPending !== undefined) return entry.capturedPending;
+  if (entry.beforePending !== null) return true;
+  return lstat(join(captured, PENDING_FILE)).then(() => true, (error) => {
+    if (errorCode(error) === "ENOENT") return false;
+    throw error;
+  });
 }
 
 /** The captured folders of a date's snapshot, by number. */
@@ -803,7 +811,7 @@ export class FilesystemUsageStore {
         const ownMarker = marker?.kind === "ingest" && ours({ runId: marker.runId, generatedAt: marker.generatedAt }, marker.category === "cold");
         const known = (ownMarker && (currentOurs || sameIdentity(current, entry.before)))
           || (pending.bytes === null && (currentOurs
-            || (sameIdentity(current, entry.before) && !entryHasPending(entry) && await unchangedSinceCapture(directory, join(dateDir, entry.dir), entry.files))));
+            || (sameIdentity(current, entry.before) && !(await entryHasPending(entry, join(dateDir, entry.dir))) && await unchangedSinceCapture(directory, join(dateDir, entry.dir), entry.files))));
         if (known) {
           // A chunk retry, a lease redelivery or a reused run ID with nothing in between: the capture stands.
           await this.touchSnapshotHost(container.runId, scheduled, runDir, hostDir, hostPath, host);
@@ -1062,22 +1070,9 @@ export class FilesystemUsageStore {
         result.restored.push({ hostId, date });
         continue;
       }
-      if (entry.revertPhase === "files") {
-        // An earlier attempt restored the files; only putting the marker back is left. That needs the captured marker
-        // while this revert's marker is still there; once it was swapped, finishing touches no usage.
-        started = true;
-        if (entryHasPending(entry) && !(await this.capturedFilesPresent(join(dateDir, entry.dir), [PENDING_FILE]))) {
-          const live = await readPendingFile(join(datePath(this.dataRoot, hostId, date), PENDING_FILE));
-          if (live.marker?.kind === "revert" && live.marker.runId === runId) {
-            this.log(`Snapshot of run ${runId} on ${hostId} for ${date} has lost its captured write marker; the date stays half-restored and busy`);
-            result.missing.push({ hostId, date });
-            continue;
-          }
-        }
-        plan.push({ hostId, date, entry, finishOnly: true });
-        continue;
-      }
+      if (entry.revertPhase === "files") started = true;
       const directory = datePath(this.dataRoot, hostId, date);
+      const captured = join(dateDir, entry.dir);
       // A marker that cannot be read is a conflict for its date alone: the other dates can still be restored.
       let pending: PendingFile;
       try {
@@ -1087,9 +1082,22 @@ export class FilesystemUsageStore {
         result.conflicts.push({ hostId, date, reason: "interrupted-write", runId: null, category: null });
         continue;
       }
+      const ownMarker = pending.marker?.kind === "revert" && pending.marker.runId === runId;
       // This revert's own marker means an earlier attempt changed the date, even if it cannot go on now.
-      if (pending.marker?.kind === "revert" && pending.marker.runId === runId) started = true;
-      if (!(await this.capturedFilesPresent(join(dateDir, entry.dir), entryHasPending(entry) ? [...entry.files, PENDING_FILE] : entry.files))) {
+      if (ownMarker) started = true;
+      const hasPending = await entryHasPending(entry, captured);
+      if (entry.revertPhase === "files") {
+        // An earlier attempt restored the files; only putting the marker back is left. That needs the captured marker
+        // while this revert's marker is still there; once it was swapped, finishing touches no usage.
+        if (ownMarker && hasPending && !(await this.capturedFilesPresent(captured, [PENDING_FILE]))) {
+          this.log(`Snapshot of run ${runId} on ${hostId} for ${date} has lost its captured write marker; the date stays half-restored and busy`);
+          result.missing.push({ hostId, date });
+          continue;
+        }
+        plan.push({ hostId, date, entry, finishOnly: true });
+        continue;
+      }
+      if (!(await this.capturedFilesPresent(captured, hasPending ? [...entry.files, PENDING_FILE] : entry.files))) {
         this.log(`Snapshot of run ${runId} on ${hostId} for ${date} has lost captured files; the date cannot be restored`);
         result.missing.push({ hostId, date });
         continue;
@@ -1176,7 +1184,7 @@ export class FilesystemUsageStore {
     if (pending.bytes === null) {
       // The captured state counts only with no marker in it either: one that had a marker which is gone since was
       // followed by a write that finished.
-      if (currentOurs || (!entryHasPending(entry) && await unchangedSinceCapture(directory, captured, entry.files))) return null;
+      if (currentOurs || (!(await entryHasPending(entry, captured)) && await unchangedSinceCapture(directory, captured, entry.files))) return null;
       return { hostId, date, reason: "newer-write", runId, category };
     }
     const marker = pending.marker;
@@ -1220,7 +1228,13 @@ export class FilesystemUsageStore {
         await rm(join(directory, found.name), { force: true });
       }
       if (keep.has("raw.json")) await put("raw.json");
-      else if (!(await lstat(join(directory, "raw.json")).then((found) => found.isSymbolicLink(), () => false))) await rm(join(directory, "raw.json"), { force: true });
+      else {
+        const found = await lstat(join(directory, "raw.json")).catch((error) => {
+          if (errorCode(error) === "ENOENT") return null;
+          throw error;
+        });
+        if (found && !found.isSymbolicLink()) await rm(join(directory, "raw.json"), { force: true });
+      }
     } finally {
       for (const temp of temps) await rm(temp, { force: true }).catch(() => undefined);
     }
