@@ -1142,7 +1142,8 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
       // sends a long run newest first, so the named date can come last, alone); and only while no command here carries
       // the ID: a scheduled run never comes from a command.
       const namedDate = /^scheduled-(\d{4}-\d{2}-\d{2})$/.exec(ingest.run!.runId)?.[1];
-      const oneDate = namedDate !== undefined && ingest.run!.days.every((day) => day.date === namedDate)
+      // Only a cold run is ever scheduled, so a hot upload skips the snapshot lookup.
+      const oneDate = ingest.run!.category === "cold" && namedDate !== undefined && ingest.run!.days.every((day) => day.date === namedDate)
         && (!range || (range.from === namedDate && range.to === namedDate));
       const scheduledDate = oneDate && !(await usageStore.hasSnapshotOtherThan(ingest.run!.runId, hostId, namedDate)) ? namedDate : undefined;
       const commanded = remoteHosts.get(hostId)?.commands.some((command) => command.requestId === ingest.run!.runId) ?? false;

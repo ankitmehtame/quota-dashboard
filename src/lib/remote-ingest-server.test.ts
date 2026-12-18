@@ -327,6 +327,10 @@ test("a remote scheduled run takes no snapshot of an empty date, a manual run do
     assert.equal((await post(base, ingestBody({ sequence: 9, run: onDate("scheduled-2026-03-12", 8, "2026-03-13") }))).status, 200);
     assert.equal((await post(base, ingestBody({ sequence: 10, run: onDate("scheduled-2026-03-12", 8, "2026-03-12") }))).status, 200);
     assert.deepEqual(JSON.parse(await readFile(entry("scheduled-2026-03-12", "2026-03-12"), "utf8")).files, []);
+    // A hot upload never looks for snapshots: an unreadable snapshot folder under its ID does not fail it.
+    await mkdir(join(usage, ".snapshots"), { recursive: true });
+    await writeFile(join(usage, ".snapshots", createHash("sha256").update(Buffer.from("scheduled-2026-03-14", "utf16le")).digest("hex")), "not a folder");
+    assert.equal((await post(base, ingestBody({ sequence: 11, run: { ...onDate("scheduled-2026-03-14", 9, "2026-03-14"), category: "hot", range: { from: "2026-03-14", to: "2026-03-14" } } }))).status, 200, output());
 
     const claimed = await fetch(`${base}/api/v1/usage/cold`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ hostId: "laptop", from: "2026-03-01", to: "2026-03-01", requestId: "scheduled-2026-03-01" }) });
     assert.equal(claimed.status, 400);
