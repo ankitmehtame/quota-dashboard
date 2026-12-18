@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, copyFile, link, lstat, mkdir, readFile, readdir, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { chmod, copyFile, link, lstat, mkdir, readFile, readdir, realpath, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 
 import { sanitizeHostId } from "../remote/protocol.js";
 import { parseCcusage, type UsageRecord } from "./usage.js";
@@ -647,6 +647,15 @@ export type RevertResult = {
 };
 
 type SnapshotHost = { lastWriteAt: string; prunedAt?: string; prunedDates?: string[] };
+
+/** The run and category of the date's raw.json, for a conflict; nulls when it is missing or cannot be read. */
+async function rawRun(directory: string): Promise<{ runId: string | null; category: string | null }> {
+  const raw = await readJson(join(directory, "raw.json")).catch(() => null);
+  return {
+    runId: isObject(raw) && typeof raw.runId === "string" ? raw.runId : null,
+    category: isObject(raw) && typeof raw.category === "string" ? raw.category : null,
+  };
+}
 
 function isUndoRunId(value: unknown): value is string {
   return typeof value === "string" && value.startsWith(UNDO_RUN_PREFIX);
@@ -1807,7 +1816,7 @@ export class FilesystemUsageStore {
           continue;
         }
         if (source === "superseded") {
-          const conflict: RevertConflict = { hostId, date, reason: "superseded", runId: null, category: null };
+          const conflict: RevertConflict = { hostId, date, reason: "superseded", ...await rawRun(directory) };
           if (!force) {
             // Straight to `skipped`: an older save is no reason to refuse the dates this undo run can restore.
             result.skipped.push(conflict);
@@ -1834,8 +1843,8 @@ export class FilesystemUsageStore {
       let checked = true;
       // A forced restore abandoned partway may have left the date a mix of what it found and what it restored, which no
       // check of raw.json can tell from this run's own write: it is a conflict, and force saves it again.
-      const conflict = superseded ? { hostId, date, reason: "superseded" as const, runId: null, category: null }
-        : entry.revertPhase === "abandoned" && spentSave(entry) ? { hostId, date, reason: "interrupted-write" as const, runId: null, category: null }
+      const conflict = superseded ? { hostId, date, reason: "superseded" as const, ...await rawRun(directory) }
+        : entry.revertPhase === "abandoned" && spentSave(entry) ? { hostId, date, reason: "interrupted-write" as const, ...await rawRun(directory) }
         : await this.revertConflict(hostId, date, directory, captured, entry, pending).catch((error): RevertConflict => {
           this.log(`Could not check ${hostId} on ${date} for later writes: ${error instanceof Error ? error.message : String(error)}`);
           checked = false;
@@ -1908,6 +1917,10 @@ export class FilesystemUsageStore {
           const dateDir = join(runDir, "hosts", hostId, date);
           const entry = await readSnapshotEntry(join(dateDir, "entry.json"));
           if (!entry?.forced?.provisional) continue;
+          // A date this revert's marker is on, left out because it cannot be finished (also one whose files are back):
+          // its restore started, and the save holds what it overwrote. The abandon settles it.
+          const pending = await readPendingFile(join(datePath(this.dataRoot, hostId, date), PENDING_FILE)).catch(() => null);
+          if (!pending || (pending.marker?.kind === "revert" && pending.marker.runId === runId)) continue;
           await this.dropUndoDate(entry.forced.undoRunId, hostId, date);
           await writeJsonFile(dateDir, join(dateDir, "entry.json"), withoutProvisional(entry));
         }
@@ -1979,8 +1992,15 @@ export class FilesystemUsageStore {
       throw error;
     })) {
       if (!isCapturedFile(found) || !found.isSymbolicLink() || source.files.includes(found.name) || !(await linksToFile(join(directory, found.name)))) continue;
+      // A link to a usage file of this date shows what the restore leaves there: the captured copy, or nothing.
+      const target = await realpath(join(directory, found.name));
+      let from = join(directory, found.name);
+      if (dirname(target) === await realpath(directory) && basename(target).endsWith(".json") && basename(target) !== HOT_SNAPSHOT_FILE) {
+        if (!source.files.includes(basename(target))) continue;
+        from = join(sourceDateDir, source.dir, basename(target));
+      }
       try {
-        await copyFile(join(directory, found.name), join(dateDir, LEFT_DIR, found.name));
+        await copyFile(from, join(dateDir, LEFT_DIR, found.name));
       } catch (error) {
         if (!NO_CONTENT_LINK_CODES.has(errorCode(error) as string)) throw error;
         continue;
