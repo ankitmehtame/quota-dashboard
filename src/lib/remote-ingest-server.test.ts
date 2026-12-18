@@ -316,6 +316,10 @@ test("a remote scheduled run takes no snapshot of an empty date, a manual run do
     // And one this dashboard holds a command for, even on the date its ID names: a scheduled run never comes from one.
     assert.equal((await post(base, ingestBody({ sequence: 6, run: onDate("scheduled-2026-03-07", 5, "2026-03-07") }))).status, 200);
     assert.deepEqual(JSON.parse(await readFile(entry("scheduled-2026-03-07", "2026-03-07"), "utf8")).files, []);
+    // And one whose upload holds more than one date, once its command has left the queue: the scheduler sends one date.
+    const twoDays = { ...onDate("scheduled-2026-03-08", 6, "2026-03-08"), days: [onDate("x", 0, "2026-03-08").days[0], onDate("x", 0, "2026-03-09").days[0]] };
+    assert.equal((await post(base, ingestBody({ sequence: 7, run: twoDays }))).status, 200);
+    for (const date of ["2026-03-08", "2026-03-09"]) assert.deepEqual(JSON.parse(await readFile(entry("scheduled-2026-03-08", date), "utf8")).files, [], date);
 
     const claimed = await fetch(`${base}/api/v1/usage/cold`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ hostId: "laptop", from: "2026-03-01", to: "2026-03-01", requestId: "scheduled-2026-03-01" }) });
     assert.equal(claimed.status, 400);

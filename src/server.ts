@@ -1137,9 +1137,10 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
       const continuesPast = (error: unknown) => ingest.run!.category !== "hot" || error instanceof DateBusyError;
       // The agent names its scheduled cold runs scheduled-<date> (RemoteHttpPublisher.scheduleColdHistory) and sends
       // only that date. Before callers were refused the prefix, a manual request could be named scheduled-<anything>,
-      // and one queued then may still be running. So a date counts as scheduled only when it is the one the ID names,
-      // and only while no command here carries the ID: a scheduled run never comes from a command.
-      const scheduledDate = /^scheduled-(\d{4}-\d{2}-\d{2})$/.exec(ingest.run!.runId)?.[1];
+      // and one queued then may still be running. So an upload counts as scheduled only when every date in it is the
+      // one the ID names, and only while no command here carries the ID: a scheduled run never comes from a command.
+      const namedDate = /^scheduled-(\d{4}-\d{2}-\d{2})$/.exec(ingest.run!.runId)?.[1];
+      const scheduledDate = ingest.run!.days.every((day) => day.date === namedDate) ? namedDate : undefined;
       const commanded = remoteHosts.get(hostId)?.commands.some((command) => command.requestId === ingest.run!.runId) ?? false;
       let failure: { error: unknown } | null = null;
       for (const snapshot of usageSnapshots(ingest)) {

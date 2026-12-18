@@ -431,6 +431,19 @@ const LINK_FALLBACK_CODES = new Set(["EXDEV", "EPERM", "EACCES", "EMLINK", "ENOT
  */
 const NO_CONTENT_LINK_CODES = new Set(["ENOENT", "EISDIR", "ELOOP", "ENOTDIR"]);
 
+/**
+ * True when a symbolic link points to a regular file, the only kind a capture copies: reading a named pipe or a device
+ * could block, and with it every capture behind the snapshot lock. False for a link with no content.
+ */
+async function linksToFile(path: string): Promise<boolean> {
+  try {
+    return (await stat(path)).isFile();
+  } catch (error) {
+    if (NO_CONTENT_LINK_CODES.has(errorCode(error) as string)) return false;
+    throw error;
+  }
+}
+
 /** The folder name of a run's snapshots. */
 export function snapshotRunFolder(runId: string): string {
   return createHash("sha256").update(Buffer.from(runId, "utf16le")).digest("hex");
@@ -588,6 +601,7 @@ async function captureFiles(source: string, target: string): Promise<string[]> {
       await chmod(join(target, name), 0o600);
     };
     if (links.has(name)) {
+      if (!(await linksToFile(join(source, name)))) continue;
       try {
         await copy();
       } catch (error) {
@@ -739,7 +753,7 @@ export class FilesystemUsageStore {
 
   /**
    * True when the date folder holds a non-hot `*.json` file a capture would keep: a regular file, or a symbolic link
-   * to one. A link with no content (see NO_CONTENT_LINK_CODES) does not count, as capture leaves it out.
+   * to one. Any other link does not count, as capture leaves it out.
    */
   private async holdsUsage(directory: string): Promise<boolean> {
     let entries: import("node:fs").Dirent[];
@@ -750,12 +764,7 @@ export class FilesystemUsageStore {
       throw error;
     }
     for (const entry of entries.filter(isCapturedFile)) {
-      if (!entry.isSymbolicLink()) return true;
-      try {
-        if ((await stat(join(directory, entry.name))).isFile()) return true;
-      } catch (error) {
-        if (!NO_CONTENT_LINK_CODES.has(errorCode(error) as string)) throw error;
-      }
+      if (!entry.isSymbolicLink() || await linksToFile(join(directory, entry.name))) return true;
     }
     return false;
   }
