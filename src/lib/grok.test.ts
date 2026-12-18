@@ -46,6 +46,16 @@ test("Grok weekly pool keeps fractions, period dates, and the per-product split"
   assert.equal(parseGrokQuota({ config: { ...billing.config, creditUsagePercent: 0 } })[0].usedPercent, 0);
 });
 
+test("Grok reads a subscription period with no usage yet as 0%, since the endpoint leaves out zero fields", () => {
+  // Shape of a live response at the start of a period, before any usage: no creditUsagePercent and no productUsage.
+  const { creditUsagePercent: _percent, productUsage: _products, ...fresh } = billing.config;
+  const [window] = parseGrokQuota({ config: fresh });
+  assert.equal(window.name, "Weekly");
+  assert.equal(window.usedPercent, 0);
+  assert.equal(window.resetAt, "2026-12-04T01:20:13.017Z");
+  assert.equal(window.valueLabel, null);
+});
+
 test("Grok periods without valid dates or a known type stay unknown instead of guessed", () => {
   const monthly = parseGrokQuota({ config: { creditUsagePercent: 10, currentPeriod: { type: "USAGE_PERIOD_TYPE_MONTHLY", start: "bad", end: "2026-12-01T00:00:00Z" } } });
   assert.equal(monthly[0].name, "Monthly");
@@ -77,6 +87,10 @@ test("Grok rejects impossible calendar dates and offsets instead of rolling them
 test("Grok null, absent, and malformed usage never becomes zero", () => {
   for (const payload of [null, {}, { config: {} }, { config: { creditUsagePercent: null } }, { config: { creditUsagePercent: "3" } }, { config: { creditUsagePercent: Number.NaN } }]) {
     assert.deepEqual(parseGrokQuota(payload), []);
+  }
+  // Without a subscription flag and period, an absent percentage is not read as an empty pool.
+  for (const config of [{ isUnifiedBillingUser: true }, { currentPeriod: billing.config.currentPeriod }, { isUnifiedBillingUser: "true", currentPeriod: billing.config.currentPeriod }]) {
+    assert.deepEqual(parseGrokQuota({ config }), [], JSON.stringify(config));
   }
   const products = parseGrokQuota({ config: { creditUsagePercent: 5, productUsage: [{ product: "", usagePercent: 1 }, { product: "Cursor", usagePercent: "2" }, null] } });
   assert.equal(products[0].valueLabel, null);
@@ -149,9 +163,14 @@ test("Grok requests use the CLI billing endpoint and safe structured failures wi
     body = badBody;
     assert.equal((await fetchGrok(credentials)).errorKind, "response");
   }
+  const { creditUsagePercent: _percent, productUsage: _products, ...fresh } = billing.config;
+  body = JSON.stringify({ config: fresh });
+  const unused = await fetchGrok(credentials);
+  assert.equal(unused.status, "ok");
+  assert.equal(unused.windows[0].usedPercent, 0);
   body = JSON.stringify({ config: { isUnifiedBillingUser: false, monthlyLimit: { val: 0 } } });
   assert.match((await fetchGrok(credentials)).error!, /not on The X Subscription/);
-  // Zero values are serialized for absent data, so a 0% pool must not be shown for a login outside The X Subscription.
+  // A login outside The X Subscription can still report creditUsagePercent: 0, and must not show a 0% pool.
   body = JSON.stringify({ config: { ...billing.config, isUnifiedBillingUser: false, creditUsagePercent: 0 } });
   const outside = await fetchGrok(credentials);
   assert.equal(outside.errorKind, "response");

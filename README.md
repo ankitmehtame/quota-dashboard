@@ -489,7 +489,9 @@ Grok CLI itself uses for plan usage. It is not a published API and may change.
 The response also reports a prepaid balance, but its unit is not documented and has
 not been verified with a non-zero balance, so the row does not show it. Logins
 that are not on The X Subscription have no shared pool and show an error instead
-of a zero. Grok uses the default `QUOTA_CACHE_TTL_SECONDS` cache and the same
+of a zero. The endpoint leaves out zero-valued fields, so at the start of a period,
+before any usage, the response has no usage percentage; the row then shows 0% for
+that period. Grok uses the default `QUOTA_CACHE_TTL_SECONDS` cache and the same
 `Retry-After`, 429 backoff, and stale-data rules as Claude.
 
 ### Antigravity quota
