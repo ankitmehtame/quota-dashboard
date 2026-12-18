@@ -1343,15 +1343,15 @@ export class FilesystemUsageStore {
       if (replay) {
         if (!(await readJournalFile(this.journalPath())).some(ours)) return null;
       } else {
+        // Before the record: a write that lands and then fails must still count. Also when this abandon joins one already
+        // journaled: the dates it finds may be more, so it is now the one that removes the record.
+        this.abandons.set(runId, (this.abandons.get(runId) ?? 0) + 1);
         await this.journalUpdate((entries) => {
           if (entries.some((entry) => entry.runId === runId && !entry.abandoning)) {
             return entries.map((entry) => entry.runId === runId ? { ...entry, abandoning: true } : entry);
           }
           return entries.some(ours) ? null : [...entries, { runId, hostIds: [], skipConflicts: false, attempts: 0, abandoning: true }];
         });
-        // Also when it joins an abandon already journaled: the dates this one finds may be more, so it is now the one
-        // that removes the record.
-        this.abandons.set(runId, (this.abandons.get(runId) ?? 0) + 1);
       }
       abandons = this.abandons.get(runId) ?? 0;
       return this.runDatesNotDone(runDir);
