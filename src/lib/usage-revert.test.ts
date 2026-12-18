@@ -1814,6 +1814,29 @@ test("a failure count starts afresh also when an abandon took the request out of
 
 test("a failure count starts afresh also when the abandon's journal write landed and then failed", (t) => countAfterAbandon(t, true));
 
+test("an abandon whose journal write did not land leaves the revert's failure count as it was", async (t) => {
+  await withStore(async (store, root, logs) => {
+    await halfRestored(t, store, root);
+    store.close();
+    const replaying = new FilesystemUsageStore({ dataRoot: root, now: () => new Date("2026-09-18T12:00:00.000Z"), log: (line) => logs.push(line) });
+    try {
+      const failRaw = (path: string) => path === join(dayDir(root), "raw.json");
+      // Three failed replays, counted only in memory.
+      await failing(t, "rename", (path) => failRaw(path) || path === journalPath(root), async () => {
+        for (let pass = 0; pass < 3; pass++) await replaying.replayReverts();
+      });
+      // The abandon fails before its journal write lands: the revert is still journaled, and keeps its count.
+      await failing(t, "rename", (path) => path === journalPath(root), () => assert.rejects(replaying.abandonRevert("run")), "ENOSPC");
+      assert.equal((await readJsonFile(journalPath(root))).reverts[0].abandoning, undefined);
+      logs.length = 0;
+      await failing(t, "rename", (path) => failRaw(path) || path === journalPath(root), () => replaying.replayReverts());
+      assert.ok(logs.some((line) => line.startsWith("Replay of the revert of run run") && line.endsWith("(attempt 4)")), logs.join("\n"));
+    } finally {
+      replaying.close();
+    }
+  });
+});
+
 test("an explicit attempt that fails is replayed after the base wait, whatever wait its failed replays left", async (t) => {
   await withStore(async (store, root, logs) => {
     await halfRestored(t, store, root);
