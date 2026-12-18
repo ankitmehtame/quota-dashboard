@@ -1392,24 +1392,32 @@ test("a replay asked for while one runs reads the journal again once that one is
   });
 });
 
-test("a revert whose journal entry cannot be removed is not run again by the replay", async (t) => {
+test("a revert whose journal entry cannot be removed fails, and the replay finishes it", async (t) => {
   await withStore(async (store, root, logs) => {
     // Run b wrote the date after run a; b's revert is cut off, so a's revert finds the date busy.
     await store.ingest(cold("old", [["codex", 1]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
+    const before = await folder(dayDir(root));
     await store.ingest(cold("a", [["codex", 2]]));
-    const afterA = await folder(dayDir(root));
     await store.ingest(cold("b", [["codex", 3]]));
     await failing(t, "rename", (path) => path === join(dayDir(root), "raw.json"), () => assert.rejects(store.revert("b", { hostIds: [HOST] })));
-    // a's entry goes in (the first journal write) and cannot come out (the second).
+    // a's entry goes in (the first journal write) and cannot come out (the second): the call fails instead of
+    // reporting the date busy, since the replay will revert it once b's revert is done.
     let journalWrites = 0;
-    await failing(t, "rename", (path) => path === journalPath(root) && ++journalWrites === 2, async () => {
-      assert.deepEqual((await store.revert("a", { hostIds: [HOST] })).busy, [{ ...at(DATE), runId: "b" }]);
-    });
+    await failing(t, "rename", (path) => path === journalPath(root) && ++journalWrites === 2, () => assert.rejects(store.revert("a", { hostIds: [HOST] }), /rename failed/));
     assert.deepEqual((await readJsonFile(journalPath(root))).reverts.map((entry: { runId: string }) => entry.runId), ["b", "a"]);
     assert.ok(logs.some((line) => line.startsWith("Could not remove the revert of run a from the revert journal")), logs.join("\n"));
     await store.replayReverts();
-    assert.deepEqual(await folder(dayDir(root)), afterA, "b's revert finished; a's was not run again");
+    assert.deepEqual(await folder(dayDir(root)), before, "b's revert, then a's");
     assert.equal(await exists(journalPath(root)), false);
+  });
+  await withStore(async (store, root) => {
+    // The same for a refusal: the caller gets the error, not the 409.
+    await store.ingest(cold("old", [["codex", 1]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
+    await store.ingest(cold("a", [["codex", 2]]));
+    await store.ingest(hot("hot-1", [["codex", 3]], { generatedAt: "2026-09-18T11:00:00.000Z" }));
+    let journalWrites = 0;
+    await failing(t, "rm", (path) => path === journalPath(root) && ++journalWrites === 1, () => assert.rejects(store.revert("a", { hostIds: [HOST] }), /rm failed/));
+    assert.equal((await readJsonFile(journalPath(root))).reverts.length, 1);
   });
 });
 
