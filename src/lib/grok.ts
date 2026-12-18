@@ -169,9 +169,10 @@ export function parseGrokQuota(payload: unknown): QuotaWindow[] {
   // Seen live: the endpoint leaves out zero-valued numbers in config (nested values such as prepaidBalance: { val: 0 }
   // are still sent), so a subscription period with no usage yet has no creditUsagePercent.
   // Only that case reads as 0%: it needs a valid period and no product reporting usage. A present but malformed
-  // value, a response without a subscription period, or products with usage but no total do not.
+  // value, a response without a subscription period, products with usage but no total, or a product entry that is not
+  // an object do not. An entry with no usagePercent counts as unused, since that is how a zero is left out.
   const noProductUsage = config.productUsage === undefined
-    || Array.isArray(config.productUsage) && config.productUsage.every((raw) => [undefined, 0].includes(object(raw).usagePercent as number | undefined));
+    || Array.isArray(config.productUsage) && config.productUsage.every((raw) => object(raw) === raw && [undefined, 0].includes(object(raw).usagePercent as number | undefined));
   const unused = config.isUnifiedBillingUser === true && valid && noProductUsage;
   const percent = config.creditUsagePercent === undefined && unused ? 0 : config.creditUsagePercent;
   if (typeof percent !== "number" || !Number.isFinite(percent)) return [];

@@ -101,7 +101,10 @@ test("Grok null, absent, and malformed usage never becomes zero", () => {
     { isUnifiedBillingUser: true, currentPeriod: { ...currentPeriod, start: currentPeriod.end, end: currentPeriod.start } },
     { isUnifiedBillingUser: true, currentPeriod, productUsage: [{ product: "Cursor", usagePercent: 2 }] },
     { isUnifiedBillingUser: true, currentPeriod, productUsage: [{ product: "Cursor", usagePercent: "0" }] },
-    { isUnifiedBillingUser: true, currentPeriod, productUsage: "none" }]) {
+    { isUnifiedBillingUser: true, currentPeriod, productUsage: "none" },
+    { isUnifiedBillingUser: true, currentPeriod, productUsage: [null] },
+    { isUnifiedBillingUser: true, currentPeriod, productUsage: ["bad"] },
+    { isUnifiedBillingUser: true, currentPeriod, productUsage: [[]] }]) {
     assert.deepEqual(parseGrokQuota({ config }), [], JSON.stringify(config));
   }
   const products = parseGrokQuota({ config: { creditUsagePercent: 5, productUsage: [{ product: "", usagePercent: 1 }, { product: "Cursor", usagePercent: "2" }, null] } });
