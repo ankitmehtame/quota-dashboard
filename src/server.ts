@@ -18,7 +18,7 @@ import { resolveOpenRouterKeys, resolveOpenRouterUsageSelection } from "./lib/op
 import { filterUsageRecords, summarizeUsage } from "./lib/usage.js";
 import { DateBusyError, FilesystemUsageStore } from "./lib/usage-store.js";
 import { createHotRunLedger } from "./lib/hot-run-read.js";
-import { createRemoteUsagePersistence } from "./lib/remote-usage-persistence.js";
+import { createRemoteUsagePersistence, type RemoteStoreOutcome } from "./lib/remote-usage-persistence.js";
 import { OpenRouterUsageStore } from "./lib/openrouter-usage-store.js";
 import { OpenRouterUsageCollector } from "./lib/openrouter-usage-collector.js";
 import { CURSOR_SOURCE_ID, UnifiedUsageCsvError, aggregateCursorEvents, applyCcusagePrices, localDate, parseUnifiedUsageCsv, priceWithCcusage, recordKey, type CcusagePrices, type HostCursorEvent } from "./lib/cursor-usage.js";
@@ -402,7 +402,7 @@ async function runLocalUsageJob(range: { from: string; to: string }, category: "
       const startedAt = Date.now();
       if (category === "cold") logColdLocal(coldRequestId, `day ${date} start`, false, scheduled);
       try {
-        await usageStore.ingest({
+        const stored = await usageStore.ingest({
           schemaVersion: 2,
           hostId: localHostId,
           date,
@@ -416,6 +416,7 @@ async function runLocalUsageJob(range: { from: string; to: string }, category: "
           data: documents.get(date) ?? { daily: [] },
         }, { scheduled: category === "cold" && scheduled });
         dashboardCache.clear();
+        if (category === "cold" && stored.skipped) logColdLocal(coldRequestId, `day ${date} skipped reason=${stored.skipped}`, false, scheduled);
         if (category === "cold") logColdLocal(coldRequestId, `day ${date} end elapsed=${elapsedSeconds(startedAt)}`, false, scheduled);
         else logHotLocal(coldRequestId, `day ${date} persisted elapsed=${elapsedSeconds(startedAt)}`, scheduled);
       } catch (error) {
@@ -674,8 +675,10 @@ async function scheduleLocalColdDate(checkId: string): Promise<void> {
     for (const date of openRouterColdAttempts.keys()) if ((date < rolling.from || date > newestColdDate) && !openRouterRefreshErrors.cold.has(date)) openRouterColdAttempts.delete(date);
   }
   const coveredDates = await usageStore.readStoredDates(localHostId, rolling.from, newestColdDate);
+  // A date a revert restored is held: refilling it would bring back the usage the revert removed.
+  const heldDates = await usageStore.readRefillHold(localHostId);
   for (let date = newestColdDate; date >= rolling.from; date = previousDate(date)) {
-    if (!coveredDates.has(date)) {
+    if (!coveredDates.has(date) && !heldDates.has(date)) {
       const requestId = randomUUID();
       const result = queueLocalCold(date, date, localColdMode === "offline", requestId, true);
       logColdLocal(checkId, `scheduler check complete reason=${result === "accepted" ? "queued" : result} jobId=${requestId}`, false, true);
@@ -1152,7 +1155,7 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
         // The store checks under the date's lock, so nothing can land between the check and the write. A read error
         // fails the date the same way a write error does: it is logged and shown as the host's error, and nothing is
         // written over usage that could not be checked.
-        let outcome: "stored" | "skipped";
+        let outcome: RemoteStoreOutcome;
         try {
           // After a failure, no later date records the run: the failed date may hold this run from an earlier attempt.
           outcome = await remoteUsagePersistence.store(snapshot, { skipIfStoredAfter: generatedAt, scheduled: snapshot.date === scheduledDate && !commanded, ...(failure ? { recordHotRun: false } : {}) });
@@ -1161,9 +1164,9 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
           failure ??= { error };
           continue;
         }
-        if (outcome === "skipped") {
+        if (outcome !== "stored") {
           whole = false;
-          dailyLogger.log(`remote ingest skipped httpId=${httpId} host=${hostId} date=${snapshot.date} runId=${ingest.run!.runId} reason=newer-usage-stored`);
+          dailyLogger.log(`remote ingest skipped httpId=${httpId} host=${hostId} date=${snapshot.date} runId=${ingest.run!.runId} reason=${outcome}`);
         }
       }
       if (failure) throw failure.error;

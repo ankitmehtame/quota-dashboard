@@ -95,7 +95,7 @@ test("passes the options to the ingest, reports a skipped message, and reports a
     onStored: (item) => stored.push(item.date),
     onFailed: (item) => failed.push(item.date),
   });
-  assert.equal(await persistence.store(message("mac", "2026-09-17"), { skipIfStoredAfter: Date.parse("2026-09-17T10:00:00.000Z") }), "skipped");
+  assert.equal(await persistence.store(message("mac", "2026-09-17"), { skipIfStoredAfter: Date.parse("2026-09-17T10:00:00.000Z") }), "newer-usage-stored");
   assert.equal(await persistence.store(message("mac", "2026-09-18")), "stored");
   assert.deepEqual(ingested, ["2026-09-18"]);
   assert.deepEqual(stored, ["2026-09-18"], "a skipped message is not reported as stored");

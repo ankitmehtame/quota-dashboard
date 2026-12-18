@@ -341,6 +341,38 @@ test("a remote scheduled run takes no snapshot of an empty date, a manual run do
   }
 });
 
+test("a stopped run's upload and a scheduled upload of a held date are skipped with their reason, and a manual run ends the hold", { timeout: 60_000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), "quota-remote-revert-"));
+  const usage = join(root, "data", "usage");
+  const dayDir = (date: string) => join(usage, "laptop", date.slice(0, 4), date.slice(5, 7), date.slice(8, 10));
+  const held = "2026-04-01";
+  const stoppedHost = join(usage, ".snapshots", createHash("sha256").update(Buffer.from("stopped-run", "utf16le")).digest("hex"), "hosts", "laptop");
+  await mkdir(stoppedHost, { recursive: true });
+  await writeFile(join(stoppedHost, "reverted.json"), JSON.stringify({ revertedAt: "2026-04-02T00:00:00.000Z" }));
+  await mkdir(join(usage, ".snapshots", "holds"), { recursive: true });
+  await writeFile(join(usage, ".snapshots", "holds", "laptop.json"), JSON.stringify({ dates: [held] }));
+  const { base, child, output } = await startServer(root, { REMOTE_API_TOKEN: TOKEN });
+  try {
+    const day = (date: string) => ({ date, data: { daily: [{ date, agent: "codex", modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: 1, cost: 1 }] }] } });
+    const run = (runId: string, date: string) => ({ category: "cold", runId, generatedAt: new Date().toISOString(), days: [day(date)] });
+    const log = async () => (await readdir(join(root, "logs"))).filter((name) => name.startsWith("server-info-")).map((name) => readFile(join(root, "logs", name), "utf8"));
+
+    assert.equal((await post(base, ingestBody({ sequence: 1, run: run(`scheduled-${held}`, held) }))).status, 200, output());
+    assert.equal((await post(base, ingestBody({ sequence: 2, run: run("stopped-run", "2026-04-03") }))).status, 200, output());
+    for (const date of [held, "2026-04-03"]) assert.equal(await readdir(dayDir(date)).then(() => true, () => false), false, date);
+    const text = (await Promise.all(await log())).join("\n");
+    assert.match(text, new RegExp(`remote ingest skipped .*date=${held} runId=scheduled-${held} reason=refill-hold`));
+    assert.match(text, /remote ingest skipped .*date=2026-04-03 runId=stopped-run reason=run-stopped/);
+
+    assert.equal((await post(base, ingestBody({ sequence: 3, run: run("manual-1", held) }))).status, 200, output());
+    assert.equal(JSON.parse(await readFile(join(dayDir(held), "raw.json"), "utf8")).runId, "manual-1");
+    assert.equal(await readFile(join(usage, ".snapshots", "holds", "laptop.json")).then(() => true, () => false), false, "the hold ended");
+  } finally {
+    await stopServer(child);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("a hot upload goes on past a date being reverted, stores the other date, and records no hot run", { timeout: 60_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), "quota-remote-busy-hot-"));
   const dayDir = (date: string) => join(root, "data", "usage", "laptop", date.slice(0, 4), date.slice(5, 7), date.slice(8, 10));

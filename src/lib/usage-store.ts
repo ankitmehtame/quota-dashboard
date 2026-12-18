@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, copyFile, link, lstat, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, copyFile, link, lstat, mkdir, readFile, readdir, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { sanitizeHostId } from "../remote/protocol.js";
@@ -97,8 +97,11 @@ export type IngestOptions = {
 
 export type IngestResult = {
   written: boolean;
-  /** Why nothing was written, when an option asked the store to skip. */
-  skipped?: "newer-usage-stored";
+  /**
+   * Why nothing was written: newer usage is stored (`skipIfStoredAfter`), the run was stopped by a revert, or the date
+   * is held against a scheduled refill after a revert.
+   */
+  skipped?: "newer-usage-stored" | "run-stopped" | "refill-hold";
   hostId?: string;
   date?: string;
   toolIds?: string[];
@@ -413,6 +416,8 @@ async function writeMarkerFile(directory: string, path: string, contents: string
  *   .snapshots/<run>/hosts/<hostId>/host.json             { lastWriteAt, prunedAt?, prunedDates? }
  *   .snapshots/<run>/hosts/<hostId>/<date>/entry.json     see SnapshotEntry
  *   .snapshots/<run>/hosts/<hostId>/<date>/cap-<n>/       the date's files before the run's first write
+ *   .snapshots/<run>/hosts/<hostId>/reverted.json         { revertedAt }: the run is stopped on this host
+ *   .snapshots/holds/<hostId>.json                        { dates }: dates a revert restored, kept from scheduled refills
  *
  * `<run>` is the SHA-256 of the run ID's UTF-16 code units, because run IDs may hold `/` and `..`; UTF-8 would turn
  * every lone surrogate into U+FFFD, so two valid IDs could share a folder. Hosts sit in their own folder, because
@@ -465,6 +470,46 @@ export type SnapshotEntry = {
   beforePending: PendingMarker | null;
   /** Every identity this run has started writing to the date since the capture. */
   writes: Array<NonNullable<RunIdentity>>;
+  /** Set by a revert: "files" once the captured files are back, "done" when the date is finished. */
+  revertPhase?: "files" | "done";
+};
+
+export type RevertOptions = {
+  /** The hosts to revert the run on. The run is stopped on each of them, whether or not it wrote there. */
+  hostIds: string[];
+  /** Restore the dates that do not conflict and leave the others as they are, instead of refusing. */
+  skipConflicts?: boolean;
+};
+
+export type RevertDate = { hostId: string; date: string };
+
+/** A date written since the run's capture by something other than the run. */
+export type RevertConflict = RevertDate & {
+  /** "newer-write": raw.json is another run's. "interrupted-write": another write's marker is there, or an unreadable one. */
+  reason: "newer-write" | "interrupted-write";
+  /** The date's current raw.json run and category, null when there is none or it cannot be read. */
+  runId: string | null;
+  category: string | null;
+};
+
+export type RevertResult = {
+  /**
+   * True when the revert changed no date because some conflict: only on a first attempt without `skipConflicts`. The
+   * run is stopped either way. `conflicts` and `restorable` then say what a retry with `skipConflicts` would do.
+   */
+  refused: boolean;
+  /** Dates now back in their captured state, including ones an earlier attempt finished. */
+  restored: RevertDate[];
+  /** When refused: the dates that do not conflict. */
+  restorable: RevertDate[];
+  /** When refused: the dates that conflict. */
+  conflicts: RevertConflict[];
+  /** When not refused: conflicting dates left as they are. */
+  skipped: RevertConflict[];
+  /** Dates another run's revert is restoring. Never changed; retry once that revert finishes. */
+  busy: Array<RevertDate & { runId: string }>;
+  /** Dates whose snapshot was pruned, or lost captured files, so they cannot be restored. */
+  missing: RevertDate[];
 };
 
 type SnapshotHost = { lastWriteAt: string; prunedAt?: string; prunedDates?: string[] };
@@ -517,7 +562,8 @@ async function readSnapshotEntry(path: string): Promise<SnapshotEntry | null> {
     || !Array.isArray(value.files) || !value.files.every((name) => typeof name === "string")
     || !(value.before === null || isIdentity(value.before))
     || !(value.beforePending === null || isPendingMarker(value.beforePending))
-    || !Array.isArray(value.writes) || !value.writes.every(isIdentity)) {
+    || !Array.isArray(value.writes) || !value.writes.every(isIdentity)
+    || (value.revertPhase !== undefined && value.revertPhase !== "files" && value.revertPhase !== "done")) {
     throw new Error(`Invalid snapshot entry ${path}`);
   }
   return value as SnapshotEntry;
@@ -532,6 +578,14 @@ async function readSnapshotHost(path: string): Promise<SnapshotHost | null> {
     throw new Error(`Invalid snapshot host record ${path}`);
   }
   return value as SnapshotHost;
+}
+
+/** A host's refill hold: dates a revert restored, which scheduled runs must not fill again. */
+async function readHoldFile(path: string): Promise<string[]> {
+  const value = await readJsonIfExists(path);
+  if (value === undefined) return [];
+  if (!isObject(value) || !Array.isArray(value.dates) || !value.dates.every(isCalendarDate)) throw new Error(`Invalid refill hold ${path}`);
+  return value.dates as string[];
 }
 
 async function writeJsonFile(directory: string, path: string, value: unknown): Promise<void> {
@@ -684,15 +738,20 @@ export class FilesystemUsageStore {
    * ingest changes anything, and takes the snapshot lock itself. `current` is the date's raw.json identity,
    * `currentCold` whether that raw.json is a cold run's, and `pending` its `.pending` file as found. A failure fails the ingest: a write that could not be captured could not
    * be undone.
+   * Returns why the write must be skipped instead: the run was stopped on this host by a revert, or the run is
+   * scheduled and the date is held after a revert. Both are checked under the snapshot lock, in the same step as the
+   * capture, so once a revert has written its stop marker no write of the run can capture a date.
    */
-  private async capture(container: RawUsageContainer, directory: string, current: RunIdentity, currentCold: boolean, pending: PendingFile, scheduled: boolean): Promise<void> {
+  private async capture(container: RawUsageContainer, directory: string, current: RunIdentity, currentCold: boolean, pending: PendingFile, scheduled: boolean): Promise<"run-stopped" | "refill-hold" | null> {
     const runDir = join(this.dataRoot, SNAPSHOTS_DIR, snapshotRunFolder(container.runId));
     const hostDir = join(runDir, "hosts", container.hostId);
     const dateDir = join(hostDir, container.date);
     const entryPath = join(dateDir, "entry.json");
     const hostPath = join(hostDir, "host.json");
     const identity = { runId: container.runId, generatedAt: container.generatedAt };
-    await this.withSnapshotLock(async () => {
+    return this.withSnapshotLock(async () => {
+      if (await fileExists(join(hostDir, "reverted.json"))) return "run-stopped";
+      if (scheduled && (await readHoldFile(this.holdPath(container.hostId))).includes(container.date)) return "refill-hold";
       const host = await readSnapshotHost(hostPath);
       // A date listed as pruned has no entry to rely on: pruning may have stopped partway through deleting it, or a
       // capture may have stopped before taking the date off the list. Either way it is captured afresh.
@@ -720,12 +779,12 @@ export class FilesystemUsageStore {
           if (!entry.writes.some((write) => sameIdentity(write, identity))) {
             await writeJsonFile(dateDir, entryPath, { ...entry, writes: [...entry.writes, identity] });
           }
-          return;
+          return null;
         }
         // Capture again, so a revert restores the state just before this write and keeps the other write's changes.
         await this.touchSnapshotHost(container.runId, scheduled, runDir, hostDir, hostPath, host);
         await this.captureDate(directory, dateDir, entryPath, current, pending, identity);
-        return;
+        return null;
       }
       // A scheduled run that skipped an empty date can find its own output there on a retry: complete, after a lost
       // response (raw.json is its own and no marker), or partial, after an interrupted write (its own cold marker, and
@@ -738,9 +797,9 @@ export class FilesystemUsageStore {
       const ownOutput = pending.bytes === null
         ? ownRaw
         : pending.marker?.kind === "ingest" && pending.marker.category === "cold" && pending.marker.runId === container.runId && (current === null || ownRaw);
-      if (scheduled && ownOutput && !pruned) return;
+      if (scheduled && ownOutput && !pruned) return null;
       // A pruned date is captured even when empty: the run wrote it before, so a revert must be able to clear it.
-      if (scheduled && !pruned && !(await this.holdsUsage(directory))) return;
+      if (scheduled && !pruned && !(await this.holdsUsage(directory))) return null;
       if (host?.prunedAt) this.log(`Snapshot of run ${container.runId} on ${container.hostId} was pruned at ${host.prunedAt}; its earlier writes there can no longer be reverted`);
       await this.touchSnapshotHost(container.runId, scheduled, runDir, hostDir, hostPath, host);
       await this.captureDate(directory, dateDir, entryPath, current, pending, identity);
@@ -748,6 +807,7 @@ export class FilesystemUsageStore {
         const latest = await readSnapshotHost(hostPath);
         if (latest) await writeJsonFile(hostDir, hostPath, { ...latest, prunedDates: (latest.prunedDates ?? []).filter((date) => date !== container.date) });
       }
+      return null;
     });
   }
 
@@ -817,6 +877,312 @@ export class FilesystemUsageStore {
     }
   }
 
+  private async ensureDateDirectory(hostId: string, date: string): Promise<void> {
+    await ensurePrivateDirectory(this.dataRoot);
+    await ensurePrivateDirectory(join(this.dataRoot, hostId));
+    await ensurePrivateDirectory(join(this.dataRoot, hostId, date.slice(0, 4)));
+    await ensurePrivateDirectory(join(this.dataRoot, hostId, date.slice(0, 4), date.slice(5, 7)));
+    await ensurePrivateDirectory(datePath(this.dataRoot, hostId, date));
+  }
+
+  private holdPath(hostId: string): string {
+    return join(this.dataRoot, SNAPSHOTS_DIR, "holds", `${hostId}.json`);
+  }
+
+  /** The dates of a host that a revert restored and scheduled runs must not fill again. */
+  async readRefillHold(hostId: string): Promise<Set<string>> {
+    return new Set(await readHoldFile(this.holdPath(sanitizeHostId(hostId))));
+  }
+
+  /** Hold a date against scheduled refills. The caller holds the snapshot lock. */
+  private async addHold(hostId: string, date: string): Promise<void> {
+    const path = this.holdPath(hostId);
+    const dates = await readHoldFile(path);
+    if (dates.includes(date)) return;
+    await ensurePrivateDirectory(join(this.dataRoot, SNAPSHOTS_DIR));
+    await ensurePrivateDirectory(join(this.dataRoot, SNAPSHOTS_DIR, "holds"));
+    await writeJsonFile(join(this.dataRoot, SNAPSHOTS_DIR, "holds"), path, { dates: [...dates, date].sort() });
+  }
+
+  /** End a date's refill hold. Takes the snapshot lock; the caller may hold the date's lock, never the snapshot lock. */
+  private async releaseHold(hostId: string, date: string): Promise<void> {
+    const path = this.holdPath(hostId);
+    await this.withSnapshotLock(async () => {
+      const dates = await readHoldFile(path);
+      if (!dates.includes(date)) return;
+      const rest = dates.filter((held) => held !== date);
+      if (rest.length) await writeJsonFile(join(this.dataRoot, SNAPSHOTS_DIR, "holds"), path, { dates: rest });
+      else await rm(path, { force: true });
+    });
+  }
+
+  /** Run `run` holding the date locks of `dates`, taken one at a time in ascending order, so two reverts cannot deadlock. */
+  private async withDateLocks<T>(dates: RevertDate[], run: () => Promise<T>): Promise<T> {
+    const sorted = [...dates].sort((a, b) => `${a.hostId}/${a.date}`.localeCompare(`${b.hostId}/${b.date}`));
+    const take = (index: number): Promise<T> => index === sorted.length
+      ? run()
+      : this.withDateLock(sorted[index].hostId, sorted[index].date, () => take(index + 1));
+    return take(0);
+  }
+
+  /**
+   * Put the dates a cold run wrote on `hostIds` back as they were before its first write, and stop the run there.
+   *
+   * 1. Under the snapshot lock alone, stop the run on every host (reverted.json), so no later write of it can capture a
+   *    date: the set of dates to restore is now fixed. Dates listed as pruned, or whose captured files are gone, are
+   *    `missing`.
+   * 2. Take the date locks of the dates still to restore, in ascending order, then the snapshot lock, and hold them
+   *    all to the end. An ingest takes one date lock and only then the snapshot lock, so this cannot deadlock.
+   * 3. Check every date before changing any. A date written since the capture by something other than this run
+   *    conflicts; a date another revert is restoring is `busy` and never changed. On a first attempt without
+   *    `skipConflicts`, any conflict refuses the whole revert and nothing changes. Once a date has been changed, later
+   *    attempts finish what was started and leave new conflicts as `skipped`.
+   * 4. Restore each date in phases (see restoreDate), so an attempt that stops partway can be retried.
+   *
+   * Hot writes are never reverted: raw.hot.json stays as it is.
+   */
+  async revert(runId: string, options: RevertOptions): Promise<RevertResult> {
+    assertText(runId, "runId");
+    if (!options || !Array.isArray(options.hostIds) || options.hostIds.length === 0) throw new Error("hostIds must list at least one host");
+    const hostIds = [...new Set(options.hostIds.map((hostId) => {
+      if (typeof hostId !== "string" || sanitizeHostId(hostId) !== hostId) throw new Error(`Invalid host ID: ${String(hostId)}`);
+      return hostId;
+    }))].sort();
+    const runDir = join(this.dataRoot, SNAPSHOTS_DIR, snapshotRunFolder(runId));
+    const { dates, missing } = await this.withSnapshotLock(async () => {
+      await this.stopRun(runId, runDir, hostIds);
+      return this.revertDates(runDir, hostIds);
+    });
+    const result: RevertResult = { refused: false, restored: [], restorable: [], conflicts: [], skipped: [], busy: [], missing };
+    const open = dates.filter((target) => target.entry.revertPhase !== "done");
+    for (const target of dates) if (target.entry.revertPhase === "done") result.restored.push({ hostId: target.hostId, date: target.date });
+    if (open.length === 0) return result;
+    // A date an earlier attempt finished means this revert has already changed the run's dates on these hosts.
+    const started = open.length < dates.length;
+    return this.withDateLocks(open, () => this.withSnapshotLock(() => this.revertLocked(runId, runDir, open, options.skipConflicts === true, started, result)));
+  }
+
+  /** Revert step 1. The caller holds the snapshot lock. A stopped host keeps its first `revertedAt`. */
+  private async stopRun(runId: string, runDir: string, hostIds: string[]): Promise<void> {
+    const revertedAt = this.now().toISOString();
+    await ensurePrivateDirectory(join(this.dataRoot, SNAPSHOTS_DIR));
+    await ensurePrivateDirectory(runDir);
+    const run = await readJsonIfExists(join(runDir, "run.json")).catch((error) => {
+      if (error instanceof SyntaxError) return undefined;
+      throw error;
+    });
+    if (!isObject(run) || run.runId !== runId || typeof run.createdAt !== "string" || !Number.isFinite(Date.parse(run.createdAt)) || typeof run.scheduled !== "boolean") {
+      // A run stopped before its first capture: whether it was scheduled is not known, and no capture follows a stop.
+      await writeJsonFile(runDir, join(runDir, "run.json"), { runId, createdAt: revertedAt, scheduled: isObject(run) && run.runId === runId && typeof run.scheduled === "boolean" ? run.scheduled : false });
+    }
+    await ensurePrivateDirectory(join(runDir, "hosts"));
+    for (const hostId of hostIds) {
+      const hostDir = join(runDir, "hosts", hostId);
+      await ensurePrivateDirectory(hostDir);
+      const stopPath = join(hostDir, "reverted.json");
+      const stop = await readJsonIfExists(stopPath).catch((error) => {
+        if (error instanceof SyntaxError) return undefined;
+        throw error;
+      });
+      if (!isObject(stop) || typeof stop.revertedAt !== "string") await writeJsonFile(hostDir, stopPath, { revertedAt });
+      if (await readSnapshotHost(join(hostDir, "host.json")) === null) await writeJsonFile(hostDir, join(hostDir, "host.json"), { lastWriteAt: revertedAt });
+    }
+  }
+
+  /**
+   * The captured dates of a stopped run on `hostIds`, with their entries. The caller holds the snapshot lock. A date
+   * listed in `prunedDates` is missing even if its entry is still there: pruning lists a date before deleting its
+   * files, so the entry may point at files already gone.
+   */
+  private async revertDates(runDir: string, hostIds: string[]): Promise<{ dates: Array<RevertDate & { entry: SnapshotEntry }>; missing: RevertDate[] }> {
+    const dates: Array<RevertDate & { entry: SnapshotEntry }> = [];
+    const missing: RevertDate[] = [];
+    for (const hostId of hostIds) {
+      const hostDir = join(runDir, "hosts", hostId);
+      const pruned = new Set((await readSnapshotHost(join(hostDir, "host.json")))?.prunedDates ?? []);
+      for (const date of [...pruned].sort()) missing.push({ hostId, date });
+      let names: string[];
+      try {
+        names = await readdir(hostDir);
+      } catch (error) {
+        if (errorCode(error) === "ENOENT") continue;
+        throw error;
+      }
+      for (const date of names.filter(isCalendarDate).sort()) {
+        if (pruned.has(date)) continue;
+        const entry = await readSnapshotEntry(join(hostDir, date, "entry.json"));
+        if (entry) dates.push({ hostId, date, entry });
+      }
+    }
+    return { dates, missing };
+  }
+
+  /** Revert steps 3 and 4. The caller holds the date locks of `dates` and the snapshot lock. */
+  private async revertLocked(runId: string, runDir: string, dates: RevertDate[], skipConflicts: boolean, startedBefore: boolean, result: RevertResult): Promise<RevertResult> {
+    const plan: Array<RevertDate & { entry: SnapshotEntry; finishOnly: boolean }> = [];
+    let started = startedBefore;
+    for (const { hostId, date } of dates) {
+      const dateDir = join(runDir, "hosts", hostId, date);
+      // Read again under the locks. Nothing can have captured since the stop, but an earlier attempt may have moved on.
+      const entry = await readSnapshotEntry(join(dateDir, "entry.json"));
+      if (!entry) continue;
+      if (entry.revertPhase === "done") {
+        started = true;
+        result.restored.push({ hostId, date });
+        continue;
+      }
+      if (entry.revertPhase === "files") {
+        // An earlier attempt restored the files; only putting the marker back is left.
+        started = true;
+        plan.push({ hostId, date, entry, finishOnly: true });
+        continue;
+      }
+      if (!(await this.capturedFilesPresent(join(dateDir, entry.dir), entry.files))) {
+        this.log(`Snapshot of run ${runId} on ${hostId} for ${date} has lost captured files; the date cannot be restored`);
+        result.missing.push({ hostId, date });
+        continue;
+      }
+      const directory = datePath(this.dataRoot, hostId, date);
+      const pending = await readPendingFile(join(directory, PENDING_FILE));
+      if (pending.marker?.kind === "revert") {
+        if (pending.marker.runId !== runId) {
+          result.busy.push({ hostId, date, runId: pending.marker.runId });
+          continue;
+        }
+        // This revert's own marker: an earlier attempt stopped partway through the files. Restore them again.
+        started = true;
+        plan.push({ hostId, date, entry, finishOnly: false });
+        continue;
+      }
+      const conflict = await this.revertConflict(hostId, date, directory, join(dateDir, entry.dir), entry, pending);
+      if (conflict) result.conflicts.push(conflict);
+      else plan.push({ hostId, date, entry, finishOnly: false });
+    }
+    if (result.conflicts.length > 0 && !started && !skipConflicts) {
+      return { ...result, refused: true, restorable: plan.map(({ hostId, date }) => ({ hostId, date })) };
+    }
+    result.skipped = result.conflicts;
+    result.conflicts = [];
+    try {
+      for (const target of plan) {
+        const dateDir = join(runDir, "hosts", target.hostId, target.date);
+        if (!target.finishOnly) await this.restoreDate(runId, target.hostId, target.date, dateDir, target.entry);
+        await this.finishRestore(runId, target.hostId, target.date, dateDir, { ...target.entry, revertPhase: "files" });
+        result.restored.push({ hostId: target.hostId, date: target.date });
+      }
+    } finally {
+      this.toolDiscoveryRevision++;
+      this.toolIdsCache = null;
+      this.toolDiscovery = null;
+    }
+    result.restored.sort((a, b) => `${a.hostId}/${a.date}`.localeCompare(`${b.hostId}/${b.date}`));
+    return result;
+  }
+
+  private async capturedFilesPresent(captured: string, files: string[]): Promise<boolean> {
+    for (const name of files) {
+      try {
+        if (!(await lstat(join(captured, name))).isFile()) return false;
+      } catch (error) {
+        if (errorCode(error) === "ENOENT") return false;
+        throw error;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Has something other than this run written the date since its capture? Not when raw.json is the captured one or
+   * one of this run's cold writes, and the date's marker is none, this run's own cold ingest marker, or the captured
+   * marker with every file still the captured one (an earlier write of this run that failed before changing anything
+   * puts the captured marker back).
+   */
+  private async revertConflict(hostId: string, date: string, directory: string, captured: string, entry: SnapshotEntry, pending: PendingFile): Promise<RevertConflict | null> {
+    const rawPath = join(directory, "raw.json");
+    let raw: unknown = null;
+    let readable = true;
+    try {
+      raw = await readJson(rawPath);
+    } catch (error) {
+      if (errorCode(error) !== "ENOENT") {
+        if (!(error instanceof SyntaxError)) throw error;
+        readable = false;
+      }
+    }
+    const current = readable ? identityOf(raw) : null;
+    const runId = readable && isObject(raw) && typeof raw.runId === "string" ? raw.runId : null;
+    const category = readable && isObject(raw) && typeof raw.category === "string" ? raw.category : null;
+    const ours = (identity: RunIdentity, cold: boolean) => cold && identity !== null && entry.writes.some((write) => sameIdentity(write, identity));
+    const rawKnown = readable && (ours(current, category === "cold") || sameIdentity(current, entry.before));
+    if (!rawKnown) return { hostId, date, reason: "newer-write", runId, category };
+    if (pending.bytes === null) return null;
+    const marker = pending.marker;
+    if (marker?.kind === "ingest" && ours({ runId: marker.runId, generatedAt: marker.generatedAt }, marker.category === "cold")) return null;
+    const capturedPending = await readFile(join(captured, PENDING_FILE)).catch((error) => {
+      if (errorCode(error) === "ENOENT") return null;
+      throw error;
+    });
+    if (capturedPending && capturedPending.equals(pending.bytes) && sameIdentity(current, entry.before)
+      && await unchangedSinceCapture(directory, captured, entry.files)) return null;
+    return { hostId, date, reason: "interrupted-write", runId, category };
+  }
+
+  /**
+   * Revert step 5 up to the files: hold the date, write this revert's marker, put the captured files back (usage files
+   * and archives first, raw.json last, as an ingest commits), delete the others, then record the phase. Each file is
+   * copied to a temp file and renamed into place: renaming a link of the same inode over the target would do nothing.
+   * raw.hot.json and `.tmp-*` files are never touched. Repeating it after a stop partway gives the same result.
+   */
+  private async restoreDate(runId: string, hostId: string, date: string, dateDir: string, entry: SnapshotEntry): Promise<void> {
+    const directory = datePath(this.dataRoot, hostId, date);
+    const captured = join(dateDir, entry.dir);
+    await this.addHold(hostId, date);
+    await this.ensureDateDirectory(hostId, date);
+    await writeMarkerFile(directory, join(directory, PENDING_FILE), `${JSON.stringify({ kind: "revert", runId } satisfies PendingMarker)}\n`);
+    const temps: string[] = [];
+    const put = async (name: string) => {
+      const temp = await writeTempFile(directory, await readFile(join(captured, name)));
+      temps.push(temp);
+      await renameTempFile(temp, join(directory, name));
+    };
+    try {
+      const keep = new Set(entry.files);
+      for (const name of entry.files.filter((name) => name !== "raw.json").sort()) await put(name);
+      for (const found of await readdir(directory, { withFileTypes: true })) {
+        if (isCapturedFile(found) && found.name !== "raw.json" && !keep.has(found.name)) await rm(join(directory, found.name), { force: true });
+      }
+      if (keep.has("raw.json")) await put("raw.json");
+      else await rm(join(directory, "raw.json"), { force: true });
+    } finally {
+      for (const temp of temps) await rm(temp, { force: true }).catch(() => undefined);
+    }
+    await writeJsonFile(dateDir, join(dateDir, "entry.json"), { ...entry, revertPhase: "files" } satisfies SnapshotEntry);
+  }
+
+  /**
+   * Revert step 5, the rest: put back the marker the captured state had (an interrupted write's, kept so it stays
+   * detectable), or remove this revert's, then remove the folder if it is empty and record the date as done. If the
+   * marker is no longer this revert's, an earlier attempt already swapped it and a later write may have followed; the
+   * date is left as it is.
+   */
+  private async finishRestore(runId: string, hostId: string, date: string, dateDir: string, entry: SnapshotEntry): Promise<void> {
+    const directory = datePath(this.dataRoot, hostId, date);
+    const pendingPath = join(directory, PENDING_FILE);
+    const pending = await readPendingFile(pendingPath);
+    if (pending.marker?.kind === "revert" && pending.marker.runId === runId) {
+      const capturedPending = await readFile(join(dateDir, entry.dir, PENDING_FILE)).catch((error) => {
+        if (errorCode(error) === "ENOENT") return null;
+        throw error;
+      });
+      if (capturedPending) await writeMarkerFile(directory, pendingPath, capturedPending);
+      else await rm(pendingPath, { force: true });
+      await rmdir(directory).catch((error) => {
+        if (errorCode(error) !== "ENOTEMPTY" && errorCode(error) !== "EEXIST" && errorCode(error) !== "ENOENT") throw error;
+      });
+    }
+    await writeJsonFile(dateDir, join(dateDir, "entry.json"), { ...entry, revertPhase: "done" } satisfies SnapshotEntry);
+  }
+
   private async ingestLocked(container: RawUsageContainer, options: IngestOptions): Promise<IngestResult> {
     const hostId = container.hostId;
     const directory = datePath(this.dataRoot, hostId, container.date);
@@ -839,19 +1205,18 @@ export class FilesystemUsageStore {
       const storedAt = await this.newestStoredAt(hostId, container.date, this.now().getTime() + STORED_AHEAD_TOLERANCE_MS);
       if (storedAt !== null && storedAt > options.skipIfStoredAfter) return { written: false, hostId, date: container.date, skipped: "newer-usage-stored" };
     }
-    await ensurePrivateDirectory(this.dataRoot);
-    await ensurePrivateDirectory(join(this.dataRoot, hostId));
-    await ensurePrivateDirectory(join(this.dataRoot, hostId, container.date.slice(0, 4)));
-    await ensurePrivateDirectory(join(this.dataRoot, hostId, container.date.slice(0, 4), container.date.slice(5, 7)));
-    await ensurePrivateDirectory(directory);
-
-    if (previousPending.unreadable) this.log(`Replacing an unreadable write marker ${pendingPath}`);
-
     const rawPath = join(directory, "raw.json");
     const previousRaw = await fileExists(rawPath) ? await readJson(rawPath) : null;
     const previousToolIds = previousRaw === null ? new Set<string>() : rawToolIds(previousRaw);
-    // Before the first change, and after everything that can reject the write without touching the folder.
-    if (container.category === "cold") await this.capture(container, directory, identityOf(previousRaw), isObject(previousRaw) && previousRaw.category === "cold", previousPending, options.scheduled === true);
+    // Before the first change, and after everything that can reject the write without touching the folder. A skipped
+    // write leaves the folder as it found it, so the folder is created only after this.
+    if (container.category === "cold") {
+      const skipped = await this.capture(container, directory, identityOf(previousRaw), isObject(previousRaw) && previousRaw.category === "cold", previousPending, options.scheduled === true);
+      if (skipped) return { written: false, hostId, date: container.date, skipped };
+    }
+    await this.ensureDateDirectory(hostId, container.date);
+
+    if (previousPending.unreadable) this.log(`Replacing an unreadable write marker ${pendingPath}`);
     const missingToolIds = [...previousToolIds].filter((toolId) => !grouped.has(toolId));
     const shouldArchive = missingToolIds.length > 0;
     const rawContents = JSON.stringify(container);
@@ -915,6 +1280,11 @@ export class FilesystemUsageStore {
       await pruneRawArchives(directory, this.log, archivedRawFile);
       this.toolDiscoveryRevision++;
       this.toolIdsCache = null;
+      // A manual cold write ends the date's refill hold: the owner asked for the date again. The usage is in place, so
+      // a hold that cannot be cleared is logged, not failed; the next manual write tries again.
+      if (container.category === "cold" && options.scheduled !== true) {
+        await this.releaseHold(hostId, container.date).catch((holdError) => this.log(`Could not end the refill hold of ${hostId} on ${container.date}: ${holdError instanceof Error ? holdError.message : String(holdError)}`));
+      }
       const hotRunRecorded = container.category === "hot" && options.recordHotRun !== false && await this.commitHotRun(container);
       return { written: true, hostId, date: container.date, toolIds, ...(archivedRawFile ? { archivedRawFile } : {}), ...(hotRunRecorded ? { hotRunRecorded } : {}) };
     } catch (error) {
