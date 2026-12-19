@@ -380,15 +380,16 @@ export class RemoteHostStore {
    * its own.
    *
    * Only the queued commands this request matches are asked about, so a marker that cannot be read fails only the
-   * requests it matters to, and nothing has changed then. If the second question cannot be answered, the request is
-   * saved already and stays as it is. A request whose own run is stopped changes nothing, so a queue that cannot be
-   * written does not hide that; removeRun and lease drop its command.
+   * requests it matters to. Nothing has changed then, unless it was the second question. The request is saved by then,
+   * but may be about to go with a stopped run's command, so it fails too: a retry under its ID settles it, as a
+   * duplicate if the run is live and on its own if not. A request whose own run is stopped changes nothing, so a queue
+   * that cannot be written does not hide that; removeRun and lease drop its command.
    */
   async enqueue(hostId: string, command: RemoteCommand): Promise<EnqueueResult> {
     for (;;) {
       const outcome = await this.tryEnqueue(hostId, command);
       // Another round takes another run stopped in just this moment: the next one drops this run's command for good.
-      if (!outcome.coveredBy || !(await this.isKnownStopped(outcome.coveredBy, hostId, (message) => this.log(message)))) return outcome.result;
+      if (!outcome.coveredBy || !(await this.isStopped(outcome.coveredBy, hostId))) return outcome.result;
     }
   }
 
@@ -411,9 +412,9 @@ export class RemoteHostStore {
           unread.push(error);
         }
       }
-      // Asked last: a stop marker is never removed, so a run seen stopped above is seen stopped here too. The answer
+      // Asked last, unless its own queued command was seen stopped above: a stop marker is never removed. The answer
       // counts even if another one could not be read: a stopped request stays refused, however often it is retried.
-      if (await this.isStopped(command, hostId)) return { result: { result: "stopped" }, write: false };
+      if ((command.category === "cold" && stopped.includes(command.requestId)) || await this.isStopped(command, hostId)) return { result: { result: "stopped" }, write: false };
       if (unread.length) throw unread[0];
       let pruned = this.prune(record, now, log);
       for (const runId of stopped) pruned = this.dropRun(record, runId, log) || pruned;
@@ -453,7 +454,11 @@ export class RemoteHostStore {
       let pruned = this.prune(record, now, log);
       const isDue = (command: QueuedCommand) => !command.leasedUntil || Date.parse(command.leasedUntil) <= now;
       for (const command of record.commands.filter(isDue)) {
-        if (await this.isKnownStopped(command, hostId, log)) pruned = this.dropRun(record, command.requestId, log) || pruned;
+        const stopped = await this.isStopped(command, hostId).catch((error: unknown) => {
+          log(`[cold] [remote] [${command.requestId}] stop marker not read target=${hostId} error=${error instanceof Error ? error.message : String(error)}`);
+          return false;
+        });
+        if (stopped) pruned = this.dropRun(record, command.requestId, log) || pruned;
       }
       const due = record.commands.filter(isDue);
       for (const command of due) {
@@ -489,16 +494,6 @@ export class RemoteHostStore {
   /** Whether the command is a cold one whose run was stopped on the host. Hot commands are never stopped. */
   private async isStopped(command: RemoteCommand, hostId: string): Promise<boolean> {
     return command.category === "cold" && await this.options.isRunStopped?.(command.requestId, hostId) === true;
-  }
-
-  /** isStopped, but a run whose marker cannot be read counts as live, and that is logged. */
-  private async isKnownStopped(command: RemoteCommand, hostId: string, log: (message: string) => void): Promise<boolean> {
-    try {
-      return await this.isStopped(command, hostId);
-    } catch (error) {
-      log(`[cold] [remote] [${command.requestId}] stop marker not read target=${hostId} error=${error instanceof Error ? error.message : String(error)}`);
-      return false;
-    }
   }
 
   /** Drop the cold command of a stopped run. A hot command is never part of a cold run, even with the same ID. */
