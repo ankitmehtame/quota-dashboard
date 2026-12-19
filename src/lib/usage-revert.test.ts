@@ -3610,7 +3610,7 @@ test("a revert goes on when the run's queued commands cannot be removed, and log
 test("a revert removes the run's queued command while the host is uploading, and the run cannot be queued again", { timeout: 10_000 }, async () => {
   let hosts!: RemoteHostStore;
   await withStore(async (store, root) => {
-    hosts = new RemoteHostStore({ directory: join(root, ".remote-hosts"), isRunStopped: (requestId, hostId) => store.isRunStopped(requestId, hostId) });
+    hosts = new RemoteHostStore({ directory: join(root, ".remote-hosts"), runState: (requestId, hostId) => store.runState(requestId, hostId) });
     await hosts.touch(HOST);
     const command = { requestId: "run", category: "cold" as const, from: DATE, to: DATE, mode: "offline" as const };
     assert.equal((await hosts.enqueue(HOST, command)).result, "queued");
@@ -3830,16 +3830,20 @@ test("the hosts of an undo run are read only once the forced revert has saved al
 
 test("a run counts as stopping on a host from the moment its revert is journaled until the revert is abandoned", async () => {
   await withStore(async (store, root) => {
-    const answers = () => Promise.all([store.isRunStopping("run", HOST), store.isRunStopping("run", "desk"), store.isRunStopping("other", HOST)]);
-    assert.deepEqual(await answers(), [false, false, false]);
+    const answers = () => Promise.all([store.runState("run", HOST), store.runState("run", "desk"), store.runState("other", HOST)]);
+    assert.deepEqual(await answers(), ["live", "live", "live"]);
     await mkdir(join(root, ".snapshots"), { recursive: true });
     const entry = { runId: "run", hostIds: [HOST], skipConflicts: false, attempts: 0 };
     await writeFile(journalPath(root), JSON.stringify({ reverts: [entry] }));
-    assert.deepEqual(await answers(), [true, false, false]);
+    assert.deepEqual(await answers(), ["stopping", "live", "live"]);
     await writeFile(journalPath(root), JSON.stringify({ reverts: [{ ...entry, abandoning: true }] }));
-    assert.deepEqual(await answers(), [false, false, false]);
+    assert.deepEqual(await answers(), ["live", "live", "live"]);
     await rm(journalPath(root));
     await store.revert("run", { hostIds: [HOST] });
-    assert.deepEqual(await answers(), [true, false, false]);
+    assert.deepEqual(await answers(), ["stopped", "live", "live"]);
+    // A journal that cannot be read leaves only the marker to go by.
+    await writeFile(journalPath(root), "{");
+    assert.equal(await store.runState("run", HOST), "stopped");
+    await assert.rejects(store.runState("run", "desk"));
   });
 });

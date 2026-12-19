@@ -4,14 +4,14 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { CoveringRunUnreadError, COMMAND_LEASE_MS, COMMAND_TTL_MS, MAX_COMMAND_DELIVERIES, RemoteHostStore } from "./remote-host-store.js";
+import { CoveringRunUnreadError, COMMAND_LEASE_MS, COMMAND_TTL_MS, MAX_COMMAND_DELIVERIES, RemoteHostStore, type RemoteHostStoreOptions } from "./remote-host-store.js";
 import { REMOTE_SCHEMA_VERSION, type IngestRequest, type RemoteCommand } from "../remote/protocol.js";
 
-async function withStore(run: (store: RemoteHostStore, context: { directory: string; logs: string[]; advance: (milliseconds: number) => void; reopen: () => Promise<RemoteHostStore> }) => Promise<void>, maxHosts?: number, isRunStopped?: (requestId: string, hostId: string) => Promise<boolean>): Promise<void> {
+async function withStore(run: (store: RemoteHostStore, context: { directory: string; logs: string[]; advance: (milliseconds: number) => void; reopen: () => Promise<RemoteHostStore> }) => Promise<void>, maxHosts?: number, isRunStopped?: (requestId: string, hostId: string) => Promise<boolean>, runState: RemoteHostStoreOptions["runState"] = isRunStopped && (async (requestId, hostId) => await isRunStopped(requestId, hostId) ? "stopped" : "live")): Promise<void> {
   const directory = await mkdtemp(join(tmpdir(), "quota-remote-hosts-"));
   let now = Date.parse("2026-09-13T12:00:00.000Z");
   const logs: string[] = [];
-  const options = { directory, now: () => now, maxHosts, isRunStopped, log: (message: string) => { logs.push(message); } };
+  const options = { directory, now: () => now, maxHosts, runState, log: (message: string) => { logs.push(message); } };
   try {
     await run(new RemoteHostStore(options), {
       directory,
@@ -786,4 +786,41 @@ test("an enqueue that cannot tell whether a run is stopped fails and changes not
     failing = null;
     assert.equal((await store.enqueue("laptop", { ...cold, requestId: "cold-2" })).result, "coalesced");
   }, undefined, isRunStopped);
+});
+
+test("a run about to be stopped keeps its command and is handed out, but takes no new work and covers no other request", async () => {
+  const stopping = new Set<string>();
+  await withStore(async (store) => {
+    await store.recordContact(checkIn(), null);
+    const queued = () => store.get("laptop")!.commands.map(({ requestId, aliases }) => [requestId, aliases ?? []]);
+    await store.enqueue("laptop", cold);
+    assert.deepEqual(await store.enqueue("laptop", { ...cold, requestId: "joined" }), { result: "coalesced", runId: "cold-1" });
+    stopping.add("cold-1");
+    assert.deepEqual(await store.enqueue("laptop", cold), { result: "stopped" });
+    // Merged into it before: a retry is queued on its own now, and the next one finds it there.
+    assert.deepEqual(await store.enqueue("laptop", { ...cold, requestId: "joined" }), { result: "queued", runId: "joined" });
+    assert.deepEqual(await store.enqueue("laptop", { ...cold, requestId: "late" }), { result: "coalesced", runId: "joined" });
+    assert.deepEqual(queued(), [["cold-1", []], ["joined", ["late"]]]);
+    // The revert is abandoned: the run goes on, and the retry is still where it was queued.
+    stopping.clear();
+    assert.deepEqual(await store.enqueue("laptop", { ...cold, requestId: "joined" }), { result: "duplicate", runId: "joined" });
+    stopping.add("cold-1");
+    assert.deepEqual((await store.lease("laptop")).map((command) => command.requestId), ["cold-1", "joined"]);
+  }, undefined, undefined, async (requestId) => stopping.has(requestId) ? "stopping" : "live");
+});
+
+test("a run about to be stopped is refused also with nothing queued, and one whose revert starts while a request is merged into it does not keep it", async () => {
+  const stopping = new Set(["not-queued"]);
+  await withStore(async (store) => {
+    await store.recordContact(checkIn(), null);
+    assert.deepEqual(await store.enqueue("laptop", { ...cold, requestId: "not-queued" }), { result: "stopped" });
+    await store.enqueue("laptop", cold);
+    assert.deepEqual(await store.enqueue("laptop", { ...cold, requestId: "merging" }), { result: "queued", runId: "merging" });
+    assert.deepEqual(store.get("laptop")!.commands.map(({ requestId, aliases }) => [requestId, aliases ?? []]), [["cold-1", []], ["merging", []]]);
+  }, undefined, undefined, async (requestId) => {
+    const state = stopping.has(requestId) ? "stopping" : "live";
+    // Asked last before the merge: the revert is journaled right after.
+    if (requestId === "merging") stopping.add("cold-1");
+    return state;
+  });
 });

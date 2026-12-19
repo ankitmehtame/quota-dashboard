@@ -203,7 +203,7 @@ function clearRemoteWakeFailure(hostId: string): boolean {
 }
 // Under USAGE_DATA_DIR, so instances with different usage roots never share it. A host ID cannot start with a dot,
 // so the usage store never takes this directory for a host.
-const remoteHosts = new RemoteHostStore({ directory: join(usageDataRoot, ".remote-hosts"), log: (message) => dailyLogger.log(message), isRunStopped: (requestId, hostId) => usageStore.isRunStopping(requestId, hostId) });
+const remoteHosts = new RemoteHostStore({ directory: join(usageDataRoot, ".remote-hosts"), log: (message) => dailyLogger.log(message), runState: (requestId, hostId) => usageStore.runState(requestId, hostId) });
 await remoteHosts.load();
 /**
  * Orders each hot run's commit (storing its dates, then setting its warning) with the usage API's read of the hot run
@@ -1044,7 +1044,7 @@ function dispatchFailure(results: DispatchResult[]): { status: 409 | 500 | 429; 
 async function stoppedTargets(requestId: string, targets: string[]): Promise<DispatchResult[]> {
   const results = await Promise.all(targets.map(async (target): Promise<DispatchResult[]> => {
     try {
-      return await usageStore.isRunStopping(requestId, target) ? [{ target, result: "stopped" }] : [];
+      return await usageStore.runState(requestId, target) !== "live" ? [{ target, result: "stopped" }] : [];
     } catch {
       return [{ target, result: "failed" }];
     }
