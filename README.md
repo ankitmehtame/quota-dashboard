@@ -891,9 +891,10 @@ upstream failure is still HTTP 200 with `quota.status` set to `error`. `POST
 /api/v1/usage/refresh` returns 202 after scheduling hot collection. `POST
 /api/v1/usage/cold` accepts JSON `from` and `to` (inclusive YYYY-MM-DD, at most
 370 days), `mode` (`offline` or `online`), and optional `hostId` and `requestId`.
-A blank `requestId`, or one starting with `scheduled-` or `undo:`, returns 400. The first prefix is
-reserved for the remote agents' scheduled backfills (`scheduled-<YYYY-MM-DD>`), which take
-no snapshot of a date that held no usage; the second for the undo runs a forced revert saves.
+A blank `requestId`, or one starting with `scheduled-` or `undo:`, returns 400. The first
+prefix is reserved for the remote agents' scheduled backfills (`scheduled-<YYYY-MM-DD>`),
+which take no snapshot of a date that held no usage; the second for the undo runs a forced
+revert saves.
 Its 202 response means queued, not completed; `localAccepted: false` reports a full
 local queue for an all-host request, while a targeted local request returns 429. A
 request for one remote host returns 202 only once the command is in that host's queue:

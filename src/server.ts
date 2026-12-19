@@ -1006,7 +1006,7 @@ async function dispatchRemoteCommand(command: RemoteCommand, httpId: string | un
     const outcome = await remoteHosts.enqueue(target, command)
       .catch((error: unknown) => ({ result: "failed" as const, ...(error instanceof CoveringRunUnreadError ? { runId: error.runId } : {}) }));
     const { result } = outcome;
-    const reason = result === "duplicate" ? " duplicate=true" : result === "coalesced" ? " coalesced=true" : result === "full" ? " reason=queue-full" : result === "unknown" ? " reason=unknown-host" : result === "stopped" ? " reason=run-stopped" : result === "failed" ? " reason=write-failure" : "";
+    const reason = result === "duplicate" ? " duplicate=true" : result === "coalesced" ? " coalesced=true" : result === "full" ? " reason=queue-full" : result === "unknown" ? " reason=unknown-host" : result === "stopped" ? " reason=run-stopped" : result === "failed" ? ("runId" in outcome ? ` reason=run-check-failure runId=${outcome.runId}` : " reason=write-failure") : "";
     dailyLogger.log(`[${category}] [remote] [${requestId}] command ${result === "queued" || result === "coalesced" || result === "duplicate" ? "queued" : "failed"}${reason}${httpId ? ` httpId=${httpId}` : ""} target=${target} range=${from}..${to} mode=${mode}`);
     // Undelivered work merged with this request is woken again too: the wake for it may have been missed.
     if (result === "queued" || result === "coalesced") void wakeRemoteHost(target, requestId, category);
@@ -1021,13 +1021,18 @@ async function dispatchRemoteCommand(command: RemoteCommand, httpId: string | un
  * caller does not get a 202.
  */
 function dispatchFailure(results: DispatchResult[]): { status: 409 | 500 | 429; body: { error: string; failedHosts: string[]; fullHosts: string[]; stoppedHosts: string[] } } | null {
-  const failedHosts = results.filter(({ result }) => result === "failed").map(({ target }) => target);
+  const failed = results.filter(({ result }) => result === "failed");
+  const failedHosts = failed.map(({ target }) => target);
+  // Saved, but maybe lost (see DispatchResult).
+  const uncheckedHosts = failed.filter((outcome) => "runId" in outcome).map(({ target }) => target);
+  const unqueuedHosts = failedHosts.filter((target) => !uncheckedHosts.includes(target));
   const fullHosts = results.filter(({ result }) => result === "full").map(({ target }) => target);
   const stoppedHosts = results.filter(({ result }) => result === "stopped").map(({ target }) => target);
   if (!failedHosts.length && !fullHosts.length && !stoppedHosts.length) return null;
   const reasons = [
     ...(stoppedHosts.length ? [`belongs to a run reverted on ${stoppedHosts.join(", ")}`] : []),
-    ...(failedHosts.length ? [`could not be queued for ${failedHosts.join(", ")}`] : []),
+    ...(unqueuedHosts.length ? [`could not be queued for ${unqueuedHosts.join(", ")}`] : []),
+    ...(uncheckedHosts.length ? [`joined a run that could not be checked for a revert on ${uncheckedHosts.join(", ")}`] : []),
     ...(fullHosts.length ? [`found a full queue on ${fullHosts.join(", ")}`] : []),
   ];
   return { status: stoppedHosts.length ? 409 : failedHosts.length ? 500 : 429, body: { error: `Command ${reasons.join(" and ")}`, failedHosts, fullHosts, stoppedHosts } };
