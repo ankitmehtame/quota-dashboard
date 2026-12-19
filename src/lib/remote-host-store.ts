@@ -76,8 +76,11 @@ export type RemoteHostRecord = {
 /**
  * `coalesced`: merged into the same undelivered work, which still waits for its host, so it is worth a wake.
  * `stopped`: a cold command whose own run a revert stopped on the host, so everything it sent would be dropped.
+ *
+ * `runId` is the run its usage is written as: the request's own ID, or that of the queued
+ * command that covers it when it is coalesced or a duplicate.
  */
-export type EnqueueResult = "queued" | "coalesced" | "duplicate" | "full" | "unknown" | "stopped";
+export type EnqueueResult = { result: "queued" | "coalesced" | "duplicate"; runId: string } | { result: "full" | "unknown" | "stopped" };
 
 export type RemoteHostStoreOptions = {
   directory: string;
@@ -389,13 +392,13 @@ export class RemoteHostStore {
     for (;;) {
       const outcome = await this.tryEnqueue(hostId, command);
       // Another round takes another run stopped in just this moment: the next one drops this run's command for good.
-      if (!outcome.coveredBy || !(await this.isStopped(outcome.coveredBy, hostId))) return outcome.result;
+      if (!outcome.coveredBy || !(await this.isStopped(outcome.coveredBy, hostId))) return outcome.enqueued;
     }
   }
 
   /** One round of enqueue. `coveredBy` is the command that covers the request when it is coalesced or a duplicate. */
-  private async tryEnqueue(hostId: string, command: RemoteCommand): Promise<{ result: EnqueueResult; coveredBy?: RemoteCommand }> {
-    type Outcome = { result: EnqueueResult; coveredBy?: RemoteCommand };
+  private async tryEnqueue(hostId: string, command: RemoteCommand): Promise<{ enqueued: EnqueueResult; coveredBy?: RemoteCommand }> {
+    type Outcome = { enqueued: EnqueueResult; coveredBy?: RemoteCommand };
     const outcome = await this.transact(hostId, false, async (record, log): Promise<{ result: Outcome; write: boolean }> => {
       const hasId = (queued: QueuedCommand) => queued.requestId === command.requestId || queued.aliases?.includes(command.requestId) === true;
       const isSameWork = (queued: QueuedCommand) => queued.deliveries === 0 && queued.category === command.category && queued.from === command.from
@@ -414,12 +417,12 @@ export class RemoteHostStore {
       }
       // Asked last, unless its own queued command was seen stopped above: a stop marker is never removed. The answer
       // counts even if another one could not be read: a stopped request stays refused, however often it is retried.
-      if ((command.category === "cold" && stopped.includes(command.requestId)) || await this.isStopped(command, hostId)) return { result: { result: "stopped" }, write: false };
+      if ((command.category === "cold" && stopped.includes(command.requestId)) || await this.isStopped(command, hostId)) return { result: { enqueued: { result: "stopped" } }, write: false };
       if (unread.length) throw unread[0];
       let pruned = this.prune(record, now, log);
       for (const runId of stopped) pruned = this.dropRun(record, runId, log) || pruned;
       const known = record.commands.find(hasId);
-      if (known) return { result: { result: "duplicate", coveredBy: known }, write: pruned };
+      if (known) return { result: { enqueued: { result: "duplicate", runId: known.requestId }, coveredBy: known }, write: pruned };
       // The same work still waiting for its first delivery covers this request too. Its ID is kept, so a retry of it is
       // still a duplicate after the work goes out.
       const same = record.commands.find(isSameWork);
@@ -429,13 +432,13 @@ export class RemoteHostStore {
         same.aliases = [...(same.aliases ?? []), command.requestId].slice(-MAX_ALIASES);
         const expiresAt = new Date(now + COMMAND_TTL_MS[command.category]).toISOString();
         if (expiresAt > same.expiresAt) same.expiresAt = expiresAt;
-        return { result: { result: "coalesced", coveredBy: same }, write: true };
+        return { result: { enqueued: { result: "coalesced", runId: same.requestId }, coveredBy: same }, write: true };
       }
-      if (record.commands.length >= MAX_COMMANDS_PER_HOST) return { result: { result: "full" }, write: pruned };
+      if (record.commands.length >= MAX_COMMANDS_PER_HOST) return { result: { enqueued: { result: "full" } }, write: pruned };
       record.commands.push({ ...command, queuedAt: new Date(now).toISOString(), expiresAt: new Date(now + COMMAND_TTL_MS[command.category]).toISOString(), leasedUntil: null, deliveries: 0 });
-      return { result: { result: "queued" }, write: true };
+      return { result: { enqueued: { result: "queued", runId: command.requestId } }, write: true };
     });
-    return outcome ?? { result: "unknown" };
+    return outcome ?? { enqueued: { result: "unknown" } };
   }
 
   /**

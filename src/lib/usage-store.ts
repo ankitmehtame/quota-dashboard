@@ -85,6 +85,11 @@ export type UsageStoreOptions = {
    * marker already keeps out whatever the run still sends.
    */
   onRunStopped?: (runId: string, hostIds: string[]) => Promise<void>;
+  /**
+   * Called after every ingest, revert or replay that changed a date's usage files, one that failed partway included,
+   * with `revision` already raised. A date's lock may be held: it must not wait for this store, and must not throw.
+   */
+  onChange?: () => void;
 };
 
 /** The wait before the next replay after `attempts` failed ones in a row: `base`, doubled each time, at most the cap. */
@@ -675,7 +680,7 @@ async function rawRun(directory: string): Promise<{ runId: string | null; catego
   };
 }
 
-function isUndoRunId(value: unknown): value is string {
+export function isUndoRunId(value: unknown): value is string {
   return typeof value === "string" && value.startsWith(UNDO_RUN_PREFIX);
 }
 
@@ -996,7 +1001,8 @@ export class FilesystemUsageStore {
   readonly dataRoot: string;
   private readonly now: () => Date;
   private readonly log: (message: string) => void;
-  private toolDiscoveryRevision = 0;
+  /** Raised whenever stored usage changes. A result built from reads on both sides of a change is out of date. */
+  revision = 0;
   private toolIdsCache: { ids: string[]; expiresAt: number } | null = null;
   private toolDiscovery: { revision: number; promise: Promise<string[]> } | null = null;
   /** One promise chain per host and date. Every write to a date folder runs in it, one at a time. */
@@ -1005,6 +1011,7 @@ export class FilesystemUsageStore {
   private snapshotLock: Promise<unknown> = Promise.resolve();
   private readonly replayDelayMs: number;
   private readonly onRunStopped: UsageStoreOptions["onRunStopped"];
+  private readonly onChange: UsageStoreOptions["onChange"];
   /** The next replay of the revert journal, and when it is due. */
   private replayTimer: { timer: NodeJS.Timeout; due: number } | null = null;
   /** The replay running now, if any. */
@@ -1037,6 +1044,7 @@ export class FilesystemUsageStore {
     this.log = options.log || ((message) => console.error(message));
     this.replayDelayMs = options.revertReplayDelayMs ?? REVERT_REPLAY_DELAY_MS;
     this.onRunStopped = options.onRunStopped;
+    this.onChange = options.onChange;
   }
 
   /** Stop scheduling replays of the revert journal. A replay already running finishes. */
@@ -1044,6 +1052,12 @@ export class FilesystemUsageStore {
     this.closed = true;
     if (this.replayTimer) clearTimeout(this.replayTimer.timer);
     this.replayTimer = null;
+  }
+
+  private usageChanged(): void {
+    this.revision++;
+    this.toolIdsCache = null;
+    this.onChange?.();
   }
 
   /**
@@ -2013,9 +2027,7 @@ export class FilesystemUsageStore {
         if (target.entry.forced) undoRunIds.add(target.entry.forced.undoRunId);
       }
     } finally {
-      this.toolDiscoveryRevision++;
-      this.toolIdsCache = null;
-      this.toolDiscovery = null;
+      if (plan.length) this.usageChanged();
     }
     result.restored.sort((a, b) => `${a.hostId}/${a.date}`.localeCompare(`${b.hostId}/${b.date}`));
     // A date whose marker could not be read may be this revert's own, half-restored: the entry stays for the replay.
@@ -2393,8 +2405,6 @@ export class FilesystemUsageStore {
       markerWritten = false;
       await rm(pendingPath, { force: true }).catch((removeError) => this.log(`Could not remove the write marker ${pendingPath}: ${removeError instanceof Error ? removeError.message : String(removeError)}`));
       await pruneRawArchives(directory, this.log, archivedRawFile);
-      this.toolDiscoveryRevision++;
-      this.toolIdsCache = null;
       // A manual cold write ends the date's refill hold: the owner asked for the date again. The usage is in place, so
       // a hold that cannot be cleared is logged, not failed; the next manual write tries again.
       if (container.category === "cold" && options.scheduled !== true) {
@@ -2425,6 +2435,8 @@ export class FilesystemUsageStore {
       }
       throw error;
     } finally {
+      // Once the hot run is recorded too, or the write failed with some files already replaced.
+      if (changed) this.usageChanged();
       for (const file of tempFiles) await rm(file.temp, { force: true }).catch(() => undefined);
     }
   }
@@ -2692,10 +2704,10 @@ export class FilesystemUsageStore {
   /** Discover tools across all stored hosts and dates, independent of the UI range. */
   async listToolIds(): Promise<string[]> {
     if (this.toolIdsCache && this.now().getTime() < this.toolIdsCache.expiresAt) return [...this.toolIdsCache.ids];
-    const revision = this.toolDiscoveryRevision;
+    const revision = this.revision;
     if (!this.toolDiscovery || this.toolDiscovery.revision !== revision) {
       const promise = this.discoverToolIds().then((ids) => {
-        if (this.toolDiscoveryRevision === revision) this.toolIdsCache = { ids, expiresAt: this.now().getTime() + 30_000 };
+        if (this.revision === revision) this.toolIdsCache = { ids, expiresAt: this.now().getTime() + 30_000 };
         return ids;
       });
       this.toolDiscovery = { revision, promise };
