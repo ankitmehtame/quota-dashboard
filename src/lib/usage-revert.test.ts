@@ -3774,3 +3774,72 @@ test("the undo run of a long run ID, and of its own undo, gets an ID short enoug
     assert.equal((await store.revert(runId, { hostIds: [HOST] })).restored.length, 1);
   });
 });
+
+test("a host is not listed as reverted while a date of it is pruned or cannot be read, nor a run by another run's record", async () => {
+  await withStore(async (store, root) => {
+    for (const runId of ["old", "run"]) for (const date of [DATE, "2026-09-11"]) await store.ingest(cold(runId, [["codex", runId === "old" ? 1 : 5]], { date, generatedAt: runId === "old" ? "2026-09-17T00:00:00.000Z" : "2026-09-18T10:00:00.000Z" }));
+    await store.revert("run", { hostIds: [HOST] });
+    const status = async () => (await store.listSnapshots()).runs.find((run) => run.runId === "run")!.hosts[0].status;
+    assert.equal(await status(), "reverted");
+    for (const path of [entryPath(root, "run", "2026-09-11"), join(hostDir(root, "run"), "host.json")]) {
+      const bytes = await readFile(path);
+      await writeFile(path, "{");
+      assert.equal(await status(), "stopped", path);
+      await writeFile(path, bytes);
+    }
+    const host = join(hostDir(root, "run"), "host.json");
+    await writeFile(host, JSON.stringify({ ...(await readJsonFile(host)), prunedAt: "2026-09-18T11:00:00.000Z", prunedDates: ["2026-09-11"] }));
+    assert.equal(await status(), "stopped");
+    await writeFile(join(runDir(root, "run"), "run.json"), await readFile(join(runDir(root, "old"), "run.json")));
+    const { runs, unreadable } = await store.listSnapshots();
+    assert.deepEqual([runs.map((run) => run.runId), unreadable], [["old"], [join(snapshotRunFolder("run"), "run.json")]]);
+  });
+});
+
+test("a host whose stop marker cannot be read is listed without a status", async (t) => {
+  await withStore(async (store) => {
+    await store.ingest(cold("run", [["codex", 5]]));
+    await failing(t, "stat", (path) => path.endsWith("reverted.json"), async () => {
+      assert.equal((await store.listSnapshots()).runs[0].hosts[0].status, null);
+    });
+  });
+});
+
+test("the hosts of an undo run are read only once the forced revert has saved all of them", async (t) => {
+  await withStore(async (store, root) => {
+    for (const hostId of ["desk", HOST]) {
+      await store.ingest(cold("run", [["codex", 5]], { hostId }));
+      await store.ingest(cold("newer", [["codex", 6]], { hostId, generatedAt: "2026-09-18T11:00:00.000Z" }));
+    }
+    let asked: Promise<string[]> | undefined;
+    const original = fs.rename as (from: string, to: string) => Promise<void>;
+    t.mock.method(fs, "rename", async (from: string, to: string) => {
+      await original(from, to);
+      if (to === entryPath(root, UNDO, DATE, "desk")) asked = store.snapshotHostIds(UNDO);
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.deepEqual((await store.revert("run", { hostIds: ["desk", HOST], force: true })).undoRunIds, [UNDO]);
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual(await asked, ["desk", HOST]);
+  });
+});
+
+test("a run counts as stopping on a host from the moment its revert is journaled until the revert is abandoned", async () => {
+  await withStore(async (store, root) => {
+    const answers = () => Promise.all([store.isRunStopping("run", HOST), store.isRunStopping("run", "desk"), store.isRunStopping("other", HOST)]);
+    assert.deepEqual(await answers(), [false, false, false]);
+    await mkdir(join(root, ".snapshots"), { recursive: true });
+    const entry = { runId: "run", hostIds: [HOST], skipConflicts: false, attempts: 0 };
+    await writeFile(journalPath(root), JSON.stringify({ reverts: [entry] }));
+    assert.deepEqual(await answers(), [true, false, false]);
+    await writeFile(journalPath(root), JSON.stringify({ reverts: [{ ...entry, abandoning: true }] }));
+    assert.deepEqual(await answers(), [false, false, false]);
+    await rm(journalPath(root));
+    await store.revert("run", { hostIds: [HOST] });
+    assert.deepEqual(await answers(), [true, false, false]);
+  });
+});

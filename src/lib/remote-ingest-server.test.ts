@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer as createTcpServer } from "node:net";
-import { createServer as createHttpServer, type IncomingMessage } from "node:http";
+import { createServer as createHttpServer, request as httpRequest, type IncomingMessage } from "node:http";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -690,8 +690,8 @@ test("a backfill whose run was reverted on a remote host returns 409, and a reve
 });
 
 /**
- * Pauses the server at a chosen read, for a fixed order of events. `arm` names the next one, as `<function> <path>`; the
- * server stops once that call has its answer, which it gets only after `release`.
+ * Pauses the server at a chosen read or rename, for a fixed order of events. `arm` names the next one, as `<function>
+ * <path>` (a rename: the new path); the server stops once that call has its answer, which it gets only after `release`.
  */
 async function holdReads(root: string): Promise<{ args: string[]; arm: (call: string) => Promise<void>; held: () => Promise<void>; release: () => Promise<void> }> {
   const armed = join(root, "hold-armed");
@@ -701,12 +701,12 @@ async function holdReads(root: string): Promise<{ args: string[]; arm: (call: st
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 const armed = ${JSON.stringify(armed)}, holding = ${JSON.stringify(holding)};
-for (const name of ["readdir", "readFile", "stat"]) {
+for (const name of ["readdir", "readFile", "stat", "rename"]) {
   const original = fs.promises[name];
   fs.promises[name] = async (...args) => {
     try { return await original(...args); }
     finally {
-      if (fs.existsSync(armed) && fs.readFileSync(armed, "utf8") === name + " " + args[0]) {
+      if (fs.existsSync(armed) && fs.readFileSync(armed, "utf8") === name + " " + args[name === "rename" ? 1 : 0]) {
         fs.renameSync(armed, holding);
         while (fs.existsSync(holding)) await new Promise((resolve) => setTimeout(resolve, 10));
       }
@@ -894,6 +894,14 @@ async function readLogs(root: string): Promise<string> {
   return (await Promise.all(names.map((name) => readFile(join(directory, name), "utf8")))).join("\n");
 }
 
+/** Resolves once the server has logged this; it writes the log after it answers. */
+async function logged(root: string, text: string): Promise<void> {
+  for (const deadline = Date.now() + 10_000; !(await readLogs(root)).includes(text);) {
+    assert.ok(Date.now() < deadline, `not logged: ${text}\n${await readLogs(root)}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
 type ColdCall = { status: number; body: Record<string, any> };
 
 /** A server with usage stored by "old" and then by "run", on two dates of "laptop"; "desk" has checked in and has none. */
@@ -922,7 +930,7 @@ async function revertServer(env: (root: string) => Promise<{ env?: Record<string
     return { status: response.status, body: await response.json() as Record<string, any> };
   };
   return {
-    root, data, dates, output,
+    root, data, dates, output, base,
     call,
     revert: (body: unknown) => call("/revert", body),
     costs: async () => {
@@ -974,9 +982,8 @@ test("a run is listed, refused over a conflict, reverted past it, by force, and 
     assert.deepEqual([undone.status, undone.body.stoppedHosts, undone.body.restored], [200, ["laptop"], [at(dates[1])]]);
     assert.deepEqual(await costs(), [1, 9]);
     assert.deepEqual((await listed(undoRunId)).hosts.map((host: Record<string, unknown>) => host.hostId), ["laptop"]);
-    const log = await readLogs(server.root);
-    assert.match(log, /\[cold\] \[revert\] \[run\] refused reason=conflicts hosts=desk,laptop,local-box restored=0 conflicts=1 /);
-    assert.ok(log.includes(`[cold] [revert] [run] done hosts=desk,laptop,local-box restored=2 conflicts=0 skipped=0 busy=0 missing=0 undoRuns=${undoRunId} `), log);
+    await logged(server.root, "[cold] [revert] [run] refused reason=conflicts hosts=desk,laptop,local-box restored=0 conflicts=1 ");
+    await logged(server.root, `[cold] [revert] [run] done hosts=desk,laptop,local-box restored=2 conflicts=0 skipped=0 busy=0 missing=0 undoRuns=${undoRunId} `);
   } finally {
     await server.stop();
   }
@@ -1000,6 +1007,8 @@ test("a revert of a run that wrote nothing yet stops it on every known host; unk
       { requestId: "run", force: "true" }, { requestId: "run", skipConflicts: 1 }, { requestId: "run", abandon: null },
       { requestId: "run", abandon: true, hostId: "laptop" }, { requestId: "run", abandon: true, force: true }, { requestId: "run", abandon: true, skipConflicts: true },
     ]) assert.equal((await revert(body)).status, 400, JSON.stringify(body));
+    const raw = async (body: string) => (await fetch(`${server.base}/api/v1/usage/cold/revert`, { method: "POST", body })).status;
+    assert.deepEqual([await raw("null"), await raw("[]"), await raw("{"), await raw(""), await raw(JSON.stringify({ requestId: "run", pad: "x".repeat(100_000) }))], [400, 400, 400, 400, 413]);
     const crossSite = { origin: "https://elsewhere.example" };
     assert.deepEqual([(await call("/revert", { requestId: "run" }, crossSite)).status, (await call("/snapshots", undefined, crossSite)).status], [403, 403]);
     assert.deepEqual((await call("/snapshots")).body, before, "nothing changed");
@@ -1022,12 +1031,13 @@ test("an unfinished revert is listed, blocks a new one while it is being abandon
     const list = (await call("/snapshots")).body;
     assert.deepEqual(list.reverts.map(({ attempts, ...rest }: Record<string, unknown>) => rest), [{ requestId: "run", hostIds: ["laptop"], skipConflicts: true, force: false, abandoning: false, stuck: false }]);
     assert.equal(list.unreadable.length, 1);
-    assert.match(await readLogs(server.root), /\[cold\] \[revert\] \[run\] revert failed error=/);
+    await logged(server.root, "[cold] [revert] [run] revert failed error=");
     // Its abandon cannot read the date either, so it stays journaled, and a new revert waits for it.
     const abandoning = await revert({ requestId: "run", abandon: true });
     assert.deepEqual([abandoning.status, abandoning.body], [200, { requestId: "run", abandoned: [], unreadable: [{ hostId: "laptop", date: dates[0] }] }]);
     const blocked = await revert({ requestId: "run" });
-    assert.deepEqual([blocked.status, blocked.body.error], [409, "A revert of this run is being abandoned; try again once that is done"]);
+    assert.deepEqual([blocked.status, blocked.body], [409, { error: "A revert of this run is being abandoned; try again once that is done", requestId: "run", stoppedHosts: ["laptop"] }]);
+    await logged(server.root, "[cold] [revert] [run] refused reason=abandoning stopped=laptop ");
     assert.equal((await call("/snapshots")).body.reverts[0].abandoning, true);
     await writeFile(captured, entry);
     const abandoned = await revert({ requestId: "run", abandon: true });
@@ -1061,7 +1071,7 @@ test("a local run is not reverted while it is queued or running, also when the t
     const queueing = backfill("first", dates[0]);
     await reads.held();
     const reverting = revert({ requestId: "first" });
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    await logged(server.root, "[cold] [first] waits for an earlier request for this run");
     await reads.release();
     assert.equal((await queueing).status, 202);
     assert.deepEqual(await reverting, { status: 409, body: active("first") });
@@ -1078,7 +1088,7 @@ test("a local run is not reverted while it is queued or running, also when the t
     const third = revert({ requestId: "third" });
     await reads.held();
     const late = backfill("third", dates[0]);
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    await logged(server.root, "[cold] [third] waits for an earlier request for this run");
     await reads.release();
     assert.equal((await third).status, 200);
     const refused = await late;
@@ -1091,6 +1101,81 @@ test("a local run is not reverted while it is queued or running, also when the t
     }
   } finally {
     await writeFile(gate, "").catch(() => undefined);
+    await server.stop();
+  }
+});
+
+test("a run with an unfinished revert takes no new work on any host it names, nor covers another request there", { timeout: 60_000 }, async () => {
+  const server = await revertServer();
+  const { data, dates, call, revert } = server;
+  try {
+    assert.equal((await post(server.base, ingestBody({ hostId: "office" }))).status, 200);
+    const backfill = (requestId: string, hostId: string) => call("", { requestId, from: dates[0], to: dates[0], hostId });
+    assert.equal((await backfill("waiting", "office")).status, 202);
+    // The revert stops the hosts in order and fails at the first, so the others have no stop marker yet.
+    const broken = join(runFolder(data, "waiting"), "hosts", "desk", "host.json");
+    await mkdir(join(broken, ".."), { recursive: true });
+    await writeFile(broken, "{");
+    assert.equal((await revert({ requestId: "waiting" })).status, 500);
+    assert.deepEqual(["office", "local-box"].map((hostId) => existsSync(join(runFolder(data, "waiting"), "hosts", hostId, "reverted.json"))), [false, false]);
+    for (const hostId of ["office", "local-box"]) {
+      const refused = await backfill("waiting", hostId);
+      assert.deepEqual([refused.status, refused.body.stoppedHosts], [409, [hostId]]);
+    }
+    // For the same range as the run's queued command, which the revert will remove.
+    const other = await backfill("other", "office");
+    assert.deepEqual([other.status, other.body.runIds], [202, { office: "other" }]);
+    await rm(broken);
+    assert.equal((await revert({ requestId: "waiting" })).status, 200);
+    assert.deepEqual(JSON.parse(await readFile(join(data, ".remote-hosts", "office.json"), "utf8")).commands.map((command: { requestId: string }) => command.requestId), ["other"]);
+  } finally {
+    await server.stop();
+  }
+});
+
+test("a revert covers a host that checks in for the first time while a backfill for it is queued", { timeout: 60_000 }, async () => {
+  let reads!: Awaited<ReturnType<typeof holdReads>>;
+  const server = await revertServer(async (root) => {
+    reads = await holdReads(root);
+    return { nodeArgs: reads.args };
+  });
+  const { data, dates, call, revert } = server;
+  try {
+    await reads.arm(`rename ${join(data, ".remote-hosts", "fresh.json")}`);
+    const checkIn = post(server.base, ingestBody({ hostId: "fresh" }));
+    await reads.held();
+    const queueing = call("", { requestId: "new-host-run", from: dates[0], to: dates[0], hostId: "fresh" });
+    await logged(server.root, "[new-host-run] remote dispatch");
+    const reverting = revert({ requestId: "new-host-run" });
+    await logged(server.root, "[cold] [new-host-run] waits for an earlier request for this run");
+    await reads.release();
+    assert.equal((await checkIn).status, 200);
+    assert.equal((await queueing).status, 202);
+    const reverted = await reverting;
+    assert.deepEqual([reverted.status, reverted.body.stoppedHosts], [200, ["desk", "fresh", "laptop", "local-box"]]);
+    assert.deepEqual(JSON.parse(await readFile(join(data, ".remote-hosts", "fresh.json"), "utf8")).commands, []);
+  } finally {
+    await server.stop();
+  }
+});
+
+test("a run ID whose character is split over two chunks of the request is read as it was sent", { timeout: 60_000 }, async () => {
+  const server = await revertServer();
+  try {
+    const bytes = Buffer.from(JSON.stringify({ requestId: "r\u00e9", hostId: "desk" }));
+    const split = bytes.indexOf(0xc3) + 1;
+    const answer = await new Promise<string>((resolve, reject) => {
+      const request = httpRequest(`${server.base}/api/v1/usage/cold/revert`, { method: "POST", headers: { "content-length": bytes.length } }, (response) => {
+        let text = "";
+        response.setEncoding("utf8").on("data", (chunk: string) => { text += chunk; }).on("end", () => resolve(text));
+      });
+      request.on("error", reject);
+      request.setNoDelay(true);
+      request.write(bytes.subarray(0, split), () => setTimeout(() => request.end(bytes.subarray(split)), 100));
+    });
+    assert.equal((JSON.parse(answer) as { requestId: string }).requestId, "r\u00e9");
+    assert.ok(existsSync(runFolder(server.data, "r\u00e9")));
+  } finally {
     await server.stop();
   }
 });

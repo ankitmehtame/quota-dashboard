@@ -203,7 +203,7 @@ function clearRemoteWakeFailure(hostId: string): boolean {
 }
 // Under USAGE_DATA_DIR, so instances with different usage roots never share it. A host ID cannot start with a dot,
 // so the usage store never takes this directory for a host.
-const remoteHosts = new RemoteHostStore({ directory: join(usageDataRoot, ".remote-hosts"), log: (message) => dailyLogger.log(message), isRunStopped: (requestId, hostId) => usageStore.isRunStopped(requestId, hostId) });
+const remoteHosts = new RemoteHostStore({ directory: join(usageDataRoot, ".remote-hosts"), log: (message) => dailyLogger.log(message), isRunStopped: (requestId, hostId) => usageStore.isRunStopping(requestId, hostId) });
 await remoteHosts.load();
 /**
  * Orders each hot run's commit (storing its dates, then setting its warning) with the usage API's read of the hot run
@@ -894,9 +894,11 @@ function json(response: import("node:http").ServerResponse, status: number, body
 }
 
 async function body(request: import("node:http").IncomingMessage): Promise<RequestBody> {
-  let value = "";
-  for await (const chunk of request) value += chunk;
-  if (value.length > 100_000) throw new Error("Request body is too large");
+  // Decoded as a whole: a character may be split over two chunks.
+  const chunks: Buffer[] = [];
+  for await (const chunk of request) chunks.push(chunk as Buffer);
+  const value = Buffer.concat(chunks).toString("utf8");
+  if (value.length > 100_000) throw new PayloadTooLargeError("Request body is too large");
   return value ? JSON.parse(value) : {};
 }
 
@@ -1038,11 +1040,11 @@ function dispatchFailure(results: DispatchResult[]): { status: 409 | 500 | 429; 
   return { status: stoppedHosts.length ? 409 : failedHosts.length ? 500 : 429, body: { error: `Command ${reasons.join(" and ")}`, failedHosts, fullHosts, stoppedHosts } };
 }
 
-/** Those of these hosts on which a revert stopped the run `requestId`, or whose stop marker could not be read ("failed"). */
+/** Those of these hosts on which a revert stopped the run `requestId` or is about to, or where that could not be read ("failed"). */
 async function stoppedTargets(requestId: string, targets: string[]): Promise<DispatchResult[]> {
   const results = await Promise.all(targets.map(async (target): Promise<DispatchResult[]> => {
     try {
-      return await usageStore.isRunStopped(requestId, target) ? [{ target, result: "stopped" }] : [];
+      return await usageStore.isRunStopping(requestId, target) ? [{ target, result: "stopped" }] : [];
     } catch {
       return [{ target, result: "failed" }];
     }
@@ -1054,6 +1056,7 @@ const runLocks = new Map<string, Promise<unknown>>();
 
 /** Runs one at a time per run ID: a backfill's check and queueing, and a revert's check of the local queue and the revert. */
 async function withRunLock<T>(runId: string, run: () => Promise<T>): Promise<T> {
+  if (runLocks.has(runId)) dailyLogger.log(`[cold] [${runId}] waits for an earlier request for this run`);
   const current = (runLocks.get(runId) ?? Promise.resolve()).catch(() => undefined).then(run);
   runLocks.set(runId, current);
   try {
@@ -1077,7 +1080,15 @@ async function listColdSnapshots(request: import("node:http").IncomingMessage, r
 /** POST /api/v1/usage/cold/revert: revert a cold run on one host or every host, or give up on a revert of it. */
 async function revertColdRun(request: import("node:http").IncomingMessage, response: import("node:http").ServerResponse, httpId: string): Promise<void> {
   if (!sameOrigin(request)) return json(response, 403, { error: "Forbidden" });
-  const input = await body(request);
+  let input: RequestBody;
+  try {
+    input = await body(request);
+  } catch (error) {
+    if (error instanceof PayloadTooLargeError) return json(response, 413, { error: error.message });
+    if (error instanceof SyntaxError) return json(response, 400, { error: "The body must be valid JSON" });
+    throw error;
+  }
+  if (!input || typeof input !== "object" || Array.isArray(input)) return json(response, 400, { error: "The body must be a JSON object" });
   const { requestId, hostId } = input;
   if (!isValidRequestId(requestId) || !requestId.trim()) return json(response, 400, { error: "requestId must be a non-blank string of at most 128 characters without control characters" });
   if (hostId !== undefined && (typeof hostId !== "string" || sanitizeHostId(hostId) !== hostId)) return json(response, 400, { error: "hostId is invalid" });
@@ -1099,13 +1110,14 @@ async function revertColdRun(request: import("node:http").IncomingMessage, respo
       return failed(error, "abandon");
     }
   }
-  const captured = await usageStore.snapshotHostIds(requestId);
-  // Nothing is ever written under an undo run's ID, so it is only on the hosts it saved dates of. Any other run may still
-  // be collecting, or have its command out, on a host it has written nothing on yet: it is stopped on every one.
-  const known = new Set(isUndoRunId(requestId) ? captured : [...captured, ...await knownHostIds()]);
-  if (hostId !== undefined ? !known.has(hostId) : known.size === 0) return json(response, 404, { error: hostId !== undefined && !isUndoRunId(requestId) ? `Host ${hostId} is not known to this dashboard` : "There is no such undo run", requestId });
-  const hostIds = hostId !== undefined ? [hostId] : [...known].sort();
   return withRunLock(requestId, async () => {
+    // Under the lock: a backfill that was ahead may have been for a host not known before.
+    const captured = await usageStore.snapshotHostIds(requestId);
+    // Nothing is ever written under an undo run's ID, so it is only on the hosts it saved dates of. Any other run may still
+    // be collecting, or have its command out, on a host it has written nothing on yet: it is stopped on every one.
+    const known = new Set(isUndoRunId(requestId) ? captured : [...captured, ...await knownHostIds()]);
+    if (hostId !== undefined ? !known.has(hostId) : known.size === 0) return json(response, 404, { error: hostId !== undefined && !isUndoRunId(requestId) ? `Host ${hostId} is not known to this dashboard` : "There is no such undo run", requestId });
+    const hostIds = hostId !== undefined ? [hostId] : [...known].sort();
     // Its remaining dates would all be dropped, and requests for the same range that join it would be lost with them.
     if (hostIds.includes(localHostId) && [...localColdJobIds.values()].includes(requestId)) {
       log("refused reason=local-job-active");
@@ -1116,7 +1128,13 @@ async function revertColdRun(request: import("node:http").IncomingMessage, respo
       log(`${refused ? "refused reason=conflicts" : "done"} hosts=${hostIds.join(",")} restored=${result.restored.length} conflicts=${result.conflicts.length} skipped=${result.skipped.length} busy=${result.busy.length} missing=${result.missing.length}${result.undoRunIds.length ? ` undoRuns=${result.undoRunIds.join(",")}` : ""}`);
       return json(response, refused ? 409 : 200, { ...(refused ? { error: "Some dates were written again since the run. Nothing was restored; the run is stopped" } : {}), requestId, stoppedHosts: hostIds, ...result });
     } catch (error) {
-      if (error instanceof RevertAbandoningError) return json(response, 409, { error: "A revert of this run is being abandoned; try again once that is done", requestId });
+      if (error instanceof RevertAbandoningError) {
+        // The abandon may have come in after this revert stopped the run.
+        const stopped = await Promise.all(hostIds.map((host) => usageStore.isRunStopped(requestId, host).catch(() => false)));
+        const stoppedHosts = hostIds.filter((_, index) => stopped[index]);
+        log(`refused reason=abandoning stopped=${stoppedHosts.join(",") || "none"}`);
+        return json(response, 409, { error: "A revert of this run is being abandoned; try again once that is done", requestId, stoppedHosts });
+      }
       return failed(error, "revert");
     }
   });
