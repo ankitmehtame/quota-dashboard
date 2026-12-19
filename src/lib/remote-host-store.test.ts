@@ -690,6 +690,19 @@ test("a request covered by a run that is stopped before that is saved is queued 
   }
 });
 
+test("a request whose covering run cannot be checked again is reported as it was saved", async () => {
+  let asked = 0;
+  const { isRunStopped } = stops((requestId) => { if (requestId === "cold-1" && ++asked === 2) throw new Error("EIO"); });
+  await withStore(async (store, { logs }) => {
+    await store.recordContact(checkIn(), null);
+    await store.enqueue("laptop", cold);
+    asked = 0;
+    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), "coalesced");
+    assert.deepEqual(store.get("laptop")!.commands.map((command) => command.aliases), [["cold-2"]]);
+    assert.deepEqual(logs, ["[cold] [remote] [cold-1] stop marker not read target=laptop error=EIO"]);
+  }, undefined, isRunStopped);
+});
+
 test("a request merged into a run that was delivered and then stopped is queued on its own when retried", async () => {
   const { stopped, isRunStopped } = stops();
   await withStore(async (store) => {
