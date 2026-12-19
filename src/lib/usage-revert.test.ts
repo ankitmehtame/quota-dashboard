@@ -50,6 +50,7 @@ const entryPath = (root: string, runId: string, date = DATE, hostId = HOST) => j
 const journalPath = (root: string) => join(root, ".snapshots", "reverts.json");
 /** What an abandoned plain revert of "run" leaves in place of its marker. */
 const ABANDONED = { kind: "abandoned", runId: "run", plain: true };
+const base64 = (text: string) => Buffer.from(text).toString("base64");
 const readJsonFile = async (path: string) => JSON.parse(await readFile(path, "utf8"));
 const exists = (path: string) => stat(path).then(() => true, () => false);
 const at = (date: string, hostId = HOST) => ({ hostId, date });
@@ -2796,7 +2797,7 @@ test("an abandoned plain revert of an interrupted ingest leaves a marker, so ano
   });
 });
 
-for (const what of ["its entry", "a file it expects", "a linked file of the date"]) {
+for (const what of ["its entry", "a file it expects"]) {
   test(`a retry that cannot read a spent save (${what}) leaves the date, and the next one still names the save`, async (t) => {
     await withStore(async (store, root) => {
       await store.ingest(cold("old", [["codex", 1], ["claude", 2]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
@@ -2807,16 +2808,8 @@ for (const what of ["its entry", "a file it expects", "a linked file of the date
       await store.abandonRevert("run");
       const left = join(hostDir(root, UNDO), DATE, "left", "codex.json");
       const entry = await readJsonFile(entryPath(root, "run"));
-      const live = join(dayDir(root), "codex.json");
-      if (what === "a linked file of the date") {
-        // The same bytes, read through a link. Its second lookup fails, the one that compares it.
-        await fs.rename(live, join(root, "outside"));
-        await symlink(join(root, "outside"), live);
-      }
-      const [call, unreadable, nth] = what === "its entry" ? ["readFile" as const, entryPath(root, UNDO), 1]
-        : what === "a file it expects" ? ["lstat" as const, left, 1] : ["stat" as const, live, 2];
-      let calls = 0;
-      await failing(t, call, (path) => path === unreadable && ++calls === nth, async () => {
+      const [call, unreadable] = what === "its entry" ? ["readFile" as const, entryPath(root, UNDO)] : ["lstat" as const, left];
+      await failing(t, call, (path) => path === unreadable, async () => {
         const result = await store.revert("run", { hostIds: [HOST], skipConflicts: true });
         assert.deepEqual([result.restored, result.skipped.length, result.undoRunIds], [[], 1, []]);
       });
@@ -3131,7 +3124,7 @@ test("an undo run expects a link that comes back into the folder through outside
     await symlink("folder/../hop", join(dayDir(root), "parent.json"));
     await store.ingest(cold("newer", [["codex", 6]]));
     assert.deepEqual((await store.revert("run", { hostIds: [HOST], force: true })).restored, [at(DATE)]);
-    assert.deepEqual((await readJsonFile(entryPath(root, UNDO))).left.links, { "alias.json": join(outside, "back"), "parent.json": "folder/../hop" });
+    assert.deepEqual((await readJsonFile(entryPath(root, UNDO))).left.links, { "alias.json": base64(join(outside, "back")), "parent.json": base64("folder/../hop") });
     const undone = await store.revert(UNDO, { hostIds: [HOST] });
     assert.deepEqual([undone.refused, undone.restored], [false, [at(DATE)]]);
   });
@@ -3229,6 +3222,121 @@ test("an undo run conflicts once a link the forced restore kept was changed, rep
       await symlink("codex.json", alias);
     }
     assert.deepEqual((await store.revert(UNDO, { hostIds: [HOST] })).restored, [at(DATE)]);
+  });
+});
+
+test("an undo run conflicts over a link that was not there after the forced restore, with content or without", async () => {
+  await withStore(async (store, root) => {
+    await store.ingest(cold("old", [["codex", 1]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
+    await store.ingest(cold("run", [["codex", 5]]));
+    await store.ingest(cold("newer", [["codex", 6]]));
+    assert.deepEqual((await store.revert("run", { hostIds: [HOST], force: true })).restored, [at(DATE)]);
+    const refuses = async (what: string) => {
+      const state = await folder(dayDir(root));
+      const refused = await store.revert(UNDO, { hostIds: [HOST] });
+      assert.deepEqual([refused.refused, refused.conflicts.map(({ reason }) => reason)], [true, ["newer-write"]], what);
+      assert.deepEqual(await folder(dayDir(root)), state, what);
+    };
+    await symlink("not-yet-present", join(dayDir(root), "alias.json"));
+    await refuses("a new link without content");
+    await rm(join(dayDir(root), "alias.json"));
+    const codex = join(dayDir(root), "codex.json");
+    await fs.rename(codex, join(root, "outside"));
+    await symlink(join(root, "outside"), codex);
+    await refuses("a restored file that is a link to the same bytes now");
+    await rm(codex);
+    await fs.rename(join(root, "outside"), codex);
+    assert.deepEqual((await store.revert(UNDO, { hostIds: [HOST] })).restored, [at(DATE)]);
+  });
+});
+
+test("an undo run tells link targets apart that differ only in bytes that are not UTF-8", async () => {
+  await withStore(async (store, root) => {
+    await store.ingest(cold("old", [["codex", 1]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
+    await store.ingest(cold("run", [["codex", 5]]));
+    await store.ingest(cold("newer", [["codex", 6]]));
+    const alias = join(dayDir(root), "alias.json");
+    await symlink(Buffer.from([0x61, 0xfe]), alias);
+    assert.deepEqual((await store.revert("run", { hostIds: [HOST], force: true })).restored, [at(DATE)]);
+    await rm(alias);
+    await symlink(Buffer.from([0x61, 0xff]), alias);
+    assert.equal((await store.revert(UNDO, { hostIds: [HOST] })).refused, true);
+    await rm(alias);
+    await symlink(Buffer.from([0x61, 0xfe]), alias);
+    assert.deepEqual((await store.revert(UNDO, { hostIds: [HOST] })).restored, [at(DATE)]);
+  });
+});
+
+for (const how of ["became a file with the same content", "points elsewhere to the same content"]) {
+  test(`a forced revert stopped before its marker saves the date again once a link it keeps ${how}`, async (t) => {
+    await withStore(async (store, root) => {
+      await store.ingest(cold("old", [["codex", 1]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
+      await store.ingest(cold("run", [["codex", 5]]));
+      await store.ingest(cold("newer", [["codex", 6]]));
+      const alias = join(dayDir(root), "alias.json");
+      await symlink("codex.json", alias);
+      await failing(t, "rename", (path) => path === join(dayDir(root), ".pending"), () => assert.rejects(store.revert("run", { hostIds: [HOST], force: true })));
+      assert.equal(await exists(entryPath(root, UNDO)), true);
+      const content = await readFile(alias, "utf8");
+      if (how.startsWith("became")) {
+        await store.ingest(cold("later", [["codex", 7]], { generatedAt: "2026-09-18T11:00:00.000Z" }));
+        assert.deepEqual((await store.revert("later", { hostIds: [HOST] })).restored, [at(DATE)]);
+        assert.equal((await lstat(alias)).isFile(), true);
+      } else {
+        await rm(alias);
+        await symlink("./codex.json", alias);
+      }
+      assert.equal(await readFile(alias, "utf8"), content);
+      const { "alias.json": _alias, ...state } = await folder(dayDir(root));
+      const forced = await store.revert("run", { hostIds: [HOST], force: true });
+      assert.deepEqual([forced.restored, forced.undoRunIds], [[at(DATE)], [`${UNDO}:2`]]);
+      assert.equal(await exists(entryPath(root, UNDO)), false, "the stale save is gone");
+      const undone = await store.revert(`${UNDO}:2`, { hostIds: [HOST] });
+      assert.deepEqual([undone.refused, undone.restored], [false, [at(DATE)]]);
+      assert.equal(await readFile(alias, "utf8"), content);
+      const { "alias.json": _after, ...after } = await folder(dayDir(root));
+      assert.deepEqual(after, state);
+    });
+  });
+}
+
+test("a forced revert stopped before its marker reuses its undo run when a file it restores is a link now", async (t) => {
+  await withStore(async (store, root) => {
+    await store.ingest(cold("old", [["codex", 1]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
+    await store.ingest(cold("run", [["codex", 5]]));
+    await store.ingest(cold("newer", [["codex", 6]]));
+    const conflicted = await folder(dayDir(root));
+    const codex = join(dayDir(root), "codex.json");
+    await fs.rename(codex, join(root, "outside"));
+    await symlink(join(root, "outside"), codex);
+    await failing(t, "rename", (path) => path === join(dayDir(root), ".pending"), () => assert.rejects(store.revert("run", { hostIds: [HOST], force: true })));
+    const again = await store.revert("run", { hostIds: [HOST], force: true });
+    assert.deepEqual([again.restored, again.undoRunIds], [[at(DATE)], [UNDO]]);
+    assert.deepEqual((await store.revert(UNDO, { hostIds: [HOST] })).restored, [at(DATE)]);
+    assert.deepEqual(await folder(dayDir(root)), conflicted);
+  });
+});
+
+test("force leaves a date alone when a linked file of it cannot be looked up for the comparison", async (t) => {
+  await withStore(async (store, root) => {
+    await store.ingest(cold("old", [["codex", 1]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
+    const before = await folder(dayDir(root));
+    await store.ingest(cold("run", [["codex", 5]]));
+    // Back to the captured state by hand, but for codex.json, now a link to the captured bytes.
+    for (const name of Object.keys(await folder(dayDir(root)))) await rm(join(dayDir(root), name), { recursive: true });
+    for (const [name, content] of Object.entries(before)) await writeFile(join(dayDir(root), name), content);
+    const codex = join(dayDir(root), "codex.json");
+    await fs.rename(codex, join(root, "outside"));
+    await symlink(join(root, "outside"), codex);
+    // The first lookup says that the link has content, the second one is for the comparison.
+    let lookups = 0;
+    await failing(t, "stat", (path) => path === codex && ++lookups === 2, async () => {
+      const result = await store.revert("run", { hostIds: [HOST], force: true });
+      assert.deepEqual([result.restored, result.skipped.length, result.undoRunIds], [[], 1, []]);
+    });
+    assert.equal(lookups, 2);
+    const again = await store.revert("run", { hostIds: [HOST], force: true });
+    assert.deepEqual([again.restored, again.undoRunIds], [[at(DATE)], []]);
   });
 });
 
