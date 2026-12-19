@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, copyFile, link, lstat, mkdir, readFile, readdir, readlink, realpath, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { chmod, copyFile, link, lstat, mkdir, readFile, readdir, readlink, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 
 import { sanitizeHostId } from "../remote/protocol.js";
 import { parseCcusage, type UsageRecord } from "./usage.js";
@@ -483,43 +483,6 @@ async function linksToFile(path: string): Promise<boolean> {
   }
 }
 
-/**
- * Where the symbolic link `name` of a date's folder (given as its real path) ends once a restore of `restored` is done,
- * or null when it then leads to nothing or to a folder. The path is followed part by part, also outside the folder,
- * since it may come back into it. The restore puts a file, or nothing, in place of each `restored` name and `.pending`,
- * even where a link is now, so a path that ends at one ends there and one that goes through it has no content. Every
- * other link is kept.
- */
-async function linkEnd(directory: string, name: string, restored: string[]): Promise<string | null> {
-  let folder = directory;
-  const parts = [name];
-  for (let links = 0; parts.length > 0;) {
-    const part = parts.shift()!;
-    if (part === "" || part === ".") continue;
-    if (part === "..") {
-      folder = dirname(folder);
-      continue;
-    }
-    const path = join(folder, part);
-    // A trailing slash leaves an empty part behind: it asks for a folder, as a further name does.
-    const last = parts.length === 0;
-    if (folder === directory && (part === PENDING_FILE || restored.includes(part))) return last ? path : null;
-    const found = await lstat(path).catch((error) => {
-      if (NO_CONTENT_LINK_CODES.has(errorCode(error) as string)) return null;
-      throw error;
-    });
-    if (found?.isSymbolicLink()) {
-      if (++links > 40) return null;
-      const target = await readlink(path);
-      if (isAbsolute(target)) folder = "/";
-      parts.unshift(...target.split("/"));
-    } else if (last) return found && path;
-    else if (!found?.isDirectory()) return null;
-    else folder = path;
-  }
-  return null;
-}
-
 /** The folder name of a run's snapshots. */
 export function snapshotRunFolder(runId: string): string {
   return createHash("sha256").update(Buffer.from(runId, "utf16le")).digest("hex");
@@ -560,17 +523,18 @@ export type SnapshotEntry = {
    *   restoring the date. Cleared once the date is done, or by abandonRevert when it stops a restore that started.
    * - `replaces`: with `provisional`, the earlier save this one supersedes once its restore starts: a save whose restore
    *   was abandoned. If the provisional save is removed by abandonRevert or by its request finishing, the entry names
-   *   the earlier save again. A plain restore of the date leaves the entry naming no save, spent or not: what it
-   *   overwrites was no forced revert's to save, and the earlier save's undo run then skips the date as superseded.
+   *   the earlier save again. So does a retry that finds the date still exactly as the abandoned restore left it (the
+   *   earlier save's `left`): that save still holds what was overwritten. Any other plain restore leaves the entry
+   *   naming no save, and the earlier save's undo run then skips the date as superseded.
    */
   forced?: { undoRunId: string; provisional?: true; replaces?: string };
   /**
-   * Undo entries only: the date as the forced restore of `runId` leaves it, linked into the `left` folder (`files` and
-   * whether it holds a `.pending`). Reverting the undo run conflicts unless the date is still exactly that, and leaves
-   * the date alone while `runId`'s entry for it names the undo run and no restore of it has started: the save is then
-   * provisional, and may yet be removed.
+   * Undo entries only: the date as the forced restore of `runId` leaves it. `files` and `pending` are linked into the
+   * `left` folder. `links` holds the target of each symbolic link the restore keeps: the link is part of the date, what
+   * it leads to is not. A revert of the undo run conflicts unless the date is still exactly that. `runId`'s entry for
+   * the date says whether the save may still be removed, or was superseded (see saveSource).
    */
-  left?: { runId: string; files: string[]; pending: boolean };
+  left?: { runId: string; files: string[]; links: Record<string, string>; pending: boolean };
 };
 
 export type RevertOptions = {
@@ -780,7 +744,8 @@ async function readSnapshotEntry(path: string): Promise<SnapshotEntry | null> {
       && (value.forced.provisional === undefined || value.forced.provisional === true)
       && (value.forced.replaces === undefined || (value.forced.provisional === true && isUndoRunId(value.forced.replaces)))))
     || (value.left !== undefined && !(isObject(value.left) && typeof value.left.runId === "string"
-      && Array.isArray(value.left.files) && value.left.files.every((name) => typeof name === "string") && typeof value.left.pending === "boolean"))) {
+      && Array.isArray(value.left.files) && value.left.files.every((name) => typeof name === "string")
+      && isObject(value.left.links) && Object.values(value.left.links).every((target) => typeof target === "string") && typeof value.left.pending === "boolean"))) {
     throw new Error(`Invalid snapshot entry ${path}`);
   }
   return value as SnapshotEntry;
@@ -855,9 +820,10 @@ async function writeJsonFile(directory: string, path: string, value: unknown): P
 
 /**
  * True when the date folder's non-hot `*.json` files are exactly `files`, each the same file (inode) as its link in
- * the captured folder or, where the capture had to copy, a regular file with the same bytes as the copy.
+ * the captured folder or, where the capture had to copy, a regular file with the same bytes as the copy. With `links`,
+ * also exactly those symbolic links, each with the same target, whatever it leads to.
  */
-async function unchangedSinceCapture(directory: string, captured: string, files: string[]): Promise<boolean> {
+async function unchangedSinceCapture(directory: string, captured: string, files: string[], links: Record<string, string> = {}): Promise<boolean> {
   let entries: import("node:fs").Dirent[];
   try {
     entries = (await readdir(directory, { withFileTypes: true })).filter(isCapturedFile);
@@ -867,11 +833,17 @@ async function unchangedSinceCapture(directory: string, captured: string, files:
   }
   // The files a capture would keep: a symbolic link with no content is left out there, so it is left out here too.
   const names: string[] = [];
+  let kept = 0;
   for (const entry of entries) {
+    if (entry.isSymbolicLink() && Object.hasOwn(links, entry.name)) {
+      if (await readlink(join(directory, entry.name)) !== links[entry.name]) return false;
+      kept++;
+      continue;
+    }
     if (!entry.isSymbolicLink() || await linksToFile(join(directory, entry.name))) names.push(entry.name);
   }
   names.sort();
-  if (names.length !== files.length || names.some((name, index) => name !== [...files].sort()[index])) return false;
+  if (kept !== Object.keys(links).length || names.length !== files.length || names.some((name, index) => name !== [...files].sort()[index])) return false;
   for (const name of names) {
     const [live, kept] = await Promise.all([lstat(join(directory, name)), lstat(join(captured, name)).catch((error) => {
       if (errorCode(error) === "ENOENT") return null;
@@ -908,7 +880,7 @@ async function entryHasPending(entry: SnapshotEntry, captured: string): Promise<
  * True when the date folder holds exactly what `captured` does: the same `files` (see unchangedSinceCapture), and the
  * same `.pending` bytes when `hasPending`, or no `.pending` at all.
  */
-async function sameAsCaptured(directory: string, captured: string, files: string[], hasPending: boolean, pending: PendingFile): Promise<boolean> {
+async function sameAsCaptured(directory: string, captured: string, files: string[], hasPending: boolean, pending: PendingFile, links: Record<string, string> = {}): Promise<boolean> {
   if (hasPending) {
     if (pending.bytes === null) return false;
     const kept = await readFile(join(captured, PENDING_FILE)).catch((error) => {
@@ -919,7 +891,7 @@ async function sameAsCaptured(directory: string, captured: string, files: string
   } else if (pending.bytes !== null) {
     return false;
   }
-  return unchangedSinceCapture(directory, captured, files);
+  return unchangedSinceCapture(directory, captured, files, links);
 }
 
 /** The captured folders of a date's snapshot, by number. */
@@ -1583,8 +1555,9 @@ export class FilesystemUsageStore {
 
   /**
    * Give up on a revert of `runId` that cannot finish, such as one whose date lost its captured files. Every date it
-   * started is left as it is, half-restored: its revert marker is removed, so ingests write it again, and its entry is
-   * marked "abandoned", so a later revert checks it from scratch. Each such date is logged. The run stays stopped.
+   * started is left as it is, half-restored: an "abandoned" marker takes the place of its revert marker, so ingests
+   * write it again and later reverts see the mix (see PendingMarker), and its entry is marked "abandoned", so a later
+   * revert checks it from scratch. Each such date is logged. The run stays stopped.
    *
    * Crash-safe: the journal first records the abandon (turning any journaled revert of the run into it), so a replay
    * finishes the abandon and never the revert; the record goes once every date is done. A date that cannot be read
@@ -2061,39 +2034,19 @@ export class FilesystemUsageStore {
       saved.pending = true;
     }
     const left = await captureFiles(join(sourceDateDir, source.dir), join(dateDir, LEFT_DIR));
-    // The restore keeps a symbolic link the capture does not cover (see restoreDate), so its content is part of what
-    // it leaves, read now as captureFiles reads one.
+    // The restore keeps a symbolic link the capture does not cover (see restoreDate), so the link is part of what it
+    // leaves. Only its target is recorded, not what it leads to: a file of this date is compared itself, and any other
+    // file is not this date's, and may be changed by the restore of another date.
+    const links: Record<string, string> = {};
     for (const found of await readdir(directory, { withFileTypes: true }).catch((error) => {
       if (errorCode(error) === "ENOENT") return [];
       throw error;
     })) {
-      if (!isCapturedFile(found) || !found.isSymbolicLink() || source.files.includes(found.name)) continue;
-      // A link to a usage file of this date, or to its `.pending`, shows what the restore leaves there, whether or not
-      // it has content now: the captured copy, or nothing. Any other link shows what it shows now, if anything.
-      // Where the link ends is asked through every link the restore keeps, in this folder or outside it.
-      const linkPath = join(directory, found.name);
-      const realDirectory = await realpath(directory);
-      const pointed = await linkEnd(realDirectory, found.name, source.files);
-      if (pointed === null) continue;
-      const name = basename(pointed);
-      let from = linkPath;
-      if (dirname(pointed) === realDirectory && ((name.endsWith(".json") && name !== HOT_SNAPSHOT_FILE) || name === PENDING_FILE)) {
-        from = join(sourceDateDir, source.dir, name);
-        if (!(await fileExists(from))) continue;
-      } else if (!(await linksToFile(linkPath))) continue;
-      try {
-        await copyFile(from, join(dateDir, LEFT_DIR, found.name));
-      } catch (error) {
-        if (!NO_CONTENT_LINK_CODES.has(errorCode(error) as string)) throw error;
-        continue;
-      }
-      await chmod(join(dateDir, LEFT_DIR, found.name), 0o600);
-      left.files.push(found.name);
+      if (isCapturedFile(found) && found.isSymbolicLink() && !source.files.includes(found.name)) links[found.name] = await readlink(join(directory, found.name));
     }
-    left.files.sort();
     const entry: SnapshotEntry = {
       dir: "cap-1", files: saved.files, before: identityOf(raw), beforePending: pending.marker, capturedPending: saved.pending,
-      writes: [], left: { runId, files: left.files, pending: left.pending },
+      writes: [], left: { runId, files: left.files, links, pending: left.pending },
     };
     await writeJsonFile(dateDir, join(dateDir, "entry.json"), entry);
   }
@@ -2158,7 +2111,7 @@ export class FilesystemUsageStore {
       return null;
     });
     if (!undo?.left || undo.revertPhase !== undefined) return false;
-    return sameAsCaptured(directory, join(dateDir, LEFT_DIR), undo.left.files, undo.left.pending, pending);
+    return sameAsCaptured(directory, join(dateDir, LEFT_DIR), undo.left.files, undo.left.pending, pending, undo.left.links);
   }
 
   /**
@@ -2192,7 +2145,7 @@ export class FilesystemUsageStore {
       // An undo entry: the date must still be exactly as the forced restore left it. Its identity says little on its
       // own, since the restore put another run's raw.json back.
       const left = join(captured, "..", LEFT_DIR);
-      if (await sameAsCaptured(directory, left, entry.left.files, entry.left.pending, pending)) return null;
+      if (await sameAsCaptured(directory, left, entry.left.files, entry.left.pending, pending, entry.left.links)) return null;
       const leftPending = entry.left.pending ? await readFile(join(left, PENDING_FILE)).catch(() => null) : null;
       const otherMarker = pending.bytes !== null && !(leftPending !== null && leftPending.equals(pending.bytes));
       return { hostId, date, reason: otherMarker ? "interrupted-write" : "newer-write", runId, category };
