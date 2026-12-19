@@ -7,7 +7,7 @@ import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promise
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 
-import { isStorableRunId } from "./usage-store.js";
+import { isStorableRunId, type RunState } from "./usage-store.js";
 import {
   isCalendarDate,
   isValidHostId,
@@ -100,10 +100,11 @@ export type RemoteHostStoreOptions = {
   maxHosts?: number;
   log?: (message: string) => void;
   /**
-   * Whether a revert stopped the cold run `requestId` on the host or is about to (FilesystemUsageStore.isRunStopping). Called while the
-   * host is locked, so it must not call this store. Without it no run counts as stopped.
+   * How far a revert got with the cold run `requestId` on the host (FilesystemUsageStore.runState). A "stopping" run takes
+   * no new work, but keeps its queued command until it is "stopped": the revert may be abandoned first. Called while the
+   * host is locked, so it must not call this store. Without it every run is "live".
    */
-  isRunStopped?: (requestId: string, hostId: string) => Promise<boolean>;
+  runState?: (requestId: string, hostId: string) => Promise<RunState>;
 };
 
 function emptyRecord(hostId: string): RemoteHostRecord {
@@ -394,7 +395,7 @@ export class RemoteHostStore {
    * marker is on disk. So a command queued just before the marker is removed by the removeRun that follows, and one
    * that comes after the marker sees it. A request covered by another run's command asks about that run once more when
    * this is on disk, and starts over if it was stopped meanwhile: so it was covered before the stop, or is queued on
-   * its own.
+   * its own. A run whose revert is not finished covers nothing either, but its command stays.
    *
    * Only the queued commands this request matches are asked about, so a marker that cannot be read fails only the
    * requests it matters to. Nothing has changed then, unless it was the second question. The request is saved by then,
@@ -407,9 +408,9 @@ export class RemoteHostStore {
       const outcome = await this.tryEnqueue(hostId, command);
       const { coveredBy } = outcome;
       if (!coveredBy) return outcome.enqueued;
-      // Another round takes another run stopped in just this moment: the next one drops this run's command for good.
-      const stopped = await this.isStopped(coveredBy, hostId).catch((error: unknown) => { throw new CoveringRunUnreadError(coveredBy.requestId, error); });
-      if (!stopped) return outcome.enqueued;
+      // Another round takes another run stopped in just this moment: the next one merges nothing into this run.
+      const state = await this.runState(coveredBy, hostId).catch((error: unknown) => { throw new CoveringRunUnreadError(coveredBy.requestId, error); });
+      if (state === "live") return outcome.enqueued;
     }
   }
 
@@ -423,36 +424,45 @@ export class RemoteHostStore {
       // Read once: a command taken for expired here must be pruned below, or it would stay without having been asked about.
       const now = this.now();
       const stopped: string[] = [];
+      const stopping: string[] = [];
       const unread: unknown[] = [];
       for (const queued of record.commands) {
         if (this.pruneReason(queued, now) || !(hasId(queued) || isSameWork(queued))) continue;
         try {
-          if (await this.isStopped(queued, hostId)) stopped.push(queued.requestId);
+          const state = await this.runState(queued, hostId);
+          if (state !== "live") (state === "stopped" ? stopped : stopping).push(queued.requestId);
         } catch (error) {
           unread.push(error);
         }
       }
-      // Asked last, unless its own queued command was seen stopped above: a stop marker is never removed, and a revert still to
-      // write it goes away only if it is abandoned. The answer
+      // Asked last, unless its own queued command was seen stopped, or about to be, above. The answer
       // counts even if another one could not be read: a stopped request stays refused, however often it is retried.
-      if ((command.category === "cold" && stopped.includes(command.requestId)) || await this.isStopped(command, hostId)) return { result: { enqueued: { result: "stopped" } }, write: false };
+      if ((command.category === "cold" && [...stopped, ...stopping].includes(command.requestId)) || await this.runState(command, hostId) !== "live") return { result: { enqueued: { result: "stopped" } }, write: false };
       if (unread.length) throw unread[0];
       let pruned = this.prune(record, now, log);
       for (const runId of stopped) pruned = this.dropRun(record, runId, log) || pruned;
-      const known = record.commands.find(hasId);
+      // A run about to be stopped covers nothing: this request would go with it.
+      const covers = (queued: QueuedCommand) => queued.category !== "cold" || !stopping.includes(queued.requestId);
+      // Merged before into a run about to be stopped: no longer, so a retry finds it where it is now.
+      const leaveStopping = () => {
+        for (const queued of record.commands) if (!covers(queued) && queued.aliases) queued.aliases = queued.aliases.filter((alias) => alias !== command.requestId);
+      };
+      const known = record.commands.find((queued) => covers(queued) && hasId(queued));
       if (known) return { result: { enqueued: { result: "duplicate", runId: known.requestId }, coveredBy: known }, write: pruned };
       // The same work still waiting for its first delivery covers this request too. Its ID is kept, so a retry of it is
       // still a duplicate after the work goes out.
-      const same = record.commands.find(isSameWork);
+      const same = record.commands.find((queued) => covers(queued) && isSameWork(queued));
       // The newest IDs are kept: a retry is most likely of a recent request. The merged work lives as long as the
       // newest request asks for, so a 202 always means the full wait.
       if (same) {
+        leaveStopping();
         same.aliases = [...(same.aliases ?? []), command.requestId].slice(-MAX_ALIASES);
         const expiresAt = new Date(now + COMMAND_TTL_MS[command.category]).toISOString();
         if (expiresAt > same.expiresAt) same.expiresAt = expiresAt;
         return { result: { enqueued: { result: "coalesced", runId: same.requestId }, coveredBy: same }, write: true };
       }
       if (record.commands.length >= MAX_COMMANDS_PER_HOST) return { result: { enqueued: { result: "full" } }, write: pruned };
+      leaveStopping();
       record.commands.push({ ...command, queuedAt: new Date(now).toISOString(), expiresAt: new Date(now + COMMAND_TTL_MS[command.category]).toISOString(), leasedUntil: null, deliveries: 0 });
       return { result: { enqueued: { result: "queued", runId: command.requestId } }, write: true };
     });
@@ -475,11 +485,11 @@ export class RemoteHostStore {
       let pruned = this.prune(record, now, log);
       const isDue = (command: QueuedCommand) => !command.leasedUntil || Date.parse(command.leasedUntil) <= now;
       for (const command of record.commands.filter(isDue)) {
-        const stopped = await this.isStopped(command, hostId).catch((error: unknown) => {
+        const state = await this.runState(command, hostId).catch((error: unknown) => {
           log(`[cold] [remote] [${command.requestId}] stop marker not read target=${hostId} error=${error instanceof Error ? error.message : String(error)}`);
-          return false;
+          return "live";
         });
-        if (stopped) pruned = this.dropRun(record, command.requestId, log) || pruned;
+        if (state === "stopped") pruned = this.dropRun(record, command.requestId, log) || pruned;
       }
       const due = record.commands.filter(isDue);
       for (const command of due) {
@@ -512,9 +522,9 @@ export class RemoteHostStore {
     if (failed.length) throw new Error(failed.join(", "));
   }
 
-  /** Whether the command is a cold one whose run was stopped on the host. Hot commands are never stopped. */
-  private async isStopped(command: RemoteCommand, hostId: string): Promise<boolean> {
-    return command.category === "cold" && await this.options.isRunStopped?.(command.requestId, hostId) === true;
+  /** The state of the cold run the command is for. Hot commands are never stopped. */
+  private async runState(command: RemoteCommand, hostId: string): Promise<RunState> {
+    return command.category === "cold" ? await this.options.runState?.(command.requestId, hostId) ?? "live" : "live";
   }
 
   /** Drop the cold command of a stopped run. A hot command is never part of a cold run, even with the same ID. */

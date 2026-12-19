@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer as createTcpServer } from "node:net";
-import { createServer as createHttpServer, request as httpRequest, type IncomingMessage } from "node:http";
+import { createServer as createHttpServer, type IncomingMessage } from "node:http";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -1125,6 +1125,8 @@ test("a run with an unfinished revert takes no new work on any host it names, no
     // For the same range as the run's queued command, which the revert will remove.
     const other = await backfill("other", "office");
     assert.deepEqual([other.status, other.body.runIds], [202, { office: "other" }]);
+    // Not stopped there yet, so it keeps its own command in case the revert is abandoned.
+    assert.deepEqual(JSON.parse(await readFile(join(data, ".remote-hosts", "office.json"), "utf8")).commands.map((command: { requestId: string }) => command.requestId), ["waiting", "other"]);
     await rm(broken);
     assert.equal((await revert({ requestId: "waiting" })).status, 200);
     assert.deepEqual(JSON.parse(await readFile(join(data, ".remote-hosts", "office.json"), "utf8")).commands.map((command: { requestId: string }) => command.requestId), ["other"]);
@@ -1159,21 +1161,28 @@ test("a revert covers a host that checks in for the first time while a backfill 
   }
 });
 
-test("a run ID whose character is split over two chunks of the request is read as it was sent", { timeout: 60_000 }, async () => {
-  const server = await revertServer();
+test("a run ID whose characters are split over chunks of the request is read as it was sent", { timeout: 60_000 }, async () => {
+  const server = await revertServer(async (root) => {
+    // Hands the server every request body one byte at a time.
+    const preload = join(root, "bytes.mjs");
+    await writeFile(preload, `
+import http from "node:http";
+const emit = http.Server.prototype.emit;
+http.Server.prototype.emit = function (name, request, ...rest) {
+  if (name === "request") {
+    const whole = request[Symbol.asyncIterator].bind(request);
+    request[Symbol.asyncIterator] = async function* () {
+      for await (const chunk of { [Symbol.asyncIterator]: whole }) for (let index = 0; index < chunk.length; index += 1) yield chunk.subarray(index, index + 1);
+    };
+  }
+  return emit.call(this, name, request, ...rest);
+};
+`);
+    return { nodeArgs: ["--import", preload] };
+  });
   try {
-    const bytes = Buffer.from(JSON.stringify({ requestId: "r\u00e9", hostId: "desk" }));
-    const split = bytes.indexOf(0xc3) + 1;
-    const answer = await new Promise<string>((resolve, reject) => {
-      const request = httpRequest(`${server.base}/api/v1/usage/cold/revert`, { method: "POST", headers: { "content-length": bytes.length } }, (response) => {
-        let text = "";
-        response.setEncoding("utf8").on("data", (chunk: string) => { text += chunk; }).on("end", () => resolve(text));
-      });
-      request.on("error", reject);
-      request.setNoDelay(true);
-      request.write(bytes.subarray(0, split), () => setTimeout(() => request.end(bytes.subarray(split)), 100));
-    });
-    assert.equal((JSON.parse(answer) as { requestId: string }).requestId, "r\u00e9");
+    const answer = await server.revert({ requestId: "r\u00e9", hostId: "desk" });
+    assert.deepEqual([answer.status, answer.body.requestId], [200, "r\u00e9"]);
     assert.ok(existsSync(runFolder(server.data, "r\u00e9")));
   } finally {
     await server.stop();

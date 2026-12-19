@@ -672,6 +672,9 @@ export type RevertResult = {
   retrying: boolean;
 };
 
+/** Whether a run still takes work on a host: "stopped" by a revert, or "stopping" by one not finished yet. */
+export type RunState = "live" | "stopping" | "stopped";
+
 /** What a run left on one host, for the list of runs that can be reverted. */
 export type ListedRunHost = {
   hostId: string;
@@ -2545,13 +2548,22 @@ export class FilesystemUsageStore {
   }
 
   /**
-   * Whether a run is stopped on a host, or about to be: a journaled revert of it names the host, and may have failed, or
-   * been cut off, before it wrote the stop marker. New work for the run there would be accepted and then lost. The
-   * journal is read first: a revert leaves it only once its marker is on disk, so it is seen in one or the other.
+   * How far a revert got with a run on a host. "stopping": a journaled revert names the host, and may have failed, or been
+   * cut off, before it wrote the stop marker. New work for the run there would be accepted and then lost. The journal is
+   * read first: a revert leaves it only once its marker is on disk, so it is seen in one or the other. A journal that
+   * cannot be read does not hide a marker that can.
    */
-  async isRunStopping(runId: string, hostId: string): Promise<boolean> {
-    const journaled = (await readJournalFile(this.journalPath())).some((entry) => entry.runId === runId && !entry.abandoning && entry.hostIds.includes(hostId));
-    return journaled || await this.isRunStopped(runId, hostId);
+  async runState(runId: string, hostId: string): Promise<RunState> {
+    let stopping = false;
+    let unread: { error: unknown } | undefined;
+    try {
+      stopping = (await readJournalFile(this.journalPath())).some((entry) => entry.runId === runId && !entry.abandoning && entry.hostIds.includes(hostId));
+    } catch (error) {
+      unread = { error };
+    }
+    if (await this.isRunStopped(runId, hostId)) return "stopped";
+    if (unread) throw unread.error;
+    return stopping ? "stopping" : "live";
   }
 
   /**
