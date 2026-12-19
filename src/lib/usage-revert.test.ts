@@ -6,6 +6,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { RemoteHostStore } from "./remote-host-store.js";
 import { DateBusyError, FilesystemUsageStore, REVERT_REPLAY_MAX_DELAY_MS, RevertAbandoningError, revertReplayDelay, snapshotRunFolder, type RawUsageContainer, type UsageStoreOptions } from "./usage-store.js";
 
 const DATE = "2026-09-10";
@@ -3522,4 +3523,69 @@ test("after an abandon, a forced revert saves the half-restored date in a new un
     assert.deepEqual((await store.revert(`${UNDO}:2`, { hostIds: [HOST] })).restored, [at(DATE)]);
     assert.deepEqual(await folder(dayDir(root)), half);
   });
+});
+
+test("every attempt of a revert reports the run's stopped hosts once their markers are there, before any date changes", async (t) => {
+  const calls: Array<{ runId: string; hostIds: string[]; stopped: boolean[]; state: Record<string, string> }> = [];
+  let current!: { store: FilesystemUsageStore; root: string };
+  await withStore(async (store, root) => {
+    current = { store, root };
+    await store.ingest(cold("old", [["codex", 1]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
+    await store.ingest(cold("run", [["codex", 5]]));
+    await store.ingest(cold("newer", [["codex", 6]]));
+    const state = await folder(dayDir(root));
+    // Refused: the run is stopped all the same.
+    assert.equal((await store.revert("run", { hostIds: [HOST, "desk"] })).refused, true);
+    assert.deepEqual(calls, [{ runId: "run", hostIds: ["desk", HOST], stopped: [true, true], state }]);
+    assert.equal(await store.isRunStopped("run", "other"), false);
+    assert.equal(await store.isRunStopped("newer", HOST), false);
+    // Cut off partway: the replay reports them again.
+    await failing(t, "rename", (path) => path === join(dayDir(root), "raw.json"), () => assert.rejects(store.revert("run", { hostIds: [HOST], force: true })));
+    await store.replayReverts();
+    assert.deepEqual(calls.slice(1).map(({ runId, hostIds }) => [runId, hostIds]), [["run", [HOST]], ["run", [HOST]]]);
+    assert.equal(await exists(journalPath(root)), false);
+    // A run with nothing captured there, which returns early.
+    assert.deepEqual((await store.revert("unseen", { hostIds: ["desk"] })).restored, []);
+    assert.deepEqual(calls.at(-1)!.stopped, [true]);
+  }, {
+    onRunStopped: async (runId, hostIds) => {
+      calls.push({ runId, hostIds, stopped: await Promise.all(hostIds.map((hostId) => current.store.isRunStopped(runId, hostId))), state: await folder(dayDir(current.root)) });
+    },
+  });
+});
+
+test("a revert goes on when the run's queued commands cannot be removed, and logs it", async () => {
+  await withStore(async (store, root, logs) => {
+    await store.ingest(cold("old", [["codex", 1]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
+    const before = await folder(dayDir(root));
+    await store.ingest(cold("run", [["codex", 5]]));
+    assert.deepEqual((await store.revert("run", { hostIds: [HOST] })).restored, [at(DATE)]);
+    assert.deepEqual(await folder(dayDir(root)), before);
+    assert.equal(await exists(journalPath(root)), false);
+    assert.ok(logs.includes(`Could not remove the queued commands of the stopped run run on ${HOST}: queue not written`), logs.join("\n"));
+  }, { onRunStopped: async () => { throw new Error("queue not written"); } });
+});
+
+test("a revert removes the run's queued command while the host is uploading, and the run cannot be queued again", async () => {
+  let hosts!: RemoteHostStore;
+  await withStore(async (store, root) => {
+    hosts = new RemoteHostStore({ directory: join(root, ".remote-hosts"), isRunStopped: (requestId, hostId) => store.isRunStopped(requestId, hostId) });
+    await hosts.touch(HOST);
+    const command = { requestId: "run", category: "cold" as const, from: DATE, to: DATE, mode: "offline" as const };
+    assert.equal(await hosts.enqueue(HOST, command), "queued");
+    await store.ingest(cold("run", [["codex", 5]]));
+    // A chunk of the run holds the host's lock and then wants the date's, as the server stores one.
+    let revert!: ReturnType<typeof store.revert>;
+    const chunk = await hosts.withHost(HOST, async () => {
+      revert = store.revert("run", { hostIds: [HOST] });
+      while (!(await store.isRunStopped("run", HOST))) await new Promise((resolve) => setImmediate(resolve));
+      return store.ingest(cold("run", [["codex", 7]], { generatedAt: "2026-09-18T11:00:00.000Z" }));
+    });
+    assert.equal(chunk.skipped, "run-stopped");
+    assert.deepEqual((await revert).restored, [at(DATE)]);
+    assert.deepEqual(hosts.get(HOST)!.commands, []);
+    assert.deepEqual(await folder(dayDir(root)), {});
+    assert.equal(await hosts.enqueue(HOST, command), "stopped");
+    assert.equal(await hosts.enqueue(HOST, { ...command, requestId: "run-2" }), "queued");
+  }, { onRunStopped: async (runId, hostIds) => { for (const hostId of hostIds) await hosts.removeRun(hostId, runId); } });
 });

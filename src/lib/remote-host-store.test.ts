@@ -7,10 +7,10 @@ import { join } from "node:path";
 import { COMMAND_LEASE_MS, COMMAND_TTL_MS, MAX_COMMAND_DELIVERIES, RemoteHostStore } from "./remote-host-store.js";
 import { REMOTE_SCHEMA_VERSION, type IngestRequest, type RemoteCommand } from "../remote/protocol.js";
 
-async function withStore(run: (store: RemoteHostStore, context: { directory: string; advance: (milliseconds: number) => void; reopen: () => Promise<RemoteHostStore> }) => Promise<void>, maxHosts?: number): Promise<void> {
+async function withStore(run: (store: RemoteHostStore, context: { directory: string; advance: (milliseconds: number) => void; reopen: () => Promise<RemoteHostStore> }) => Promise<void>, maxHosts?: number, isRunStopped?: (requestId: string, hostId: string) => Promise<boolean>): Promise<void> {
   const directory = await mkdtemp(join(tmpdir(), "quota-remote-hosts-"));
   let now = Date.parse("2026-09-13T12:00:00.000Z");
-  const options = { directory, now: () => now, maxHosts };
+  const options = { directory, now: () => now, maxHosts, isRunStopped };
   try {
     await run(new RemoteHostStore(options), {
       directory,
@@ -414,4 +414,141 @@ test("after a clean offline check-in, a restarted agent is accepted even with it
     assert.equal(store.get("laptop")!.publisherId, "p2");
     assert.equal(store.get("laptop")!.status, "online");
   });
+});
+
+/** Run IDs stopped on "laptop", as a revert's markers would say; `asked` runs inside every question. */
+function stops(asked: (requestId: string) => void | Promise<void> = () => undefined) {
+  const stopped = new Set<string>();
+  return { stopped, isRunStopped: async (requestId: string, hostId: string) => { const answer = hostId === "laptop" && stopped.has(requestId); await asked(requestId); return answer; } };
+}
+
+const ids = (store: RemoteHostStore, hostId = "laptop") => store.get(hostId)!.commands.map((command) => `${command.category}:${command.requestId}`);
+
+test("removing a stopped run drops its cold command, delivered or not, and nothing else", async () => {
+  await withStore(async (store, { reopen, directory }) => {
+    await store.recordContact(checkIn(), null);
+    await store.recordContact(checkIn({ hostId: "desk" }), null);
+    await store.enqueue("laptop", cold);
+    await store.lease("laptop");
+    await store.enqueue("laptop", { ...cold, requestId: "cold-2", to: "2026-08-30" });
+    await store.enqueue("laptop", { ...hot, requestId: "cold-3" });
+    await store.enqueue("desk", cold);
+    assert.equal(await store.removeRun("laptop", "cold-1"), true, "already delivered");
+    assert.equal(await store.removeRun("laptop", "cold-2"), true, "not delivered yet");
+    assert.equal(await store.removeRun("laptop", "cold-3"), false, "a hot command is not part of a cold run");
+    assert.deepEqual([ids(store), ids(store, "desk")], [["hot:cold-3"], ["cold:cold-1"]]);
+    assert.deepEqual(ids(await reopen()), ["hot:cold-3"]);
+    // Nothing to remove: not written, and an unknown host is not created.
+    const { mtimeMs } = await stat(join(directory, "laptop.json"));
+    assert.equal(await store.removeRun("laptop", "cold-1"), false);
+    assert.equal((await stat(join(directory, "laptop.json"))).mtimeMs, mtimeMs);
+    assert.equal(await store.removeRun("ghost", "cold-1"), false);
+    assert.equal(store.has("ghost"), false);
+  });
+});
+
+test("a removal that cannot be written keeps the command, so a later one removes it", async () => {
+  await withStore(async (store, { directory }) => {
+    await store.recordContact(checkIn(), null);
+    await store.enqueue("laptop", cold);
+    await rm(join(directory, "laptop.json"));
+    await mkdir(join(directory, "laptop.json"));
+    await assert.rejects(store.removeRun("laptop", "cold-1"));
+    assert.deepEqual(ids(store), ["cold:cold-1"]);
+    await rm(join(directory, "laptop.json"), { recursive: true });
+    assert.equal(await store.removeRun("laptop", "cold-1"), true);
+  });
+});
+
+test("a cold command of a stopped run is not queued; a hot one with its ID is, and so is the run on another host", async () => {
+  const { stopped, isRunStopped } = stops();
+  await withStore(async (store) => {
+    await store.recordContact(checkIn(), null);
+    await store.recordContact(checkIn({ hostId: "desk" }), null);
+    stopped.add("cold-1");
+    assert.equal(await store.enqueue("laptop", cold), "stopped");
+    assert.deepEqual(ids(store), []);
+    assert.equal(await store.enqueue("laptop", { ...hot, requestId: "cold-1" }), "queued");
+    assert.equal(await store.enqueue("desk", cold), "queued");
+    assert.equal(await store.enqueue("ghost", cold), "unknown");
+  }, undefined, isRunStopped);
+});
+
+test("a request is never merged into a stopped run's command, nor a duplicate of it: it replaces the command", async () => {
+  const { stopped, isRunStopped } = stops();
+  await withStore(async (store, { reopen }) => {
+    await store.recordContact(checkIn(), null);
+    await store.enqueue("laptop", cold);
+    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), "coalesced");
+    // Stopped, and its command not removed yet.
+    stopped.add("cold-1");
+    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), "queued", "its own ID was merged into the stopped run");
+    assert.deepEqual(ids(store), ["cold:cold-2"]);
+    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-3" }), "coalesced", "into the live one");
+    stopped.add("cold-2");
+    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-4" }), "queued", "the same work, but only a stopped run has it");
+    assert.deepEqual(ids(await reopen()), ["cold:cold-4"]);
+  }, undefined, isRunStopped);
+});
+
+test("a stopped command dropped by a request that queues nothing itself is gone from disk too", async () => {
+  const { stopped, isRunStopped } = stops();
+  await withStore(async (store, { reopen }) => {
+    await store.recordContact(checkIn(), null);
+    await store.enqueue("laptop", cold);
+    await store.enqueue("laptop", { ...cold, requestId: "cold-2", to: "2026-08-30" });
+    stopped.add("cold-1");
+    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2", to: "2026-08-30" }), "duplicate");
+    assert.deepEqual([ids(store), ids(await reopen())], [["cold:cold-2"], ["cold:cold-2"]]);
+  }, undefined, isRunStopped);
+});
+
+test("an enqueue waiting behind the host's lock sees a run stopped meanwhile", async () => {
+  const { stopped, isRunStopped } = stops();
+  await withStore(async (store) => {
+    await store.recordContact(checkIn(), null);
+    let release!: () => void;
+    const upload = store.withHost("laptop", () => new Promise<void>((resolve) => { release = resolve; }));
+    const waiting = store.enqueue("laptop", cold);
+    await new Promise((resolve) => setImmediate(resolve));
+    stopped.add("cold-1");
+    release();
+    await upload;
+    assert.equal(await waiting, "stopped");
+    assert.deepEqual(ids(store), []);
+  }, undefined, isRunStopped);
+});
+
+test("a command that passed the check just before its run was stopped is removed by the revert's removal", async () => {
+  let removal: Promise<boolean> | undefined;
+  // The run is stopped and its removal asked for while the enqueue holds the host, after it read "not stopped".
+  const { stopped, isRunStopped } = stops((requestId) => {
+    if (removal) return;
+    stopped.add(requestId);
+    removal = hosts.removeRun("laptop", requestId);
+  });
+  let hosts!: RemoteHostStore;
+  await withStore(async (store) => {
+    hosts = store;
+    await store.recordContact(checkIn(), null);
+    assert.equal(await store.enqueue("laptop", cold), "queued");
+    assert.equal(await removal, true);
+    assert.deepEqual(ids(store), []);
+  }, undefined, isRunStopped);
+});
+
+test("an enqueue that cannot tell whether a run is stopped fails and changes nothing", async () => {
+  let failing: string | null = null;
+  const { isRunStopped } = stops((requestId) => { if (requestId === failing) throw new Error("EIO"); });
+  await withStore(async (store) => {
+    await store.recordContact(checkIn(), null);
+    await store.enqueue("laptop", cold);
+    for (const unreadable of ["cold-1", "cold-2"]) {
+      failing = unreadable;
+      await assert.rejects(store.enqueue("laptop", { ...cold, requestId: "cold-2" }), /EIO/);
+      assert.deepEqual([ids(store), store.get("laptop")!.commands[0].aliases], [["cold:cold-1"], undefined]);
+    }
+    failing = null;
+    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), "coalesced");
+  }, undefined, isRunStopped);
 });
