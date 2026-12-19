@@ -921,12 +921,13 @@ that still has work under that ID, a refresh included, keeps that work as it is,
 the new request asks for.
 
 A `requestId` whose run was reverted on any of the hosts asked for, the dashboard's own
-included, returns 409 with `stoppedHosts`, since that host's usage would be dropped. Hosts where
-its revert is not finished are in `stoppingHosts`: there the ID can only be used again if the
-revert is abandoned before it stops the run. Either way the request is
-refused before anything is queued on any host, so retry with a new `requestId`. If the
-revert comes while the request is being queued, some hosts may have taken it: `runIds` lists
-them. A host on which it cannot be read whether a run was reverted is in `failedHosts`.
+included, returns 409 with `stoppedHosts`, since that host's usage would be dropped. A host
+that an unfinished revert names but has not stopped the run on yet is in `stoppingHosts`
+instead: there the ID can be used again if the revert is abandoned before it gets that far.
+Either way the request is refused before anything is queued on any host, so retry with a new
+`requestId`. If the revert comes while the request is being queued, some hosts may have taken
+it: `runIds` lists them. A host on which it cannot be read whether a run was reverted is in
+`failedHosts`.
 
 Analytics queries share pacing across hot and cold work and retry 429s with bounded
 backoff. Long ranges may take many minutes; failed dates remain eligible for retry.
@@ -973,7 +974,8 @@ the dashboard's own host fetches too) and Cursor imports stay as they are.
   background. `stoppedHosts` names the hosts the run is stopped on.
 - A run that is still queued or running on the dashboard's own host returns 409 with
   `activeHosts` and is not stopped. Revert it once it is done, or name another `hostId`.
-- A `hostId` the dashboard does not know, or an `undo:` run it does not have, returns 404.
+- A `hostId` the dashboard does not know returns 404. So does an `undo:` run that it does not
+  have, or that has nothing to undo on the hosts asked for.
 - On a 500, the revert may be partly done. If it is in `reverts`, the dashboard retries it.
   Sending the same request again is safe.
 - `abandon: true`, sent with only the `requestId`, gives up on the run's unfinished reverts on

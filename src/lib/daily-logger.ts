@@ -266,7 +266,7 @@ export function createDailyLogger(options: DailyLoggerOptions): DailyLogger {
         return;
       }
       const time = now();
-      const safeMessage = message.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").slice(0, MAX_MESSAGE_LENGTH);
+      const safeMessage = message.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ").slice(0, MAX_MESSAGE_LENGTH);
       pending.push({ message: safeMessage, timestamp: formatLocalTimestamp(time), date: localDate(time) });
       void drain();
     },

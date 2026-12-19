@@ -401,10 +401,10 @@ test("replaces controls and caps message length", async () => {
     async appendFile(_path, data) { contents.push(data); },
   };
   const logger = createDailyLogger({ name: "remote", directory: "/virtual", fileSystem: fs });
-  logger.log(`one\r\ntwo\u0000${"x".repeat(9_000)}`);
+  logger.log(`one\r\ntwo\u0000\u2028\u2029${"x".repeat(9_000)}`);
   await logger.close();
   const line = contents.join("").split(" ").slice(1).join(" ").trimEnd();
-  assert(!/[\r\n\u0000-\u001f\u007f-\u009f]/.test(line));
+  assert(!/[\r\n\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(line));
   assert.equal(line.length, 8_192);
 });
 

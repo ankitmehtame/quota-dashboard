@@ -1017,6 +1017,7 @@ test("a revert of a run that wrote nothing yet stops it on every known host; unk
     const tooLarge = await new Promise<number | undefined>((resolve, reject) => {
       const request = httpRequest(`${server.base}/api/v1/usage/cold/revert`, { method: "POST" }, (response) => { response.resume(); resolve(response.statusCode); request.destroy(); });
       request.on("error", reject);
+      request.setTimeout(10_000, () => request.destroy(new Error("the server waits for the rest of the body")));
       request.write(Buffer.alloc(100_001, " "));
     });
     assert.equal(tooLarge, 413);
@@ -1133,6 +1134,9 @@ test("a run with an unfinished revert takes no new work on any host it names, no
       const refused = await backfill("waiting", hostId);
       assert.deepEqual([refused.status, refused.body.error, refused.body.stoppedHosts, refused.body.stoppingHosts], [409, `Command belongs to a run with an unfinished revert on ${hostId}`, [], [hostId]]);
     }
+    // The host it failed at already has its stop marker.
+    const stopped = await backfill("waiting", "desk");
+    assert.deepEqual([stopped.status, stopped.body.stoppedHosts, stopped.body.stoppingHosts], [409, ["desk"], []]);
     // For the same range as the run's queued command, which the revert will remove.
     const other = await backfill("other", "office");
     assert.deepEqual([other.status, other.body.runIds], [202, { office: "other" }]);
