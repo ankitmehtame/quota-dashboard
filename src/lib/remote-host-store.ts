@@ -100,7 +100,7 @@ export type RemoteHostStoreOptions = {
   maxHosts?: number;
   log?: (message: string) => void;
   /**
-   * Whether a revert stopped the cold run `requestId` on the host (FilesystemUsageStore.isRunStopped). Called while the
+   * Whether a revert stopped the cold run `requestId` on the host or is about to (FilesystemUsageStore.isRunStopping). Called while the
    * host is locked, so it must not call this store. Without it no run counts as stopped.
    */
   isRunStopped?: (requestId: string, hostId: string) => Promise<boolean>;
@@ -432,7 +432,8 @@ export class RemoteHostStore {
           unread.push(error);
         }
       }
-      // Asked last, unless its own queued command was seen stopped above: a stop marker is never removed. The answer
+      // Asked last, unless its own queued command was seen stopped above: a stop marker is never removed, and a revert still to
+      // write it goes away only if it is abandoned. The answer
       // counts even if another one could not be read: a stopped request stays refused, however often it is retried.
       if ((command.category === "cold" && stopped.includes(command.requestId)) || await this.isStopped(command, hostId)) return { result: { enqueued: { result: "stopped" } }, write: false };
       if (unread.length) throw unread[0];

@@ -921,7 +921,7 @@ that still has work under that ID, a refresh included, keeps that work as it is,
 the new request asks for.
 
 A `requestId` whose run was reverted on any of the hosts asked for, the dashboard's own
-included, returns 409 with `stoppedHosts`, since that host's usage would be dropped. It is
+included, or has an unfinished revert there, returns 409 with `stoppedHosts`, since that host's usage would be dropped. It is
 refused before anything is queued on any host, so retry with a new `requestId`. If the
 revert comes while the request is being queued, some hosts may have taken it: `runIds` lists
 them. A host on which it cannot be read whether a run was reverted is in `failedHosts`.
@@ -938,10 +938,12 @@ daily details immediately when usage hosts are toggled.
 ### Reverting a backfill
 
 Before a backfill first writes a date, the dashboard keeps a snapshot of what the date held.
+A scheduled one takes none of a date that held no usage, so that date cannot be reverted.
 `GET /api/v1/usage/cold/snapshots` lists the runs that have one, newest first, as `runs`:
 each with its `requestId`, `createdAt`, whether it was `scheduled`, and its `hosts`. A
-host's `status` is `active`, `stopped` (a revert stopped the run there, but not every date is
-restored) or `reverted`, and each of its `dates` has a `state`: `captured`, `restoring`,
+host's `status` is `active`, `reverted` (a revert stopped the run there and restored every date) or
+`stopped` (it stopped the run, but a date is not restored, was pruned or cannot be read, or the
+run had written nothing there), and each of its `dates` has a `state`: `captured`, `restoring`,
 `restored` or `abandoned`. `prunedDates` can no longer be restored. `reverts` lists the
 reverts and abandons that are not finished; the dashboard retries them in the background,
 except those with `stuck: true`. `unreadable` names snapshot files that could not be read,
@@ -953,8 +955,9 @@ backfill's response or the list above gives it. The revert puts each date the ru
 as it was before, on one host or, without `hostId`, on every host the dashboard knows. It
 also stops the run there for good: its queued command is removed, usage it still uploads is
 dropped, and its `requestId` cannot be used again. That holds for hosts where the run has
-written nothing yet, and for an ID the dashboard has never seen, so check it. Hot usage
-snapshots are not reverted.
+written nothing yet, and for an ID the dashboard has never seen, so check it. Only the usage
+that hosts collect is reverted: hot usage snapshots, OpenRouter analytics (which a backfill on
+the dashboard's own host fetches too) and Cursor imports stay as they are.
 
 - A date that something else wrote since the run is a conflict. The first revert then changes
   no date and returns 409 with `conflicts` and `restorable`, but the run is stopped. Send it
@@ -974,6 +977,7 @@ snapshots are not reverted.
 - `abandon: true`, sent with only the `requestId`, gives up on the run's unfinished reverts on
   every host: dates not finished stay as they are, possibly half-restored, and can be written
   again. The response lists them as `abandoned`, and as `unreadable` those that could not be
-  read, which the dashboard retries. Until an abandon is finished, a revert of the run returns 409.
+  read, which the dashboard retries. Until an abandon is finished, a revert of the run returns
+  409, with the hosts the run is stopped on in `stoppedHosts`.
 
 Snapshots are not deleted yet, so they take up more space with every backfill.

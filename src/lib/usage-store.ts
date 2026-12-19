@@ -678,8 +678,12 @@ export type ListedRunHost = {
   /** When the run last wrote there, or when it was stopped if it never did. Null when that cannot be read. */
   lastWriteAt: string | null;
   prunedAt?: string;
-  /** "stopped": a revert stopped the run here, and not every captured date is restored. "reverted": every one is. */
-  status: "active" | "stopped" | "reverted";
+  /**
+   * "reverted": a revert stopped the run here and restored every date it captured. "stopped": it stopped the run, and
+   * some date is not restored, was pruned or cannot be read, or the run captured none. Null when the stop marker cannot
+   * be read.
+   */
+  status: "active" | "stopped" | "reverted" | null;
   /**
    * The captured dates. "restoring": a revert put the files back and has the last step left. "abandoned": a revert of it
    * was given up partway. `undoRunId` is the undo run that holds what a forced revert overwrote.
@@ -2540,9 +2544,22 @@ export class FilesystemUsageStore {
     return fileExists(join(this.dataRoot, SNAPSHOTS_DIR, snapshotRunFolder(runId), "hosts", hostId, "reverted.json"));
   }
 
-  /** The hosts a run has a snapshot or a stop marker on. */
+  /**
+   * Whether a run is stopped on a host, or about to be: a journaled revert of it names the host, and may have failed, or
+   * been cut off, before it wrote the stop marker. New work for the run there would be accepted and then lost. The
+   * journal is read first: a revert leaves it only once its marker is on disk, so it is seen in one or the other.
+   */
+  async isRunStopping(runId: string, hostId: string): Promise<boolean> {
+    const journaled = (await readJournalFile(this.journalPath())).some((entry) => entry.runId === runId && !entry.abandoning && entry.hostIds.includes(hostId));
+    return journaled || await this.isRunStopped(runId, hostId);
+  }
+
+  /**
+   * The hosts a run has a snapshot or a stop marker on. Waits for a revert that is changing files: a forced one may still
+   * be saving dates of more hosts in the undo run asked about.
+   */
   async snapshotHostIds(runId: string): Promise<string[]> {
-    return (await this.listDirectories(join(this.dataRoot, SNAPSHOTS_DIR, snapshotRunFolder(runId), "hosts"))).filter((hostId) => sanitizeHostId(hostId) === hostId);
+    return this.withSnapshotLock(async () => (await this.listDirectories(join(this.dataRoot, SNAPSHOTS_DIR, snapshotRunFolder(runId), "hosts"))).filter((hostId) => sanitizeHostId(hostId) === hostId));
   }
 
   private async listDirectories(path: string): Promise<string[]> {
@@ -2577,6 +2594,8 @@ export class FilesystemUsageStore {
         const value = await readJsonIfExists(path);
         if (value === undefined) return null;
         if (!isObject(value) || typeof value.runId !== "string" || typeof value.createdAt !== "string" || typeof value.scheduled !== "boolean") throw new Error("Invalid snapshot run record");
+        // Another run's record: a revert of the ID it names would not touch what is in this folder.
+        if (snapshotRunFolder(value.runId) !== folder) throw new Error(`Snapshot run record of another run: ${value.runId}`);
         return { runId: value.runId, createdAt: value.createdAt, scheduled: value.scheduled };
       });
       if (!run) continue;
@@ -2584,6 +2603,7 @@ export class FilesystemUsageStore {
       for (const hostId of await read(join(folder, "hosts"), (path) => this.listDirectories(path)) ?? []) {
         if (sanitizeHostId(hostId) !== hostId) continue;
         const hostDir = join(folder, "hosts", hostId);
+        const unreadBefore = unreadable.length;
         const [host, stopped, names] = await Promise.all([
           read(join(hostDir, "host.json"), readSnapshotHost),
           read(join(hostDir, "reverted.json"), fileExists),
@@ -2597,11 +2617,12 @@ export class FilesystemUsageStore {
           const undoRunId = spentSave(entry);
           return [{ date, state, ...(undoRunId ? { undoRunId } : {}) }];
         }))).flat();
+        const reverted = dates.length > 0 && pruned.size === 0 && unreadable.length === unreadBefore && dates.every(({ state }) => state === "restored");
         hosts.push({
           hostId,
           lastWriteAt: host?.lastWriteAt ?? null,
           ...(host?.prunedAt ? { prunedAt: host.prunedAt } : {}),
-          status: !stopped ? "active" : dates.length > 0 && dates.every(({ state }) => state === "restored") ? "reverted" : "stopped",
+          status: stopped === null ? null : !stopped ? "active" : reverted ? "reverted" : "stopped",
           dates,
           prunedDates: [...pruned].sort(),
         });
