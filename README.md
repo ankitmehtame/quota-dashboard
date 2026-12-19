@@ -985,4 +985,17 @@ the dashboard's own host fetches too) and Cursor imports stay as they are.
   read, which the dashboard retries. Until an abandon is finished, a revert of the run returns
   409, with the hosts the run is stopped on in `stoppedHosts`.
 
-Snapshots are not deleted yet, so they take up more space with every backfill.
+Snapshots are pruned whenever a new run is recorded, except for `undo:` runs. Pruning works
+per host within a run, and never touches a host part that is less than 7 days old, still has a
+queued or running command, or belongs to a run with an unfinished revert.
+
+- Finished manual runs are pruned once the run is over 30 days old (`SNAPSHOT_MAX_AGE_DAYS`),
+  then at most 50 are kept (`SNAPSHOT_MAX_MANUAL_RUNS`).
+- Finished scheduled runs keep at most 14 (`SNAPSHOT_MAX_SCHEDULED_RUNS`).
+- Stopped or reverted hosts keep their stop marker and any unrestored dates for 30 days after
+  the revert (`SNAPSHOT_TOMBSTONE_DAYS`); captured files of restored dates are deleted once
+  that host part is finished.
+- Once every host part of a run is pruned, the run keeps its records and `prunedDates` for 30
+  days after the last prune or revert (`SNAPSHOT_TOMBSTONE_DAYS`), then the folder is removed.
+- Refill holds for dates outside the rolling window are removed. The server logs the total size
+  of `.snapshots` after each prune.

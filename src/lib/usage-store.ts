@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmod, copyFile, link, lstat, mkdir, readFile, readdir, readlink, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
+import { DEFAULT_ROLLING_DAYS, rollingDateRange } from "../remote/ccusage.js";
 import { sanitizeHostId } from "../remote/protocol.js";
 import { parseCcusage, type UsageRecord } from "./usage.js";
 import { isUsageSourceId, normalizeUsageToolId } from "./usage-source-id.js";
@@ -68,6 +69,46 @@ export type StoredHotRun = {
   range: { from: string; to: string };
 };
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+export const DEFAULT_SNAPSHOT_FINISHED_AGE_MS = 7 * DAY_MS;
+export const DEFAULT_SNAPSHOT_MANUAL_MAX_AGE_DAYS = 30;
+export const DEFAULT_SNAPSHOT_MAX_MANUAL_RUNS = 50;
+export const DEFAULT_SNAPSHOT_MAX_SCHEDULED_RUNS = 14;
+export const DEFAULT_SNAPSHOT_TOMBSTONE_DAYS = 30;
+
+export type SnapshotRetentionOptions = {
+  /** Minimum age of a host part's `lastWriteAt` before it counts as finished. Default: 7 days (`COMMAND_TTL_MS.cold`). */
+  finishedAgeMs?: number;
+  /** Maximum age of a finished manual run before its finished parts are pruned. Default: 30 days. */
+  manualMaxAgeMs?: number;
+  /** Maximum number of finished manual runs to keep. Default: 50. */
+  maxManualRuns?: number;
+  /** Maximum number of finished scheduled runs to keep. Default: 14. */
+  maxScheduledRuns?: number;
+  /** How long to keep tombstones and reverted host records after `prunedAt` or `revertedAt`. Default: 30 days. */
+  tombstoneMaxAgeMs?: number;
+};
+
+type ResolvedSnapshotRetention = {
+  finishedAgeMs: number;
+  manualMaxAgeMs: number;
+  maxManualRuns: number;
+  maxScheduledRuns: number;
+  tombstoneMaxAgeMs: number;
+};
+
+function resolveSnapshotRetention(options?: SnapshotRetentionOptions): ResolvedSnapshotRetention {
+  const nonNegativeMs = (value: number | undefined, fallback: number) => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : fallback;
+  const nonNegativeInt = (value: number | undefined, fallback: number) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : fallback;
+  return {
+    finishedAgeMs: nonNegativeMs(options?.finishedAgeMs, DEFAULT_SNAPSHOT_FINISHED_AGE_MS),
+    manualMaxAgeMs: nonNegativeMs(options?.manualMaxAgeMs, DEFAULT_SNAPSHOT_MANUAL_MAX_AGE_DAYS * DAY_MS),
+    maxManualRuns: nonNegativeInt(options?.maxManualRuns, DEFAULT_SNAPSHOT_MAX_MANUAL_RUNS),
+    maxScheduledRuns: nonNegativeInt(options?.maxScheduledRuns, DEFAULT_SNAPSHOT_MAX_SCHEDULED_RUNS),
+    tombstoneMaxAgeMs: nonNegativeMs(options?.tombstoneMaxAgeMs, DEFAULT_SNAPSHOT_TOMBSTONE_DAYS * DAY_MS),
+  };
+}
+
 export type UsageStoreOptions = {
   dataRoot: string;
   /** Used for archive names and to judge hot runs from a clock that ran ahead. Injecting it keeps tests deterministic. */
@@ -91,6 +132,18 @@ export type UsageStoreOptions = {
    * held: it must not wait for this store, and must not throw.
    */
   onChange?: () => void;
+  /**
+   * True while the local queue or RemoteHostStore still holds a live cold command for `runId` on `hostId`. Called
+   * synchronously under the snapshot lock during pruning, so it must not wait on any lock or I/O.
+   */
+  hasActiveCommand?: (runId: string, hostId: string) => boolean;
+  /**
+   * The oldest calendar date (YYYY-MM-DD) still inside the rolling window for `hostId` at `now`. Refill holds older
+   * than this date are removed during snapshot pruning. Defaults to `DEFAULT_ROLLING_DAYS` ending at `now` in UTC.
+   */
+  holdWindowStart?: (hostId: string, now: Date) => string;
+  /** Retention limits for `.snapshots` pruning. */
+  snapshotRetention?: SnapshotRetentionOptions;
 };
 
 /** The wait before the next replay after `attempts` failed ones in a row: `base`, doubled each time, at most the cap. */
@@ -1058,6 +1111,9 @@ export class FilesystemUsageStore {
   private readonly replayDelayMs: number;
   private readonly onRunStopped: UsageStoreOptions["onRunStopped"];
   private readonly onChange: UsageStoreOptions["onChange"];
+  private readonly hasActiveCommand: UsageStoreOptions["hasActiveCommand"];
+  private readonly holdWindowStart: (hostId: string, now: Date) => string;
+  private readonly retention: ResolvedSnapshotRetention;
   /** The next replay of the revert journal, and when it is due. */
   private replayTimer: { timer: NodeJS.Timeout; due: number } | null = null;
   /** The replay running now, if any. */
@@ -1091,6 +1147,9 @@ export class FilesystemUsageStore {
     this.replayDelayMs = options.revertReplayDelayMs ?? REVERT_REPLAY_DELAY_MS;
     this.onRunStopped = options.onRunStopped;
     this.onChange = options.onChange;
+    this.hasActiveCommand = options.hasActiveCommand;
+    this.holdWindowStart = options.holdWindowStart ?? ((_hostId, now) => rollingDateRange("UTC", now, DEFAULT_ROLLING_DAYS).from);
+    this.retention = resolveSnapshotRetention(options.snapshotRetention);
   }
 
   /** Stop scheduling replays of the revert journal. A replay already running finishes. */
@@ -1181,15 +1240,17 @@ export class FilesystemUsageStore {
             || (sameIdentity(current, entry.before) && !(await entryHasPending(entry, join(dateDir, entry.dir))) && await unchangedSinceCapture(directory, join(dateDir, entry.dir), entry.files))));
         if (known) {
           // A chunk retry, a lease redelivery or a reused run ID with nothing in between: the capture stands.
-          await this.touchSnapshotHost(container.runId, scheduled, runDir, hostDir, hostPath, host);
+          const created = await this.touchSnapshotHost(container.runId, scheduled, runDir, hostDir, hostPath, host);
           if (!entry.writes.some((write) => sameIdentity(write, identity))) {
             await writeJsonFile(dateDir, entryPath, { ...entry, writes: [...entry.writes, identity] });
           }
+          if (created) await this.pruneSnapshots(container.runId);
           return null;
         }
         // Capture again, so a revert restores the state just before this write and keeps the other write's changes.
-        await this.touchSnapshotHost(container.runId, scheduled, runDir, hostDir, hostPath, host);
+        const created = await this.touchSnapshotHost(container.runId, scheduled, runDir, hostDir, hostPath, host);
         await this.captureDate(directory, dateDir, entryPath, current, pending, identity);
+        if (created) await this.pruneSnapshots(container.runId);
         return null;
       }
       // A scheduled run that skipped an empty date can find its own output there on a retry: complete, after a lost
@@ -1207,12 +1268,21 @@ export class FilesystemUsageStore {
       // A pruned date is captured even when empty: the run wrote it before, so a revert must be able to clear it.
       if (scheduled && !pruned && !(await this.holdsUsage(directory))) return null;
       if (host?.prunedAt) this.log(`Snapshot of run ${container.runId} on ${container.hostId} was pruned at ${host.prunedAt}; its earlier writes there can no longer be reverted`);
-      await this.touchSnapshotHost(container.runId, scheduled, runDir, hostDir, hostPath, host);
+      const created = await this.touchSnapshotHost(container.runId, scheduled, runDir, hostDir, hostPath, host);
       await this.captureDate(directory, dateDir, entryPath, current, pending, identity);
       if (pruned) {
         const latest = await readSnapshotHost(hostPath);
         if (latest) await writeJsonFile(hostDir, hostPath, { ...latest, prunedDates: (latest.prunedDates ?? []).filter((date) => date !== container.date) });
       }
+      if (created && host === null) {
+        const generatedAtMs = Date.parse(container.generatedAt);
+        const stale = Number.isFinite(generatedAtMs) && this.now().getTime() - generatedAtMs >= this.retention.finishedAgeMs;
+        const noCommand = !scheduled && this.hasActiveCommand !== undefined && !this.checkActiveCommand(container.runId, container.hostId);
+        if (stale || ownRaw || noCommand) {
+          this.log(`Snapshot capture for unknown or expired run ${container.runId} on ${container.hostId} for ${container.date}; starting a new run record`);
+        }
+      }
+      if (created) await this.pruneSnapshots(container.runId);
       return null;
     });
   }
@@ -1238,21 +1308,23 @@ export class FilesystemUsageStore {
   /**
    * Record a write by this run on this host, creating host.json for its first one. Every capture path comes through
    * here, so it also writes run.json afresh when it is missing, unreadable, invalid or another run's: unlike an entry,
-   * it holds nothing that cannot be rebuilt.
+   * it holds nothing that cannot be rebuilt. Returns true when a new run.json was written.
    */
-  private async touchSnapshotHost(runId: string, scheduled: boolean, runDir: string, hostDir: string, hostPath: string, host: SnapshotHost | null): Promise<void> {
+  private async touchSnapshotHost(runId: string, scheduled: boolean, runDir: string, hostDir: string, hostPath: string, host: SnapshotHost | null): Promise<boolean> {
     await ensurePrivateDirectory(join(this.dataRoot, SNAPSHOTS_DIR));
     await ensurePrivateDirectory(runDir);
     const run = await readJsonIfExists(join(runDir, "run.json")).catch((error) => {
       if (error instanceof SyntaxError) return undefined;
       throw error;
     });
-    if (!isObject(run) || run.runId !== runId || typeof run.createdAt !== "string" || !Number.isFinite(Date.parse(run.createdAt)) || typeof run.scheduled !== "boolean") {
+    const created = !isObject(run) || run.runId !== runId || typeof run.createdAt !== "string" || !Number.isFinite(Date.parse(run.createdAt)) || typeof run.scheduled !== "boolean";
+    if (created) {
       await writeJsonFile(runDir, join(runDir, "run.json"), { runId, createdAt: this.now().toISOString(), scheduled });
     }
     await ensurePrivateDirectory(join(runDir, "hosts"));
     await ensurePrivateDirectory(hostDir);
     await writeJsonFile(hostDir, hostPath, { ...host, lastWriteAt: this.now().toISOString() });
+    return created;
   }
 
   /**
@@ -1846,7 +1918,8 @@ export class FilesystemUsageStore {
       if (error instanceof SyntaxError) return undefined;
       throw error;
     });
-    if (!isObject(run) || run.runId !== runId || typeof run.createdAt !== "string" || !Number.isFinite(Date.parse(run.createdAt)) || typeof run.scheduled !== "boolean") {
+    const created = !isObject(run) || run.runId !== runId || typeof run.createdAt !== "string" || !Number.isFinite(Date.parse(run.createdAt)) || typeof run.scheduled !== "boolean";
+    if (created) {
       // A run stopped before its first capture: whether it was scheduled is not known, and no capture follows a stop.
       await writeJsonFile(runDir, join(runDir, "run.json"), { runId, createdAt: revertedAt, scheduled: isObject(run) && run.runId === runId && typeof run.scheduled === "boolean" ? run.scheduled : false });
     }
@@ -1862,6 +1935,7 @@ export class FilesystemUsageStore {
       if (!isObject(stop) || typeof stop.revertedAt !== "string") await writeJsonFile(hostDir, stopPath, { revertedAt });
       if (await readSnapshotHost(join(hostDir, "host.json")) === null) await writeJsonFile(hostDir, join(hostDir, "host.json"), { lastWriteAt: revertedAt });
     }
+    if (created && !isUndoRunId(runId)) await this.pruneSnapshots(runId);
   }
 
   /**
@@ -2689,17 +2763,479 @@ export class FilesystemUsageStore {
   }
 
   /**
-   * True when a run has a snapshot on a host for a date other than `date`. A scheduled run writes only the date its
-   * ID names, so such a snapshot shows that a run with that ID wrote other dates: a manual one.
+   * True when a run has a snapshot on a host for a date other than `date`, including one that was pruned. A scheduled
+   * run writes only the date its ID names, so such a snapshot shows that a run with that ID wrote other dates: a manual one.
    */
   async hasSnapshotOtherThan(runId: string, hostId: string, date: string): Promise<boolean> {
+    const hostDir = join(this.dataRoot, SNAPSHOTS_DIR, snapshotRunFolder(runId), "hosts", hostId);
     try {
-      const entries = await readdir(join(this.dataRoot, SNAPSHOTS_DIR, snapshotRunFolder(runId), "hosts", hostId), { withFileTypes: true });
-      return entries.some((entry) => entry.isDirectory() && isCalendarDate(entry.name) && entry.name !== date);
+      const entries = await readdir(hostDir, { withFileTypes: true });
+      if (entries.some((entry) => entry.isDirectory() && isCalendarDate(entry.name) && entry.name !== date)) return true;
+      const host = await readSnapshotHost(join(hostDir, "host.json")).catch(() => null);
+      return host?.prunedDates?.some((pruned) => pruned !== date) ?? false;
     } catch (error) {
       if (errorCode(error) === "ENOENT") return false;
       throw error;
     }
+  }
+
+  private checkActiveCommand(runId: string, hostId: string): boolean {
+    if (!this.hasActiveCommand) return false;
+    try {
+      return this.hasActiveCommand(runId, hostId) === true;
+    } catch (error) {
+      this.log(`Could not check active commands for run ${runId} on ${hostId}: ${error instanceof Error ? error.message : String(error)}`);
+      return true;
+    }
+  }
+
+  /**
+   * Prune old snapshots, interrupted prunes, expired tombstones and holds outside the rolling window, then log the
+   * total size of `.snapshots`. Called under the snapshot lock whenever a new non-undo run's `run.json` is created.
+   * Never throws: errors are logged and pruning goes on, as archive pruning does.
+   */
+  private async pruneSnapshots(excludeRunId?: string): Promise<void> {
+    const root = join(this.dataRoot, SNAPSHOTS_DIR);
+    try {
+      const now = this.now();
+      const nowMs = now.getTime();
+      const nowIso = now.toISOString();
+      let journal: RevertJournalEntry[];
+      try {
+        journal = await readJournalFile(this.journalPath());
+      } catch (error) {
+        this.log(`Could not prune snapshots: unreadable revert journal: ${error instanceof Error ? error.message : String(error)}`);
+        return;
+      }
+      const journaledRunIds = new Set(journal.map((entry) => entry.runId));
+      const protectedUndoRunIds = new Set<string>();
+      const removedHolds = await this.pruneHolds(join(root, "holds"), now);
+
+      type ScannedHost = {
+        hostId: string;
+        hostDir: string;
+        record: SnapshotHost;
+        lastWriteAtMs: number;
+        prunedAtMs: number | null;
+        reverted: boolean;
+        revertedAtMs: number | null;
+        finished: boolean;
+        unreadable: boolean;
+        entries: Array<{ date: string; entry: SnapshotEntry }>;
+        leftoverPrunedDates: string[];
+        orphanDates: string[];
+      };
+      type ScannedRun = {
+        runDir: string;
+        runId: string;
+        createdAtMs: number;
+        scheduled: boolean;
+        protected: boolean;
+        unknownAge: boolean;
+        hosts: ScannedHost[];
+      };
+
+      const runs: ScannedRun[] = [];
+      let folders: string[];
+      try {
+        folders = (await this.listDirectories(root)).filter((name) => /^[0-9a-f]{64}$/.test(name));
+      } catch (error) {
+        this.log(`Could not list snapshots for pruning: ${error instanceof Error ? error.message : String(error)}`);
+        return;
+      }
+
+      for (const folder of folders) {
+        const runDir = join(root, folder);
+        let runRecord: { runId: string; createdAtMs: number; scheduled: boolean };
+        try {
+          const value = await readJsonIfExists(join(runDir, "run.json"));
+          if (value === undefined) continue;
+          if (!isObject(value) || typeof value.runId !== "string" || typeof value.createdAt !== "string"
+            || !Number.isFinite(Date.parse(value.createdAt)) || typeof value.scheduled !== "boolean"
+            || snapshotRunFolder(value.runId) !== folder) {
+            throw new Error("Invalid snapshot run record");
+          }
+          runRecord = { runId: value.runId, createdAtMs: Date.parse(value.createdAt), scheduled: value.scheduled };
+        } catch (error) {
+          this.log(`Skipping snapshot run ${folder} during pruning: ${error instanceof Error ? error.message : String(error)}`);
+          continue;
+        }
+
+        const isJournaled = journaledRunIds.has(runRecord.runId);
+        let hostDirs: string[];
+        try {
+          hostDirs = await this.listDirectories(join(runDir, "hosts"));
+        } catch (error) {
+          this.log(`Skipping snapshot run ${runRecord.runId} during pruning: ${error instanceof Error ? error.message : String(error)}`);
+          continue;
+        }
+
+        let unknownAge = false;
+        const hosts: ScannedHost[] = [];
+        for (const hostId of hostDirs) {
+          if (sanitizeHostId(hostId) !== hostId) {
+            unknownAge = true;
+            continue;
+          }
+          const hostDir = join(runDir, "hosts", hostId);
+          let record: SnapshotHost | null;
+          let reverted = false;
+          let revertedAtMs: number | null = null;
+          try {
+            record = await readSnapshotHost(join(hostDir, "host.json"));
+            const stop = await readJsonIfExists(join(hostDir, "reverted.json"));
+            if (stop !== undefined) {
+              if (!isObject(stop) || typeof stop.revertedAt !== "string" || !Number.isFinite(Date.parse(stop.revertedAt))) {
+                throw new Error(`Invalid stop marker ${join(hostDir, "reverted.json")}`);
+              }
+              reverted = true;
+              revertedAtMs = Date.parse(stop.revertedAt);
+            }
+          } catch (error) {
+            unknownAge = true;
+            this.log(`Skipping snapshot host ${hostId} of run ${runRecord.runId} during pruning: ${error instanceof Error ? error.message : String(error)}`);
+            continue;
+          }
+
+          if (record === null) {
+            if (reverted && revertedAtMs !== null) {
+              record = { lastWriteAt: new Date(revertedAtMs).toISOString() };
+            } else {
+              unknownAge = true;
+              this.log(`Skipping snapshot host ${hostId} of run ${runRecord.runId} during pruning: missing host.json`);
+              continue;
+            }
+          }
+          const lastWriteAtMs = Date.parse(record.lastWriteAt);
+          if (!Number.isFinite(lastWriteAtMs)) {
+            unknownAge = true;
+            this.log(`Skipping snapshot host ${hostId} of run ${runRecord.runId} during pruning: invalid lastWriteAt`);
+            continue;
+          }
+          let prunedAtMs: number | null = null;
+          if (record.prunedAt !== undefined) {
+            const parsed = Date.parse(record.prunedAt);
+            if (!Number.isFinite(parsed)) {
+              unknownAge = true;
+              this.log(`Skipping snapshot host ${hostId} of run ${runRecord.runId} during pruning: invalid prunedAt`);
+              continue;
+            }
+            prunedAtMs = parsed;
+          }
+
+          let hostUnreadable = false;
+          let dateNames: string[];
+          try {
+            dateNames = (await this.listDirectories(hostDir)).filter(isCalendarDate);
+          } catch (error) {
+            unknownAge = true;
+            this.log(`Skipping snapshot host ${hostId} of run ${runRecord.runId} during pruning: ${error instanceof Error ? error.message : String(error)}`);
+            continue;
+          }
+
+          const prunedSet = new Set(record.prunedDates ?? []);
+          const entries: Array<{ date: string; entry: SnapshotEntry }> = [];
+          const leftoverPrunedDates: string[] = [];
+          const orphanDates: string[] = [];
+
+          for (const date of dateNames) {
+            if (prunedSet.has(date)) {
+              leftoverPrunedDates.push(date);
+              continue;
+            }
+            try {
+              const entry = await readSnapshotEntry(join(hostDir, date, "entry.json"));
+              if (!entry) {
+                orphanDates.push(date);
+                continue;
+              }
+              if (isJournaled) {
+                if (entry.forced?.undoRunId) protectedUndoRunIds.add(entry.forced.undoRunId);
+                if (entry.forced?.replaces) protectedUndoRunIds.add(entry.forced.replaces);
+              }
+              if (isUndoRunId(runRecord.runId) && entry.left?.runId && journaledRunIds.has(entry.left.runId)) {
+                protectedUndoRunIds.add(runRecord.runId);
+              }
+              if (!isJournaled && entry.revertPhase === "files") {
+                hostUnreadable = true;
+                this.log(`Skipping snapshot host ${hostId} of run ${runRecord.runId} during pruning: date ${date} is half-restored without a journal entry`);
+              }
+              entries.push({ date, entry });
+            } catch (error) {
+              hostUnreadable = true;
+              this.log(`Skipping unreadable snapshot entry ${join(hostDir, date, "entry.json")} during pruning: ${error instanceof Error ? error.message : String(error)}`);
+            }
+          }
+
+          const ageFinished = nowMs - lastWriteAtMs >= this.retention.finishedAgeMs;
+          const finished = !isJournaled && runRecord.runId !== excludeRunId && !hostUnreadable
+            && ageFinished && !this.checkActiveCommand(runRecord.runId, hostId);
+          hosts.push({
+            hostId,
+            hostDir,
+            record,
+            lastWriteAtMs,
+            prunedAtMs,
+            reverted,
+            revertedAtMs,
+            finished,
+            unreadable: hostUnreadable,
+            entries,
+            leftoverPrunedDates,
+            orphanDates,
+          });
+        }
+
+        runs.push({
+          runDir,
+          runId: runRecord.runId,
+          createdAtMs: runRecord.createdAtMs,
+          scheduled: runRecord.scheduled,
+          protected: isJournaled || runRecord.runId === excludeRunId,
+          unknownAge,
+          hosts,
+        });
+      }
+
+      for (const run of runs) {
+        if (protectedUndoRunIds.has(run.runId)) run.protected = true;
+      }
+
+      let prunedParts = 0;
+      let cleanedRestored = 0;
+      let removedRuns = 0;
+
+      // Finish interrupted prunes (dates already committed to prunedDates) and remove orphaned date folders without entry.json.
+      for (const run of runs) {
+        if (run.protected) continue;
+        for (const host of run.hosts) {
+          for (const date of [...host.leftoverPrunedDates, ...host.orphanDates]) {
+            const dateDir = join(host.hostDir, date);
+            try {
+              await rm(join(dateDir, "entry.json"), { force: true });
+              await rm(dateDir, { recursive: true, force: true });
+            } catch (error) {
+              host.unreadable = true;
+              this.log(`Could not finish deleting pruned snapshot ${dateDir}: ${error instanceof Error ? error.message : String(error)}`);
+            }
+          }
+        }
+      }
+
+      const pruneHostPart = async (host: ScannedHost, datesToPrune: string[]): Promise<boolean> => {
+        if (datesToPrune.length === 0) return false;
+        const nextPrunedDates = [...new Set([...(host.record.prunedDates ?? []), ...datesToPrune])].sort();
+        const updated: SnapshotHost = { ...host.record, prunedAt: nowIso, prunedDates: nextPrunedDates };
+        await writeJsonFile(host.hostDir, join(host.hostDir, "host.json"), updated);
+        host.record = updated;
+        host.prunedAtMs = nowMs;
+        const deleted = new Set<string>();
+        for (const date of datesToPrune) {
+          const dateDir = join(host.hostDir, date);
+          try {
+            // Delete entry.json first so a crash never leaves an entry pointing at partly deleted captured files.
+            await rm(join(dateDir, "entry.json"), { force: true });
+            await rm(dateDir, { recursive: true, force: true });
+            deleted.add(date);
+          } catch (error) {
+            host.unreadable = true;
+            this.log(`Could not delete pruned snapshot ${dateDir}: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+        host.entries = host.entries.filter((item) => !deleted.has(item.date));
+        return true;
+      };
+
+      // Active (non-reverted) finished parts: prune by age (manual) and count (manual & scheduled).
+      type CandidateRun = { run: ScannedRun; newestWriteMs: number; prunableHosts: ScannedHost[] };
+      const manualCandidates: CandidateRun[] = [];
+      const scheduledCandidates: CandidateRun[] = [];
+      for (const run of runs) {
+        if (run.protected || run.unknownAge) continue;
+        const prunableHosts = run.hosts.filter((host) => !host.reverted && host.finished && !host.unreadable && host.entries.length > 0);
+        if (prunableHosts.length === 0) continue;
+        const newestWriteMs = run.hosts.reduce((newest, host) => Math.max(newest, host.lastWriteAtMs), run.createdAtMs);
+        (run.scheduled ? scheduledCandidates : manualCandidates).push({ run, newestWriteMs, prunableHosts });
+      }
+
+      const toPrune: CandidateRun[] = [];
+      const manualKeptForCount: CandidateRun[] = [];
+      for (const candidate of manualCandidates) {
+        if (nowMs - candidate.newestWriteMs > this.retention.manualMaxAgeMs) toPrune.push(candidate);
+        else manualKeptForCount.push(candidate);
+      }
+      const newestFirst = (a: CandidateRun, b: CandidateRun) => b.newestWriteMs - a.newestWriteMs
+        || b.run.createdAtMs - a.run.createdAtMs
+        || b.run.runId.localeCompare(a.run.runId);
+      manualKeptForCount.sort(newestFirst);
+      toPrune.push(...manualKeptForCount.slice(this.retention.maxManualRuns));
+      scheduledCandidates.sort(newestFirst);
+      toPrune.push(...scheduledCandidates.slice(this.retention.maxScheduledRuns));
+
+      for (const candidate of toPrune) {
+        for (const host of candidate.prunableHosts) {
+          try {
+            if (await pruneHostPart(host, host.entries.map((item) => item.date))) prunedParts++;
+          } catch (error) {
+            host.unreadable = true;
+            this.log(`Could not prune snapshot host ${host.hostId} of run ${candidate.run.runId}: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+      }
+
+      // Active undo entries still depend on their source run's entry.json (see saveSource) until reverted or pruned.
+      const referencedByActiveUndo = new Set<string>();
+      for (const run of runs) {
+        if (!isUndoRunId(run.runId)) continue;
+        for (const host of run.hosts) {
+          for (const item of host.entries) {
+            if (item.entry.revertPhase !== "done" && item.entry.left?.runId) {
+              referencedByActiveUndo.add(`${item.entry.left.runId}\0${host.hostId}\0${item.date}`);
+            }
+          }
+        }
+      }
+
+      // Reverted hosts: drop captured files of restored dates once finished; prune unrestored dates 30 days after revertedAt.
+      for (const run of runs) {
+        if (run.protected) continue;
+        for (const host of run.hosts) {
+          if (!host.reverted || !host.finished || host.unreadable) continue;
+          for (const item of host.entries) {
+            if (item.entry.revertPhase !== "done") continue;
+            const dateDir = join(host.hostDir, item.date);
+            let dirs: string[];
+            try {
+              dirs = (await this.listDirectories(dateDir)).filter((name) => CAPTURE_DIR.test(name) || name === LEFT_DIR);
+            } catch (error) {
+              this.log(`Could not list restored snapshot ${dateDir}: ${error instanceof Error ? error.message : String(error)}`);
+              continue;
+            }
+            for (const name of dirs) {
+              try {
+                await rm(join(dateDir, name), { recursive: true, force: true });
+                cleanedRestored++;
+              } catch (error) {
+                this.log(`Could not remove restored snapshot files ${join(dateDir, name)}: ${error instanceof Error ? error.message : String(error)}`);
+              }
+            }
+          }
+          if (host.revertedAtMs !== null && nowMs - host.revertedAtMs >= this.retention.tombstoneMaxAgeMs) {
+            const unrestored = host.entries.filter((item) => item.entry.revertPhase !== "done").map((item) => item.date);
+            if (unrestored.length > 0) {
+              try {
+                if (await pruneHostPart(host, unrestored)) prunedParts++;
+              } catch (error) {
+                host.unreadable = true;
+                this.log(`Could not prune expired reverted snapshot ${host.hostDir}: ${error instanceof Error ? error.message : String(error)}`);
+              }
+            }
+          }
+        }
+      }
+
+      // Remove runs whose every host part is an expired tombstone, and empty undo runs left behind after abandon.
+      for (const run of runs) {
+        if (run.protected || run.unknownAge || run.hosts.some((host) => host.unreadable)) continue;
+        const expiredTombstone = run.hosts.length === 0
+          ? nowMs - run.createdAtMs >= this.retention.tombstoneMaxAgeMs
+          : run.hosts.every((host) => {
+            if (!host.finished) return false;
+            if (host.entries.some((item) => item.entry.revertPhase !== "done")) return false;
+            if (host.entries.some((item) => referencedByActiveUndo.has(`${run.runId}\0${host.hostId}\0${item.date}`))) return false;
+            const markerMs = Math.max(host.prunedAtMs ?? -Infinity, host.revertedAtMs ?? -Infinity);
+            return Number.isFinite(markerMs) && nowMs - markerMs >= this.retention.tombstoneMaxAgeMs;
+          });
+        const emptyAbandonedUndo = !expiredTombstone && isUndoRunId(run.runId) && (run.hosts.length === 0
+          ? nowMs - run.createdAtMs >= this.retention.finishedAgeMs
+          : run.hosts.every((host) => host.finished && host.entries.length === 0 && !host.reverted && host.prunedAtMs === null && !(host.record.prunedDates?.length)));
+        if (!expiredTombstone && !emptyAbandonedUndo) continue;
+        try {
+          // Delete host entries and folders before run.json so a crash leaves a run record the next prune can finish.
+          for (const host of run.hosts) {
+            for (const item of host.entries) {
+              await rm(join(host.hostDir, item.date, "entry.json"), { force: true });
+            }
+          }
+          await rm(join(run.runDir, "hosts"), { recursive: true, force: true });
+          await rm(run.runDir, { recursive: true, force: true });
+          removedRuns++;
+        } catch (error) {
+          this.log(`Could not remove expired snapshot run ${run.runId}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+
+      const totalBytes = await this.directorySize(root);
+      this.log(`Pruned snapshots: ${prunedParts} host part(s), ${cleanedRestored} restored capture(s), ${removedRuns} expired run(s), ${removedHolds} hold(s); .snapshots size ${totalBytes} bytes`);
+    } catch (error) {
+      this.log(`Could not prune snapshots: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  /** Remove refill holds older than each host's rolling window. Never throws. The caller holds the snapshot lock. */
+  private async pruneHolds(holdsDir: string, now: Date): Promise<number> {
+    let entries: import("node:fs").Dirent[];
+    try {
+      entries = await readdir(holdsDir, { withFileTypes: true });
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") return 0;
+      this.log(`Could not list refill holds for pruning: ${error instanceof Error ? error.message : String(error)}`);
+      return 0;
+    }
+    let removed = 0;
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+      const hostId = entry.name.slice(0, -".json".length);
+      if (!hostId || sanitizeHostId(hostId) !== hostId) continue;
+      const path = join(holdsDir, entry.name);
+      try {
+        const cutoff = this.holdWindowStart(hostId, now);
+        if (!isCalendarDate(cutoff)) continue;
+        const dates = await readHoldFile(path);
+        const kept = dates.filter((date) => date >= cutoff);
+        if (kept.length === dates.length) continue;
+        removed += dates.length - kept.length;
+        if (kept.length > 0) await writeJsonFile(holdsDir, path, { dates: kept });
+        else await rm(path, { force: true });
+      } catch (error) {
+        this.log(`Could not prune refill hold ${path}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    return removed;
+  }
+
+  /** Total bytes of unique regular files under `root`, deduplicating hard links inside it. Never throws. */
+  private async directorySize(root: string): Promise<number> {
+    const seen = new Set<string>();
+    let total = 0;
+    const walk = async (dir: string): Promise<void> => {
+      let entries: import("node:fs").Dirent[];
+      try {
+        entries = await readdir(dir, { withFileTypes: true });
+      } catch (error) {
+        if (errorCode(error) !== "ENOENT") this.log(`Could not read ${dir} while measuring .snapshots size: ${error instanceof Error ? error.message : String(error)}`);
+        return;
+      }
+      for (const entry of entries) {
+        const path = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          await walk(path);
+        } else if (entry.isFile()) {
+          try {
+            const stats = await lstat(path);
+            const key = `${stats.dev}:${stats.ino}`;
+            if (!seen.has(key)) {
+              seen.add(key);
+              total += stats.size;
+            }
+          } catch (error) {
+            if (errorCode(error) !== "ENOENT") this.log(`Could not stat ${path} while measuring .snapshots size: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+      }
+    };
+    await walk(root);
+    return total;
   }
 
   /** Read the host's newest hot run whose dates are all stored, or null before its first one. */

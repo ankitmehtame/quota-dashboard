@@ -16,7 +16,17 @@ import { createQuotaCache } from "./lib/quota-cache.js";
 import { createIconCache, isIconId, isIconSlug } from "./lib/provider-icons.js";
 import { resolveOpenRouterKeys, resolveOpenRouterUsageSelection } from "./lib/openrouter.js";
 import { filterUsageRecords, summarizeUsage } from "./lib/usage.js";
-import { DateBusyError, FilesystemUsageStore, RevertAbandoningError, isStorableRunId, isUndoRunId } from "./lib/usage-store.js";
+import {
+  DateBusyError,
+  DEFAULT_SNAPSHOT_MANUAL_MAX_AGE_DAYS,
+  DEFAULT_SNAPSHOT_MAX_MANUAL_RUNS,
+  DEFAULT_SNAPSHOT_MAX_SCHEDULED_RUNS,
+  DEFAULT_SNAPSHOT_TOMBSTONE_DAYS,
+  FilesystemUsageStore,
+  RevertAbandoningError,
+  isStorableRunId,
+  isUndoRunId,
+} from "./lib/usage-store.js";
 import { createHotRunLedger } from "./lib/hot-run-read.js";
 import { createRemoteUsagePersistence, type RemoteStoreOutcome } from "./lib/remote-usage-persistence.js";
 import { OpenRouterUsageStore } from "./lib/openrouter-usage-store.js";
@@ -62,15 +72,48 @@ function validatedTimezone(value: string): string {
   }
 }
 
+function positiveNumber(value: string | undefined, fallback: number): number {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function nonNegativeInteger(value: string | undefined, fallback: number): number {
+  if (value === undefined || value.trim() === "") return fallback;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const snapshotManualMaxAgeDays = positiveNumber(process.env.SNAPSHOT_MAX_AGE_DAYS, DEFAULT_SNAPSHOT_MANUAL_MAX_AGE_DAYS);
+const snapshotMaxManualRuns = nonNegativeInteger(process.env.SNAPSHOT_MAX_MANUAL_RUNS, DEFAULT_SNAPSHOT_MAX_MANUAL_RUNS);
+const snapshotMaxScheduledRuns = nonNegativeInteger(process.env.SNAPSHOT_MAX_SCHEDULED_RUNS, DEFAULT_SNAPSHOT_MAX_SCHEDULED_RUNS);
+const snapshotTombstoneDays = positiveNumber(process.env.SNAPSHOT_TOMBSTONE_DAYS, DEFAULT_SNAPSHOT_TOMBSTONE_DAYS);
+
 const usageTimezone = validatedTimezone(process.env.USAGE_TIMEZONE?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC");
 const usageDataRoot = resolve(process.env.USAGE_DATA_DIR?.trim() || join(homedir(), ".local", "share", "quota-dashboard", "usage"));
 const usageStore: FilesystemUsageStore = new FilesystemUsageStore({
   dataRoot: usageDataRoot,
-  // A revert runs only once the server has started (replayReverts at the end of this file), so remoteHosts is there and
-  // loaded by then.
+  log: (message) => dailyLogger.log(message),
+  // A revert or prune runs only once the server has started and loaded remoteHosts.
   onRunStopped: (runId, hostIds) => remoteHosts.removeRunFrom(hostIds, runId),
   // Covers a revert replayed in the background, which no request waits for.
   onChange: () => dashboardCache.clear(),
+  hasActiveCommand: (runId, hostId) => (hostId === localHostId && [...localColdJobIds.values()].includes(runId))
+    || remoteHosts.hasActiveColdCommand(hostId, runId),
+  holdWindowStart: (hostId, now) => {
+    const tz = hostId === localHostId ? usageTimezone : remoteHosts.get(hostId)?.timezone;
+    if (tz) {
+      try { return rollingDateRange(tz, now, localRollingDays).from; } catch { /* Fall through to the westernmost offset. */ }
+    }
+    return rollingDateRange("Etc/GMT+12", now, localRollingDays).from;
+  },
+  snapshotRetention: {
+    finishedAgeMs: COMMAND_TTL_MS.cold,
+    manualMaxAgeMs: snapshotManualMaxAgeDays * DAY_MS,
+    maxManualRuns: snapshotMaxManualRuns,
+    maxScheduledRuns: snapshotMaxScheduledRuns,
+    tombstoneMaxAgeMs: snapshotTombstoneDays * DAY_MS,
+  },
 });
 const openRouterUsageCollector = new OpenRouterUsageCollector(new OpenRouterUsageStore(join(dirname(usageDataRoot), "openrouter-usage")));
 const cursorUsageStore = new CursorUsageStore(join(dirname(usageDataRoot), "cursor-usage"));
@@ -102,10 +145,6 @@ let openRouterHotStartedAt = 0;
 let openRouterColdRunning = false;
 const openRouterColdQueue: Array<{ from: string; to: string }> = [];
 const openRouterColdAttempts = new Map<string, number>();
-function positiveNumber(value: string | undefined, fallback: number): number {
-  const parsed = Number(value);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
-}
 
 const localCcusageBinary = process.env.CCUSAGE_BIN?.trim() || "ccusage";
 const localCcusageMaxBuffer = positiveNumber(process.env.CCUSAGE_MAX_BUFFER, DEFAULT_CCUSAGE_MAX_BUFFER);

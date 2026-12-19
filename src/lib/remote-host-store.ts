@@ -504,6 +504,19 @@ export class RemoteHostStore {
   }
 
   /**
+   * True when the host holds a live cold command for `runId` (not expired and not past its delivery limit).
+   * Synchronous read of the in-memory state, so callers holding another lock can ask without waiting on a transaction.
+   */
+  hasActiveColdCommand(hostId: string, runId: string): boolean {
+    const record = this.hosts.get(hostId);
+    if (!record) return false;
+    const now = this.now();
+    return record.commands.some((command) => command.category === "cold"
+      && command.requestId === runId
+      && this.pruneReason(command, now) === null);
+  }
+
+  /**
    * Remove the cold command of a run that a revert stopped on the host, delivered or not, and resolve to whether there
    * was one. Requests merged into it go with it: their usage would have been written as this run's. Call it once the
    * run's stop marker is on disk (see enqueue), and never inside withHost for the same host, whose lock it waits for.

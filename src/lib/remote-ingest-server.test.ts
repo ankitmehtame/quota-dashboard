@@ -1226,3 +1226,95 @@ test("every run in the list can be reverted, also one under an ID a backfill req
     await server.stop();
   }
 });
+
+test("server snapshot pruning honors environment limits, protects queued remote commands, prunes old holds and logs snapshot size", { timeout: 60_000 }, async () => {
+  const server = await revertServer(async (root) => {
+    const data = join(root, "data", "usage");
+    const dayMs = 86_400_000;
+    const daysAgo = (days: number) => new Date(Date.now() - days * dayMs).toISOString();
+    const dateAgo = (days: number) => new Date(Date.now() - days * dayMs).toISOString().slice(0, 10);
+    const oldDate = dateAgo(20);
+    const recentDate = dateAgo(5);
+    const keptHoldDate = dateAgo(4);
+    const seedRun = async (runId: string, hostId: string, ageDays: number, scheduled = false) => {
+      const store = new FilesystemUsageStore({ dataRoot: data, now: () => new Date(Date.now() - ageDays * dayMs) });
+      await store.ingest({
+        schemaVersion: 2,
+        hostId,
+        date: recentDate,
+        timezone: "UTC",
+        category: "cold",
+        runId,
+        generatedAt: daysAgo(ageDays),
+        data: { daily: [{ date: recentDate, agent: "codex", modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: 1, cost: 2 }] }] },
+      }, { scheduled });
+      store.close();
+    };
+    // Seed an old manual run on two hosts ("laptop" and "desk"), an older and newer scheduled run, and an expired tombstone.
+    await seedRun("aged-manual", "laptop", 12, false);
+    await seedRun("aged-manual", "desk", 12, false);
+    await seedRun("scheduled-old", "laptop", 12, true);
+    await seedRun("scheduled-keep", "laptop", 9, true);
+    const expiredTombstoneHost = join(runFolder(data, "expired-tombstone"), "hosts", "laptop");
+    await mkdir(expiredTombstoneHost, { recursive: true });
+    await writeFile(join(runFolder(data, "expired-tombstone"), "run.json"), JSON.stringify({ runId: "expired-tombstone", createdAt: daysAgo(40), scheduled: false }));
+    await writeFile(join(expiredTombstoneHost, "host.json"), JSON.stringify({ lastWriteAt: daysAgo(40), prunedAt: daysAgo(16), prunedDates: [oldDate] }));
+    // Keep a live cold command for aged-manual on "desk" only, so desk is protected while laptop is pruned.
+    const deskFile = join(data, ".remote-hosts", "desk.json");
+    const deskRecord = JSON.parse(await readFile(deskFile, "utf8"));
+    deskRecord.commands.push({
+      requestId: "aged-manual",
+      category: "cold",
+      from: recentDate,
+      to: recentDate,
+      mode: "offline",
+      queuedAt: daysAgo(1),
+      expiresAt: new Date(Date.now() + 3 * dayMs).toISOString(),
+      leasedUntil: null,
+      deliveries: 0,
+    });
+    await writeFile(deskFile, JSON.stringify(deskRecord, null, 2));
+    // Add one expired refill hold (outside CCUSAGE_DAYS=10) and one in-window hold for laptop (on a different date from the manual trigger).
+    await writeFile(join(data, ".snapshots", "holds", "laptop.json"), JSON.stringify({ dates: [oldDate, keptHoldDate] }));
+    return {
+      env: {
+        CCUSAGE_DAYS: "10",
+        SNAPSHOT_MAX_AGE_DAYS: "10",
+        SNAPSHOT_MAX_MANUAL_RUNS: "10",
+        SNAPSHOT_MAX_SCHEDULED_RUNS: "1",
+        SNAPSHOT_TOMBSTONE_DAYS: "15",
+      },
+    };
+  });
+  try {
+    const triggerDate = server.dates[0];
+    const run = {
+      category: "cold",
+      runId: "prune-trigger",
+      generatedAt: new Date().toISOString(),
+      range: { from: triggerDate, to: triggerDate },
+      days: [{ date: triggerDate, data: { daily: [{ date: triggerDate, agent: "codex", modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: 1, cost: 3 }] }] } }],
+    };
+    assert.equal((await post(server.base, ingestBody({ run }))).status, 200);
+    await logged(server.root, "Pruned snapshots:");
+    const logs = await readLogs(server.root);
+    assert.match(logs, /Pruned snapshots: 2 host part\(s\), 0 restored capture\(s\), 1 expired run\(s\), \d+ hold\(s\); \.snapshots size \d+ bytes/);
+
+    const listed = (await server.call("/snapshots")).body.runs as Array<{ requestId: string; hosts: Array<{ hostId: string; dates: unknown[]; prunedDates: string[] }> }>;
+    const aged = listed.find((r) => r.requestId === "aged-manual")!;
+    assert.equal(aged.hosts.find((h) => h.hostId === "laptop")!.dates.length, 0, "laptop part pruned over SNAPSHOT_MAX_AGE_DAYS");
+    assert.equal(aged.hosts.find((h) => h.hostId === "laptop")!.prunedDates.length, 1);
+    assert.equal(aged.hosts.find((h) => h.hostId === "desk")!.dates.length, 1, "desk part kept while cold command is queued");
+    const schedOld = listed.find((r) => r.requestId === "scheduled-old")!;
+    assert.equal(schedOld.hosts[0].dates.length, 0, "oldest scheduled run pruned under SNAPSHOT_MAX_SCHEDULED_RUNS=1");
+    const schedKeep = listed.find((r) => r.requestId === "scheduled-keep")!;
+    assert.equal(schedKeep.hosts[0].dates.length, 1, "newest scheduled run kept");
+    assert.equal(listed.some((r) => r.requestId === "expired-tombstone"), false, "tombstone removed past SNAPSHOT_TOMBSTONE_DAYS");
+    assert.equal(existsSync(runFolder(server.data, "expired-tombstone")), false);
+
+    const holds = JSON.parse(await readFile(join(server.data, ".snapshots", "holds", "laptop.json"), "utf8")) as { dates: string[] };
+    assert.deepEqual(holds.dates, [server.dates[1]], "expired hold removed and in-window hold kept");
+  } finally {
+    await server.stop();
+  }
+});
