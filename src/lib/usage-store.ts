@@ -1323,18 +1323,19 @@ export class FilesystemUsageStore {
     const { runId, hostIds } = request;
     const runDir = join(this.dataRoot, SNAPSHOTS_DIR, snapshotRunFolder(runId));
     let abandons = 0;
-    const stoppedHosts: string[] = [];
+    let stopping = false;
     let found: Awaited<ReturnType<FilesystemUsageStore["revertDates"]>> | null;
     try {
       found = await this.withSnapshotLock(async () => {
         if (!(await this.journalHas(request, replay))) return null;
         abandons = this.abandons.get(runId) ?? 0;
-        await this.stopRun(runId, runDir, hostIds, stoppedHosts);
+        stopping = true;
+        await this.stopRun(runId, runDir, hostIds);
         return this.revertDates(runDir, hostIds);
       });
     } finally {
-      // Also when the attempt fails here, which every replay may do: the run is stopped on these hosts all the same.
-      if (stoppedHosts.length) await this.reportStopped(runId, stoppedHosts);
+      // Also when the attempt fails here, as every replay of it may: the run may be stopped on some hosts all the same.
+      if (stopping) await this.reportStopped(runId, hostIds);
     }
     if (!found) return null;
     const result: RevertResult = { refused: false, restored: [], restorable: [], conflicts: [], skipped: [], busy: [], missing: found.missing, undoRunIds: [], retrying: false };
@@ -1728,20 +1729,26 @@ export class FilesystemUsageStore {
     return dates;
   }
 
-  /** Call `onRunStopped`. Never throws. The caller holds no lock. */
+  /**
+   * Call `onRunStopped` for those of the hosts whose stop marker is there, whatever step of stopping the run may have
+   * failed since. Never throws. The caller holds no lock.
+   */
   private async reportStopped(runId: string, hostIds: string[]): Promise<void> {
+    if (!this.onRunStopped) return;
+    const stopped: string[] = [];
+    for (const hostId of hostIds) {
+      if (await this.isRunStopped(runId, hostId).catch(() => false)) stopped.push(hostId);
+    }
+    if (!stopped.length) return;
     try {
-      await this.onRunStopped?.(runId, hostIds);
+      await this.onRunStopped(runId, stopped);
     } catch (error) {
-      this.log(`Could not remove the queued commands of the stopped run ${runId} on ${hostIds.join(", ")}: ${error instanceof Error ? error.message : String(error)}`);
+      this.log(`Could not remove the queued commands of the stopped run ${runId} on ${stopped.join(", ")}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
-  /**
-   * Revert step 1. The caller holds the snapshot lock. A stopped host keeps its first `revertedAt`, and goes into
-   * `stopped` once its marker is there, so the caller knows which are if this fails partway.
-   */
-  private async stopRun(runId: string, runDir: string, hostIds: string[], stopped: string[]): Promise<void> {
+  /** Revert step 1. The caller holds the snapshot lock. A stopped host keeps its first `revertedAt`. */
+  private async stopRun(runId: string, runDir: string, hostIds: string[]): Promise<void> {
     const revertedAt = this.now().toISOString();
     await ensurePrivateDirectory(join(this.dataRoot, SNAPSHOTS_DIR));
     await ensurePrivateDirectory(runDir);
@@ -1763,7 +1770,6 @@ export class FilesystemUsageStore {
         throw error;
       });
       if (!isObject(stop) || typeof stop.revertedAt !== "string") await writeJsonFile(hostDir, stopPath, { revertedAt });
-      stopped.push(hostId);
       if (await readSnapshotHost(join(hostDir, "host.json")) === null) await writeJsonFile(hostDir, join(hostDir, "host.json"), { lastWriteAt: revertedAt });
     }
   }

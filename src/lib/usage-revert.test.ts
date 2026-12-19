@@ -3572,6 +3572,10 @@ test("a revert that fails once the run is stopped still reports the stopped host
     calls.length = 0;
     await failing(t, "rename", (path) => path.endsWith(join("laptop-b", "reverted.json")), () => assert.rejects(store.revert("run-2", { hostIds: ["laptop-a", "laptop-b"] }), /rename failed/));
     assert.deepEqual(calls, [["laptop-a"]]);
+    // The marker is there, but setting its mode failed: stopped all the same.
+    calls.length = 0;
+    await failing(t, "chmod", (path) => path.endsWith("reverted.json"), () => assert.rejects(store.revert("run-4", { hostIds: ["laptop-a"] }), /chmod failed/));
+    assert.deepEqual(calls, [["laptop-a"]]);
     // Stopped on none: nothing to report.
     calls.length = 0;
     await failing(t, "rename", (path) => path.endsWith("reverted.json"), () => assert.rejects(store.revert("run-3", { hostIds: ["laptop-a"] }), /rename failed/));

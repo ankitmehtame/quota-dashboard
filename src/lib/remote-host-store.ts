@@ -377,19 +377,22 @@ export class RemoteHostStore {
    * marker is on disk. So a command queued just before the marker is removed by the removeRun that follows, and one
    * that comes after the marker sees it: whichever comes first, no request stays merged into a stopped run's command
    * or is taken for a duplicate of one. Only the queued commands this request matches are asked about, so a marker that
-   * cannot be read fails (and changes nothing for) only the requests it matters to.
+   * cannot be read fails (and changes nothing for) only the requests it matters to. A request whose own run is stopped
+   * changes nothing, so a queue that cannot be written does not hide that; removeRun and lease drop its command.
    */
   async enqueue(hostId: string, command: RemoteCommand): Promise<EnqueueResult> {
     const result = await this.transact(hostId, false, async (record, log): Promise<{ result: EnqueueResult; write: boolean }> => {
       const hasId = (queued: QueuedCommand) => queued.requestId === command.requestId || queued.aliases?.includes(command.requestId) === true;
       const isSameWork = (queued: QueuedCommand) => queued.deliveries === 0 && queued.category === command.category && queued.from === command.from
         && queued.to === command.to && queued.mode === command.mode;
-      let pruned = this.prune(record, log);
-      for (const queued of [...record.commands]) {
-        if ((hasId(queued) || isSameWork(queued)) && await this.isStopped(queued, hostId)) pruned = this.dropRun(record, queued.requestId, log) || pruned;
+      const stopped: string[] = [];
+      for (const queued of record.commands) {
+        if (!this.pruneReason(queued) && (hasId(queued) || isSameWork(queued)) && await this.isStopped(queued, hostId)) stopped.push(queued.requestId);
       }
       // Asked last: a stop marker is never removed, so a run seen stopped above is seen stopped here too.
-      if (await this.isStopped(command, hostId)) return { result: "stopped", write: pruned };
+      if (await this.isStopped(command, hostId)) return { result: "stopped", write: false };
+      let pruned = this.prune(record, log);
+      for (const runId of stopped) pruned = this.dropRun(record, runId, log) || pruned;
       if (record.commands.some(hasId)) return { result: "duplicate", write: pruned };
       // The same work still waiting for its first delivery covers this request too. Its ID is kept, so a retry of it is
       // still a duplicate after the work goes out.
@@ -481,15 +484,20 @@ export class RemoteHostStore {
 
   /** Drop expired commands, and ones whose last allowed delivery ran out its lease. Returns whether any were dropped. */
   private prune(record: RemoteHostRecord, log: (message: string) => void): boolean {
-    const now = this.now();
     const before = record.commands.length;
     record.commands = record.commands.filter((command) => {
-      const expired = Date.parse(command.expiresAt) <= now;
-      const exhausted = command.deliveries >= MAX_COMMAND_DELIVERIES && (!command.leasedUntil || Date.parse(command.leasedUntil) <= now);
-      if (expired || exhausted) log(`[${command.category}] [remote] [${command.requestId}] command dropped target=${record.hostId} reason=${expired ? "expired" : "delivery-limit"}`);
-      return !expired && !exhausted;
+      const reason = this.pruneReason(command);
+      if (reason) log(`[${command.category}] [remote] [${command.requestId}] command dropped target=${record.hostId} reason=${reason}`);
+      return !reason;
     });
     return record.commands.length !== before;
+  }
+
+  /** Why prune drops the command, or null to keep it. */
+  private pruneReason(command: QueuedCommand): "expired" | "delivery-limit" | null {
+    const now = this.now();
+    if (Date.parse(command.expiresAt) <= now) return "expired";
+    return command.deliveries >= MAX_COMMAND_DELIVERIES && (!command.leasedUntil || Date.parse(command.leasedUntil) <= now) ? "delivery-limit" : null;
   }
 
   /** Write one host's record, replacing the file atomically. Callers hold the host's transaction. */
