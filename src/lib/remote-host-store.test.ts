@@ -523,7 +523,7 @@ test("commands are delivered when a stop marker cannot be read", async () => {
     await store.enqueue("laptop", hot);
     unreadable = true;
     assert.deepEqual((await store.lease("laptop")).map((command) => command.requestId), ["cold-1", "hot-1"]);
-    assert.deepEqual(logs, ["[cold] [remote] [cold-1] stop marker not read target=laptop error=EIO"]);
+    assert.deepEqual(logs, ["[cold] [remote] [cold-1] run state not read target=laptop error=EIO"]);
   }, undefined, isRunStopped);
 });
 
@@ -796,7 +796,7 @@ test("a run about to be stopped keeps its command and is handed out, but takes n
     await store.enqueue("laptop", cold);
     assert.deepEqual(await store.enqueue("laptop", { ...cold, requestId: "joined" }), { result: "coalesced", runId: "cold-1" });
     stopping.add("cold-1");
-    assert.deepEqual(await store.enqueue("laptop", cold), { result: "stopped" });
+    assert.deepEqual(await store.enqueue("laptop", cold), { result: "stopping" });
     // Merged into it before: a retry is queued on its own now, and the next one finds it there.
     assert.deepEqual(await store.enqueue("laptop", { ...cold, requestId: "joined" }), { result: "queued", runId: "joined" });
     assert.deepEqual(await store.enqueue("laptop", { ...cold, requestId: "late" }), { result: "coalesced", runId: "joined" });
@@ -813,7 +813,7 @@ test("a run about to be stopped is refused also with nothing queued, and one who
   const stopping = new Set(["not-queued"]);
   await withStore(async (store) => {
     await store.recordContact(checkIn(), null);
-    assert.deepEqual(await store.enqueue("laptop", { ...cold, requestId: "not-queued" }), { result: "stopped" });
+    assert.deepEqual(await store.enqueue("laptop", { ...cold, requestId: "not-queued" }), { result: "stopping" });
     await store.enqueue("laptop", cold);
     assert.deepEqual(await store.enqueue("laptop", { ...cold, requestId: "merging" }), { result: "queued", runId: "merging" });
     assert.deepEqual(store.get("laptop")!.commands.map(({ requestId, aliases }) => [requestId, aliases ?? []]), [["cold-1", []], ["merging", []]]);

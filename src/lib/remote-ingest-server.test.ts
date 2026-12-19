@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer as createTcpServer } from "node:net";
-import { createServer as createHttpServer, type IncomingMessage } from "node:http";
+import { createServer as createHttpServer, request as httpRequest, type IncomingMessage } from "node:http";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -636,12 +636,12 @@ test("a backfill whose run was reverted on a remote host returns 409, and a reve
     const backfill = (body: Record<string, unknown>) => fetch(`${base}/api/v1/usage/cold`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ from: "2026-08-10", to: "2026-08-11", ...body }) });
     const refused = await backfill({ requestId: "reverted-run", hostId: "laptop" });
     assert.equal(refused.status, 409);
-    assert.deepEqual(await refused.json(), { error: "Command belongs to a run reverted on laptop", failedHosts: [], fullHosts: [], stoppedHosts: ["laptop"], requestId: "reverted-run", runIds: {} });
+    assert.deepEqual(await refused.json(), { error: "Command belongs to a run reverted on laptop", failedHosts: [], fullHosts: [], stoppedHosts: ["laptop"], stoppingHosts: [], requestId: "reverted-run", runIds: {} });
     assert.deepEqual(await saved(), ["live-run"]);
     // For all hosts too, the run is refused before any host gets the request, this one included.
     const everywhere = await backfill({ requestId: "reverted-run" });
     assert.equal(everywhere.status, 409);
-    assert.deepEqual(await everywhere.json(), { error: "Command belongs to a run reverted on laptop", failedHosts: [], fullHosts: [], stoppedHosts: ["laptop"], requestId: "reverted-run", runIds: {} });
+    assert.deepEqual(await everywhere.json(), { error: "Command belongs to a run reverted on laptop", failedHosts: [], fullHosts: [], stoppedHosts: ["laptop"], stoppingHosts: [], requestId: "reverted-run", runIds: {} });
     const deskFile = join(root, "data", "usage", ".remote-hosts", "desk.json");
     const deskQueue = async () => (JSON.parse(await readFile(deskFile, "utf8")) as { commands: Array<{ requestId: string }> }).commands.map((command) => command.requestId);
     assert.deepEqual([await saved(), await deskQueue()], [["live-run"], []]);
@@ -669,7 +669,7 @@ test("a backfill whose run was reverted on a remote host returns 409, and a reve
     await mkdir(deskFile);
     const partly = await backfill({ requestId: "all-run" });
     assert.equal(partly.status, 500);
-    assert.deepEqual(await partly.json(), { error: "Command could not be queued for desk and found a full queue on busy", failedHosts: ["desk"], fullHosts: ["busy"], stoppedHosts: [], requestId: "all-run", localAccepted: true, runIds: { "local-box": "all-run", laptop: "new-run" } });
+    assert.deepEqual(await partly.json(), { error: "Command could not be queued for desk and found a full queue on busy", failedHosts: ["desk"], fullHosts: ["busy"], stoppedHosts: [], stoppingHosts: [], requestId: "all-run", localAccepted: true, runIds: { "local-box": "all-run", laptop: "new-run" } });
     // A retry under the same ID reaches the host that failed, and is merged there too.
     await rm(deskFile, { recursive: true });
     await rename(`${deskFile}.kept`, deskFile);
@@ -860,7 +860,7 @@ test("a backfill goes to the hosts it was checked for, and names the run it was 
     await reads.release();
     const unsettled = await merging;
     assert.equal(unsettled.status, 500);
-    assert.deepEqual(await unsettled.json(), { error: "Command joined a run that could not be checked for a revert on desk", failedHosts: ["desk"], fullHosts: [], stoppedHosts: [], requestId: "merged", runIds: { desk: "live" } });
+    assert.deepEqual(await unsettled.json(), { error: "Command joined a run that could not be checked for a revert on desk", failedHosts: ["desk"], fullHosts: [], stoppedHosts: [], stoppingHosts: [], requestId: "merged", runIds: { desk: "live" } });
     // The log is written after the response.
     for (const deadline = Date.now() + 10_000; !(await readLogs(root)).includes("[merged] command failed reason=run-check-failure runId=live ");) {
       assert.ok(Date.now() < deadline, await readLogs(root));
@@ -879,7 +879,7 @@ test("a backfill goes to the hosts it was checked for, and names the run it was 
     await mkdir(queue("desk"));
     const partly = await backfill({ requestId: "partly", from: "2026-08-20", to: "2026-08-21" });
     assert.equal(partly.status, 500);
-    assert.deepEqual(await partly.json(), { error: "Command could not be queued for desk", failedHosts: ["desk"], fullHosts: [], stoppedHosts: [], requestId: "partly", localAccepted: false, runIds: { returning: "partly" } });
+    assert.deepEqual(await partly.json(), { error: "Command could not be queued for desk", failedHosts: ["desk"], fullHosts: [], stoppedHosts: [], stoppingHosts: [], requestId: "partly", localAccepted: false, runIds: { returning: "partly" } });
   } finally {
     await reads.release().catch(() => undefined);
     await writeFile(gate, "");
@@ -982,6 +982,8 @@ test("a run is listed, refused over a conflict, reverted past it, by force, and 
     assert.deepEqual([undone.status, undone.body.stoppedHosts, undone.body.restored], [200, ["laptop"], [at(dates[1])]]);
     assert.deepEqual(await costs(), [1, 9]);
     assert.deepEqual((await listed(undoRunId)).hosts.map((host: Record<string, unknown>) => host.hostId), ["laptop"]);
+    const elsewhere = await revert({ requestId: undoRunId, hostId: "desk" });
+    assert.deepEqual([elsewhere.status, elsewhere.body.error], [404, "The undo run has nothing to undo on desk"]);
     await logged(server.root, "[cold] [revert] [run] refused reason=conflicts hosts=desk,laptop,local-box restored=0 conflicts=1 ");
     await logged(server.root, `[cold] [revert] [run] done hosts=desk,laptop,local-box restored=2 conflicts=0 skipped=0 busy=0 missing=0 undoRuns=${undoRunId} `);
   } finally {
@@ -1007,8 +1009,17 @@ test("a revert of a run that wrote nothing yet stops it on every known host; unk
       { requestId: "run", force: "true" }, { requestId: "run", skipConflicts: 1 }, { requestId: "run", abandon: null },
       { requestId: "run", abandon: true, hostId: "laptop" }, { requestId: "run", abandon: true, force: true }, { requestId: "run", abandon: true, skipConflicts: true },
     ]) assert.equal((await revert(body)).status, 400, JSON.stringify(body));
-    const raw = async (body: string) => (await fetch(`${server.base}/api/v1/usage/cold/revert`, { method: "POST", body })).status;
+    const raw = async (body: string | Buffer) => (await fetch(`${server.base}/api/v1/usage/cold/revert`, { method: "POST", body })).status;
     assert.deepEqual([await raw("null"), await raw("[]"), await raw("{"), await raw(""), await raw(JSON.stringify({ requestId: "run", pad: "x".repeat(100_000) }))], [400, 400, 400, 400, 413]);
+    // Invalid UTF-8 must not turn into another run's ID.
+    assert.equal(await raw(Buffer.concat([Buffer.from('{"requestId":"run'), Buffer.from([0xff]), Buffer.from('"}')])), 400);
+    // Too large is answered without waiting for the rest of the body.
+    const tooLarge = await new Promise<number | undefined>((resolve, reject) => {
+      const request = httpRequest(`${server.base}/api/v1/usage/cold/revert`, { method: "POST" }, (response) => { response.resume(); resolve(response.statusCode); request.destroy(); });
+      request.on("error", reject);
+      request.write(Buffer.alloc(100_001, " "));
+    });
+    assert.equal(tooLarge, 413);
     const crossSite = { origin: "https://elsewhere.example" };
     assert.deepEqual([(await call("/revert", { requestId: "run" }, crossSite)).status, (await call("/snapshots", undefined, crossSite)).status], [403, 403]);
     assert.deepEqual((await call("/snapshots")).body, before, "nothing changed");
@@ -1120,7 +1131,7 @@ test("a run with an unfinished revert takes no new work on any host it names, no
     assert.deepEqual(["office", "local-box"].map((hostId) => existsSync(join(runFolder(data, "waiting"), "hosts", hostId, "reverted.json"))), [false, false]);
     for (const hostId of ["office", "local-box"]) {
       const refused = await backfill("waiting", hostId);
-      assert.deepEqual([refused.status, refused.body.stoppedHosts], [409, [hostId]]);
+      assert.deepEqual([refused.status, refused.body.error, refused.body.stoppedHosts, refused.body.stoppingHosts], [409, `Command belongs to a run with an unfinished revert on ${hostId}`, [], [hostId]]);
     }
     // For the same range as the run's queued command, which the revert will remove.
     const other = await backfill("other", "office");
@@ -1172,7 +1183,7 @@ http.Server.prototype.emit = function (name, request, ...rest) {
   if (name === "request") {
     const whole = request[Symbol.asyncIterator].bind(request);
     request[Symbol.asyncIterator] = async function* () {
-      for await (const chunk of { [Symbol.asyncIterator]: whole }) for (let index = 0; index < chunk.length; index += 1) yield chunk.subarray(index, index + 1);
+      for await (const chunk of whole()) for (let index = 0; index < chunk.length; index += 1) yield chunk.subarray(index, index + 1);
     };
   }
   return emit.call(this, name, request, ...rest);
@@ -1181,9 +1192,32 @@ http.Server.prototype.emit = function (name, request, ...rest) {
     return { nodeArgs: ["--import", preload] };
   });
   try {
+    const queued = await server.call("", { requestId: "b\u00e9", from: server.dates[0], to: server.dates[0], hostId: "desk" });
+    assert.deepEqual([queued.status, queued.body.runIds], [202, { desk: "b\u00e9" }]);
     const answer = await server.revert({ requestId: "r\u00e9", hostId: "desk" });
     assert.deepEqual([answer.status, answer.body.requestId], [200, "r\u00e9"]);
     assert.ok(existsSync(runFolder(server.data, "r\u00e9")));
+  } finally {
+    await server.stop();
+  }
+});
+
+test("every run in the list can be reverted, also one under an ID a backfill request may not use", { timeout: 60_000 }, async () => {
+  const server = await revertServer();
+  const { dates, call, revert, costs } = server;
+  try {
+    const requestId = "agent\nrun";
+    const run = { category: "cold", runId: requestId, generatedAt: new Date().toISOString(), range: { from: dates[0], to: dates[0] }, days: [{ date: dates[0], data: { daily: [{ date: dates[0], agent: "codex", modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: 1, cost: 7 }] }] } }] };
+    assert.equal((await post(server.base, ingestBody({ run }))).status, 200);
+    assert.deepEqual(await costs(), [7, 9]);
+    assert.ok((await call("/snapshots")).body.runs.some((listed: { requestId: string }) => listed.requestId === requestId));
+    assert.equal((await call("", { requestId, from: dates[0], to: dates[0] })).status, 400);
+    const reverted = await revert({ requestId, hostId: "laptop" });
+    assert.deepEqual([reverted.status, reverted.body.requestId, reverted.body.restored], [200, requestId, [{ hostId: "laptop", date: dates[0] }]]);
+    assert.deepEqual(await costs(), [5, 9]);
+    assert.equal((await revert({ requestId, abandon: true })).status, 200);
+    // One log line each, whatever the ID holds.
+    await logged(server.root, "[cold] [revert] [agent run] done hosts=laptop restored=1 ");
   } finally {
     await server.stop();
   }

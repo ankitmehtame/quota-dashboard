@@ -675,6 +675,9 @@ export type RevertResult = {
 /** Whether a run still takes work on a host: "stopped" by a revert, or "stopping" by one not finished yet. */
 export type RunState = "live" | "stopping" | "stopped";
 
+/** An attempt at a revert or abandon of a run. `abandoned` turns true if the run is abandoned after `watch` was called. */
+type RunAttempt = { abandoned: boolean; watch: () => void };
+
 /** What a run left on one host, for the list of runs that can be reverted. */
 export type ListedRunHost = {
   hostId: string;
@@ -1073,11 +1076,11 @@ export class FilesystemUsageStore {
   /** Set when a replay asked for by a call, not a timer, comes while one runs: the next pass runs every entry. */
   private replayAgainForced = false;
   /**
-   * Explicit abandons of each run in this process. A revert or abandon that waited for its locks compares the count it
-   * saw before with the count under them: a change means a newer abandon came, even one that has finished since. Every
-   * attempt that can be waiting is in this process, since the locks are too.
+   * The attempts under way at a revert or abandon of each run. An explicit abandon of the run marks them, so that one that
+   * waited for its locks meanwhile does not undo it. An attempt is here only until it returns, so nothing is kept for a
+   * run that was once abandoned.
    */
-  private readonly abandons = new Map<string, number>();
+  private readonly attempts = new Map<string, Set<RunAttempt>>();
   private closed = false;
 
   constructor(options: UsageStoreOptions) {
@@ -1376,16 +1379,34 @@ export class FilesystemUsageStore {
    * when the attempt returns, under the same locks as its last change, so it is there whenever a date may be left
    * half-restored. A replay does nothing once its entry is gone or turned into an abandon, and returns null.
    */
-  private async revertRun(request: RevertJournalEntry, replay: boolean): Promise<RevertAttempt | null> {
+  private revertRun(request: RevertJournalEntry, replay: boolean): Promise<RevertAttempt | null> {
+    return this.withAttempt(request.runId, (attempt) => this.revertAttempt(request, replay, attempt));
+  }
+
+  /** Run one attempt at a revert or abandon of a run. It calls `watch` under the snapshot lock to learn of later abandons. */
+  private async withAttempt<T>(runId: string, run: (attempt: RunAttempt) => Promise<T>): Promise<T> {
+    const attempt: RunAttempt = {
+      abandoned: false,
+      watch: () => { this.attempts.set(runId, (this.attempts.get(runId) ?? new Set()).add(attempt)); },
+    };
+    try {
+      return await run(attempt);
+    } finally {
+      const attempts = this.attempts.get(runId);
+      attempts?.delete(attempt);
+      if (attempts?.size === 0) this.attempts.delete(runId);
+    }
+  }
+
+  private async revertAttempt(request: RevertJournalEntry, replay: boolean, attempt: RunAttempt): Promise<RevertAttempt | null> {
     const { runId, hostIds } = request;
     const runDir = join(this.dataRoot, SNAPSHOTS_DIR, snapshotRunFolder(runId));
-    let abandons = 0;
     let stopping: "started" | "done" | null = null;
     let found: Awaited<ReturnType<FilesystemUsageStore["revertDates"]>> | null;
     try {
       found = await this.withSnapshotLock(async () => {
         if (!(await this.journalHas(request, replay))) return null;
-        abandons = this.abandons.get(runId) ?? 0;
+        attempt.watch();
         stopping = "started";
         await this.stopRun(runId, runDir, hostIds);
         stopping = "done";
@@ -1412,7 +1433,7 @@ export class FilesystemUsageStore {
     return this.withDateLocks(open, () => this.withSnapshotLock(async () => {
       // Again under every lock: an abandon may have come in while this attempt waited for them, and may have finished,
       // taking the entry with it. This attempt must not undo it.
-      if ((this.abandons.get(runId) ?? 0) !== abandons) {
+      if (attempt.abandoned) {
         if (replay) return null;
         throw new RevertAbandoningError(runId);
       }
@@ -1667,17 +1688,20 @@ export class FilesystemUsageStore {
     return attempt.result;
   }
 
-  private async abandonRun(runId: string, replay: boolean): Promise<AbandonAttempt | null> {
+  private abandonRun(runId: string, replay: boolean): Promise<AbandonAttempt | null> {
+    return this.withAttempt(runId, (attempt) => this.abandonAttempt(runId, replay, attempt));
+  }
+
+  private async abandonAttempt(runId: string, replay: boolean, attempt: RunAttempt): Promise<AbandonAttempt | null> {
     const runDir = join(this.dataRoot, SNAPSHOTS_DIR, snapshotRunFolder(runId));
     const ours = (entry: RevertJournalEntry) => entry.abandoning === true && entry.runId === runId;
-    let abandons = 0;
     const dates = await this.withSnapshotLock(async () => {
       if (replay) {
         if (!(await readJournalFile(this.journalPath())).some(ours)) return null;
       } else {
         // Before the record: a write that lands and then fails must still count. Also when this abandon joins one already
         // journaled: the dates it finds may be more, so it is now the one that removes the record.
-        this.abandons.set(runId, (this.abandons.get(runId) ?? 0) + 1);
+        for (const other of this.attempts.get(runId) ?? []) other.abandoned = true;
         // No count is forgotten for a revert this takes out of the journal: it starts afresh if journaled again, and one
         // still journaled because the write failed keeps its wait.
         await this.journalUpdate((entries) => {
@@ -1690,7 +1714,7 @@ export class FilesystemUsageStore {
           return entries.some(ours) ? null : [...entries, { runId, hostIds: [], skipConflicts: false, attempts: 0, abandoning: true }];
         });
       }
-      abandons = this.abandons.get(runId) ?? 0;
+      attempt.watch();
       return this.runDatesNotDone(runDir);
     });
     if (!dates) return null;
@@ -1753,7 +1777,7 @@ export class FilesystemUsageStore {
       }
       // The record stays for a date not done yet, and for a newer abandon of the run, which found every date this one
       // found and maybe more.
-      const finished = unreadable.length === 0 && (this.abandons.get(runId) ?? 0) === abandons;
+      const finished = unreadable.length === 0 && !attempt.abandoned;
       if (finished) {
         await this.journalUpdate((entries) => entries.some(ours) ? entries.filter((entry) => !ours(entry)) : null);
         this.forgetReplayFailures(abandonReplayKey(runId));
@@ -2567,11 +2591,27 @@ export class FilesystemUsageStore {
   }
 
   /**
-   * The hosts a run has a snapshot or a stop marker on. Waits for a revert that is changing files: a forced one may still
-   * be saving dates of more hosts in the undo run asked about.
+   * The hosts a run has a snapshot or a stop marker on; for an undo run, those with something to undo. Waits for a revert
+   * that is changing files: a forced one may still be saving dates of more hosts in the undo run asked about.
    */
   async snapshotHostIds(runId: string): Promise<string[]> {
-    return this.withSnapshotLock(async () => (await this.listDirectories(join(this.dataRoot, SNAPSHOTS_DIR, snapshotRunFolder(runId), "hosts"))).filter((hostId) => sanitizeHostId(hostId) === hostId));
+    return this.withSnapshotLock(async () => {
+      const hosts = join(this.dataRoot, SNAPSHOTS_DIR, snapshotRunFolder(runId), "hosts");
+      const hostIds = (await this.listDirectories(hosts)).filter((hostId) => sanitizeHostId(hostId) === hostId);
+      if (!isUndoRunId(runId)) return hostIds;
+      const kept = await Promise.all(hostIds.map((hostId) => this.undoHostKept(join(hosts, hostId)).catch(() => true)));
+      return hostIds.filter((_, index) => kept[index]);
+    });
+  }
+
+  /**
+   * Whether an undo run still has something on a host: a saved date, a pruned one or a stop marker. An abandon takes back
+   * a save whose restore never started (see dropUndoDate), which may leave only the folder.
+   */
+  private async undoHostKept(hostDir: string): Promise<boolean> {
+    if (await fileExists(join(hostDir, "reverted.json")) || (await readSnapshotHost(join(hostDir, "host.json")))?.prunedDates?.length) return true;
+    for (const date of (await this.listDirectories(hostDir)).filter(isCalendarDate)) if (await fileExists(join(hostDir, date, "entry.json"))) return true;
+    return false;
   }
 
   private async listDirectories(path: string): Promise<string[]> {
@@ -2612,6 +2652,7 @@ export class FilesystemUsageStore {
       });
       if (!run) continue;
       const hosts: ListedRunHost[] = [];
+      const unreadBeforeRun = unreadable.length;
       for (const hostId of await read(join(folder, "hosts"), (path) => this.listDirectories(path)) ?? []) {
         if (sanitizeHostId(hostId) !== hostId) continue;
         const hostDir = join(folder, "hosts", hostId);
@@ -2629,6 +2670,8 @@ export class FilesystemUsageStore {
           const undoRunId = spentSave(entry);
           return [{ date, state, ...(undoRunId ? { undoRunId } : {}) }];
         }))).flat();
+        // Nothing left to undo there, as undoHostKept has it.
+        if (isUndoRunId(run.runId) && stopped === false && dates.length === 0 && pruned.size === 0 && unreadable.length === unreadBefore) continue;
         const reverted = dates.length > 0 && pruned.size === 0 && unreadable.length === unreadBefore && dates.every(({ state }) => state === "restored");
         hosts.push({
           hostId,
@@ -2639,7 +2682,7 @@ export class FilesystemUsageStore {
           prunedDates: [...pruned].sort(),
         });
       }
-      runs.push({ ...run, hosts });
+      if (hosts.length > 0 || !isUndoRunId(run.runId) || unreadable.length !== unreadBeforeRun) runs.push({ ...run, hosts });
     }
     runs.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.runId.localeCompare(b.runId));
     return { runs, reverts: await read("reverts.json", readJournalFile) ?? [], unreadable: unreadable.sort() };
