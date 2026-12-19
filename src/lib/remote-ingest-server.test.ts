@@ -860,7 +860,8 @@ test("a backfill goes to the hosts it was checked for, and names the run it was 
     await reads.release();
     const unsettled = await merging;
     assert.equal(unsettled.status, 500);
-    assert.deepEqual(await unsettled.json(), { error: "Command could not be queued for desk", failedHosts: ["desk"], fullHosts: [], stoppedHosts: [], requestId: "merged", runIds: { desk: "live" } });
+    assert.deepEqual(await unsettled.json(), { error: "Command joined a run that could not be checked for a revert on desk", failedHosts: ["desk"], fullHosts: [], stoppedHosts: [], requestId: "merged", runIds: { desk: "live" } });
+    assert.match(await readLogs(root), /\[merged\] command failed reason=run-check-failure runId=live /);
 
     // An error about another host also says when this one did not take the request.
     let status = 202;
