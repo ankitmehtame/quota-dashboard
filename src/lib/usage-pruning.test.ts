@@ -1,0 +1,555 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import {
+  FilesystemUsageStore,
+  snapshotRunFolder,
+  type RawUsageContainer,
+  type SnapshotRetentionOptions,
+  type UsageStoreOptions,
+} from "./usage-store.js";
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const HOST = "my-laptop";
+const DATE = "2026-09-10";
+
+function row(agent: string, cost: number, date = DATE) {
+  return { date, agent, modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: 2, cost }] };
+}
+
+function cold(runId: string, agents: Array<[string, number]>, overrides: Partial<RawUsageContainer> = {}): RawUsageContainer {
+  const date = overrides.date ?? DATE;
+  return {
+    schemaVersion: 2,
+    hostId: HOST,
+    date,
+    timezone: "UTC",
+    category: "cold",
+    runId,
+    generatedAt: "2026-09-18T10:00:00.000Z",
+    data: { daily: agents.map(([agent, cost]) => row(agent, cost, date)) },
+    ...overrides,
+  };
+}
+
+const runDir = (root: string, runId: string) => join(root, ".snapshots", snapshotRunFolder(runId));
+const hostDir = (root: string, runId: string, hostId = HOST) => join(runDir(root, runId), "hosts", hostId);
+const snapDir = (root: string, runId: string, date = DATE, hostId = HOST) => join(hostDir(root, runId, hostId), date);
+const readJsonFile = async (path: string) => JSON.parse(await readFile(path, "utf8"));
+const exists = (path: string) => stat(path).then(() => true, () => false);
+
+async function withClockStore(
+  initialTime: string,
+  run: (ctx: {
+    store: FilesystemUsageStore;
+    root: string;
+    logs: string[];
+    setNow: (iso: string) => void;
+    advanceDays: (days: number) => void;
+    nowIso: () => string;
+  }) => Promise<void>,
+  options: Omit<UsageStoreOptions, "dataRoot" | "now" | "log"> = {},
+): Promise<void> {
+  const root = await mkdtemp(join(tmpdir(), "quota-dashboard-pruning-"));
+  const logs: string[] = [];
+  let current = Date.parse(initialTime);
+  const store = new FilesystemUsageStore({
+    dataRoot: root,
+    now: () => new Date(current),
+    log: (message) => logs.push(message),
+    ...options,
+  });
+  try {
+    await run({
+      store,
+      root,
+      logs,
+      setNow: (iso) => { current = Date.parse(iso); },
+      advanceDays: (days) => { current += days * DAY_MS; },
+      nowIso: () => new Date(current).toISOString(),
+    });
+  } finally {
+    store.close();
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+test("finished manual runs are pruned over the age limit, using the newest host write as run age", async () => {
+  await withClockStore("2026-09-01T12:00:00.000Z", async ({ store, root, logs, advanceDays, nowIso }) => {
+    await store.ingest(cold("old-run", [["codex", 1]], { generatedAt: nowIso() }));
+    await store.ingest(cold("mixed-age", [["codex", 2]], { hostId: "host-a", generatedAt: nowIso() }));
+
+    // host-b writes 15 days later, keeping mixed-age's run age under 30 days on day 31.
+    advanceDays(15);
+    await store.ingest(cold("mixed-age", [["codex", 3]], { hostId: "host-b", generatedAt: nowIso() }));
+
+    // Exactly 30 days after old-run: not "over 30 days old" yet.
+    advanceDays(15);
+    await store.ingest(cold("trigger-30", [["codex", 4]], { generatedAt: nowIso() }));
+    assert.equal(await exists(join(snapDir(root, "old-run"), "entry.json")), true, "30 days exactly is kept");
+
+    // 31 days after old-run, 16 days after mixed-age's newest write.
+    advanceDays(1);
+    await store.ingest(cold("trigger-31", [["codex", 5]], { generatedAt: nowIso() }));
+    assert.equal(await exists(snapDir(root, "old-run")), false, "old-run entry deleted");
+    assert.deepEqual(await readJsonFile(join(hostDir(root, "old-run"), "host.json")), {
+      lastWriteAt: "2026-09-01T12:00:00.000Z",
+      prunedAt: nowIso(),
+      prunedDates: [DATE],
+    });
+    assert.equal(await exists(join(snapDir(root, "mixed-age", DATE, "host-a"), "entry.json")), true, "mixed-age kept because host-b is newer");
+    assert.equal(await exists(join(snapDir(root, "mixed-age", DATE, "host-b"), "entry.json")), true);
+    assert.ok(logs.some((line) => /Pruned snapshots: 1 host part\(s\).*\.snapshots size \d+ bytes/.test(line)), logs.join("\n"));
+
+    // 31 days after mixed-age's newest write: both host-a and host-b are pruned.
+    advanceDays(16);
+    await store.ingest(cold("trigger-47", [["codex", 6]], { generatedAt: nowIso() }));
+    assert.equal(await exists(snapDir(root, "mixed-age", DATE, "host-a")), false);
+    assert.equal(await exists(snapDir(root, "mixed-age", DATE, "host-b")), false);
+  });
+});
+
+test("count limits prune oldest finished manual and scheduled runs separately, and unfinished parts stay", async () => {
+  const retention: SnapshotRetentionOptions = { maxManualRuns: 2, maxScheduledRuns: 2 };
+  await withClockStore("2026-09-01T12:00:00.000Z", async ({ store, root, advanceDays, nowIso }) => {
+    // Seed existing data so scheduled runs capture snapshots.
+    await store.ingest(cold("seed", [["codex", 1]], { generatedAt: nowIso() }));
+    advanceDays(1);
+    await store.ingest(cold("manual-1", [["codex", 2]], { generatedAt: nowIso() }));
+    advanceDays(1);
+    await store.ingest(cold("manual-2", [["codex", 3]], { generatedAt: nowIso() }));
+    advanceDays(1);
+    await store.ingest(cold("scheduled-2026-09-01", [["codex", 4]], { generatedAt: nowIso() }), { scheduled: true });
+    advanceDays(1);
+    await store.ingest(cold("scheduled-2026-09-02", [["codex", 5]], { generatedAt: nowIso() }), { scheduled: true });
+    advanceDays(1);
+    await store.ingest(cold("scheduled-2026-09-03", [["codex", 6]], { generatedAt: nowIso() }), { scheduled: true });
+
+    // Advance 7 days so all of the above are finished, then create an unfinished manual run.
+    advanceDays(7);
+    await store.ingest(cold("manual-fresh", [["codex", 7]], { generatedAt: nowIso() }));
+
+    // Manual finished runs: seed (oldest, pruned), manual-1 and manual-2 (2 newest finished, kept), manual-fresh (unfinished, kept).
+    assert.equal(await exists(snapDir(root, "seed")), false, "oldest finished manual run pruned");
+    assert.equal(await exists(join(snapDir(root, "manual-1"), "entry.json")), true, "2nd newest finished manual run kept");
+    assert.equal(await exists(join(snapDir(root, "manual-2"), "entry.json")), true, "newest finished manual run kept");
+    assert.equal(await exists(join(snapDir(root, "manual-fresh"), "entry.json")), true, "unfinished manual run kept");
+
+    // Scheduled finished runs: scheduled-2026-09-01 pruned, 02 and 03 kept (separate from manual limit).
+    assert.equal(await exists(snapDir(root, "scheduled-2026-09-01")), false, "oldest finished scheduled run pruned");
+    assert.equal(await exists(join(snapDir(root, "scheduled-2026-09-02"), "entry.json")), true, "scheduled-02 kept");
+    assert.equal(await exists(join(snapDir(root, "scheduled-2026-09-03"), "entry.json")), true, "scheduled-03 kept");
+
+    // Scheduled runs are kept by count even over 30 days old.
+    advanceDays(40);
+    await store.ingest(cold("manual-later", [["codex", 8]], { generatedAt: nowIso() }));
+    assert.equal(await exists(join(snapDir(root, "scheduled-2026-09-02"), "entry.json")), true, "scheduled runs ignore manual age limit");
+    assert.equal(await exists(join(snapDir(root, "scheduled-2026-09-03"), "entry.json")), true);
+  }, { snapshotRetention: retention });
+});
+
+test("per-host pruning keeps a host part with an active command or younger than 7 days while pruning another host", async () => {
+  const active = new Set<string>(["run-1:host-queued"]);
+  await withClockStore("2026-09-01T12:00:00.000Z", async ({ store, root, advanceDays, nowIso }) => {
+    await store.ingest(cold("run-1", [["codex", 1]], { hostId: "host-done", generatedAt: nowIso() }));
+    await store.ingest(cold("run-1", [["codex", 1]], { hostId: "host-queued", generatedAt: nowIso() }));
+
+    // 31 days later: host-done is finished and over 30 days old, while host-queued still has an active command.
+    advanceDays(31);
+    await store.ingest(cold("trigger-1", [["codex", 2]], { generatedAt: nowIso() }));
+    assert.equal(await exists(snapDir(root, "run-1", DATE, "host-done")), false, "finished host part pruned");
+    assert.equal(await exists(join(snapDir(root, "run-1", DATE, "host-queued"), "entry.json")), true, "host with active command kept");
+
+    // Once the command clears, the next prune prunes host-queued too.
+    active.clear();
+    await store.ingest(cold("trigger-2", [["codex", 3]], { generatedAt: nowIso() }));
+    assert.equal(await exists(snapDir(root, "run-1", DATE, "host-queued")), false, "pruned once command clears");
+  }, {
+    hasActiveCommand: (runId, hostId) => active.has(`${runId}:${hostId}`),
+  });
+});
+
+test("an active-command callback error protects that host part and logs the error", async () => {
+  await withClockStore("2026-09-01T12:00:00.000Z", async ({ store, root, logs, advanceDays, nowIso }) => {
+    await store.ingest(cold("run-1", [["codex", 1]], { generatedAt: nowIso() }));
+    advanceDays(35);
+    await store.ingest(cold("trigger", [["codex", 2]], { generatedAt: nowIso() }));
+    assert.equal(await exists(join(snapDir(root, "run-1"), "entry.json")), true, "kept when command check fails");
+    assert.ok(logs.some((line) => line.includes("Could not check active commands for run run-1")), logs.join("\n"));
+  }, {
+    hasActiveCommand: (runId) => {
+      if (runId === "run-1") throw new Error("queue unavailable");
+      return false;
+    },
+  });
+});
+
+test("maxManualRuns=0 prunes finished runs without pruning the newly created run itself", async () => {
+  await withClockStore("2026-09-01T12:00:00.000Z", async ({ store, root, advanceDays, nowIso }) => {
+    await store.ingest(cold("old", [["codex", 1]], { generatedAt: nowIso() }));
+    advanceDays(8);
+    await store.ingest(cold("brand-new", [["codex", 2]], { generatedAt: nowIso() }));
+    assert.equal(await exists(snapDir(root, "old")), false);
+    assert.equal(await exists(join(snapDir(root, "brand-new"), "entry.json")), true);
+  }, { snapshotRetention: { finishedAgeMs: 0, maxManualRuns: 0 } });
+});
+
+test("creating an undo run or skipping an empty scheduled date does not trigger pruning", async () => {
+  await withClockStore("2026-09-01T12:00:00.000Z", async ({ store, root, advanceDays, nowIso }) => {
+    await store.ingest(cold("old-run", [["codex", 1]], { date: "2026-09-09", generatedAt: nowIso() }));
+    await store.ingest(cold("to-revert", [["codex", 2]], { date: DATE, generatedAt: nowIso() }));
+    await store.ingest(cold("conflict", [["codex", 3]], { date: DATE, generatedAt: nowIso() }));
+
+    // 35 days later: old-run is eligible for pruning.
+    advanceDays(35);
+    // Scheduled write to an empty date skips capture and must not prune.
+    await store.ingest(cold("scheduled-2026-09-12", [["codex", 1]], { date: "2026-09-12", generatedAt: nowIso() }), { scheduled: true });
+    assert.equal(await exists(join(snapDir(root, "old-run", "2026-09-09"), "entry.json")), true, "empty scheduled write did not prune");
+
+    // Forced revert creates an undo: run and must not trigger pruning.
+    const reverted = await store.revert("to-revert", { hostIds: [HOST], force: true });
+    assert.equal(reverted.undoRunIds.length, 1);
+    assert.equal(await exists(join(snapDir(root, "old-run", "2026-09-09"), "entry.json")), true, "undo run creation did not prune");
+
+    // Stopping an unknown undo: run creates its run.json in stopRun and must not trigger pruning either.
+    await store.revert("undo:missing:2026-09-01T00:00:00.000Z", { hostIds: [HOST] });
+    assert.equal(await exists(join(snapDir(root, "old-run", "2026-09-09"), "entry.json")), true, "undo stopRun did not prune");
+  });
+});
+
+test("interrupted prune is safe for immediate revert/list and finished by the next prune without touching a replacement capture (R3-3)", async (t) => {
+  await withClockStore("2026-09-01T12:00:00.000Z", async ({ store, root, advanceDays, nowIso }) => {
+    await store.ingest(cold("seed", [["codex", 1]], { date: "2026-09-10", generatedAt: nowIso() }));
+    await store.ingest(cold("seed", [["codex", 1]], { date: "2026-09-11", generatedAt: nowIso() }));
+    await store.ingest(cold("run-a", [["codex", 2]], { date: "2026-09-10", generatedAt: nowIso() }));
+    await store.ingest(cold("run-a", [["codex", 2]], { date: "2026-09-11", generatedAt: nowIso() }));
+
+    advanceDays(35);
+
+    // Simulate a crash partway through pruning run-a: fail rm on 2026-09-10 and 2026-09-11 after host.json commits.
+    const originalRm = fs.rm;
+    const deletedPaths: string[] = [];
+    const rmMock = t.mock.method(fs, "rm", async (target: import("node:fs").PathLike, options?: import("node:fs").RmOptions) => {
+      const path = String(target);
+      deletedPaths.push(path);
+      if (path.includes(snapshotRunFolder("run-a")) && (path.endsWith("2026-09-10") || path.endsWith("2026-09-11/entry.json"))) {
+        throw Object.assign(new Error("simulated crash"), { code: "EIO" });
+      }
+      return originalRm(target, options);
+    });
+    syncBuiltinESMExports();
+    try {
+      await store.ingest(cold("trigger-crash", [["codex", 3]], { date: "2026-09-12", generatedAt: nowIso() }));
+    } finally {
+      rmMock.mock.restore();
+      syncBuiltinESMExports();
+    }
+
+    // Confirm deletion order: entry.json of 2026-09-10 was deleted before its directory failed.
+    const entryDel = deletedPaths.findIndex((path) => path.endsWith("2026-09-10/entry.json"));
+    const dirDel = deletedPaths.findIndex((path) => path.endsWith("2026-09-10"));
+    assert.ok(entryDel >= 0 && dirDel > entryDel, "entry.json deleted before date dir");
+    // 2026-09-11 still has its entry.json and cap-1 on disk, while host.json already lists both in prunedDates.
+    assert.equal(await exists(join(snapDir(root, "run-a", "2026-09-11"), "entry.json")), true);
+    const hostAfterCrash = await readJsonFile(join(hostDir(root, "run-a"), "host.json"));
+    assert.deepEqual(hostAfterCrash.prunedDates, ["2026-09-10", "2026-09-11"]);
+
+    // List immediately before any next prune: both dates appear in prunedDates, not in dates.
+    const listed = (await store.listSnapshots()).runs.find((run) => run.runId === "run-a")!;
+    assert.deepEqual(listed.hosts[0].dates, []);
+    assert.deepEqual(listed.hosts[0].prunedDates, ["2026-09-10", "2026-09-11"]);
+
+    // A replacement capture lands for 2026-09-10 before the next prune.
+    await store.ingest(cold("run-a", [["codex", 4]], { date: "2026-09-10", generatedAt: nowIso() }));
+    assert.equal(await exists(join(snapDir(root, "run-a", "2026-09-10"), "entry.json")), true);
+    assert.deepEqual((await readJsonFile(join(hostDir(root, "run-a"), "host.json"))).prunedDates, ["2026-09-11"]);
+
+    // Next prune finishes deleting leftover 2026-09-11 without touching the replacement capture for 2026-09-10.
+    await store.ingest(cold("trigger-finish", [["codex", 5]], { date: "2026-09-12", generatedAt: nowIso() }));
+    assert.equal(await exists(snapDir(root, "run-a", "2026-09-11")), false, "leftover pruned dir finished");
+    assert.equal(await exists(join(snapDir(root, "run-a", "2026-09-10"), "entry.json")), true, "replacement capture kept");
+
+    // Reverting run-a restores 2026-09-10 cleanly and reports 2026-09-11 as missing.
+    const reverted = await store.revert("run-a", { hostIds: [HOST] });
+    assert.deepEqual(reverted.restored, [{ hostId: HOST, date: "2026-09-10" }]);
+    assert.deepEqual(reverted.missing, [{ hostId: HOST, date: "2026-09-11" }]);
+  });
+});
+
+test("reverting immediately after an interrupted prune reports pruned dates as missing without touching live files (R3-3)", async (t) => {
+  await withClockStore("2026-09-01T12:00:00.000Z", async ({ store, root, advanceDays, nowIso }) => {
+    await store.ingest(cold("seed", [["codex", 1]], { generatedAt: nowIso() }));
+    await store.ingest(cold("run-a", [["codex", 2]], { generatedAt: nowIso() }));
+    advanceDays(35);
+
+    const originalRm = fs.rm;
+    const rmMock = t.mock.method(fs, "rm", async (target: import("node:fs").PathLike, options?: import("node:fs").RmOptions) => {
+      if (String(target).includes(snapshotRunFolder("run-a"))) throw Object.assign(new Error("crash"), { code: "EIO" });
+      return originalRm(target, options);
+    });
+    syncBuiltinESMExports();
+    try {
+      await store.ingest(cold("trigger", [["codex", 3]], { date: "2026-09-12", generatedAt: nowIso() }));
+    } finally {
+      rmMock.mock.restore();
+      syncBuiltinESMExports();
+    }
+
+    // entry.json is still on disk, yet host.json already committed DATE to prunedDates.
+    assert.equal(await exists(join(snapDir(root, "run-a"), "entry.json")), true);
+    const reverted = await store.revert("run-a", { hostIds: [HOST] });
+    assert.deepEqual(reverted.restored, []);
+    assert.deepEqual(reverted.missing, [{ hostId: HOST, date: DATE }]);
+    assert.equal(await exists(join(root, HOST, "2026", "09", "10", ".pending")), false);
+    assert.equal((await readJsonFile(join(root, HOST, "2026", "09", "10", "raw.json"))).runId, "run-a");
+  });
+});
+
+test("two prunes of a reactivated host part keep both sets of dates in missing, and tombstone expires 30 days after the last prune", async () => {
+  await withClockStore("2026-09-01T12:00:00.000Z", async ({ store, root, logs, advanceDays, nowIso }) => {
+    await store.ingest(cold("run-a", [["codex", 1]], { date: "2026-09-10", generatedAt: nowIso() }));
+
+    // Day 35: first prune deletes 2026-09-10.
+    advanceDays(35);
+    await store.ingest(cold("t1", [["codex", 2]], { date: "2026-09-15", generatedAt: nowIso() }));
+    assert.deepEqual((await readJsonFile(join(hostDir(root, "run-a"), "host.json"))).prunedDates, ["2026-09-10"]);
+
+    // Day 45: late chunk for 2026-09-11 reactivates run-a; it must not be treated as a tombstone.
+    advanceDays(10);
+    await store.ingest(cold("run-a", [["codex", 3]], { date: "2026-09-11", generatedAt: nowIso() }));
+    assert.ok(logs.some((line) => line.includes("Snapshot of run run-a on my-laptop was pruned at")), logs.join("\n"));
+
+    // Day 70 (35 days after first prunedAt, only 25 after reactivation): run-a is still active, not removed!
+    advanceDays(25);
+    await store.ingest(cold("t2", [["codex", 4]], { date: "2026-09-15", generatedAt: nowIso() }));
+    assert.equal(await exists(join(snapDir(root, "run-a", "2026-09-11"), "entry.json")), true);
+
+    // Day 76 (31 days after reactivation): second prune deletes 2026-09-11 and keeps BOTH dates in prunedDates.
+    advanceDays(6);
+    await store.ingest(cold("t3", [["codex", 5]], { date: "2026-09-15", generatedAt: nowIso() }));
+    assert.equal(await exists(snapDir(root, "run-a", "2026-09-11")), false);
+    assert.deepEqual((await readJsonFile(join(hostDir(root, "run-a"), "host.json"))).prunedDates, ["2026-09-10", "2026-09-11"]);
+
+    // Day 105 (29 days after second prunedAt): tombstone still exists; listSnapshots shows both pruned dates.
+    advanceDays(29);
+    await store.ingest(cold("t4", [["codex", 6]], { date: "2026-09-15", generatedAt: nowIso() }));
+    assert.equal(await exists(runDir(root, "run-a")), true);
+    const listed = (await store.listSnapshots()).runs.find((run) => run.runId === "run-a")!;
+    assert.deepEqual(listed.hosts[0].prunedDates, ["2026-09-10", "2026-09-11"]);
+
+    // Day 106 (30 days after second prunedAt): tombstone expires and run folder is removed.
+    advanceDays(1);
+    await store.ingest(cold("t5", [["codex", 7]], { date: "2026-09-15", generatedAt: nowIso() }));
+    assert.equal(await exists(runDir(root, "run-a")), false, "tombstone removed after 30 days");
+
+    // Late chunk arriving after tombstone expiry starts a new run record and logs it.
+    logs.length = 0;
+    await store.ingest(cold("run-a", [["codex", 8]], { date: "2026-09-12", generatedAt: "2026-09-01T12:00:00.000Z" }));
+    assert.equal(await exists(join(runDir(root, "run-a"), "run.json")), true);
+    assert.ok(logs.some((line) => line.includes("unknown or expired run run-a")), logs.join("\n"));
+  });
+});
+
+test("reverted host deletes restored captured files once finished, keeps unrestored entries and stop markers 30 days after revertedAt", async () => {
+  await withClockStore("2026-09-01T12:00:00.000Z", async ({ store, root, advanceDays, nowIso }) => {
+    await store.ingest(cold("seed", [["codex", 1]], { date: "2026-09-10", generatedAt: nowIso() }));
+    await store.ingest(cold("seed", [["codex", 1]], { date: "2026-09-11", generatedAt: nowIso() }));
+    await store.ingest(cold("run-a", [["codex", 2]], { date: "2026-09-10", generatedAt: nowIso() }));
+    await store.ingest(cold("run-a", [["codex", 2]], { date: "2026-09-11", generatedAt: nowIso() }));
+    // Newer write on 2026-09-11 so skipConflicts leaves it unrestored.
+    await store.ingest(cold("newer", [["codex", 3]], { date: "2026-09-11", generatedAt: nowIso() }));
+
+    // Revert run-a on day 5 with skipConflicts (restores 09-10, leaves 09-11 unrestored).
+    advanceDays(5);
+    const reverted = await store.revert("run-a", { hostIds: [HOST], skipConflicts: true });
+    assert.deepEqual(reverted.restored, [{ hostId: HOST, date: "2026-09-10" }]);
+    assert.deepEqual(reverted.skipped.map((c) => c.date), ["2026-09-11"]);
+
+    // Revert a run with no captures on day 5 too.
+    await store.revert("ghost-run", { hostIds: [HOST] });
+    assert.equal(await exists(join(runDir(root, "ghost-run"), "run.json")), true);
+
+    // Day 12 (7 days after run-a's lastWriteAt & revertedAt): part is finished, < 30 days after revertedAt.
+    advanceDays(7);
+    await store.ingest(cold("t1", [["codex", 4]], { date: "2026-09-15", generatedAt: nowIso() }));
+    // Restored date's cap-1 is deleted, entry.json stays; unrestored date keeps cap-1 and entry.json!
+    assert.equal(await exists(join(snapDir(root, "run-a", "2026-09-10"), "cap-1")), false, "restored cap-1 deleted");
+    assert.equal(await exists(join(snapDir(root, "run-a", "2026-09-10"), "entry.json")), true, "restored entry.json kept");
+    assert.equal(await exists(join(snapDir(root, "run-a", "2026-09-11"), "cap-1")), true, "unrestored cap-1 kept");
+    assert.equal(await exists(join(hostDir(root, "run-a"), "reverted.json")), true);
+    assert.equal(await exists(join(hostDir(root, "ghost-run"), "reverted.json")), true);
+
+    // Day 34 (29 days after revertedAt): still kept even though maxManualRuns is 0!
+    advanceDays(22);
+    await store.ingest(cold("t2", [["codex", 5]], { date: "2026-09-15", generatedAt: nowIso() }));
+    assert.equal(await exists(join(snapDir(root, "run-a", "2026-09-11"), "cap-1")), true, "still kept at 29 days");
+    assert.equal(await exists(runDir(root, "ghost-run")), true, "ghost-run kept at 29 days");
+
+    // Day 35 (30 days after revertedAt): ghost-run is removed; run-a's unrestored 09-11 is pruned into prunedDates.
+    advanceDays(1);
+    await store.ingest(cold("t3", [["codex", 6]], { date: "2026-09-15", generatedAt: nowIso() }));
+    assert.equal(await exists(runDir(root, "ghost-run")), false, "ghost-run removed at 30 days");
+    assert.equal(await exists(snapDir(root, "run-a", "2026-09-11")), false, "unrestored 09-11 pruned at 30 days");
+    assert.deepEqual((await readJsonFile(join(hostDir(root, "run-a"), "host.json"))).prunedDates, ["2026-09-11"]);
+
+    // Day 65 (30 days after run-a's prunedAt): run-a folder is removed too.
+    advanceDays(30);
+    await store.ingest(cold("t4", [["codex", 7]], { date: "2026-09-15", generatedAt: nowIso() }));
+    assert.equal(await exists(runDir(root, "run-a")), false, "run-a removed 30 days after pruning unrestored date");
+  }, { snapshotRetention: { maxManualRuns: 0 } });
+});
+
+test("reverted host with only restored dates removes its folder 30 days after revertedAt, unless an active undo run still references it", async () => {
+  await withClockStore("2026-09-01T12:00:00.000Z", async ({ store, root, advanceDays, nowIso }) => {
+    await store.ingest(cold("seed", [["codex", 1]], { date: "2026-09-10", generatedAt: nowIso() }));
+    await store.ingest(cold("run-a", [["codex", 2]], { date: "2026-09-10", generatedAt: nowIso() }));
+    await store.ingest(cold("run-a", [["codex", 2]], { date: "2026-09-11", generatedAt: nowIso() }));
+    await store.ingest(cold("newer", [["codex", 3]], { date: "2026-09-11", generatedAt: nowIso() }));
+
+    // Day 0: skipConflicts revert sets revertedAt = Day 0 (restores 09-10).
+    await store.revert("run-a", { hostIds: [HOST], skipConflicts: true });
+
+    // Day 20: forced revert restores 09-11 and creates an undo run at Day 20.
+    advanceDays(20);
+    const forced = await store.revert("run-a", { hostIds: [HOST], force: true });
+    assert.equal(forced.undoRunIds.length, 1);
+    const undoId = forced.undoRunIds[0];
+
+    // Day 31: run-a's revertedAt is 31 days old, but undoId is only 11 days old (still active!).
+    advanceDays(11);
+    await store.ingest(cold("t1", [["codex", 4]], { date: "2026-09-15", generatedAt: nowIso() }));
+    // run-a's cap-1 files are deleted, yet its entry.json stays so reverting undoId still sees source === "current"!
+    assert.equal(await exists(join(snapDir(root, "run-a", "2026-09-11"), "cap-1")), false);
+    assert.equal(await exists(join(snapDir(root, "run-a", "2026-09-11"), "entry.json")), true);
+
+    // Reverting undoId succeeds cleanly (not skipped as superseded!).
+    const undone = await store.revert(undoId, { hostIds: [HOST] });
+    assert.deepEqual(undone.restored, [{ hostId: HOST, date: "2026-09-11" }]);
+    assert.deepEqual(undone.skipped, []);
+
+    // Now that undoId is reverted (not active), the next prune removes run-a!
+    await store.ingest(cold("t2", [["codex", 5]], { date: "2026-09-15", generatedAt: nowIso() }));
+    assert.equal(await exists(runDir(root, "run-a")), false, "run-a removed once undo run is no longer active");
+  });
+});
+
+test("journaled reverts and their undo runs are never pruned, and an unreadable journal aborts pruning", async () => {
+  await withClockStore("2026-09-01T12:00:00.000Z", async ({ store, root, logs, advanceDays, nowIso }) => {
+    await store.ingest(cold("seed", [["codex", 1]], { date: DATE, generatedAt: nowIso() }));
+    await store.ingest(cold("run-j", [["codex", 2]], { date: DATE, generatedAt: nowIso() }));
+    await store.ingest(cold("newer", [["codex", 3]], { date: DATE, generatedAt: nowIso() }));
+    const forced = await store.revert("run-j", { hostIds: [HOST], force: true });
+    const undoId = forced.undoRunIds[0];
+
+    // Place run-j in reverts.json (simulating an unfinished revert).
+    await writeFile(join(root, ".snapshots", "reverts.json"), JSON.stringify({
+      reverts: [{ runId: "run-j", hostIds: [HOST], skipConflicts: false, force: true, attempts: 1 }],
+    }));
+
+    advanceDays(80);
+    await store.ingest(cold("t1", [["codex", 4]], { date: "2026-09-15", generatedAt: nowIso() }));
+    assert.equal(await exists(join(snapDir(root, "run-j"), "cap-1")), true, "journaled run untouched");
+    assert.equal(await exists(join(snapDir(root, undoId), "entry.json")), true, "undo run of journaled run untouched");
+
+    // Corrupt reverts.json before t1 ages out: pruning must abort without pruning t1.
+    advanceDays(40);
+    await writeFile(join(root, ".snapshots", "reverts.json"), "{bad json");
+    logs.length = 0;
+    await store.ingest(cold("t2", [["codex", 5]], { date: "2026-09-15", generatedAt: nowIso() }));
+    assert.equal(await exists(join(snapDir(root, "t1", "2026-09-15"), "entry.json")), true, "unreadable journal aborts pruning");
+    assert.ok(logs.some((line) => line.includes("unreadable revert journal")), logs.join("\n"));
+  });
+});
+
+test("tombstone of a run pruned then reverted stays until 30 days after the later revertedAt, and empty abandoned undo runs are cleaned up", async () => {
+  await withClockStore("2026-09-01T12:00:00.000Z", async ({ store, root, advanceDays, nowIso }) => {
+    await store.ingest(cold("run-a", [["codex", 1]], { date: DATE, generatedAt: nowIso() }));
+    // Day 35: run-a is pruned (prunedAt = Day 35).
+    advanceDays(35);
+    await store.ingest(cold("t1", [["codex", 2]], { date: "2026-09-15", generatedAt: nowIso() }));
+    assert.deepEqual((await readJsonFile(join(hostDir(root, "run-a"), "host.json"))).prunedDates, [DATE]);
+
+    // Day 50: run-a is reverted (revertedAt = Day 50, later than prunedAt = Day 35).
+    advanceDays(15);
+    const reverted = await store.revert("run-a", { hostIds: [HOST] });
+    assert.deepEqual(reverted.missing, [{ hostId: HOST, date: DATE }]);
+
+    // Day 70 (35 days after prunedAt, only 20 days after revertedAt): must stay!
+    advanceDays(20);
+    await store.ingest(cold("t2", [["codex", 3]], { date: "2026-09-15", generatedAt: nowIso() }));
+    assert.equal(await exists(runDir(root, "run-a")), true, "kept until 30 days after revertedAt");
+
+    // Also create an empty undo run folder (as left by dropUndoDate after abandon).
+    const emptyUndo = "undo:old:2026-09-01T00:00:00.000Z";
+    await mkdir(hostDir(root, emptyUndo), { recursive: true });
+    await writeFile(join(runDir(root, emptyUndo), "run.json"), JSON.stringify({ runId: emptyUndo, createdAt: "2026-09-01T00:00:00.000Z", scheduled: false }));
+    await writeFile(join(hostDir(root, emptyUndo), "host.json"), JSON.stringify({ lastWriteAt: "2026-09-01T00:00:00.000Z" }));
+
+    // Day 80 (30 days after revertedAt): run-a and emptyUndo are both removed!
+    advanceDays(10);
+    await store.ingest(cold("t3", [["codex", 4]], { date: "2026-09-15", generatedAt: nowIso() }));
+    assert.equal(await exists(runDir(root, "run-a")), false, "run-a removed 30 days after revertedAt");
+    assert.equal(await exists(runDir(root, emptyUndo)), false, "empty abandoned undo run removed");
+  });
+});
+
+test("refill holds outside the rolling window are pruned, and in-window holds stay", async () => {
+  await withClockStore("2026-09-20T12:00:00.000Z", async ({ store, root, logs, nowIso }) => {
+    const holdsDir = join(root, ".snapshots", "holds");
+    await mkdir(holdsDir, { recursive: true });
+    await writeFile(join(holdsDir, "host-mixed.json"), JSON.stringify({ dates: ["2026-09-01", "2026-09-10", "2026-09-15"] }));
+    await writeFile(join(holdsDir, "host-all-old.json"), JSON.stringify({ dates: ["2026-08-01", "2026-09-09"] }));
+    await writeFile(join(holdsDir, "host-corrupt.json"), "{bad");
+
+    await store.ingest(cold("trigger", [["codex", 1]], { generatedAt: nowIso() }));
+
+    assert.deepEqual(await readJsonFile(join(holdsDir, "host-mixed.json")), { dates: ["2026-09-10", "2026-09-15"] });
+    assert.equal(await exists(join(holdsDir, "host-all-old.json")), false, "empty hold file removed");
+    assert.equal(await exists(join(holdsDir, "host-corrupt.json")), true, "corrupt hold file untouched");
+    assert.ok(logs.some((line) => line.includes("Could not prune refill hold")), logs.join("\n"));
+    assert.ok(logs.some((line) => line.includes("3 hold(s)")), logs.join("\n"));
+  }, {
+    holdWindowStart: () => "2026-09-10",
+  });
+});
+
+test("prune errors on one corrupt run do not stop pruning healthy runs, and hard links inside .snapshots are not double-counted in logged size", async () => {
+  await withClockStore("2026-09-01T12:00:00.000Z", async ({ store, root, logs, advanceDays, nowIso }) => {
+    await store.ingest(cold("healthy-old", [["codex", 1]], { generatedAt: nowIso() }));
+    // Add a corrupt run folder and a run with a corrupt host.json.
+    const badRunDir = runDir(root, "corrupt-run");
+    await mkdir(badRunDir, { recursive: true });
+    await writeFile(join(badRunDir, "run.json"), "{not json");
+    const badHostRun = runDir(root, "bad-host-run");
+    await mkdir(join(badHostRun, "hosts", HOST), { recursive: true });
+    await writeFile(join(badHostRun, "run.json"), JSON.stringify({ runId: "bad-host-run", createdAt: nowIso(), scheduled: false }));
+    await writeFile(join(badHostRun, "hosts", HOST, "host.json"), "{not json");
+
+    advanceDays(35);
+    logs.length = 0;
+    await store.ingest(cold("trigger", [["codex", 2]], { generatedAt: nowIso() }));
+
+    assert.equal(await exists(snapDir(root, "healthy-old")), false, "healthy run still pruned");
+    assert.equal(await exists(badRunDir), true, "corrupt run skipped");
+    assert.equal(await exists(badHostRun), true, "run with corrupt host skipped");
+    assert.ok(logs.some((line) => line.includes("Skipping snapshot run")), logs.join("\n"));
+    assert.ok(logs.some((line) => line.includes("Skipping snapshot host")), logs.join("\n"));
+    const sizeMatch = logs.map((line) => /\.snapshots size (\d+) bytes/.exec(line)).find(Boolean);
+    assert.ok(sizeMatch && Number(sizeMatch[1]) > 0, logs.join("\n"));
+  });
+});
+
+test("hasSnapshotOtherThan still detects another date after that date was pruned", async () => {
+  await withClockStore("2026-09-01T12:00:00.000Z", async ({ store, advanceDays, nowIso }) => {
+    await store.ingest(cold("scheduled-2026-09-10", [["codex", 1]], { date: "2026-09-11", generatedAt: nowIso() }));
+    advanceDays(35);
+    await store.ingest(cold("trigger", [["codex", 2]], { date: "2026-09-12", generatedAt: nowIso() }));
+    assert.equal(await store.hasSnapshotOtherThan("scheduled-2026-09-10", HOST, "2026-09-10"), true);
+    assert.equal(await store.hasSnapshotOtherThan("scheduled-2026-09-10", HOST, "2026-09-11"), false);
+  });
+});

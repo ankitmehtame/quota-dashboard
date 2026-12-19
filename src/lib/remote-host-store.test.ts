@@ -824,3 +824,33 @@ test("a run about to be stopped is refused also with nothing queued, and one who
     return state;
   });
 });
+
+test("hasActiveColdCommand reports only live cold commands, ignoring hot, expired and exhausted ones", async () => {
+  await withStore(async (store, { advance }) => {
+    await store.recordContact(checkIn(), null);
+    assert.equal(store.hasActiveColdCommand("unknown", "cold-1"), false);
+    assert.equal(store.hasActiveColdCommand("laptop", "cold-1"), false);
+
+    // A hot command with the same ID does not count as an active cold command.
+    await store.enqueue("laptop", { requestId: "same-id", category: "hot", from: "2026-09-01", to: "2026-09-01", mode: "online" });
+    assert.equal(store.hasActiveColdCommand("laptop", "same-id"), false);
+
+    // Live cold command: active while queued and while leased.
+    await store.enqueue("laptop", { ...cold, requestId: "cold-live" });
+    assert.equal(store.hasActiveColdCommand("laptop", "cold-live"), true);
+
+    // Exhaust deliveries and advance past the last lease.
+    for (let i = 0; i < MAX_COMMAND_DELIVERIES; i++) {
+      assert.equal((await store.lease("laptop")).some((c) => c.requestId === "cold-live"), true);
+      assert.equal(store.hasActiveColdCommand("laptop", "cold-live"), true, "active during lease");
+      advance(COMMAND_LEASE_MS.cold + 1);
+    }
+    assert.equal(store.hasActiveColdCommand("laptop", "cold-live"), false, "inactive once delivery limit and lease passed");
+
+    // Expired cold command is inactive even before lazy prune runs.
+    await store.enqueue("laptop", { ...cold, requestId: "cold-exp" });
+    assert.equal(store.hasActiveColdCommand("laptop", "cold-exp"), true);
+    advance(COMMAND_TTL_MS.cold);
+    assert.equal(store.hasActiveColdCommand("laptop", "cold-exp"), false, "inactive once expired");
+  });
+});
