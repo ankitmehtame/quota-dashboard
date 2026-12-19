@@ -880,7 +880,10 @@ async function unchangedSinceCapture(directory: string, captured: string, files:
     if (!kept) return false;
     if (live.ino === kept.ino && live.dev === kept.dev) continue;
     // A copy, or a file written since. Compare contents, reading only regular files: a pipe or device could block.
-    const target = live.isSymbolicLink() ? await stat(join(directory, name)).catch(() => null) : live;
+    const target = live.isSymbolicLink() ? await stat(join(directory, name)).catch((error) => {
+      if (NO_CONTENT_LINK_CODES.has(errorCode(error) as string)) return null;
+      throw error;
+    }) : live;
     if (!target?.isFile() || !kept.isFile() || target.size !== kept.size) return false;
     const [liveBytes, keptBytes] = await Promise.all([readFile(join(directory, name)), readFile(join(captured, name))]);
     if (!liveBytes.equals(keptBytes)) return false;
@@ -1897,12 +1900,26 @@ export class FilesystemUsageStore {
           continue;
         }
       }
+      // A spent save (an abandoned restore's) stays named only while the date is still exactly as that restore left it:
+      // it then holds what that restore overwrote, and nothing came since. Asked before the conflict check, which can
+      // find the revert's own finished restore a conflict: an undo entry's `left` is not what its restore leaves, nor
+      // does a capture list a link that had no content then.
+      const spent = spentSave(entry);
+      let holds = false;
+      try {
+        holds = spent !== undefined && await this.asSaveLeft(spent, hostId, date, directory, pending);
+      } catch (error) {
+        // Not known, so the entry keeps what it names and the date is left alone, as when the conflict check fails.
+        this.log(`Could not compare ${hostId} on ${date} with what undo run ${spent} expects: ${error instanceof Error ? error.message : String(error)}`);
+        result.conflicts.push({ hostId, date, reason: "newer-write", ...await rawRun(directory) });
+        continue;
+      }
       // Any error while checking a date is a conflict for that date alone: it is not known to be unchanged. Force does not
       // take such a date either: what it holds could not be checked, so it is not known to be safe to save.
       let checked = true;
       // A restore abandoned partway, by this revert or another, may have left the date a mix of what it found and
       // what it restored. The marker the abandon leaves makes it conflict (see PendingMarker), and force saves it again.
-      const conflict = superseded ? { hostId, date, reason: "superseded" as const, ...await rawRun(directory) }
+      const conflict = holds ? null : superseded ? { hostId, date, reason: "superseded" as const, ...await rawRun(directory) }
         : await this.revertConflict(runId, hostId, date, directory, captured, entry, pending).catch((error): RevertConflict => {
           this.log(`Could not check ${hostId} on ${date} for later writes: ${error instanceof Error ? error.message : String(error)}`);
           checked = false;
@@ -1911,19 +1928,8 @@ export class FilesystemUsageStore {
       // Only a provisional save goes: once a restore started after a save, its undo run holds what that restore overwrote.
       const dropUndo = entry.forced?.provisional ? entry.forced.undoRunId : undefined;
       if (!conflict) {
-        // Nothing to overwrite, so a provisional save goes. A spent one (an abandoned restore's) stays named only while
-        // the date is still as that restore left it: it then holds what that restore overwrote, and nothing came since.
-        // Otherwise the entry names no save, and the spent one's undo run skips the date as superseded.
-        const spent = spentSave(entry);
-        let holds = false;
-        try {
-          holds = spent !== undefined && await this.asSaveLeft(spent, hostId, date, directory, pending);
-        } catch (error) {
-          // Not known, so the entry keeps what it names and the date is left alone, as when its own check fails.
-          this.log(`Could not compare ${hostId} on ${date} with what undo run ${spent} expects: ${error instanceof Error ? error.message : String(error)}`);
-          result.conflicts.push({ hostId, date, reason: "newer-write", ...await rawRun(directory) });
-          continue;
-        }
+        // Nothing to overwrite, so a provisional save goes. Unless the spent one holds the date, the entry then names no
+        // save, and the spent one's undo run skips the date as superseded.
         const { forced: _saved, ...plain } = entry;
         plan.push({
           hostId, date, entry: holds && spent !== undefined ? { ...plain, forced: { undoRunId: spent } } : plain, finishOnly: false, dropUndo,

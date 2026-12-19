@@ -71,7 +71,7 @@ async function folder(directory: string): Promise<Record<string, string>> {
 }
 
 /** Run `body` with the given fs function failing for matching paths. */
-async function failing(t: import("node:test").TestContext, name: "rename" | "readFile" | "rm" | "link" | "rmdir" | "chmod" | "open" | "lstat", matches: (path: string) => boolean, body: () => Promise<unknown>, code = "EIO"): Promise<void> {
+async function failing(t: import("node:test").TestContext, name: "rename" | "readFile" | "rm" | "link" | "rmdir" | "chmod" | "open" | "lstat" | "stat", matches: (path: string) => boolean, body: () => Promise<unknown>, code = "EIO"): Promise<void> {
   const original = fs[name] as (...args: unknown[]) => Promise<unknown>;
   const mock = t.mock.method(fs, name, async (...args: unknown[]) => {
     const path = String(name === "rename" || name === "link" ? args[1] : args[0]);
@@ -2796,7 +2796,7 @@ test("an abandoned plain revert of an interrupted ingest leaves a marker, so ano
   });
 });
 
-for (const what of ["its entry", "a file it expects"]) {
+for (const what of ["its entry", "a file it expects", "a linked file of the date"]) {
   test(`a retry that cannot read a spent save (${what}) leaves the date, and the next one still names the save`, async (t) => {
     await withStore(async (store, root) => {
       await store.ingest(cold("old", [["codex", 1], ["claude", 2]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
@@ -2807,9 +2807,17 @@ for (const what of ["its entry", "a file it expects"]) {
       await store.abandonRevert("run");
       const left = join(hostDir(root, UNDO), DATE, "left", "codex.json");
       const entry = await readJsonFile(entryPath(root, "run"));
-      const [call, unreadable] = what === "its entry" ? ["readFile" as const, entryPath(root, UNDO)] : ["lstat" as const, left];
-      await failing(t, call, (path) => path === unreadable, async () => {
-        const result = await store.revert("run", { hostIds: [HOST], force: true });
+      const live = join(dayDir(root), "codex.json");
+      if (what === "a linked file of the date") {
+        // The same bytes, read through a link. Its second lookup fails, the one that compares it.
+        await fs.rename(live, join(root, "outside"));
+        await symlink(join(root, "outside"), live);
+      }
+      const [call, unreadable, nth] = what === "its entry" ? ["readFile" as const, entryPath(root, UNDO), 1]
+        : what === "a file it expects" ? ["lstat" as const, left, 1] : ["stat" as const, live, 2];
+      let calls = 0;
+      await failing(t, call, (path) => path === unreadable && ++calls === nth, async () => {
+        const result = await store.revert("run", { hostIds: [HOST], skipConflicts: true });
         assert.deepEqual([result.restored, result.skipped.length, result.undoRunIds], [[], 1, []]);
       });
       assert.deepEqual(await readJsonFile(entryPath(root, "run")), entry);
@@ -2880,6 +2888,51 @@ for (const second of [false, true]) {
     });
   });
 }
+
+test("a retry of an abandoned forced undo that had restored the date names its save, which brings the latest write back", async (t) => {
+  await withStore(async (store, root) => {
+    await store.ingest(cold("old", [["codex", 1]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
+    await store.ingest(cold("run", [["codex", 5]]));
+    await store.ingest(cold("newer", [["codex", 6]]));
+    const newer = await folder(dayDir(root));
+    assert.deepEqual((await store.revert("run", { hostIds: [HOST], force: true })).undoRunIds, [UNDO]);
+    await store.ingest(cold("latest", [["codex", 7]], { generatedAt: "2026-09-18T11:30:00.000Z" }));
+    const latest = await folder(dayDir(root));
+    // Undone by force over the latest write; only the "done" write is missing when it is abandoned.
+    await failing(t, "rmdir", (path) => path === dayDir(root), () => assert.rejects(store.revert(UNDO, { hostIds: [HOST], force: true })));
+    assert.deepEqual((await store.abandonRevert(UNDO)).abandoned, [at(DATE)]);
+    assert.deepEqual(await folder(dayDir(root)), newer);
+
+    const nested = `undo:${UNDO}:2026-09-18T12:00:00.000Z`;
+    const again = await store.revert(UNDO, { hostIds: [HOST], force: true });
+    assert.deepEqual([again.restored, again.undoRunIds], [[at(DATE)], [nested]]);
+    assert.deepEqual(await folder(dayDir(root)), newer);
+    assert.deepEqual((await store.revert(nested, { hostIds: [HOST] })).restored, [at(DATE)]);
+    assert.deepEqual(await folder(dayDir(root)), latest);
+  });
+});
+
+test("a plain retry of an abandoned forced restore that kept a link names its save", async (t) => {
+  await withStore(async (store, root) => {
+    await store.ingest(cold("old", [["codex", 1]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
+    // No content when the run captures the date, so the capture does not list it; a hot write fills it later.
+    await symlink(join(dayDir(root), "raw.hot.json"), join(dayDir(root), "alias.json"));
+    await store.ingest(cold("run", [["codex", 5]]));
+    await store.ingest(cold("newer", [["codex", 6]]));
+    const codex = (await folder(dayDir(root)))["codex.json"];
+    await store.ingest(hot("hot-1", [["codex", 9]], { generatedAt: "2026-09-18T11:00:00.000Z" }));
+    const conflicted = await folder(dayDir(root));
+    await failing(t, "rmdir", (path) => path === dayDir(root), () => assert.rejects(store.revert("run", { hostIds: [HOST], force: true })));
+    await store.abandonRevert("run");
+    const again = await store.revert("run", { hostIds: [HOST] });
+    assert.deepEqual([again.refused, again.restored, again.undoRunIds], [false, [at(DATE)], [UNDO]]);
+    assert.notEqual((await folder(dayDir(root)))["codex.json"], codex);
+    assert.deepEqual((await store.revert(UNDO, { hostIds: [HOST] })).restored, [at(DATE)]);
+    const { "alias.json": _alias, ...rest } = await folder(dayDir(root));
+    const { "alias.json": _link, ...expected } = conflicted;
+    assert.deepEqual(rest, expected);
+  });
+});
 
 test("a plain restore names no save whose undo entry is invalid, and still restores the date", async (t) => {
   await withStore(async (store, root) => {
