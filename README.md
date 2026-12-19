@@ -914,10 +914,11 @@ be read.
 
 To retry a backfill after a 500 or 429 that lists hosts, look at `runIds`. If it is empty,
 nothing was queued on any host: send the same request again. If not, send one request with
-its `hostId` for each listed host, and for the dashboard's own host if the body has
-`localAccepted: false`. Keep the `requestId`, range and mode. Use a `requestId` again only
-for such a retry: a remote host that still has work under that ID, a refresh included,
-keeps that work as it is, whatever the new request asks for.
+its `hostId` for each host in `failedHosts` and `fullHosts`, also one that is in `runIds`
+too, and for the dashboard's own host if the body has `localAccepted: false`. Keep the
+`requestId`, range and mode. Use a `requestId` again only for such a retry: a remote host
+that still has work under that ID, a refresh included, keeps that work as it is, whatever
+the new request asks for.
 
 A `requestId` whose run was reverted on any of the hosts asked for, the dashboard's own
 included, returns 409 with `stoppedHosts`, since that host's usage would be dropped. It is
