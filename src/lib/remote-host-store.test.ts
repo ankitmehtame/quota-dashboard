@@ -599,10 +599,40 @@ test("a run stopped while its own retry is being checked is not queued again", a
     // The first answer is still "not stopped"; the marker lands right after it.
     armed = true;
     assert.equal(await store.enqueue("laptop", cold), "stopped");
-    // The old command stays for the revert's own removal, which waits behind this; a later retry drops it as well.
-    assert.equal(store.get("laptop")!.commands.length, 1);
+    // Also when the queued command is already seen stopped. It stays for the revert's own removal, which waits behind
+    // this, or for the next poll: refusing a request changes nothing.
     assert.equal(await store.enqueue("laptop", cold), "stopped");
-    assert.deepEqual([ids(store), ids(await reopen())], [[], []]);
+    assert.deepEqual([ids(store), ids(await reopen())], [["cold:cold-1"], ["cold:cold-1"]]);
+  }, undefined, isRunStopped);
+});
+
+test("a request of a stopped run is refused as such when the queue cannot be written, and changes nothing", async () => {
+  const { stopped, isRunStopped } = stops();
+  await withStore(async (store, { directory, advance, logs }) => {
+    await store.recordContact(checkIn(), null);
+    await store.enqueue("laptop", cold);
+    await store.enqueue("laptop", hot);
+    advance(COMMAND_TTL_MS.hot);
+    stopped.add("cold-1");
+    const before = store.get("laptop");
+    await rm(join(directory, "laptop.json"));
+    await mkdir(join(directory, "laptop.json"));
+    // There is a command of its run to drop and an expired hot one to prune, and neither is touched.
+    assert.equal(await store.enqueue("laptop", cold), "stopped");
+    assert.deepEqual([store.get("laptop"), logs], [before, []]);
+  }, undefined, isRunStopped);
+});
+
+test("an expired command's unreadable stop marker blocks nothing", async () => {
+  let unreadable = false;
+  const { isRunStopped } = stops((requestId) => { if (unreadable && requestId === "cold-1") throw new Error("ENOTDIR"); });
+  await withStore(async (store, { advance }) => {
+    await store.recordContact(checkIn(), null);
+    await store.enqueue("laptop", cold);
+    advance(COMMAND_TTL_MS.cold);
+    unreadable = true;
+    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), "queued", "the same work");
+    assert.deepEqual(ids(store), ["cold:cold-2"]);
   }, undefined, isRunStopped);
 });
 
