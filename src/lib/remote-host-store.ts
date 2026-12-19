@@ -375,27 +375,50 @@ export class RemoteHostStore {
    *
    * Whether a run is stopped is asked here, while the host is locked, and a revert calls removeRun only after its stop
    * marker is on disk. So a command queued just before the marker is removed by the removeRun that follows, and one
-   * that comes after the marker sees it: whichever comes first, no request stays merged into a stopped run's command
-   * or is taken for a duplicate of one. Only the queued commands this request matches are asked about, so a marker that
-   * cannot be read fails (and changes nothing for) only the requests it matters to. A request whose own run is stopped
-   * changes nothing, so a queue that cannot be written does not hide that; removeRun and lease drop its command.
+   * that comes after the marker sees it. A request covered by another run's command asks about that run once more when
+   * this is on disk, and starts over if it was stopped meanwhile: so it was covered before the stop, or is queued on
+   * its own.
+   *
+   * Only the queued commands this request matches are asked about, so a marker that cannot be read fails only the
+   * requests it matters to. Nothing has changed then, or, if it was the second question, a retry asks it again. A
+   * request whose own run is stopped changes nothing, so a queue that cannot be written does not hide that; removeRun
+   * and lease drop its command.
    */
   async enqueue(hostId: string, command: RemoteCommand): Promise<EnqueueResult> {
-    const result = await this.transact(hostId, false, async (record, log): Promise<{ result: EnqueueResult; write: boolean }> => {
+    for (;;) {
+      const outcome = await this.tryEnqueue(hostId, command);
+      // Each round finds one more run stopped for good, so this ends.
+      if (!outcome.coveredBy || !(await this.isStopped(outcome.coveredBy, hostId))) return outcome.result;
+    }
+  }
+
+  /** One round of enqueue. `coveredBy` is the command that covers the request when it is coalesced or a duplicate. */
+  private async tryEnqueue(hostId: string, command: RemoteCommand): Promise<{ result: EnqueueResult; coveredBy?: RemoteCommand }> {
+    type Outcome = { result: EnqueueResult; coveredBy?: RemoteCommand };
+    const outcome = await this.transact(hostId, false, async (record, log): Promise<{ result: Outcome; write: boolean }> => {
       const hasId = (queued: QueuedCommand) => queued.requestId === command.requestId || queued.aliases?.includes(command.requestId) === true;
       const isSameWork = (queued: QueuedCommand) => queued.deliveries === 0 && queued.category === command.category && queued.from === command.from
         && queued.to === command.to && queued.mode === command.mode;
       // Read once: a command taken for expired here must be pruned below, or it would stay without having been asked about.
       const now = this.now();
       const stopped: string[] = [];
+      const unread: unknown[] = [];
       for (const queued of record.commands) {
-        if (!this.pruneReason(queued, now) && (hasId(queued) || isSameWork(queued)) && await this.isStopped(queued, hostId)) stopped.push(queued.requestId);
+        if (this.pruneReason(queued, now) || !(hasId(queued) || isSameWork(queued))) continue;
+        try {
+          if (await this.isStopped(queued, hostId)) stopped.push(queued.requestId);
+        } catch (error) {
+          unread.push(error);
+        }
       }
-      // Asked last: a stop marker is never removed, so a run seen stopped above is seen stopped here too.
-      if (await this.isStopped(command, hostId)) return { result: "stopped", write: false };
+      // Asked last: a stop marker is never removed, so a run seen stopped above is seen stopped here too. The answer
+      // counts even if another one could not be read: a stopped request stays refused, however often it is retried.
+      if (await this.isStopped(command, hostId)) return { result: { result: "stopped" }, write: false };
+      if (unread.length) throw unread[0];
       let pruned = this.prune(record, now, log);
       for (const runId of stopped) pruned = this.dropRun(record, runId, log) || pruned;
-      if (record.commands.some(hasId)) return { result: "duplicate", write: pruned };
+      const known = record.commands.find(hasId);
+      if (known) return { result: { result: "duplicate", coveredBy: known }, write: pruned };
       // The same work still waiting for its first delivery covers this request too. Its ID is kept, so a retry of it is
       // still a duplicate after the work goes out.
       const same = record.commands.find(isSameWork);
@@ -405,13 +428,13 @@ export class RemoteHostStore {
         same.aliases = [...(same.aliases ?? []), command.requestId].slice(-MAX_ALIASES);
         const expiresAt = new Date(now + COMMAND_TTL_MS[command.category]).toISOString();
         if (expiresAt > same.expiresAt) same.expiresAt = expiresAt;
-        return { result: "coalesced", write: true };
+        return { result: { result: "coalesced", coveredBy: same }, write: true };
       }
-      if (record.commands.length >= MAX_COMMANDS_PER_HOST) return { result: "full", write: pruned };
+      if (record.commands.length >= MAX_COMMANDS_PER_HOST) return { result: { result: "full" }, write: pruned };
       record.commands.push({ ...command, queuedAt: new Date(now).toISOString(), expiresAt: new Date(now + COMMAND_TTL_MS[command.category]).toISOString(), leasedUntil: null, deliveries: 0 });
-      return { result: "queued", write: true };
+      return { result: { result: "queued" }, write: true };
     });
-    return result ?? "unknown";
+    return outcome ?? { result: "unknown" };
   }
 
   /**

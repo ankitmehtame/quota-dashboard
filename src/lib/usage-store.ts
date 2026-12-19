@@ -1323,19 +1323,20 @@ export class FilesystemUsageStore {
     const { runId, hostIds } = request;
     const runDir = join(this.dataRoot, SNAPSHOTS_DIR, snapshotRunFolder(runId));
     let abandons = 0;
-    let stopping = false;
+    let stopping: "started" | "done" | null = null;
     let found: Awaited<ReturnType<FilesystemUsageStore["revertDates"]>> | null;
     try {
       found = await this.withSnapshotLock(async () => {
         if (!(await this.journalHas(request, replay))) return null;
         abandons = this.abandons.get(runId) ?? 0;
-        stopping = true;
+        stopping = "started";
         await this.stopRun(runId, runDir, hostIds);
+        stopping = "done";
         return this.revertDates(runDir, hostIds);
       });
     } finally {
       // Also when the attempt fails here, as every replay of it may: the run may be stopped on some hosts all the same.
-      if (stopping) await this.reportStopped(runId, hostIds);
+      if (stopping) await this.reportStopped(runId, stopping === "done" ? hostIds : await this.stoppedAmong(runId, hostIds));
     }
     if (!found) return null;
     const result: RevertResult = { refused: false, restored: [], restorable: [], conflicts: [], skipped: [], busy: [], missing: found.missing, undoRunIds: [], retrying: false };
@@ -1730,20 +1731,28 @@ export class FilesystemUsageStore {
   }
 
   /**
-   * Call `onRunStopped` for those of the hosts whose stop marker is there, whatever step of stopping the run may have
-   * failed since. Never throws. The caller holds no lock.
+   * The hosts whose stop marker is there after stopping the run failed partway, whichever step failed. A host that
+   * cannot be checked is logged and left to the replay. Never throws.
    */
-  private async reportStopped(runId: string, hostIds: string[]): Promise<void> {
-    if (!this.onRunStopped) return;
+  private async stoppedAmong(runId: string, hostIds: string[]): Promise<string[]> {
     const stopped: string[] = [];
     for (const hostId of hostIds) {
-      if (await this.isRunStopped(runId, hostId).catch(() => false)) stopped.push(hostId);
+      try {
+        if (await this.isRunStopped(runId, hostId)) stopped.push(hostId);
+      } catch (error) {
+        this.log(`Could not check whether the run ${runId} is stopped on ${hostId}: ${error instanceof Error ? error.message : String(error)}`);
+      }
     }
-    if (!stopped.length) return;
+    return stopped;
+  }
+
+  /** Call `onRunStopped` for hosts the run is stopped on. Never throws. The caller holds no lock. */
+  private async reportStopped(runId: string, hostIds: string[]): Promise<void> {
+    if (!hostIds.length) return;
     try {
-      await this.onRunStopped(runId, stopped);
+      await this.onRunStopped?.(runId, hostIds);
     } catch (error) {
-      this.log(`Could not remove the queued commands of the stopped run ${runId} on ${stopped.join(", ")}: ${error instanceof Error ? error.message : String(error)}`);
+      this.log(`Could not remove the queued commands of the stopped run ${runId} on ${hostIds.join(", ")}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
