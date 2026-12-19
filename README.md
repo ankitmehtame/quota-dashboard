@@ -921,7 +921,9 @@ that still has work under that ID, a refresh included, keeps that work as it is,
 the new request asks for.
 
 A `requestId` whose run was reverted on any of the hosts asked for, the dashboard's own
-included, or has an unfinished revert there, returns 409 with `stoppedHosts`, since that host's usage would be dropped. It is
+included, returns 409 with `stoppedHosts`, since that host's usage would be dropped. Hosts where
+its revert is not finished are in `stoppingHosts`: there the ID can only be used again if the
+revert is abandoned before it stops the run. Either way the request is
 refused before anything is queued on any host, so retry with a new `requestId`. If the
 revert comes while the request is being queued, some hosts may have taken it: `runIds` lists
 them. A host on which it cannot be read whether a run was reverted is in `failedHosts`.

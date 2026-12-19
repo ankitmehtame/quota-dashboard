@@ -324,7 +324,7 @@ printf '{"daily":[]}\n'
     await writeFile(join(stopped(data), "reverted.json"), JSON.stringify({ revertedAt: new Date().toISOString() }));
     const refused = await backfill();
     assert.equal(refused.status, 409);
-    assert.deepEqual(await refused.json(), { error: "Command belongs to a run reverted on local-box", failedHosts: [], fullHosts: [], stoppedHosts: ["local-box"], requestId: "stopped-request", runIds: {} });
+    assert.deepEqual(await refused.json(), { error: "Command belongs to a run reverted on local-box", failedHosts: [], fullHosts: [], stoppedHosts: ["local-box"], stoppingHosts: [], requestId: "stopped-request", runIds: {} });
     assert.equal((await readLog(server.logs)).match(/\[stopped-request\] local enqueue/g)?.length, 1, "the refused one never reached the queue");
     await writeFile(join(server.root, "cold-gate"), "open");
     await waitFor(async () => (await readLog(server.logs)).includes(`[stopped-request] day ${day} skipped reason=run-stopped`), 20_000, "skip logged", async () => readLog(server.logs));

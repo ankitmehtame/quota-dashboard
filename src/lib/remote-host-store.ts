@@ -77,11 +77,12 @@ export type RemoteHostRecord = {
 /**
  * `coalesced`: merged into the same undelivered work, which still waits for its host, so it is worth a wake.
  * `stopped`: a cold command whose own run a revert stopped on the host, so everything it sent would be dropped.
+ * `stopping`: the same, but the revert is not finished and has not stopped the run there yet. It may still be abandoned.
  *
  * `runId` is the run its usage is written as: the request's own ID, or that of the queued
  * command that covers it when it is coalesced or a duplicate.
  */
-export type EnqueueResult = { result: "queued" | "coalesced" | "duplicate"; runId: string } | { result: "full" | "unknown" | "stopped" };
+export type EnqueueResult = { result: "queued" | "coalesced" | "duplicate"; runId: string } | { result: "full" | "unknown" | "stopped" | "stopping" };
 
 /**
  * The request was saved as covered by `runId`, but whether that run was stopped meanwhile could not be read, so it may
@@ -437,7 +438,8 @@ export class RemoteHostStore {
       }
       // Asked last, unless its own queued command was seen stopped, or about to be, above. The answer
       // counts even if another one could not be read: a stopped request stays refused, however often it is retried.
-      if ((command.category === "cold" && [...stopped, ...stopping].includes(command.requestId)) || await this.runState(command, hostId) !== "live") return { result: { enqueued: { result: "stopped" } }, write: false };
+      const own = command.category !== "cold" ? "live" : stopped.includes(command.requestId) ? "stopped" : stopping.includes(command.requestId) ? "stopping" : await this.runState(command, hostId);
+      if (own !== "live") return { result: { enqueued: { result: own } }, write: false };
       if (unread.length) throw unread[0];
       let pruned = this.prune(record, now, log);
       for (const runId of stopped) pruned = this.dropRun(record, runId, log) || pruned;
@@ -486,7 +488,7 @@ export class RemoteHostStore {
       const isDue = (command: QueuedCommand) => !command.leasedUntil || Date.parse(command.leasedUntil) <= now;
       for (const command of record.commands.filter(isDue)) {
         const state = await this.runState(command, hostId).catch((error: unknown) => {
-          log(`[cold] [remote] [${command.requestId}] stop marker not read target=${hostId} error=${error instanceof Error ? error.message : String(error)}`);
+          log(`[cold] [remote] [${command.requestId}] run state not read target=${hostId} error=${error instanceof Error ? error.message : String(error)}`);
           return "live";
         });
         if (state === "stopped") pruned = this.dropRun(record, command.requestId, log) || pruned;

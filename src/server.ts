@@ -16,7 +16,7 @@ import { createQuotaCache } from "./lib/quota-cache.js";
 import { createIconCache, isIconId, isIconSlug } from "./lib/provider-icons.js";
 import { resolveOpenRouterKeys, resolveOpenRouterUsageSelection } from "./lib/openrouter.js";
 import { filterUsageRecords, summarizeUsage } from "./lib/usage.js";
-import { DateBusyError, FilesystemUsageStore, RevertAbandoningError, isUndoRunId } from "./lib/usage-store.js";
+import { DateBusyError, FilesystemUsageStore, RevertAbandoningError, isStorableRunId, isUndoRunId } from "./lib/usage-store.js";
 import { createHotRunLedger } from "./lib/hot-run-read.js";
 import { createRemoteUsagePersistence, type RemoteStoreOutcome } from "./lib/remote-usage-persistence.js";
 import { OpenRouterUsageStore } from "./lib/openrouter-usage-store.js";
@@ -898,7 +898,7 @@ async function body(request: import("node:http").IncomingMessage): Promise<Reque
   const chunks: Buffer[] = [];
   for await (const chunk of request) chunks.push(chunk as Buffer);
   const value = Buffer.concat(chunks).toString("utf8");
-  if (value.length > 100_000) throw new PayloadTooLargeError("Request body is too large");
+  if (value.length > 100_000) throw new Error("Request body is too large");
   return value ? JSON.parse(value) : {};
 }
 
@@ -913,7 +913,7 @@ function sameOrigin(request: import("node:http").IncomingMessage): boolean {
 class PayloadTooLargeError extends Error {}
 
 /** Read a raw request body, stopping as soon as it passes the byte limit. */
-async function rawBody(request: import("node:http").IncomingMessage, limit: number): Promise<string> {
+async function rawBytes(request: import("node:http").IncomingMessage, limit: number): Promise<Buffer> {
   if (Number(request.headers["content-length"]) > limit) throw new PayloadTooLargeError();
   const chunks: Buffer[] = [];
   let size = 0;
@@ -922,7 +922,11 @@ async function rawBody(request: import("node:http").IncomingMessage, limit: numb
     if (size > limit) throw new PayloadTooLargeError();
     chunks.push(chunk as Buffer);
   }
-  return Buffer.concat(chunks).toString("utf8");
+  return Buffer.concat(chunks);
+}
+
+async function rawBody(request: import("node:http").IncomingMessage, limit: number): Promise<string> {
+  return (await rawBytes(request, limit)).toString("utf8");
 }
 
 async function knownHostIds(): Promise<Set<string>> {
@@ -1008,7 +1012,7 @@ async function dispatchRemoteCommand(command: RemoteCommand, httpId: string | un
     const outcome = await remoteHosts.enqueue(target, command)
       .catch((error: unknown) => ({ result: "failed" as const, ...(error instanceof CoveringRunUnreadError ? { runId: error.runId } : {}) }));
     const { result } = outcome;
-    const reason = result === "duplicate" ? " duplicate=true" : result === "coalesced" ? " coalesced=true" : result === "full" ? " reason=queue-full" : result === "unknown" ? " reason=unknown-host" : result === "stopped" ? " reason=run-stopped" : result === "failed" ? ("runId" in outcome ? ` reason=run-check-failure runId=${outcome.runId}` : " reason=write-failure") : "";
+    const reason = result === "duplicate" ? " duplicate=true" : result === "coalesced" ? " coalesced=true" : result === "full" ? " reason=queue-full" : result === "unknown" ? " reason=unknown-host" : result === "stopped" ? " reason=run-stopped" : result === "stopping" ? " reason=run-stopping" : result === "failed" ? ("runId" in outcome ? ` reason=run-check-failure runId=${outcome.runId}` : " reason=write-failure") : "";
     dailyLogger.log(`[${category}] [remote] [${requestId}] command ${result === "queued" || result === "coalesced" || result === "duplicate" ? "queued" : "failed"}${reason}${httpId ? ` httpId=${httpId}` : ""} target=${target} range=${from}..${to} mode=${mode}`);
     // Undelivered work merged with this request is woken again too: the wake for it may have been missed.
     if (result === "queued" || result === "coalesced") void wakeRemoteHost(target, requestId, category);
@@ -1019,10 +1023,11 @@ async function dispatchRemoteCommand(command: RemoteCommand, httpId: string | un
 /**
  * Why a command did not reach every host it was meant for, or null when it did. A write failure is the
  * dashboard's fault (500); a full queue means the host is behind (429). A run that a revert stopped on a host takes
- * nothing more there (409), which comes first: a retry under the same request ID can never succeed. Whichever it is, the
+ * nothing more there (409), which comes first: a retry under the same request ID can never succeed. One whose revert is not
+ * finished takes nothing either, and a retry only succeeds if that revert is abandoned first. Whichever it is, the
  * caller does not get a 202.
  */
-function dispatchFailure(results: DispatchResult[]): { status: 409 | 500 | 429; body: { error: string; failedHosts: string[]; fullHosts: string[]; stoppedHosts: string[] } } | null {
+function dispatchFailure(results: DispatchResult[]): { status: 409 | 500 | 429; body: { error: string; failedHosts: string[]; fullHosts: string[]; stoppedHosts: string[]; stoppingHosts: string[] } } | null {
   const failed = results.filter(({ result }) => result === "failed");
   const failedHosts = failed.map(({ target }) => target);
   // Saved, but maybe lost (see DispatchResult).
@@ -1030,21 +1035,24 @@ function dispatchFailure(results: DispatchResult[]): { status: 409 | 500 | 429; 
   const unqueuedHosts = failedHosts.filter((target) => !uncheckedHosts.includes(target));
   const fullHosts = results.filter(({ result }) => result === "full").map(({ target }) => target);
   const stoppedHosts = results.filter(({ result }) => result === "stopped").map(({ target }) => target);
-  if (!failedHosts.length && !fullHosts.length && !stoppedHosts.length) return null;
+  const stoppingHosts = results.filter(({ result }) => result === "stopping").map(({ target }) => target);
+  if (!failedHosts.length && !fullHosts.length && !stoppedHosts.length && !stoppingHosts.length) return null;
   const reasons = [
     ...(stoppedHosts.length ? [`belongs to a run reverted on ${stoppedHosts.join(", ")}`] : []),
+    ...(stoppingHosts.length ? [`belongs to a run with an unfinished revert on ${stoppingHosts.join(", ")}`] : []),
     ...(unqueuedHosts.length ? [`could not be queued for ${unqueuedHosts.join(", ")}`] : []),
     ...(uncheckedHosts.length ? [`joined a run that could not be checked for a revert on ${uncheckedHosts.join(", ")}`] : []),
     ...(fullHosts.length ? [`found a full queue on ${fullHosts.join(", ")}`] : []),
   ];
-  return { status: stoppedHosts.length ? 409 : failedHosts.length ? 500 : 429, body: { error: `Command ${reasons.join(" and ")}`, failedHosts, fullHosts, stoppedHosts } };
+  return { status: stoppedHosts.length || stoppingHosts.length ? 409 : failedHosts.length ? 500 : 429, body: { error: `Command ${reasons.join(" and ")}`, failedHosts, fullHosts, stoppedHosts, stoppingHosts } };
 }
 
 /** Those of these hosts on which a revert stopped the run `requestId` or is about to, or where that could not be read ("failed"). */
 async function stoppedTargets(requestId: string, targets: string[]): Promise<DispatchResult[]> {
   const results = await Promise.all(targets.map(async (target): Promise<DispatchResult[]> => {
     try {
-      return await usageStore.runState(requestId, target) !== "live" ? [{ target, result: "stopped" }] : [];
+      const state = await usageStore.runState(requestId, target);
+      return state === "live" ? [] : [{ target, result: state }];
     } catch {
       return [{ target, result: "failed" }];
     }
@@ -1080,17 +1088,19 @@ async function listColdSnapshots(request: import("node:http").IncomingMessage, r
 /** POST /api/v1/usage/cold/revert: revert a cold run on one host or every host, or give up on a revert of it. */
 async function revertColdRun(request: import("node:http").IncomingMessage, response: import("node:http").ServerResponse, httpId: string): Promise<void> {
   if (!sameOrigin(request)) return json(response, 403, { error: "Forbidden" });
-  let input: RequestBody;
-  try {
-    input = await body(request);
-  } catch (error) {
-    if (error instanceof PayloadTooLargeError) return json(response, 413, { error: error.message });
-    if (error instanceof SyntaxError) return json(response, 400, { error: "The body must be valid JSON" });
+  let bytes: Buffer;
+  try { bytes = await rawBytes(request, 100_000); } catch (error) {
+    if (error instanceof PayloadTooLargeError) { response.setHeader("Connection", "close"); return json(response, 413, { error: "The body must be 100 kB or smaller" }); }
     throw error;
   }
+  let input: RequestBody;
+  // Invalid UTF-8 is refused: replaced characters could make it the ID of another run.
+  try { input = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); } catch { return json(response, 400, { error: "The body must be valid JSON in UTF-8" }); }
   if (!input || typeof input !== "object" || Array.isArray(input)) return json(response, 400, { error: "The body must be a JSON object" });
   const { requestId, hostId } = input;
-  if (!isValidRequestId(requestId) || !requestId.trim()) return json(response, 400, { error: "requestId must be a non-blank string of at most 128 characters without control characters" });
+  // Any ID a run can be stored under, so that every run in the list can be reverted: an agent may use one that a request to
+  // the dashboard may not.
+  if (typeof requestId !== "string" || !(isStorableRunId(requestId) || (isUndoRunId(requestId) && requestId.length <= 128))) return json(response, 400, { error: "requestId must be a non-blank string of at most 128 characters" });
   if (hostId !== undefined && (typeof hostId !== "string" || sanitizeHostId(hostId) !== hostId)) return json(response, 400, { error: "hostId is invalid" });
   for (const name of ["skipConflicts", "force", "abandon"] as const) {
     if (input[name] !== undefined && typeof input[name] !== "boolean") return json(response, 400, { error: `${name} must be true or false` });
@@ -1116,7 +1126,10 @@ async function revertColdRun(request: import("node:http").IncomingMessage, respo
     // Nothing is ever written under an undo run's ID, so it is only on the hosts it saved dates of. Any other run may still
     // be collecting, or have its command out, on a host it has written nothing on yet: it is stopped on every one.
     const known = new Set(isUndoRunId(requestId) ? captured : [...captured, ...await knownHostIds()]);
-    if (hostId !== undefined ? !known.has(hostId) : known.size === 0) return json(response, 404, { error: hostId !== undefined && !isUndoRunId(requestId) ? `Host ${hostId} is not known to this dashboard` : "There is no such undo run", requestId });
+    if (hostId !== undefined ? !known.has(hostId) : known.size === 0) {
+      const error = !isUndoRunId(requestId) ? `Host ${hostId} is not known to this dashboard` : captured.length ? `The undo run has nothing to undo on ${hostId}` : "There is no such undo run, or it has nothing to undo";
+      return json(response, 404, { error, requestId });
+    }
     const hostIds = hostId !== undefined ? [hostId] : [...known].sort();
     // Its remaining dates would all be dropped, and requests for the same range that join it would be lost with them.
     if (hostIds.includes(localHostId) && [...localColdJobIds.values()].includes(requestId)) {

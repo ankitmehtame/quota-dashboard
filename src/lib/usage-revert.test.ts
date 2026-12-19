@@ -3847,3 +3847,32 @@ test("a run counts as stopping on a host from the moment its revert is journaled
     await assert.rejects(store.runState("run", "desk"));
   });
 });
+
+test("an undo run whose only save was taken back by an abandon is not listed and has no hosts", async (t) => {
+  await withStore(async (store, root) => {
+    await store.ingest(cold("old", [["codex", 1]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
+    await store.ingest(cold("run", [["codex", 5]]));
+    await store.ingest(cold("newer", [["codex", 6]]));
+    await failing(t, "rename", (path) => path === join(dayDir(root), ".pending"), () => assert.rejects(store.revert("run", { hostIds: [HOST], force: true })));
+    assert.deepEqual(await store.snapshotHostIds(UNDO), [HOST]);
+    assert.ok((await store.listSnapshots()).runs.some((run) => run.runId === UNDO));
+    await store.abandonRevert("run");
+    assert.equal(await exists(join(hostDir(root, UNDO), "host.json")), true, "its folder is still there");
+    assert.deepEqual(await store.snapshotHostIds(UNDO), []);
+    assert.deepEqual((await store.listSnapshots()).runs.map((run) => run.runId).sort(), ["newer", "old", "run"]);
+    // Unless something there cannot be read: what it holds is not known.
+    await writeFile(join(hostDir(root, UNDO), "host.json"), "{");
+    assert.deepEqual(await store.snapshotHostIds(UNDO), [HOST]);
+    assert.ok((await store.listSnapshots()).runs.some((run) => run.runId === UNDO));
+  });
+});
+
+test("a finished revert or abandon leaves nothing in memory for its run", async (t) => {
+  await withStore(async (store, root) => {
+    for (let index = 0; index < 3; index += 1) await store.abandonRevert(`unknown-${index}`);
+    await halfRestored(t, store, root);
+    await store.abandonRevert("run");
+    await store.revert("run", { hostIds: [HOST] });
+    assert.equal(store["attempts"].size, 0);
+  });
+});
