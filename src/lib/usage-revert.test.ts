@@ -3672,3 +3672,105 @@ test("every ingest, revert and replay that changes usage files reports it, and n
     assert.deepEqual(await changes(() => store.replayReverts()), [], "nothing left to replay");
   }, { onChange });
 });
+
+test("the snapshot list shows each run's dates and how far its reverts got, newest run first", async (t) => {
+  let now = "2026-09-18T12:00:00.000Z";
+  await withStore(async (store, root) => {
+    assert.deepEqual(await store.listSnapshots(), { runs: [], reverts: [], unreadable: [] });
+    const dates = [DATE, "2026-09-11", "2026-09-12"];
+    for (const date of dates) await store.ingest(cold("old", [["codex", 1]], { date, generatedAt: "2026-09-17T00:00:00.000Z" }));
+    now = "2026-09-18T13:00:00.000Z";
+    for (const date of dates) await store.ingest(cold("run", [["codex", 5]], { date }));
+    await store.ingest(cold("run", [["codex", 5]], { hostId: "desk" }));
+    await store.ingest(hot("hot-2", [["codex", 7]], { date: "2026-09-11" }));
+    const captured = (names: string[]) => names.map((date) => ({ date, state: "captured" }));
+    const listed = async (runId: string) => (await store.listSnapshots()).runs.find((run) => run.runId === runId)!;
+    assert.deepEqual(await listed("run"), { runId: "run", createdAt: now, scheduled: false, hosts: [
+      { hostId: "desk", lastWriteAt: now, status: "active", dates: captured([DATE]), prunedDates: [] },
+      { hostId: HOST, lastWriteAt: now, status: "active", dates: captured(dates), prunedDates: [] },
+    ] });
+
+    // Refused: stopped, nothing restored. The other host, and a run that never captured anything, are listed as they are.
+    const onHost = async () => (await listed("run")).hosts.find((host) => host.hostId === HOST)!;
+    assert.equal((await store.revert("run", { hostIds: [HOST] })).refused, true);
+    assert.deepEqual([(await onHost()).status, (await onHost()).dates], ["stopped", captured(dates)]);
+    assert.equal((await listed("run")).hosts[0].status, "active");
+    now = "2026-09-18T14:00:00.000Z";
+    await store.revert("nothing", { hostIds: [HOST] });
+    assert.deepEqual(await listed("nothing"), { runId: "nothing", createdAt: now, scheduled: false, hosts: [{ hostId: HOST, lastWriteAt: now, status: "stopped", dates: [], prunedDates: [] }] });
+
+    // Some dates back, then all of them, with the undo run that holds the forced one.
+    await store.revert("run", { hostIds: [HOST], skipConflicts: true });
+    assert.deepEqual([(await onHost()).status, (await onHost()).dates.map(({ state }) => state)], ["stopped", ["restored", "captured", "restored"]]);
+    const [undoRunId] = (await store.revert("run", { hostIds: [HOST], force: true })).undoRunIds;
+    assert.deepEqual([(await onHost()).status, (await onHost()).dates], ["reverted", [{ date: DATE, state: "restored" }, { date: "2026-09-11", state: "restored", undoRunId }, { date: "2026-09-12", state: "restored" }]]);
+    assert.deepEqual((await listed(undoRunId)).hosts.map(({ status, dates }) => [status, dates]), [["active", captured(["2026-09-11"])]]);
+    const all = await store.listSnapshots();
+    assert.deepEqual(all.runs.map((run) => run.runId).slice(-2), ["run", "old"]);
+    assert.deepEqual([...all.runs].map((run) => run.createdAt), all.runs.map((run) => run.createdAt).sort().reverse());
+    assert.deepEqual([all.reverts, all.unreadable], [[], []]);
+    assert.deepEqual([await store.snapshotHostIds("run"), await store.snapshotHostIds("nobody")], [["desk", HOST], []]);
+
+    // Cut off between the files and the marker, and then given up.
+    await failing(t, "rename", (path) => path === entryPath(root, "run", DATE, "desk"), async () => {
+      await assert.rejects(store.revert("run", { hostIds: ["desk"] }));
+    });
+    assert.deepEqual((await store.listSnapshots()).reverts.map(({ runId, hostIds, attempts }) => ({ runId, hostIds, attempts })), [{ runId: "run", hostIds: ["desk"], attempts: 0 }]);
+  }, { now: () => new Date(now) });
+});
+
+test("the snapshot list names pruned, half-restored and abandoned dates", async (t) => {
+  await withStore(async (store, root) => {
+    await halfRestored(t, store, root);
+    const dates = async () => Object.fromEntries((await store.listSnapshots()).runs.find((run) => run.runId === "run")!.hosts[0].dates.map(({ date, state }) => [date, state]));
+    const { reverts } = await store.listSnapshots();
+    assert.deepEqual(reverts.map(({ runId }) => runId), ["run"]);
+    assert.notEqual((await dates())[DATE], "restored");
+    // As a restore whose files are back, and then one that was given up.
+    const entry = await readJsonFile(entryPath(root, "run"));
+    await writeFile(entryPath(root, "run"), JSON.stringify({ ...entry, revertPhase: "files" }));
+    assert.equal((await dates())[DATE], "restoring");
+    await writeFile(entryPath(root, "run"), JSON.stringify({ ...entry, revertPhase: "abandoned" }));
+    assert.equal((await dates())[DATE], "abandoned");
+    const host = join(hostDir(root, "run"), "host.json");
+    await writeFile(host, JSON.stringify({ ...(await readJsonFile(host)), prunedAt: "2026-09-18T11:00:00.000Z", prunedDates: [DATE] }));
+    const pruned = (await store.listSnapshots()).runs.find((run) => run.runId === "run")!.hosts[0];
+    assert.deepEqual([pruned.prunedAt, pruned.prunedDates, pruned.dates.map(({ date }) => date)], ["2026-09-18T11:00:00.000Z", [DATE], ["2026-09-11"]]);
+  });
+});
+
+test("the snapshot list leaves out a save whose restore has not started, and names the parts it cannot read", async () => {
+  await withStore(async (store, root, logs) => {
+    for (const runId of ["run", "broken"]) for (const date of [DATE, "2026-09-11"]) await store.ingest(cold(runId, [["codex", 5]], { date }));
+    const entry = await readJsonFile(entryPath(root, "run"));
+    await writeFile(entryPath(root, "run"), JSON.stringify({ ...entry, forced: { undoRunId: UNDO, provisional: true } }));
+    await writeFile(entryPath(root, "run", "2026-09-11"), "{");
+    await writeFile(join(hostDir(root, "run"), "host.json"), "{");
+    await writeFile(join(runDir(root, "broken"), "run.json"), "{}");
+    await writeFile(journalPath(root), "{");
+    const { runs, reverts, unreadable } = await store.listSnapshots();
+    const base = snapshotRunFolder("run");
+    assert.deepEqual(runs.map(({ runId, hosts }) => ({ runId, hosts })), [{ runId: "run", hosts: [{ hostId: HOST, lastWriteAt: null, status: "active", dates: [{ date: DATE, state: "captured" }], prunedDates: [] }] }]);
+    assert.deepEqual(reverts, []);
+    assert.deepEqual(unreadable, [join(base, "hosts", HOST, "2026-09-11", "entry.json"), join(base, "hosts", HOST, "host.json"), join(snapshotRunFolder("broken"), "run.json"), "reverts.json"].sort());
+    assert.equal(logs.filter((line) => line.startsWith("Could not list the snapshot file ")).length, 4);
+  });
+});
+
+test("the undo run of a long run ID, and of its own undo, gets an ID short enough to be reverted", async () => {
+  await withStore(async (store) => {
+    let runId = "r".repeat(128);
+    await store.ingest(cold("old", [["codex", 1]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
+    await store.ingest(cold(runId, [["codex", 5]]));
+    const seen = new Set([runId]);
+    for (let round = 0; round < 4; round += 1) {
+      await store.ingest(cold(`newer-${round}`, [["codex", 6 + round]], { generatedAt: `2026-09-18T11:0${round}:00.000Z` }));
+      const result = await store.revert(runId, { hostIds: [HOST], force: true });
+      assert.deepEqual(result.restored, [at(DATE)]);
+      [runId] = result.undoRunIds;
+      assert.ok(runId.startsWith("undo:") && runId.length <= 128 && !seen.has(runId), runId);
+      seen.add(runId);
+    }
+    assert.equal((await store.revert(runId, { hostIds: [HOST] })).restored.length, 1);
+  });
+});

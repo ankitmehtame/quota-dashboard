@@ -934,3 +934,46 @@ The widget endpoint deliberately returns a compact provider snapshot, separate f
 The dashboard usage response retains its existing aggregate fields and also includes normalized `usage.records`
 with a `hostId` on each record. The browser uses those records to filter totals, charts, model rankings, and
 daily details immediately when usage hosts are toggled.
+
+### Reverting a backfill
+
+Before a backfill first writes a date, the dashboard keeps a snapshot of what the date held.
+`GET /api/v1/usage/cold/snapshots` lists the runs that have one, newest first, as `runs`:
+each with its `requestId`, `createdAt`, whether it was `scheduled`, and its `hosts`. A
+host's `status` is `active`, `stopped` (a revert stopped the run there, but not every date is
+restored) or `reverted`, and each of its `dates` has a `state`: `captured`, `restoring`,
+`restored` or `abandoned`. `prunedDates` can no longer be restored. `reverts` lists the
+reverts and abandons that are not finished; the dashboard retries them in the background,
+except those with `stuck: true`. `unreadable` names snapshot files that could not be read,
+so what they hold is missing from the lists.
+
+`POST /api/v1/usage/cold/revert` accepts JSON `requestId` and optional `hostId`,
+`skipConflicts`, `force` and `abandon`. The `requestId` is the run's ID, as `runIds` in the
+backfill's response or the list above gives it. The revert puts each date the run wrote back
+as it was before, on one host or, without `hostId`, on every host the dashboard knows. It
+also stops the run there for good: its queued command is removed, usage it still uploads is
+dropped, and its `requestId` cannot be used again. That holds for hosts where the run has
+written nothing yet, and for an ID the dashboard has never seen, so check it. Hot usage
+snapshots are not reverted.
+
+- A date that something else wrote since the run is a conflict. The first revert then changes
+  no date and returns 409 with `conflicts` and `restorable`, but the run is stopped. Send it
+  again with `skipConflicts: true` to restore only the other dates, or with `force: true` to
+  restore the conflicting ones too.
+- `force` first saves what it overwrites, as a run of its own whose ID starts with `undo:`.
+  The response names these in `undoRunIds`. Revert that ID to bring the overwritten usage back.
+- A 200 response lists the dates as `restored`, `skipped` (conflicts left as they are), `busy`
+  (being restored by another revert; send the request again later) and `missing` (the snapshot
+  is pruned or damaged). With `retrying: true`, the dashboard tries the revert again in the
+  background. `stoppedHosts` names the hosts the run is stopped on.
+- A run that is still queued or running on the dashboard's own host returns 409 with
+  `activeHosts` and is not stopped. Revert it once it is done, or name another `hostId`.
+- A `hostId` the dashboard does not know, or an `undo:` run it does not have, returns 404.
+- On a 500, the revert may be partly done. If it is in `reverts`, the dashboard retries it.
+  Sending the same request again is safe.
+- `abandon: true`, sent with only the `requestId`, gives up on the run's unfinished reverts on
+  every host: dates not finished stay as they are, possibly half-restored, and can be written
+  again. The response lists them as `abandoned`, and as `unreadable` those that could not be
+  read, which the dashboard retries. Until an abandon is finished, a revert of the run returns 409.
+
+Snapshots are not deleted yet, so they take up more space with every backfill.

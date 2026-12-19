@@ -43,6 +43,7 @@ test("isolated UI demo serves the application, sample ranges, and in-memory sett
   assert.equal((await fetch(`${origin}/api/v1/quotas/claude/refresh`, { method: "POST" })).status, 409);
   assert.equal((await fetch(`${origin}/api/v1/quotas/nope/refresh`, { method: "POST" })).status, 404);
   assert.equal((await fetch(`${origin}/api/v1/usage/cold`, { method: "POST" })).status, 409);
+  assert.equal((await fetch(`${origin}/api/v1/usage/cold/revert`, { method: "POST" })).status, 409);
   const imported = await fetch(`${origin}/api/v1/usage/import`, { method: "POST", headers: { "content-type": "text/csv" }, body: "x" });
   assert.equal(imported.status, 409);
   assert.match(((await imported.json()) as { error: string }).error, /^Demo only/);
