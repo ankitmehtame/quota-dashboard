@@ -636,6 +636,20 @@ test("an expired command's unreadable stop marker blocks nothing", async () => {
   }, undefined, isRunStopped);
 });
 
+test("a clock set back during the check does not keep a stopped run's expired command", async () => {
+  let setBack: (() => void) | null = null;
+  const { stopped, isRunStopped } = stops(() => { setBack?.(); setBack = null; });
+  await withStore(async (store, { advance }) => {
+    await store.recordContact(checkIn(), null);
+    await store.enqueue("laptop", cold);
+    stopped.add("cold-1");
+    advance(COMMAND_TTL_MS.cold);
+    setBack = () => advance(-1);
+    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), "queued", "the same work");
+    assert.deepEqual(ids(store), ["cold:cold-2"]);
+  }, undefined, isRunStopped);
+});
+
 test("a stop marker that cannot be read blocks only the requests that match its command", async () => {
   let unreadable = false;
   const { isRunStopped } = stops((requestId) => { if (unreadable && requestId === "cold-1") throw new Error("ENOTDIR"); });

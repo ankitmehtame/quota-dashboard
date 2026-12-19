@@ -385,13 +385,15 @@ export class RemoteHostStore {
       const hasId = (queued: QueuedCommand) => queued.requestId === command.requestId || queued.aliases?.includes(command.requestId) === true;
       const isSameWork = (queued: QueuedCommand) => queued.deliveries === 0 && queued.category === command.category && queued.from === command.from
         && queued.to === command.to && queued.mode === command.mode;
+      // Read once: a command taken for expired here must be pruned below, or it would stay without having been asked about.
+      const now = this.now();
       const stopped: string[] = [];
       for (const queued of record.commands) {
-        if (!this.pruneReason(queued) && (hasId(queued) || isSameWork(queued)) && await this.isStopped(queued, hostId)) stopped.push(queued.requestId);
+        if (!this.pruneReason(queued, now) && (hasId(queued) || isSameWork(queued)) && await this.isStopped(queued, hostId)) stopped.push(queued.requestId);
       }
       // Asked last: a stop marker is never removed, so a run seen stopped above is seen stopped here too.
       if (await this.isStopped(command, hostId)) return { result: "stopped", write: false };
-      let pruned = this.prune(record, log);
+      let pruned = this.prune(record, now, log);
       for (const runId of stopped) pruned = this.dropRun(record, runId, log) || pruned;
       if (record.commands.some(hasId)) return { result: "duplicate", write: pruned };
       // The same work still waiting for its first delivery covers this request too. Its ID is kept, so a retry of it is
@@ -401,12 +403,11 @@ export class RemoteHostStore {
       // newest request asks for, so a 202 always means the full wait.
       if (same) {
         same.aliases = [...(same.aliases ?? []), command.requestId].slice(-MAX_ALIASES);
-        const expiresAt = new Date(this.now() + COMMAND_TTL_MS[command.category]).toISOString();
+        const expiresAt = new Date(now + COMMAND_TTL_MS[command.category]).toISOString();
         if (expiresAt > same.expiresAt) same.expiresAt = expiresAt;
         return { result: "coalesced", write: true };
       }
       if (record.commands.length >= MAX_COMMANDS_PER_HOST) return { result: "full", write: pruned };
-      const now = this.now();
       record.commands.push({ ...command, queuedAt: new Date(now).toISOString(), expiresAt: new Date(now + COMMAND_TTL_MS[command.category]).toISOString(), leasedUntil: null, deliveries: 0 });
       return { result: "queued", write: true };
     });
@@ -426,7 +427,7 @@ export class RemoteHostStore {
       // gets none, so it cannot take them from the live process.
       if (publisherId !== undefined && record.publisherId !== publisherId) return { result: [] as RemoteCommand[], write: false };
       const now = this.now();
-      let pruned = this.prune(record, log);
+      let pruned = this.prune(record, now, log);
       const isDue = (command: QueuedCommand) => !command.leasedUntil || Date.parse(command.leasedUntil) <= now;
       for (const command of record.commands.filter(isDue)) {
         const stopped = await this.isStopped(command, hostId).catch((error: unknown) => {
@@ -483,10 +484,10 @@ export class RemoteHostStore {
   }
 
   /** Drop expired commands, and ones whose last allowed delivery ran out its lease. Returns whether any were dropped. */
-  private prune(record: RemoteHostRecord, log: (message: string) => void): boolean {
+  private prune(record: RemoteHostRecord, now: number, log: (message: string) => void): boolean {
     const before = record.commands.length;
     record.commands = record.commands.filter((command) => {
-      const reason = this.pruneReason(command);
+      const reason = this.pruneReason(command, now);
       if (reason) log(`[${command.category}] [remote] [${command.requestId}] command dropped target=${record.hostId} reason=${reason}`);
       return !reason;
     });
@@ -494,8 +495,7 @@ export class RemoteHostStore {
   }
 
   /** Why prune drops the command, or null to keep it. */
-  private pruneReason(command: QueuedCommand): "expired" | "delivery-limit" | null {
-    const now = this.now();
+  private pruneReason(command: QueuedCommand, now: number): "expired" | "delivery-limit" | null {
     if (Date.parse(command.expiresAt) <= now) return "expired";
     return command.deliveries >= MAX_COMMAND_DELIVERIES && (!command.leasedUntil || Date.parse(command.leasedUntil) <= now) ? "delivery-limit" : null;
   }
