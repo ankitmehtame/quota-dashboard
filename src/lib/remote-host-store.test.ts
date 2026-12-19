@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { COMMAND_LEASE_MS, COMMAND_TTL_MS, MAX_COMMAND_DELIVERIES, RemoteHostStore } from "./remote-host-store.js";
+import { CoveringRunUnreadError, COMMAND_LEASE_MS, COMMAND_TTL_MS, MAX_COMMAND_DELIVERIES, RemoteHostStore } from "./remote-host-store.js";
 import { REMOTE_SCHEMA_VERSION, type IngestRequest, type RemoteCommand } from "../remote/protocol.js";
 
 async function withStore(run: (store: RemoteHostStore, context: { directory: string; logs: string[]; advance: (milliseconds: number) => void; reopen: () => Promise<RemoteHostStore> }) => Promise<void>, maxHosts?: number, isRunStopped?: (requestId: string, hostId: string) => Promise<boolean>): Promise<void> {
@@ -721,7 +721,7 @@ test("a request whose covering run cannot be checked again fails, and a retry se
       await store.enqueue("laptop", cold);
       stopped.clear();
       asked = 0;
-      await assert.rejects(store.enqueue("laptop", { ...cold, requestId: "cold-2" }), /EIO/);
+      await assert.rejects(store.enqueue("laptop", { ...cold, requestId: "cold-2" }), (error) => error instanceof CoveringRunUnreadError && error.runId === "cold-1" && /EIO/.test(error.message));
       if (reverted) assert.equal(await store.removeRun("laptop", "cold-1"), true);
       assert.equal((await store.enqueue("laptop", { ...cold, requestId: "cold-2" })).result, reverted ? "queued" : "duplicate");
       assert.deepEqual(ids(store), [reverted ? "cold:cold-2" : "cold:cold-1"]);

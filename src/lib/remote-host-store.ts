@@ -7,6 +7,7 @@ import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promise
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 
+import { isStorableRunId } from "./usage-store.js";
 import {
   isCalendarDate,
   isValidHostId,
@@ -82,6 +83,17 @@ export type RemoteHostRecord = {
  */
 export type EnqueueResult = { result: "queued" | "coalesced" | "duplicate"; runId: string } | { result: "full" | "unknown" | "stopped" };
 
+/**
+ * The request was saved as covered by `runId`, but whether that run was stopped meanwhile could not be read, so it may
+ * still be lost. A retry under the same ID settles it.
+ */
+export class CoveringRunUnreadError extends Error {
+  constructor(readonly runId: string, cause: unknown) {
+    super(`Could not check whether the run ${runId} is stopped: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+    this.name = "CoveringRunUnreadError";
+  }
+}
+
 export type RemoteHostStoreOptions = {
   directory: string;
   now?: () => number;
@@ -110,6 +122,8 @@ function parseQueuedCommand(value: unknown): QueuedCommand | null {
   if (!isRecord(value)) return null;
   if (!isValidRequestId(value.requestId) || (value.category !== "hot" && value.category !== "cold") || !isCalendarDate(value.from) || !isCalendarDate(value.to)
     || (value.mode !== "online" && value.mode !== "offline") || typeof value.queuedAt !== "string" || typeof value.expiresAt !== "string") return null;
+  // Saved before such an ID was refused. Nothing it sends can be stored, so it must not cover a new request either.
+  if (value.category === "cold" && !isStorableRunId(value.requestId)) return null;
   return {
     requestId: value.requestId,
     category: value.category,
@@ -384,15 +398,18 @@ export class RemoteHostStore {
    *
    * Only the queued commands this request matches are asked about, so a marker that cannot be read fails only the
    * requests it matters to. Nothing has changed then, unless it was the second question. The request is saved by then,
-   * but may be about to go with a stopped run's command, so it fails too: a retry under its ID settles it, as a
-   * duplicate if the run is live and on its own if not. A request whose own run is stopped changes nothing, so a queue
+   * but may be about to go with a stopped run's command, so it fails too, with a CoveringRunUnreadError that names the
+   * run: a retry under its ID settles it, as a duplicate if the run is live and on its own if not. A request whose own run is stopped changes nothing, so a queue
    * that cannot be written does not hide that; removeRun and lease drop its command.
    */
   async enqueue(hostId: string, command: RemoteCommand): Promise<EnqueueResult> {
     for (;;) {
       const outcome = await this.tryEnqueue(hostId, command);
+      const { coveredBy } = outcome;
+      if (!coveredBy) return outcome.enqueued;
       // Another round takes another run stopped in just this moment: the next one drops this run's command for good.
-      if (!outcome.coveredBy || !(await this.isStopped(outcome.coveredBy, hostId))) return outcome.enqueued;
+      const stopped = await this.isStopped(coveredBy, hostId).catch((error: unknown) => { throw new CoveringRunUnreadError(coveredBy.requestId, error); });
+      if (!stopped) return outcome.enqueued;
     }
   }
 

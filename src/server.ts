@@ -29,7 +29,7 @@ import { createHttpRequestLog } from "./lib/http-request-log.js";
 import { ccusageErrorMessage, DEFAULT_CCUSAGE_MAX_BUFFER, DEFAULT_COLD_CCUSAGE_TIMEOUT_MS, DEFAULT_HOT_CCUSAGE_TIMEOUT_MS, DEFAULT_HOT_ONLINE_CCUSAGE_TIMEOUT_MS, DEFAULT_ROLLING_DAYS, rollingDateRange, runCcusage, runHotCcusage, sliceCcusageDocument, type HotCcusageResult } from "./remote/ccusage.js";
 import { DEFAULT_COLD_INTERVAL_MS, DEFAULT_PUBLISH_INTERVAL_MS } from "./remote/publisher.js";
 import { REMOTE_COMMANDS_PATH, REMOTE_INGEST_PATH, isValidHostId, isValidRequestId, parseIngestRequest, sanitizeHostId, usageSnapshots, type RemoteCommand, type UsageSnapshot } from "./remote/protocol.js";
-import { COMMAND_TTL_MS, RemoteHostStore, type EnqueueResult } from "./lib/remote-host-store.js";
+import { COMMAND_TTL_MS, CoveringRunUnreadError, RemoteHostStore, type EnqueueResult } from "./lib/remote-host-store.js";
 
 function loadEnvironmentFile(path: string): void {
   try {
@@ -864,15 +864,14 @@ function liveQuotaCredits<T extends Record<string, ProviderResult>>(quotas: T): 
   return Object.fromEntries(Object.entries(quotas).map(([id, quota]) => [id, liveQuotaCredit(quota)])) as T;
 }
 
-async function dashboard(url: URL, config: AppConfig) {
+/** `revisions` are the stores' from before `config` was loaded: which tools it lists comes from stored usage too. */
+async function dashboard(url: URL, config: AppConfig, revisions: { usage: number; cursor: number }) {
   const range = localDateRange(Number(url.searchParams.get("days") || 30), usageTimezone, url.searchParams.get("range") || "relative");
   const cacheKey = `${range.from}:${range.to}:${range.timeZone}`;
   const forceRefresh = url.searchParams.get("refresh") === "1";
   const cached = dashboardCache.get(cacheKey);
   if (!forceRefresh && cached && Date.now() < cached.expiresAt) return { ...cached.value, quotas: liveQuotaCredits(cached.value.quotas), serverNow: new Date().toISOString(), cache: { fetchedAt: cached.fetchedAt, expiresAt: new Date(cached.expiresAt).toISOString() } };
   // An import or stored usage during this build clears the cache; do not put the earlier result back.
-  const cursorRevision = cursorUsageStore.revision;
-  const usageRevision = usageStore.revision;
   const wakeRevision = remoteWakeRevision;
   const { usage } = await buildUsage(url, config);
   const enabled = config.providerOrder.filter((id) => config.providers[id].enabled);
@@ -883,7 +882,7 @@ async function dashboard(url: URL, config: AppConfig) {
   const value = { version: buildInfo.version, apiVersion: 1, serverNow: new Date().toISOString(), timezone: range.timeZone, providerOrder: config.providerOrder, providers: statuses, quotas, usage };
   // Do not extend a quota TTL or a cooldown by putting it into an aggregate cache.
   const expiresAt = Math.min(Date.now() + 300_000, ...enabled.map((id) => quotaCache.expiresAt(id)));
-  if (revision === quotaRevision && cursorRevision === cursorUsageStore.revision && usageRevision === usageStore.revision && wakeRevision === remoteWakeRevision && quotaEntries.every(([id, quota]) => quotaCache.isCurrent(id, quota))) {
+  if (revision === quotaRevision && revisions.cursor === cursorUsageStore.revision && revisions.usage === usageStore.revision && wakeRevision === remoteWakeRevision && quotaEntries.every(([id, quota]) => quotaCache.isCurrent(id, quota))) {
     dashboardCache.set(cacheKey, { expiresAt, fetchedAt: value.serverNow, value });
   }
   return { ...value, quotas: liveQuotaCredits(quotas), cache: { fetchedAt: value.serverNow, expiresAt: new Date(expiresAt).toISOString() } };
@@ -975,8 +974,9 @@ async function importCursorUsage(request: import("node:http").IncomingMessage, r
   });
 }
 
-/** The remote hosts a command for `hostId`, or for every host, goes to. */
+/** The remote hosts a command goes to: `hostId`, or every remote host that checked in lately. */
 function remoteTargets(hostId?: string): string[] {
+  if (hostId) return hostId === localHostId ? [] : [hostId];
   // With the remote endpoints off no agent can fetch a command, so saved queues take no part.
   if (!remoteApiToken) return [];
   // A broadcast skips hosts gone longer than a cold command would wait for them: a retired host gathers no queue.
@@ -985,22 +985,26 @@ function remoteTargets(hostId?: string): string[] {
     const lastSeen = Date.parse(remoteHosts.get(target)?.lastSeen ?? "");
     return Number.isFinite(lastSeen) && now - lastSeen < COMMAND_TTL_MS.cold;
   };
-  return (hostId ? [hostId] : remoteHosts.hostIds().filter(recent)).filter((target) => target !== localHostId);
+  return remoteHosts.hostIds().filter((target) => target !== localHostId && recent(target));
 }
 
-/** What became of a command on one host: as RemoteHostStore.enqueue reports it, or "failed" when that threw. */
-type DispatchResult = { target: string } & (EnqueueResult | { result: "failed" });
+/**
+ * What became of a command on one host: as RemoteHostStore.enqueue reports it, or "failed" when that threw. A failed
+ * one has a `runId` if it was saved as covered by that run, but may be lost (CoveringRunUnreadError).
+ */
+type DispatchResult = { target: string } & (EnqueueResult | { result: "failed"; runId?: string });
 
 /**
- * Queue a command for remote hosts: the given one, or every known remote host. Resolves once each queue is on disk, so a
- * trigger sent after the caller's 202 finds the command. Hosts that advertised a trigger URL are then woken.
+ * Queue a command for these remote hosts. Resolves once each queue is on disk, so a trigger sent after the caller's 202
+ * finds the command. Hosts that advertised a trigger URL are then woken.
  */
-async function dispatchRemoteCommand(command: RemoteCommand, httpId: string | undefined, hostId?: string): Promise<DispatchResult[]> {
+async function dispatchRemoteCommand(command: RemoteCommand, httpId: string | undefined, targets: string[]): Promise<DispatchResult[]> {
   const { requestId, category, from, to, mode } = command;
-  if (!remoteApiToken) return hostId ? [{ target: hostId, result: "unknown" }] : [];
-  return Promise.all(remoteTargets(hostId).map(async (target): Promise<DispatchResult> => {
+  if (!remoteApiToken) return targets.map((target) => ({ target, result: "unknown" }));
+  return Promise.all(targets.map(async (target): Promise<DispatchResult> => {
     if (category === "cold") logColdLocal(requestId, `remote dispatch${httpId ? ` httpId=${httpId}` : ""} target=${target} range=${from}..${to} mode=${mode}`);
-    const outcome = await remoteHosts.enqueue(target, command).catch(() => ({ result: "failed" as const }));
+    const outcome = await remoteHosts.enqueue(target, command)
+      .catch((error: unknown) => ({ result: "failed" as const, ...(error instanceof CoveringRunUnreadError ? { runId: error.runId } : {}) }));
     const { result } = outcome;
     const reason = result === "duplicate" ? " duplicate=true" : result === "coalesced" ? " coalesced=true" : result === "full" ? " reason=queue-full" : result === "unknown" ? " reason=unknown-host" : result === "stopped" ? " reason=run-stopped" : result === "failed" ? " reason=write-failure" : "";
     dailyLogger.log(`[${category}] [remote] [${requestId}] command ${result === "queued" || result === "coalesced" || result === "duplicate" ? "queued" : "failed"}${reason}${httpId ? ` httpId=${httpId}` : ""} target=${target} range=${from}..${to} mode=${mode}`);
@@ -1029,12 +1033,8 @@ function dispatchFailure(results: DispatchResult[]): { status: 409 | 500 | 429; 
   return { status: stoppedHosts.length ? 409 : failedHosts.length ? 500 : 429, body: { error: `Command ${reasons.join(" and ")}`, failedHosts, fullHosts, stoppedHosts } };
 }
 
-/**
- * The hosts of a backfill, the local one included, on which a revert stopped the run `requestId` ("stopped"), or whose
- * stop marker could not be read ("failed"). A host that never checked in is left out: it gets a 404 either way.
- */
-async function stoppedTargets(requestId: string, hostId?: string): Promise<DispatchResult[]> {
-  const targets = [...(!hostId || hostId === localHostId ? [localHostId] : []), ...remoteTargets(hostId).filter((target) => remoteHosts.get(target))];
+/** Those of these hosts on which a revert stopped the run `requestId`, or whose stop marker could not be read ("failed"). */
+async function stoppedTargets(requestId: string, targets: string[]): Promise<DispatchResult[]> {
   const results = await Promise.all(targets.map(async (target): Promise<DispatchResult[]> => {
     try {
       return await usageStore.isRunStopped(requestId, target) ? [{ target, result: "stopped" }] : [];
@@ -1233,6 +1233,7 @@ async function handleApi(request: import("node:http").IncomingMessage, response:
     void iconCache.refresh();
     return json(response, 202, { icons });
   }
+  const revisions = { usage: usageStore.revision, cursor: cursorUsageStore.revision };
   const config = await loadConfig();
   if (url.pathname === "/api/v1/appearance/icons") {
     if (request.method === "GET") {
@@ -1275,14 +1276,14 @@ async function handleApi(request: import("node:http").IncomingMessage, response:
     const { range, usage } = await buildUsage(url, config);
     return json(response, 200, { version: buildInfo.version, apiVersion: 1, serverNow: new Date().toISOString(), timezone: usageTimezone, from: range.from, to: range.to, usage });
   }
-  if (request.method === "GET" && url.pathname === "/api/v1/dashboard") return json(response, 200, await dashboard(url, config));
+  if (request.method === "GET" && url.pathname === "/api/v1/dashboard") return json(response, 200, await dashboard(url, config, revisions));
   if (request.method === "POST" && url.pathname === "/api/v1/usage/refresh") {
     const range = localDateRange(2, usageTimezone);
     const requestId = randomUUID();
     logHotLocal(requestId, `API receipt httpId=${httpId} requestId=${requestId} range=${range.from}..${range.to}`);
     queueLocalHot(false, { httpId, requestId });
     // A 202 means every remote host has the refresh in its queue on disk. The local refresh runs either way.
-    const failure = dispatchFailure(await dispatchRemoteCommand({ requestId, category: "hot", from: range.from, to: range.to, mode: "online" }, httpId));
+    const failure = dispatchFailure(await dispatchRemoteCommand({ requestId, category: "hot", from: range.from, to: range.to, mode: "online" }, httpId, remoteTargets()));
     if (failure) return json(response, failure.status, failure.body);
     return json(response, 202, { accepted: true, category: "hot", from: range.from, to: range.to });
   }
@@ -1298,18 +1299,23 @@ async function handleApi(request: import("node:http").IncomingMessage, response:
     const mode = input.mode === undefined ? "offline" : input.mode;
     if (mode !== "online" && mode !== "offline") return json(response, 400, { error: "mode must be online or offline" });
     if (input.hostId !== undefined && (typeof input.hostId !== "string" || sanitizeHostId(input.hostId) !== input.hostId)) return json(response, 400, { error: "hostId is invalid" });
-    if (input.requestId !== undefined && !isValidRequestId(input.requestId)) return json(response, 400, { error: "requestId must be a non-empty string of at most 128 characters without control characters" });
+    if (input.requestId !== undefined && (!isValidRequestId(input.requestId) || !input.requestId.trim())) return json(response, 400, { error: "requestId must be a non-blank string of at most 128 characters without control characters" });
     // Remote agents name their scheduled runs scheduled-<date>, and the store treats such a run as scheduled.
     if (typeof input.requestId === "string" && input.requestId.startsWith("scheduled-")) return json(response, 400, { error: "requestId must not start with scheduled-" });
     if (isUndoRunId(input.requestId)) return json(response, 400, { error: "requestId must not start with undo:" });
     const requestId = typeof input.requestId === "string" ? input.requestId : randomUUID();
     const hostId = input.hostId as string | undefined;
     const target = hostId || "all";
+    const local = !hostId || hostId === localHostId;
+    // Read once: a host that comes back while the request is checked was not checked, so it is not part of it.
+    const remote = remoteTargets(hostId);
     logColdLocal(requestId, `API receipt httpId=${httpId} target=${target} range=${from}..${to} mode=${mode}`);
     // Checked before anything is queued, so a refused request leaves no host with part of it. A revert may still stop
-    // the run after this; enqueue checks again. Only the caller's own ID can be of an earlier run.
+    // the run after this; enqueue checks again. Only the caller's own ID can be of an earlier run. A host that never
+    // checked in gets a 404 below, whatever marker is there.
     if (input.requestId !== undefined) {
-      const failure = dispatchFailure(await stoppedTargets(requestId, hostId));
+      const known = remoteApiToken ? remote.filter((host) => remoteHosts.get(host)) : [];
+      const failure = dispatchFailure(await stoppedTargets(requestId, [...(local ? [localHostId] : []), ...known]));
       if (failure) {
         logColdLocal(requestId, `API rejected httpId=${httpId} target=${target} error=${failure.body.error}`);
         return json(response, failure.status, { ...failure.body, requestId, runIds: {} });
@@ -1318,7 +1324,7 @@ async function handleApi(request: import("node:http").IncomingMessage, response:
     // The run each host writes this request's usage as: what a revert of it must name.
     const runIds = new Map<string, string>();
     let localAccepted: boolean | undefined;
-    if (!hostId || hostId === localHostId) {
+    if (local) {
       const queued = queueLocalCold(from, to, mode === "offline", requestId);
       const queueResult = queued.result;
       if ("runId" in queued) runIds.set(localHostId, queued.runId);
@@ -1330,16 +1336,17 @@ async function handleApi(request: import("node:http").IncomingMessage, response:
       }
       if (!hostId && (queueResult === "accepted" || queueResult === "duplicate")) localAccepted = true;
     }
-    if (!hostId || hostId !== localHostId) {
-      const results = await dispatchRemoteCommand({ requestId, category: "cold", from, to, mode }, httpId, hostId);
+    const localResult = localAccepted === undefined ? {} : { localAccepted };
+    if (remote.length) {
+      const results = await dispatchRemoteCommand({ requestId, category: "cold", from, to, mode }, httpId, remote);
       // A backfill is accepted only once it is in the queue of the host asked for, or of every host for an all-host request.
       const result = results[0]?.result;
       if (hostId && result === "unknown") return json(response, 404, { error: `Host ${hostId} has not checked in with this dashboard` });
-      for (const outcome of results) if ("runId" in outcome) runIds.set(outcome.target, outcome.runId);
+      for (const outcome of results) if ("runId" in outcome && outcome.runId !== undefined) runIds.set(outcome.target, outcome.runId);
       const failure = dispatchFailure(results);
-      if (failure) return json(response, failure.status, { ...failure.body, requestId, runIds: Object.fromEntries(runIds) });
+      if (failure) return json(response, failure.status, { ...failure.body, requestId, ...localResult, runIds: Object.fromEntries(runIds) });
     }
-    return json(response, 202, { accepted: true, requestId, ...(localAccepted === undefined ? {} : { localAccepted }), category: "cold", from, to, mode, hostId: target, runIds: Object.fromEntries(runIds) });
+    return json(response, 202, { accepted: true, requestId, ...localResult, category: "cold", from, to, mode, hostId: target, runIds: Object.fromEntries(runIds) });
   }
   if (request.method === "POST" && url.pathname === "/api/v1/usage/import") return importCursorUsage(request, response, url, httpId);
   if (request.method === "GET" && url.pathname === "/api/v1/quotas") {

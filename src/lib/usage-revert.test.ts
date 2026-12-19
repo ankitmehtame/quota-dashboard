@@ -3663,6 +3663,10 @@ test("every ingest, revert and replay that changes usage files reports it, and n
     assert.deepEqual(await changes(() => store.revert("newer", { hostIds: [HOST] })), [[6, "5"]]);
     const partway = await changes(() => failing(t, "rename", (path) => path === join(dayDir(root), "raw.json"), () => assert.rejects(store.revert("partway", { hostIds: [HOST], force: true }))));
     assert.equal(partway.length, 1);
+    // One that fails before it changes a file reports a change all the same.
+    const untouched = await folder(dayDir(root));
+    assert.equal((await changes(() => failing(t, "rename", (path) => path === join(dayDir(root), ".pending"), () => store.replayReverts()))).length, 1);
+    assert.deepEqual(await folder(dayDir(root)), untouched);
     const replayed = await changes(() => store.replayReverts());
     assert.equal(replayed.length, 1, "the replay");
     assert.deepEqual(await changes(() => store.replayReverts()), [], "nothing left to replay");
