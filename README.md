@@ -975,7 +975,8 @@ the dashboard's own host fetches too) and Cursor imports stay as they are.
 - A run that is still queued or running on the dashboard's own host returns 409 with
   `activeHosts` and is not stopped. Revert it once it is done, or name another `hostId`.
 - A `hostId` the dashboard does not know returns 404. So does an `undo:` run that it does not
-  have, or that has nothing to undo on the hosts asked for.
+  have, or that holds no saved usage for the hosts asked for. Repeating an undo that is
+  finished returns 200 again.
 - On a 500, the revert may be partly done. If it is in `reverts`, the dashboard retries it.
   Sending the same request again is safe.
 - `abandon: true`, sent with only the `requestId`, gives up on the run's unfinished reverts on
