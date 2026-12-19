@@ -901,11 +901,8 @@ request for one remote host returns 202 only once the command is in that host's 
 404 if the host has never checked in, 429 if its queue is full, and 500 if the queue could
 not be written. A refresh or all-host backfill returns 500 with `failedHosts` when a
 remote host's queue could not be written, or 429 with `fullHosts` when a host's queue is
-full. 500 takes priority over 429, and the body lists both kinds of host. The request is
-still queued everywhere else. Retry a backfill only where it was not queued, with one
-request per host that has its `hostId` and the same `requestId`: the listed hosts, and the
-dashboard's own host if the body has `localAccepted: false`. Hosts that have not checked in
-for 7 days are skipped and not listed.
+full. 500 takes priority over 429, and the body lists both kinds of host. Hosts that have
+not checked in for 7 days are skipped and not listed.
 
 A backfill's response names in `runIds`, as `{ "<hostId>": "<run ID>" }`, the run each host
 that took the request writes its usage as. That is the `requestId`, or the ID of an earlier
@@ -913,14 +910,20 @@ request for the same range and mode that is still queued there (on the dashboard
 host, also one that is running) and now covers both. An error that lists hosts has it too,
 for the hosts that did take the request. A host that is in both `failedHosts` and `runIds`
 saved the request as part of that run, but whether the run was reverted meanwhile could not
-be read: retry it like the others.
+be read.
+
+To retry a backfill after a 500 or 429 that lists hosts, look at `runIds`. If it is empty,
+nothing was queued on any host: send the same request again. If not, send one request with
+its `hostId` for each listed host, and for the dashboard's own host if the body has
+`localAccepted: false`. Keep the `requestId`, range and mode. Use a `requestId` again only
+for such a retry: a remote host that still has work under that ID, a refresh included,
+keeps that work as it is, whatever the new request asks for.
 
 A `requestId` whose run was reverted on any of the hosts asked for, the dashboard's own
 included, returns 409 with `stoppedHosts`, since that host's usage would be dropped. It is
 refused before anything is queued on any host, so retry with a new `requestId`. If the
 revert comes while the request is being queued, some hosts may have taken it: `runIds` lists
-them. If it cannot be read whether a run was reverted, the request returns 500 with
-`failedHosts`, also before anything is queued.
+them. A host on which it cannot be read whether a run was reverted is in `failedHosts`.
 
 Analytics queries share pacing across hot and cold work and retry 429s with bounded
 backoff. Long ranges may take many minutes; failed dates remain eligible for retry.

@@ -670,13 +670,13 @@ test("a backfill whose run was reverted on a remote host returns 409, and a reve
     const partly = await backfill({ requestId: "all-run" });
     assert.equal(partly.status, 500);
     assert.deepEqual(await partly.json(), { error: "Command could not be queued for desk and found a full queue on busy", failedHosts: ["desk"], fullHosts: ["busy"], stoppedHosts: [], requestId: "all-run", localAccepted: true, runIds: { "local-box": "all-run", laptop: "new-run" } });
-    // A retry under the same ID reaches the host that failed.
+    // A retry under the same ID reaches the host that failed, and is merged there too.
     await rm(deskFile, { recursive: true });
     await rename(`${deskFile}.kept`, deskFile);
-    const retried = await backfill({ requestId: "all-run", hostId: "desk", to: "2026-08-12" });
+    const retried = await backfill({ requestId: "all-run", hostId: "desk" });
     assert.equal(retried.status, 202);
-    assert.deepEqual(((await retried.json()) as { runIds: unknown }).runIds, { desk: "all-run" });
-    assert.deepEqual(await deskQueue(), ["reverted-run", "all-run"]);
+    assert.deepEqual(((await retried.json()) as { runIds: unknown }).runIds, { desk: "reverted-run" });
+    assert.deepEqual((JSON.parse(await readFile(deskFile, "utf8")) as { commands: Array<{ requestId: string; aliases?: string[] }> }).commands.map(({ requestId, aliases }) => ({ requestId, aliases })), [{ requestId: "reverted-run", aliases: ["all-run"] }]);
     // Names the store or the agents use for their own runs.
     for (const [requestId, error] of [["undo:new-run", "requestId must not start with undo:"], ["scheduled-x", "requestId must not start with scheduled-"]]) {
       const reserved = await backfill({ requestId });
@@ -861,7 +861,11 @@ test("a backfill goes to the hosts it was checked for, and names the run it was 
     const unsettled = await merging;
     assert.equal(unsettled.status, 500);
     assert.deepEqual(await unsettled.json(), { error: "Command joined a run that could not be checked for a revert on desk", failedHosts: ["desk"], fullHosts: [], stoppedHosts: [], requestId: "merged", runIds: { desk: "live" } });
-    assert.match(await readLogs(root), /\[merged\] command failed reason=run-check-failure runId=live /);
+    // The log is written after the response.
+    for (const deadline = Date.now() + 10_000; !(await readLogs(root)).includes("[merged] command failed reason=run-check-failure runId=live ");) {
+      assert.ok(Date.now() < deadline, await readLogs(root));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
 
     // An error about another host also says when this one did not take the request.
     let status = 202;

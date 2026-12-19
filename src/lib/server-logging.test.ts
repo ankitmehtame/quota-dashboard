@@ -309,13 +309,16 @@ printf '{"daily":[]}\n'
     },
   });
   try {
-    const backfill = () => fetch(`http://127.0.0.1:${server.port}/api/v1/usage/cold`, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ from: day, to: day, requestId: "stopped-request", hostId: "local-box" }),
+    const backfill = (requestId = "stopped-request") => fetch(`http://127.0.0.1:${server.port}/api/v1/usage/cold`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ from: day, to: day, requestId, hostId: "local-box" }),
     });
     const accepted = await backfill();
     assert.equal(accepted.status, 202);
     assert.deepEqual(((await accepted.json()) as { runIds: unknown }).runIds, { "local-box": "stopped-request" });
     await waitFor(async () => (await readLog(server.logs)).includes("[stopped-request] job start"), 10_000, "job start", async () => readLog(server.logs));
+    const joined = await backfill("joining-request");
+    assert.equal(joined.status, 202);
+    assert.deepEqual(((await joined.json()) as { runIds: unknown }).runIds, { "local-box": "stopped-request" }, "a request for the same range joins the running job");
     const data = join(server.root, "usage");
     await mkdir(stopped(data), { recursive: true });
     await writeFile(join(stopped(data), "reverted.json"), JSON.stringify({ revertedAt: new Date().toISOString() }));
