@@ -16,7 +16,7 @@ import { createQuotaCache } from "./lib/quota-cache.js";
 import { createIconCache, isIconId, isIconSlug } from "./lib/provider-icons.js";
 import { resolveOpenRouterKeys, resolveOpenRouterUsageSelection } from "./lib/openrouter.js";
 import { filterUsageRecords, summarizeUsage } from "./lib/usage.js";
-import { DateBusyError, FilesystemUsageStore, isUndoRunId } from "./lib/usage-store.js";
+import { DateBusyError, FilesystemUsageStore, RevertAbandoningError, isUndoRunId } from "./lib/usage-store.js";
 import { createHotRunLedger } from "./lib/hot-run-read.js";
 import { createRemoteUsagePersistence, type RemoteStoreOutcome } from "./lib/remote-usage-persistence.js";
 import { OpenRouterUsageStore } from "./lib/openrouter-usage-store.js";
@@ -237,7 +237,7 @@ type DashboardValue = {
   usage: Record<string, unknown>;
 };
 
-type RequestBody = { icons?: unknown; slug?: unknown; colors?: unknown; enabled?: unknown; order?: unknown; hostId?: unknown; from?: unknown; to?: unknown; mode?: unknown; requestId?: unknown };
+type RequestBody = { icons?: unknown; slug?: unknown; colors?: unknown; enabled?: unknown; order?: unknown; hostId?: unknown; from?: unknown; to?: unknown; mode?: unknown; requestId?: unknown; skipConflicts?: unknown; force?: unknown; abandon?: unknown };
 
 async function loadConfig(): Promise<AppConfig> {
   let config: AppConfig;
@@ -1050,6 +1050,78 @@ async function stoppedTargets(requestId: string, targets: string[]): Promise<Dis
   return results.flat();
 }
 
+const runLocks = new Map<string, Promise<unknown>>();
+
+/** Runs one at a time per run ID: a backfill's check and queueing, and a revert's check of the local queue and the revert. */
+async function withRunLock<T>(runId: string, run: () => Promise<T>): Promise<T> {
+  const current = (runLocks.get(runId) ?? Promise.resolve()).catch(() => undefined).then(run);
+  runLocks.set(runId, current);
+  try {
+    return await current;
+  } finally {
+    if (runLocks.get(runId) === current) runLocks.delete(runId);
+  }
+}
+
+/** GET /api/v1/usage/cold/snapshots: the runs that can be reverted, and the reverts not finished yet. */
+async function listColdSnapshots(request: import("node:http").IncomingMessage, response: import("node:http").ServerResponse): Promise<void> {
+  if (!sameOrigin(request)) return json(response, 403, { error: "Forbidden" });
+  const { runs, reverts, unreadable } = await usageStore.listSnapshots();
+  return json(response, 200, {
+    runs: runs.map(({ runId, ...run }) => ({ requestId: runId, ...run })),
+    reverts: reverts.map(({ runId, hostIds, skipConflicts, force, attempts, abandoning, stuck }) => ({ requestId: runId, hostIds, skipConflicts, force: force === true, attempts, abandoning: abandoning === true, stuck: stuck === true })),
+    unreadable,
+  });
+}
+
+/** POST /api/v1/usage/cold/revert: revert a cold run on one host or every host, or give up on a revert of it. */
+async function revertColdRun(request: import("node:http").IncomingMessage, response: import("node:http").ServerResponse, httpId: string): Promise<void> {
+  if (!sameOrigin(request)) return json(response, 403, { error: "Forbidden" });
+  const input = await body(request);
+  const { requestId, hostId } = input;
+  if (!isValidRequestId(requestId) || !requestId.trim()) return json(response, 400, { error: "requestId must be a non-blank string of at most 128 characters without control characters" });
+  if (hostId !== undefined && (typeof hostId !== "string" || sanitizeHostId(hostId) !== hostId)) return json(response, 400, { error: "hostId is invalid" });
+  for (const name of ["skipConflicts", "force", "abandon"] as const) {
+    if (input[name] !== undefined && typeof input[name] !== "boolean") return json(response, 400, { error: `${name} must be true or false` });
+  }
+  const log = (message: string) => dailyLogger.log(`[cold] [revert] [${requestId}] ${message} httpId=${httpId}`);
+  const failed = (error: unknown, what: string) => {
+    log(`${what} failed error=${error instanceof Error ? error.message : String(error)}`);
+    return json(response, 500, { error: `The ${what} did not finish. If it is listed under reverts in /api/v1/usage/cold/snapshots, it is tried again in the background`, requestId });
+  };
+  if (input.abandon === true) {
+    if (hostId !== undefined || input.skipConflicts === true || input.force === true) return json(response, 400, { error: "abandon covers the whole run: send it without hostId, skipConflicts and force" });
+    try {
+      const result = await usageStore.abandonRevert(requestId);
+      log(`abandoned dates=${result.abandoned.length} unreadable=${result.unreadable.length}`);
+      return json(response, 200, { requestId, ...result });
+    } catch (error) {
+      return failed(error, "abandon");
+    }
+  }
+  const captured = await usageStore.snapshotHostIds(requestId);
+  // Nothing is ever written under an undo run's ID, so it is only on the hosts it saved dates of. Any other run may still
+  // be collecting, or have its command out, on a host it has written nothing on yet: it is stopped on every one.
+  const known = new Set(isUndoRunId(requestId) ? captured : [...captured, ...await knownHostIds()]);
+  if (hostId !== undefined ? !known.has(hostId) : known.size === 0) return json(response, 404, { error: hostId !== undefined && !isUndoRunId(requestId) ? `Host ${hostId} is not known to this dashboard` : "There is no such undo run", requestId });
+  const hostIds = hostId !== undefined ? [hostId] : [...known].sort();
+  return withRunLock(requestId, async () => {
+    // Its remaining dates would all be dropped, and requests for the same range that join it would be lost with them.
+    if (hostIds.includes(localHostId) && [...localColdJobIds.values()].includes(requestId)) {
+      log("refused reason=local-job-active");
+      return json(response, 409, { error: `The run is still queued or running on ${localHostId}; revert it once it is done`, requestId, activeHosts: [localHostId] });
+    }
+    try {
+      const { refused, ...result } = await usageStore.revert(requestId, { hostIds, skipConflicts: input.skipConflicts === true, force: input.force === true });
+      log(`${refused ? "refused reason=conflicts" : "done"} hosts=${hostIds.join(",")} restored=${result.restored.length} conflicts=${result.conflicts.length} skipped=${result.skipped.length} busy=${result.busy.length} missing=${result.missing.length}${result.undoRunIds.length ? ` undoRuns=${result.undoRunIds.join(",")}` : ""}`);
+      return json(response, refused ? 409 : 200, { ...(refused ? { error: "Some dates were written again since the run. Nothing was restored; the run is stopped" } : {}), requestId, stoppedHosts: hostIds, ...result });
+    } catch (error) {
+      if (error instanceof RevertAbandoningError) return json(response, 409, { error: "A revert of this run is being abandoned; try again once that is done", requestId });
+      return failed(error, "revert");
+    }
+  });
+}
+
 /** Ask an always-on agent to fetch its commands now. Best effort: the command waits in the queue either way. */
 async function wakeRemoteHost(hostId: string, requestId: string, category: string): Promise<void> {
   const triggerUrl = remoteHosts.get(hostId)?.triggerUrl;
@@ -1238,6 +1310,8 @@ async function handleApi(request: import("node:http").IncomingMessage, response:
     void iconCache.refresh();
     return json(response, 202, { icons });
   }
+  if (request.method === "GET" && url.pathname === "/api/v1/usage/cold/snapshots") return listColdSnapshots(request, response);
+  if (request.method === "POST" && url.pathname === "/api/v1/usage/cold/revert") return revertColdRun(request, response, httpId);
   const revisions = { usage: usageStore.revision, cursor: cursorUsageStore.revision };
   const config = await loadConfig();
   if (url.pathname === "/api/v1/appearance/icons") {
@@ -1315,43 +1389,46 @@ async function handleApi(request: import("node:http").IncomingMessage, response:
     // Read once: a host that comes back while the request is checked was not checked, so it is not part of it.
     const remote = remoteTargets(hostId);
     logColdLocal(requestId, `API receipt httpId=${httpId} target=${target} range=${from}..${to} mode=${mode}`);
-    // Checked before anything is queued, so a refused request leaves no host with part of it. A revert may still stop
-    // the run after this; enqueue checks again. Only the caller's own ID can be of an earlier run. A host that never
-    // checked in gets a 404 below, whatever marker is there.
-    if (input.requestId !== undefined) {
-      const known = remoteApiToken ? remote.filter((host) => remoteHosts.get(host)) : [];
-      const failure = dispatchFailure(await stoppedTargets(requestId, [...(local ? [localHostId] : []), ...known]));
-      if (failure) {
-        logColdLocal(requestId, `API rejected httpId=${httpId} target=${target} error=${failure.body.error}`);
-        return json(response, failure.status, { ...failure.body, requestId, runIds: {} });
+    // A revert of this run waits until it is queued, and then finds the local job; or it goes first, and the check sees it.
+    return withRunLock(requestId, async () => {
+      // Checked before anything is queued, so a refused request leaves no host with part of it. A revert may still stop
+      // the run after this; enqueue checks again. Only the caller's own ID can be of an earlier run. A host that never
+      // checked in gets a 404 below, whatever marker is there.
+      if (input.requestId !== undefined) {
+        const known = remoteApiToken ? remote.filter((host) => remoteHosts.get(host)) : [];
+        const failure = dispatchFailure(await stoppedTargets(requestId, [...(local ? [localHostId] : []), ...known]));
+        if (failure) {
+          logColdLocal(requestId, `API rejected httpId=${httpId} target=${target} error=${failure.body.error}`);
+          return json(response, failure.status, { ...failure.body, requestId, runIds: {} });
+        }
       }
-    }
-    // The run each host writes this request's usage as: what a revert of it must name.
-    const runIds = new Map<string, string>();
-    let localAccepted: boolean | undefined;
-    if (local) {
-      const queued = queueLocalCold(from, to, mode === "offline", requestId);
-      const queueResult = queued.result;
-      if ("runId" in queued) runIds.set(localHostId, queued.runId);
-      if (queueResult === "shutdown") return json(response, 503, { error: "Server is shutting down" });
-      if (queueResult === "full") {
-        logColdLocal(requestId, `local enqueue rejected reason=full range=${from}..${to} mode=${mode}`);
-        if (hostId === localHostId) return json(response, 429, { error: "Local cold backfill queue is full" });
-        localAccepted = false;
+      // The run each host writes this request's usage as: what a revert of it must name.
+      const runIds = new Map<string, string>();
+      let localAccepted: boolean | undefined;
+      if (local) {
+        const queued = queueLocalCold(from, to, mode === "offline", requestId);
+        const queueResult = queued.result;
+        if ("runId" in queued) runIds.set(localHostId, queued.runId);
+        if (queueResult === "shutdown") return json(response, 503, { error: "Server is shutting down" });
+        if (queueResult === "full") {
+          logColdLocal(requestId, `local enqueue rejected reason=full range=${from}..${to} mode=${mode}`);
+          if (hostId === localHostId) return json(response, 429, { error: "Local cold backfill queue is full" });
+          localAccepted = false;
+        }
+        if (!hostId && (queueResult === "accepted" || queueResult === "duplicate")) localAccepted = true;
       }
-      if (!hostId && (queueResult === "accepted" || queueResult === "duplicate")) localAccepted = true;
-    }
-    const localResult = localAccepted === undefined ? {} : { localAccepted };
-    if (remote.length) {
-      const results = await dispatchRemoteCommand({ requestId, category: "cold", from, to, mode }, httpId, remote);
-      // A backfill is accepted only once it is in the queue of the host asked for, or of every host for an all-host request.
-      const result = results[0]?.result;
-      if (hostId && result === "unknown") return json(response, 404, { error: `Host ${hostId} has not checked in with this dashboard` });
-      for (const outcome of results) if ("runId" in outcome && outcome.runId !== undefined) runIds.set(outcome.target, outcome.runId);
-      const failure = dispatchFailure(results);
-      if (failure) return json(response, failure.status, { ...failure.body, requestId, ...localResult, runIds: Object.fromEntries(runIds) });
-    }
-    return json(response, 202, { accepted: true, requestId, ...localResult, category: "cold", from, to, mode, hostId: target, runIds: Object.fromEntries(runIds) });
+      const localResult = localAccepted === undefined ? {} : { localAccepted };
+      if (remote.length) {
+        const results = await dispatchRemoteCommand({ requestId, category: "cold", from, to, mode }, httpId, remote);
+        // A backfill is accepted only once it is in the queue of the host asked for, or of every host for an all-host request.
+        const result = results[0]?.result;
+        if (hostId && result === "unknown") return json(response, 404, { error: `Host ${hostId} has not checked in with this dashboard` });
+        for (const outcome of results) if ("runId" in outcome && outcome.runId !== undefined) runIds.set(outcome.target, outcome.runId);
+        const failure = dispatchFailure(results);
+        if (failure) return json(response, failure.status, { ...failure.body, requestId, ...localResult, runIds: Object.fromEntries(runIds) });
+      }
+      return json(response, 202, { accepted: true, requestId, ...localResult, category: "cold", from, to, mode, hostId: target, runIds: Object.fromEntries(runIds) });
+    });
   }
   if (request.method === "POST" && url.pathname === "/api/v1/usage/import") return importCursorUsage(request, response, url, httpId);
   if (request.method === "GET" && url.pathname === "/api/v1/quotas") {

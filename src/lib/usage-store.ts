@@ -475,6 +475,8 @@ const CAPTURE_DIR = /^cap-(\d+)$/;
 const LEFT_DIR = "left";
 /** Run IDs of undo runs start with this; no ingest may use it. */
 const UNDO_RUN_PREFIX = "undo:";
+/** The room kept in an undo run's ID for its counter. */
+const UNDO_COUNTER_LENGTH = 8;
 /** Errors on which a capture copies a file instead of linking it: no hard links across devices or on this filesystem. */
 const LINK_FALLBACK_CODES = new Set(["EXDEV", "EPERM", "EACCES", "EMLINK", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"]);
 /**
@@ -668,6 +670,34 @@ export type RevertResult = {
    * (stuck), which no replay touches.
    */
   retrying: boolean;
+};
+
+/** What a run left on one host, for the list of runs that can be reverted. */
+export type ListedRunHost = {
+  hostId: string;
+  /** When the run last wrote there, or when it was stopped if it never did. Null when that cannot be read. */
+  lastWriteAt: string | null;
+  prunedAt?: string;
+  /** "stopped": a revert stopped the run here, and not every captured date is restored. "reverted": every one is. */
+  status: "active" | "stopped" | "reverted";
+  /**
+   * The captured dates. "restoring": a revert put the files back and has the last step left. "abandoned": a revert of it
+   * was given up partway. `undoRunId` is the undo run that holds what a forced revert overwrote.
+   */
+  dates: Array<{ date: string; state: "captured" | "restoring" | "restored" | "abandoned"; undoRunId?: string }>;
+  /** Dates whose snapshot was pruned, so they can no longer be restored. */
+  prunedDates: string[];
+};
+
+export type ListedRun = { runId: string; createdAt: string; scheduled: boolean; hosts: ListedRunHost[] };
+
+export type SnapshotList = {
+  /** Newest first. */
+  runs: ListedRun[];
+  /** The revert journal: reverts and abandons not finished yet. */
+  reverts: RevertJournalEntry[];
+  /** Files under `.snapshots` that could not be read, so what they hold is missing from the lists. */
+  unreadable: string[];
 };
 
 type SnapshotHost = { lastWriteAt: string; prunedAt?: string; prunedDates?: string[] };
@@ -2072,11 +2102,13 @@ export class FilesystemUsageStore {
   }
 
   /**
-   * A new undo run for a forced attempt of `runId`'s revert: `undo:<runId>:<time>`, with a counter if that is taken.
-   * The caller holds the snapshot lock.
+   * A new undo run for a forced attempt of `runId`'s revert: `undo:<runId>:<time>`, with a counter if that is taken. A
+   * run ID too long for that, as one of an undo of an undo gets, is replaced by the start of its hash: an ID over the
+   * limit could never be reverted. The caller holds the snapshot lock.
    */
   private async newUndoRun(runId: string): Promise<string> {
-    const base = `${UNDO_RUN_PREFIX}${runId}:${this.now().toISOString()}`;
+    const named = (name: string) => `${UNDO_RUN_PREFIX}${name}:${this.now().toISOString()}`;
+    const base = named(runId).length <= MAX_ID_LENGTH - UNDO_COUNTER_LENGTH ? named(runId) : named(snapshotRunFolder(runId).slice(0, 32));
     for (let n = 1; ; n++) {
       const undoRunId = n === 1 ? base : `${base}:${n}`;
       const undoDir = join(this.dataRoot, SNAPSHOTS_DIR, snapshotRunFolder(undoRunId));
@@ -2506,6 +2538,78 @@ export class FilesystemUsageStore {
    */
   isRunStopped(runId: string, hostId: string): Promise<boolean> {
     return fileExists(join(this.dataRoot, SNAPSHOTS_DIR, snapshotRunFolder(runId), "hosts", hostId, "reverted.json"));
+  }
+
+  /** The hosts a run has a snapshot or a stop marker on. */
+  async snapshotHostIds(runId: string): Promise<string[]> {
+    return (await this.listDirectories(join(this.dataRoot, SNAPSHOTS_DIR, snapshotRunFolder(runId), "hosts"))).filter((hostId) => sanitizeHostId(hostId) === hostId);
+  }
+
+  private async listDirectories(path: string): Promise<string[]> {
+    try {
+      return (await readdir(path, { withFileTypes: true })).filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort();
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") return [];
+      throw error;
+    }
+  }
+
+  /**
+   * Every run with a snapshot or a stop marker, and the reverts not finished yet. Takes no lock, so it answers while a
+   * revert runs; each file is read whole, but the list can show a revert partway. What cannot be read is logged and
+   * named in `unreadable`, and the rest is listed.
+   */
+  async listSnapshots(): Promise<SnapshotList> {
+    const root = join(this.dataRoot, SNAPSHOTS_DIR);
+    const unreadable: string[] = [];
+    const read = async <T>(path: string, reader: (path: string) => Promise<T>): Promise<T | null> => {
+      try {
+        return await reader(join(root, path));
+      } catch (error) {
+        this.log(`Could not list the snapshot file ${path}: ${error instanceof Error ? error.message : String(error)}`);
+        unreadable.push(path);
+        return null;
+      }
+    };
+    const runs: ListedRun[] = [];
+    for (const folder of (await this.listDirectories(root)).filter((name) => /^[0-9a-f]{64}$/.test(name))) {
+      const run = await read(join(folder, "run.json"), async (path) => {
+        const value = await readJsonIfExists(path);
+        if (value === undefined) return null;
+        if (!isObject(value) || typeof value.runId !== "string" || typeof value.createdAt !== "string" || typeof value.scheduled !== "boolean") throw new Error("Invalid snapshot run record");
+        return { runId: value.runId, createdAt: value.createdAt, scheduled: value.scheduled };
+      });
+      if (!run) continue;
+      const hosts: ListedRunHost[] = [];
+      for (const hostId of await read(join(folder, "hosts"), (path) => this.listDirectories(path)) ?? []) {
+        if (sanitizeHostId(hostId) !== hostId) continue;
+        const hostDir = join(folder, "hosts", hostId);
+        const [host, stopped, names] = await Promise.all([
+          read(join(hostDir, "host.json"), readSnapshotHost),
+          read(join(hostDir, "reverted.json"), fileExists),
+          read(hostDir, (path) => this.listDirectories(path)),
+        ]);
+        const pruned = new Set(host?.prunedDates ?? []);
+        const dates = (await Promise.all((names ?? []).filter((name) => isCalendarDate(name) && !pruned.has(name)).map(async (date): Promise<ListedRunHost["dates"]> => {
+          const entry = await read(join(hostDir, date, "entry.json"), readSnapshotEntry);
+          if (!entry) return [];
+          const state = entry.revertPhase === "done" ? "restored" : entry.revertPhase === "files" ? "restoring" : entry.revertPhase ?? "captured";
+          const undoRunId = spentSave(entry);
+          return [{ date, state, ...(undoRunId ? { undoRunId } : {}) }];
+        }))).flat();
+        hosts.push({
+          hostId,
+          lastWriteAt: host?.lastWriteAt ?? null,
+          ...(host?.prunedAt ? { prunedAt: host.prunedAt } : {}),
+          status: !stopped ? "active" : dates.length > 0 && dates.every(({ state }) => state === "restored") ? "reverted" : "stopped",
+          dates,
+          prunedDates: [...pruned].sort(),
+        });
+      }
+      runs.push({ ...run, hosts });
+    }
+    runs.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.runId.localeCompare(b.runId));
+    return { runs, reverts: await read("reverts.json", readJournalFile) ?? [], unreadable: unreadable.sort() };
   }
 
   /**

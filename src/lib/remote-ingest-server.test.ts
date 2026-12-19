@@ -893,3 +893,204 @@ async function readLogs(root: string): Promise<string> {
   const names = await readdir(directory).catch(() => []);
   return (await Promise.all(names.map((name) => readFile(join(directory, name), "utf8")))).join("\n");
 }
+
+type ColdCall = { status: number; body: Record<string, any> };
+
+/** A server with usage stored by "old" and then by "run", on two dates of "laptop"; "desk" has checked in and has none. */
+async function revertServer(env: (root: string) => Promise<{ env?: Record<string, string>; nodeArgs?: string[] }> = async () => ({})) {
+  const root = await mkdtemp(join(tmpdir(), "quota-revert-api-"));
+  const data = join(root, "data", "usage");
+  const day = (ago: number) => new Date(Date.now() - ago * 86_400_000).toISOString().slice(0, 10);
+  const dates = [day(5), day(4)];
+  const usage = (runId: string, date: string, cost: number, ageMs: number) => ({ schemaVersion: 2, hostId: "laptop", date, timezone: "UTC", category: "cold", runId, generatedAt: new Date(Date.now() - ageMs).toISOString(), data: { daily: [{ date, agent: "codex", modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: 1, cost }] }] } });
+  const seeded = new FilesystemUsageStore({ dataRoot: data });
+  for (const date of dates) await seeded.ingest(usage("old", date, 1, 180_000));
+  for (const date of dates) await seeded.ingest(usage("run", date, 5, 120_000));
+  await seeded.ingest(usage("newer", dates[1], 9, 60_000));
+  seeded.close();
+  // Every date is held, so the local scheduler queues nothing.
+  await mkdir(join(data, ".snapshots", "holds"), { recursive: true });
+  await writeFile(join(data, ".snapshots", "holds", "local-box.json"), JSON.stringify({ dates: Array.from({ length: 400 }, (_, offset) => day(offset)) }));
+  await mkdir(join(data, ".remote-hosts"), { recursive: true });
+  await writeFile(join(data, ".remote-hosts", "desk.json"), JSON.stringify({ hostId: "desk", lastSeen: new Date().toISOString(), commands: [] }));
+  const config = join(root, "revert-config.json");
+  await writeFile(config, JSON.stringify({ usageSources: { codex: { enabled: true } }, providers: Object.fromEntries(["codex", "openrouter", "ollama"].map((id) => [id, { enabled: false }])) }));
+  const extra = await env(root);
+  const { base, child, output } = await startServer(root, { REMOTE_API_TOKEN: TOKEN, CONFIG_PATH: config, ...extra.env }, extra.nodeArgs);
+  const call = async (path: string, body?: unknown, headers: Record<string, string> = {}): Promise<ColdCall> => {
+    const response = await fetch(`${base}/api/v1/usage/cold${path}`, body === undefined ? { headers } : { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
+    return { status: response.status, body: await response.json() as Record<string, any> };
+  };
+  return {
+    root, data, dates, output,
+    call,
+    revert: (body: unknown) => call("/revert", body),
+    costs: async () => {
+      const value = await (await fetch(`${base}/api/v1/dashboard?days=10`)).json() as { usage: { records: Array<{ hostId: string; date: string; costUsd: number }> } };
+      return dates.map((date) => value.usage.records.find((record) => record.hostId === "laptop" && record.date === date)?.costUsd);
+    },
+    stop: async () => {
+      await stopServer(child);
+      await rm(root, { recursive: true, force: true });
+    },
+  };
+}
+
+test("a run is listed, refused over a conflict, reverted past it, by force, and its undo run reverted, over HTTP", { timeout: 60_000 }, async () => {
+  const server = await revertServer();
+  const { dates, call, revert, costs } = server;
+  try {
+    const at = (date: string) => ({ hostId: "laptop", date });
+    const listed = async (requestId: string) => (await call("/snapshots")).body.runs.find((run: { requestId: string }) => run.requestId === requestId);
+    const first = await listed("run");
+    assert.deepEqual([first.scheduled, first.hosts.map((host: Record<string, unknown>) => [host.hostId, host.status, host.dates])], [false, [["laptop", "active", dates.map((date) => ({ date, state: "captured" }))]]]);
+    assert.deepEqual(await costs(), [5, 9]);
+
+    const everyHost = ["desk", "laptop", "local-box"];
+    const refused = await revert({ requestId: "run" });
+    assert.equal(refused.status, 409);
+    assert.deepEqual([refused.body.requestId, refused.body.stoppedHosts, refused.body.restored, refused.body.restorable], ["run", everyHost, [], [at(dates[0])]]);
+    assert.deepEqual(refused.body.conflicts.map(({ hostId, date }: Record<string, unknown>) => ({ hostId, date })), [at(dates[1])]);
+    assert.match(refused.body.error, /the run is stopped/);
+    assert.deepEqual(await costs(), [5, 9]);
+    // Stopped on every host, also where it wrote nothing.
+    assert.deepEqual((await listed("run")).hosts.map((host: Record<string, unknown>) => [host.hostId, host.status]), everyHost.map((hostId) => [hostId, "stopped"]));
+    const again = await call("", { requestId: "run", from: dates[0], to: dates[0], hostId: "desk" });
+    assert.deepEqual([again.status, again.body.stoppedHosts], [409, ["desk"]]);
+
+    const skipped = await revert({ requestId: "run", hostId: "laptop", skipConflicts: true });
+    assert.deepEqual([skipped.status, skipped.body.stoppedHosts, skipped.body.restored, skipped.body.undoRunIds], [200, ["laptop"], [at(dates[0])], []]);
+    assert.equal(skipped.body.skipped.length, 1);
+    assert.equal("error" in skipped.body || "refused" in skipped.body, false);
+    assert.deepEqual(await costs(), [1, 9], "the cached dashboard is gone");
+
+    const forced = await revert({ requestId: "run", force: true });
+    assert.deepEqual([forced.status, forced.body.restored], [200, dates.map(at)]);
+    assert.deepEqual(await costs(), [1, 1]);
+    const [undoRunId] = forced.body.undoRunIds;
+    assert.equal((await listed("run")).hosts.find((host: Record<string, unknown>) => host.hostId === "laptop").status, "reverted");
+    // Only where the undo run saved something.
+    const undone = await revert({ requestId: undoRunId });
+    assert.deepEqual([undone.status, undone.body.stoppedHosts, undone.body.restored], [200, ["laptop"], [at(dates[1])]]);
+    assert.deepEqual(await costs(), [1, 9]);
+    assert.deepEqual((await listed(undoRunId)).hosts.map((host: Record<string, unknown>) => host.hostId), ["laptop"]);
+    const log = await readLogs(server.root);
+    assert.match(log, /\[cold\] \[revert\] \[run\] refused reason=conflicts hosts=desk,laptop,local-box restored=0 conflicts=1 /);
+    assert.ok(log.includes(`[cold] [revert] [run] done hosts=desk,laptop,local-box restored=2 conflicts=0 skipped=0 busy=0 missing=0 undoRuns=${undoRunId} `), log);
+  } finally {
+    await server.stop();
+  }
+});
+
+test("a revert of a run that wrote nothing yet stops it on every known host; unknown hosts and undo runs are 404", { timeout: 60_000 }, async () => {
+  const server = await revertServer();
+  const { data, dates, call, revert } = server;
+  try {
+    assert.equal((await call("", { requestId: "waiting", from: dates[0], to: dates[0], hostId: "desk" })).status, 202);
+    const stopped = await revert({ requestId: "waiting" });
+    assert.deepEqual([stopped.status, stopped.body], [200, { requestId: "waiting", stoppedHosts: ["desk", "laptop", "local-box"], restored: [], restorable: [], conflicts: [], skipped: [], busy: [], missing: [], undoRunIds: [], retrying: false }]);
+    assert.deepEqual(JSON.parse(await readFile(join(data, ".remote-hosts", "desk.json"), "utf8")).commands, [], "its queued command is gone");
+    assert.deepEqual([(await revert({ requestId: "run", hostId: "nowhere" })).status, (await revert({ requestId: "undo:none:2026-09-18T12:00:00.000Z" })).status, (await revert({ requestId: "undo:none:2026-09-18T12:00:00.000Z", hostId: "laptop" })).status], [404, 404, 404]);
+    const before = (await call("/snapshots")).body;
+    assert.deepEqual(before.runs.map((run: { requestId: string }) => run.requestId).sort(), ["newer", "old", "run", "waiting"]);
+
+    for (const body of [
+      {}, { requestId: " " }, { requestId: "x".repeat(129) }, { requestId: 7 },
+      { requestId: "run", hostId: "../x" }, { requestId: "run", hostId: "" }, { requestId: "run", hostId: null },
+      { requestId: "run", force: "true" }, { requestId: "run", skipConflicts: 1 }, { requestId: "run", abandon: null },
+      { requestId: "run", abandon: true, hostId: "laptop" }, { requestId: "run", abandon: true, force: true }, { requestId: "run", abandon: true, skipConflicts: true },
+    ]) assert.equal((await revert(body)).status, 400, JSON.stringify(body));
+    const crossSite = { origin: "https://elsewhere.example" };
+    assert.deepEqual([(await call("/revert", { requestId: "run" }, crossSite)).status, (await call("/snapshots", undefined, crossSite)).status], [403, 403]);
+    assert.deepEqual((await call("/snapshots")).body, before, "nothing changed");
+  } finally {
+    await server.stop();
+  }
+});
+
+test("an unfinished revert is listed, blocks a new one while it is being abandoned, and can be abandoned over HTTP", { timeout: 60_000 }, async () => {
+  const server = await revertServer();
+  const { data, dates, call, revert, costs } = server;
+  try {
+    // The date's captured files cannot be read: the revert fails, and stays journaled.
+    const captured = join(runFolder(data, "run"), "hosts", "laptop", dates[0], "entry.json");
+    const entry = await readFile(captured, "utf8");
+    await writeFile(captured, "{");
+    const failed = await revert({ requestId: "run", hostId: "laptop", skipConflicts: true });
+    assert.deepEqual([failed.status, failed.body.requestId], [500, "run"]);
+    assert.match(failed.body.error, /^The revert did not finish/);
+    const list = (await call("/snapshots")).body;
+    assert.deepEqual(list.reverts.map(({ attempts, ...rest }: Record<string, unknown>) => rest), [{ requestId: "run", hostIds: ["laptop"], skipConflicts: true, force: false, abandoning: false, stuck: false }]);
+    assert.equal(list.unreadable.length, 1);
+    assert.match(await readLogs(server.root), /\[cold\] \[revert\] \[run\] revert failed error=/);
+    // Its abandon cannot read the date either, so it stays journaled, and a new revert waits for it.
+    const abandoning = await revert({ requestId: "run", abandon: true });
+    assert.deepEqual([abandoning.status, abandoning.body], [200, { requestId: "run", abandoned: [], unreadable: [{ hostId: "laptop", date: dates[0] }] }]);
+    const blocked = await revert({ requestId: "run" });
+    assert.deepEqual([blocked.status, blocked.body.error], [409, "A revert of this run is being abandoned; try again once that is done"]);
+    assert.equal((await call("/snapshots")).body.reverts[0].abandoning, true);
+    await writeFile(captured, entry);
+    const abandoned = await revert({ requestId: "run", abandon: true });
+    assert.deepEqual([abandoned.status, abandoned.body.unreadable], [200, []]);
+    assert.deepEqual((await call("/snapshots")).body.reverts, []);
+    assert.deepEqual(await costs(), [5, 9]);
+    assert.equal((await revert({ requestId: "run", skipConflicts: true })).status, 200);
+    assert.deepEqual(await costs(), [1, 9]);
+  } finally {
+    await server.stop();
+  }
+});
+
+test("a local run is not reverted while it is queued or running, also when the two requests come together", { timeout: 60_000 }, async () => {
+  let reads!: Awaited<ReturnType<typeof holdReads>>;
+  let gate = "";
+  const server = await revertServer(async (root) => {
+    reads = await holdReads(root);
+    gate = join(root, "cold-gate");
+    const binary = join(root, "gated-stub.sh");
+    await writeFile(binary, `#!/bin/sh\ncase " $* " in *" --offline "*) while [ ! -e "${gate}" ]; do sleep 0.1; done ;; esac\nprintf '{"daily":[]}\\n'\n`);
+    await chmod(binary, 0o700);
+    return { env: { CCUSAGE_BIN: binary }, nodeArgs: reads.args };
+  });
+  const { data, dates, call, revert } = server;
+  try {
+    const backfill = (requestId: string, date: string) => call("", { requestId, from: date, to: date, hostId: "local-box" });
+    const active = (requestId: string) => ({ error: "The run is still queued or running on local-box; revert it once it is done", requestId, activeHosts: ["local-box"] });
+    // The revert comes while the backfill is checked, before it is in the queue.
+    await reads.arm(`stat ${join(runFolder(data, "first"), "hosts", "local-box", "reverted.json")}`);
+    const queueing = backfill("first", dates[0]);
+    await reads.held();
+    const reverting = revert({ requestId: "first" });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await reads.release();
+    assert.equal((await queueing).status, 202);
+    assert.deepEqual(await reverting, { status: 409, body: active("first") });
+    // Queued behind it.
+    assert.equal((await backfill("second", dates[1])).status, 202);
+    assert.deepEqual(await revert({ requestId: "second", hostId: "local-box" }), { status: 409, body: active("second") });
+    assert.deepEqual((await call("/snapshots")).body.runs.map((run: { requestId: string }) => run.requestId).filter((id: string) => id === "first" || id === "second"), [], "not stopped");
+    // On another host it can be.
+    assert.equal((await revert({ requestId: "second", hostId: "desk" })).status, 200);
+
+    // The backfill comes while the run is being reverted, before it is stopped.
+    await writeFile(join(data, ".snapshots", "reverts.json"), JSON.stringify({ reverts: [] }));
+    await reads.arm(`readFile ${join(data, ".snapshots", "reverts.json")}`);
+    const third = revert({ requestId: "third" });
+    await reads.held();
+    const late = backfill("third", dates[0]);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await reads.release();
+    assert.equal((await third).status, 200);
+    const refused = await late;
+    assert.deepEqual([refused.status, refused.body.stoppedHosts], [409, ["local-box"]]);
+
+    await writeFile(gate, "");
+    for (const deadline = Date.now() + 15_000; (await revert({ requestId: "second", hostId: "local-box" })).status !== 200;) {
+      assert.ok(Date.now() < deadline, server.output());
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  } finally {
+    await writeFile(gate, "").catch(() => undefined);
+    await server.stop();
+  }
+});

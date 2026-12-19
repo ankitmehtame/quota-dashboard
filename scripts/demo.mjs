@@ -122,6 +122,7 @@ const server = createServer(async (request, response) => {
         await new Promise((resolve) => setTimeout(resolve, 600));
         return json({ version: 'demo', apiVersion: 1, serverNow: now(), provider: providers[id], quota: { ...quotas[id], fetchedAt: now() } });
       }
+      if (path === '/api/v1/usage/cold/revert') return json({ error: 'Demo only. No usage is reverted.' }, 409);
       if (path === '/api/v1/usage/cold') return json({ error: 'Demo only. No historical collection is started.' }, 409);
       if (path === '/api/v1/usage/import') return json({ error: 'Demo only. No usage is imported.' }, 409);
       if (path === '/api/v1/usage/refresh') {
