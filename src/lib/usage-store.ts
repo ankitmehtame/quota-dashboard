@@ -80,8 +80,9 @@ export type UsageStoreOptions = {
   revertReplayDelayMs?: number;
   /**
    * Called by every revert attempt once the run's stop markers are on disk and before any date changes, to remove what
-   * is still queued for the run on these hosts. No lock of the store is held. A failure is logged and the revert goes
-   * on: the stop marker already keeps out whatever the run still sends.
+   * is still queued for the run on these hosts. An attempt that fails before it gets to the dates calls it too, for the
+   * hosts whose marker is there. No lock of the store is held. A failure is logged and the revert goes on: the stop
+   * marker already keeps out whatever the run still sends.
    */
   onRunStopped?: (runId: string, hostIds: string[]) => Promise<void>;
 };
@@ -1322,18 +1323,20 @@ export class FilesystemUsageStore {
     const { runId, hostIds } = request;
     const runDir = join(this.dataRoot, SNAPSHOTS_DIR, snapshotRunFolder(runId));
     let abandons = 0;
-    const found = await this.withSnapshotLock(async () => {
-      if (!(await this.journalHas(request, replay))) return null;
-      abandons = this.abandons.get(runId) ?? 0;
-      await this.stopRun(runId, runDir, hostIds);
-      return this.revertDates(runDir, hostIds);
-    });
-    if (!found) return null;
+    const stoppedHosts: string[] = [];
+    let found: Awaited<ReturnType<FilesystemUsageStore["revertDates"]>> | null;
     try {
-      await this.onRunStopped?.(runId, hostIds);
-    } catch (error) {
-      this.log(`Could not remove the queued commands of the stopped run ${runId} on ${hostIds.join(", ")}: ${error instanceof Error ? error.message : String(error)}`);
+      found = await this.withSnapshotLock(async () => {
+        if (!(await this.journalHas(request, replay))) return null;
+        abandons = this.abandons.get(runId) ?? 0;
+        await this.stopRun(runId, runDir, hostIds, stoppedHosts);
+        return this.revertDates(runDir, hostIds);
+      });
+    } finally {
+      // Also when the attempt fails here, which every replay may do: the run is stopped on these hosts all the same.
+      if (stoppedHosts.length) await this.reportStopped(runId, stoppedHosts);
     }
+    if (!found) return null;
     const result: RevertResult = { refused: false, restored: [], restorable: [], conflicts: [], skipped: [], busy: [], missing: found.missing, undoRunIds: [], retrying: false };
     const open = found.dates.filter((target) => target.entry.revertPhase !== "done");
     for (const target of found.dates) {
@@ -1725,8 +1728,20 @@ export class FilesystemUsageStore {
     return dates;
   }
 
-  /** Revert step 1. The caller holds the snapshot lock. A stopped host keeps its first `revertedAt`. */
-  private async stopRun(runId: string, runDir: string, hostIds: string[]): Promise<void> {
+  /** Call `onRunStopped`. Never throws. The caller holds no lock. */
+  private async reportStopped(runId: string, hostIds: string[]): Promise<void> {
+    try {
+      await this.onRunStopped?.(runId, hostIds);
+    } catch (error) {
+      this.log(`Could not remove the queued commands of the stopped run ${runId} on ${hostIds.join(", ")}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  /**
+   * Revert step 1. The caller holds the snapshot lock. A stopped host keeps its first `revertedAt`, and goes into
+   * `stopped` once its marker is there, so the caller knows which are if this fails partway.
+   */
+  private async stopRun(runId: string, runDir: string, hostIds: string[], stopped: string[]): Promise<void> {
     const revertedAt = this.now().toISOString();
     await ensurePrivateDirectory(join(this.dataRoot, SNAPSHOTS_DIR));
     await ensurePrivateDirectory(runDir);
@@ -1748,6 +1763,7 @@ export class FilesystemUsageStore {
         throw error;
       });
       if (!isObject(stop) || typeof stop.revertedAt !== "string") await writeJsonFile(hostDir, stopPath, { revertedAt });
+      stopped.push(hostId);
       if (await readSnapshotHost(join(hostDir, "host.json")) === null) await writeJsonFile(hostDir, join(hostDir, "host.json"), { lastWriteAt: revertedAt });
     }
   }

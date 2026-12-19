@@ -218,9 +218,10 @@ export class RemoteHostStore {
    * Change one host's record as a transaction. Changes for a host run one at a time, each on a copy of the record. The
    * copy is written to disk and only then becomes the record everyone else sees, so a failed write changes nothing and
    * no reader ever sees a command, lease or acknowledgement that is not on disk. Returns null for an unknown host when
-   * `create` is false, or when a new host would pass the host limit.
+   * `create` is false, or when a new host would pass the host limit. What `change` passes to `log` is logged once the
+   * copy is in place, so the log never tells of a change that was not made.
    */
-  private transact<T>(hostId: string, create: boolean, change: (draft: RemoteHostRecord) => { result: T; write: boolean } | Promise<{ result: T; write: boolean }>): Promise<T | null> {
+  private transact<T>(hostId: string, create: boolean, change: (draft: RemoteHostRecord, log: (message: string) => void) => { result: T; write: boolean } | Promise<{ result: T; write: boolean }>): Promise<T | null> {
     const previous = this.locks.get(hostId) ?? Promise.resolve();
     const next = previous.catch(() => undefined).then(async (): Promise<T | null> => {
       const existing = this.hosts.get(hostId);
@@ -228,9 +229,11 @@ export class RemoteHostStore {
       if (!existing) this.creating.add(hostId);
       try {
         const draft = existing ? copyRecord(existing) : emptyRecord(hostId);
-        const { result, write } = await change(draft);
+        const messages: string[] = [];
+        const { result, write } = await change(draft, (message) => messages.push(message));
         if (write) await this.write(draft);
         this.hosts.set(hostId, draft);
+        for (const message of messages) this.log(message);
         return result;
       } finally {
         this.creating.delete(hostId);
@@ -372,22 +375,25 @@ export class RemoteHostStore {
    *
    * Whether a run is stopped is asked here, while the host is locked, and a revert calls removeRun only after its stop
    * marker is on disk. So a command queued just before the marker is removed by the removeRun that follows, and one
-   * that comes after the marker sees it: no command of a stopped run stays in the queue, and no request is merged into
-   * one, whichever comes first. If it cannot be asked, the error is thrown and nothing changes.
+   * that comes after the marker sees it: whichever comes first, no request stays merged into a stopped run's command
+   * or is taken for a duplicate of one. Only the queued commands this request matches are asked about, so a marker that
+   * cannot be read fails (and changes nothing for) only the requests it matters to.
    */
   async enqueue(hostId: string, command: RemoteCommand): Promise<EnqueueResult> {
-    const result = await this.transact(hostId, false, async (record): Promise<{ result: EnqueueResult; write: boolean }> => {
-      const isStopped = async (queued: RemoteCommand) => queued.category === "cold" && await this.options.isRunStopped?.(queued.requestId, hostId) === true;
-      if (await isStopped(command)) return { result: "stopped", write: false };
-      const stopped = new Set<string>();
-      for (const queued of record.commands) if (await isStopped(queued)) stopped.add(queued.requestId);
-      const dropped = this.dropStopped(record, stopped);
-      const pruned = this.prune(record) || dropped;
-      if (record.commands.some((queued) => queued.requestId === command.requestId || queued.aliases?.includes(command.requestId))) return { result: "duplicate", write: pruned };
+    const result = await this.transact(hostId, false, async (record, log): Promise<{ result: EnqueueResult; write: boolean }> => {
+      const hasId = (queued: QueuedCommand) => queued.requestId === command.requestId || queued.aliases?.includes(command.requestId) === true;
+      const isSameWork = (queued: QueuedCommand) => queued.deliveries === 0 && queued.category === command.category && queued.from === command.from
+        && queued.to === command.to && queued.mode === command.mode;
+      let pruned = this.prune(record, log);
+      for (const queued of [...record.commands]) {
+        if ((hasId(queued) || isSameWork(queued)) && await this.isStopped(queued, hostId)) pruned = this.dropRun(record, queued.requestId, log) || pruned;
+      }
+      // Asked last: a stop marker is never removed, so a run seen stopped above is seen stopped here too.
+      if (await this.isStopped(command, hostId)) return { result: "stopped", write: pruned };
+      if (record.commands.some(hasId)) return { result: "duplicate", write: pruned };
       // The same work still waiting for its first delivery covers this request too. Its ID is kept, so a retry of it is
       // still a duplicate after the work goes out.
-      const same = record.commands.find((queued) => queued.deliveries === 0 && queued.category === command.category && queued.from === command.from
-        && queued.to === command.to && queued.mode === command.mode);
+      const same = record.commands.find(isSameWork);
       // The newest IDs are kept: a retry is most likely of a recent request. The merged work lives as long as the
       // newest request asks for, so a 202 always means the full wait.
       if (same) {
@@ -407,15 +413,26 @@ export class RemoteHostStore {
   /**
    * Hand out the commands not already out on a lease, and lease them. The lease is on disk before the commands are
    * returned; if it cannot be written the error is thrown and the commands stay due for the next poll.
+   *
+   * A command whose run was stopped is dropped instead, in case the revert could not remove it: the host would do all
+   * the work only to have it refused. If that cannot be asked the command goes out, so a live run is never held back.
    */
   async lease(hostId: string, publisherId?: string): Promise<RemoteCommand[]> {
-    const leased = await this.transact(hostId, false, (record) => {
+    const leased = await this.transact(hostId, false, async (record, log) => {
       // Commands go only to the agent process the record now follows: one replaced since its request was recorded
       // gets none, so it cannot take them from the live process.
       if (publisherId !== undefined && record.publisherId !== publisherId) return { result: [] as RemoteCommand[], write: false };
       const now = this.now();
-      const pruned = this.prune(record);
-      const due = record.commands.filter((command) => !command.leasedUntil || Date.parse(command.leasedUntil) <= now);
+      let pruned = this.prune(record, log);
+      const isDue = (command: QueuedCommand) => !command.leasedUntil || Date.parse(command.leasedUntil) <= now;
+      for (const command of record.commands.filter(isDue)) {
+        const stopped = await this.isStopped(command, hostId).catch((error: unknown) => {
+          log(`[cold] [remote] [${command.requestId}] stop marker not read target=${hostId} error=${error instanceof Error ? error.message : String(error)}`);
+          return false;
+        });
+        if (stopped) pruned = this.dropRun(record, command.requestId, log) || pruned;
+      }
+      const due = record.commands.filter(isDue);
       for (const command of due) {
         command.leasedUntil = new Date(now + COMMAND_LEASE_MS[command.category]).toISOString();
         command.deliveries += 1;
@@ -431,32 +448,45 @@ export class RemoteHostStore {
    * run's stop marker is on disk (see enqueue), and never inside withHost for the same host, whose lock it waits for.
    */
   async removeRun(hostId: string, runId: string): Promise<boolean> {
-    const removed = await this.transact(hostId, false, (record) => {
-      const dropped = this.dropStopped(record, new Set([runId]));
+    const removed = await this.transact(hostId, false, (record, log) => {
+      const dropped = this.dropRun(record, runId, log);
       return { result: dropped, write: dropped };
     });
     return removed === true;
   }
 
-  /** Drop the cold commands of stopped runs. A hot command is never part of a cold run, even with the same ID. */
-  private dropStopped(record: RemoteHostRecord, runIds: Set<string>): boolean {
+  /** removeRun on every one of these hosts, whatever happens on another. Throws at the end, naming each that failed. */
+  async removeRunFrom(hostIds: string[], runId: string): Promise<void> {
+    const outcomes = await Promise.allSettled(hostIds.map((hostId) => this.removeRun(hostId, runId)));
+    const failed = outcomes.flatMap((outcome, index) => outcome.status === "rejected"
+      ? [`${hostIds[index]} (${outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason)})`] : []);
+    if (failed.length) throw new Error(failed.join(", "));
+  }
+
+  /** Whether the command is a cold one whose run was stopped on the host. Hot commands are never stopped. */
+  private async isStopped(command: RemoteCommand, hostId: string): Promise<boolean> {
+    return command.category === "cold" && await this.options.isRunStopped?.(command.requestId, hostId) === true;
+  }
+
+  /** Drop the cold command of a stopped run. A hot command is never part of a cold run, even with the same ID. */
+  private dropRun(record: RemoteHostRecord, runId: string, log: (message: string) => void): boolean {
     const before = record.commands.length;
     record.commands = record.commands.filter((command) => {
-      if (command.category !== "cold" || !runIds.has(command.requestId)) return true;
-      this.log(`[cold] [remote] [${command.requestId}] command dropped target=${record.hostId} reason=run-stopped${command.aliases?.length ? ` merged=${command.aliases.join(",")}` : ""}`);
+      if (command.category !== "cold" || command.requestId !== runId) return true;
+      log(`[cold] [remote] [${command.requestId}] command dropped target=${record.hostId} reason=run-stopped${command.aliases?.length ? ` merged=${command.aliases.join(",")}` : ""}`);
       return false;
     });
     return record.commands.length !== before;
   }
 
   /** Drop expired commands, and ones whose last allowed delivery ran out its lease. Returns whether any were dropped. */
-  private prune(record: RemoteHostRecord): boolean {
+  private prune(record: RemoteHostRecord, log: (message: string) => void): boolean {
     const now = this.now();
     const before = record.commands.length;
     record.commands = record.commands.filter((command) => {
       const expired = Date.parse(command.expiresAt) <= now;
       const exhausted = command.deliveries >= MAX_COMMAND_DELIVERIES && (!command.leasedUntil || Date.parse(command.leasedUntil) <= now);
-      if (expired || exhausted) this.log(`[${command.category}] [remote] [${command.requestId}] command dropped target=${record.hostId} reason=${expired ? "expired" : "delivery-limit"}`);
+      if (expired || exhausted) log(`[${command.category}] [remote] [${command.requestId}] command dropped target=${record.hostId} reason=${expired ? "expired" : "delivery-limit"}`);
       return !expired && !exhausted;
     });
     return record.commands.length !== before;

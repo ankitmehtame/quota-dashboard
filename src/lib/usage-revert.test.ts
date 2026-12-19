@@ -3554,6 +3554,31 @@ test("every attempt of a revert reports the run's stopped hosts once their marke
   });
 });
 
+test("a revert that fails once the run is stopped still reports the stopped hosts, on every replay", async (t) => {
+  const calls: string[][] = [];
+  await withStore(async (store, root) => {
+    await store.ingest(cold("run", [["codex", 5]]));
+    const entry = entryPath(root, "run");
+    const saved = await readFile(entry);
+    await writeFile(entry, "{");
+    await assert.rejects(store.revert("run", { hostIds: [HOST] }), SyntaxError);
+    await store.replayReverts();
+    assert.deepEqual(calls, [[HOST], [HOST]]);
+    assert.equal(await exists(journalPath(root)), true, "still journaled");
+    await writeFile(entry, saved);
+    await store.replayReverts();
+    assert.equal(await exists(journalPath(root)), false);
+    // Stopped on the first host only: that one is reported, and the revert's own error comes out.
+    calls.length = 0;
+    await failing(t, "rename", (path) => path.endsWith(join("laptop-b", "reverted.json")), () => assert.rejects(store.revert("run-2", { hostIds: ["laptop-a", "laptop-b"] }), /rename failed/));
+    assert.deepEqual(calls, [["laptop-a"]]);
+    // Stopped on none: nothing to report.
+    calls.length = 0;
+    await failing(t, "rename", (path) => path.endsWith("reverted.json"), () => assert.rejects(store.revert("run-3", { hostIds: ["laptop-a"] }), /rename failed/));
+    assert.deepEqual(calls, []);
+  }, { onRunStopped: async (_runId, hostIds) => { calls.push([...hostIds]); } });
+});
+
 test("a revert goes on when the run's queued commands cannot be removed, and logs it", async () => {
   await withStore(async (store, root, logs) => {
     await store.ingest(cold("old", [["codex", 1]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
@@ -3587,5 +3612,5 @@ test("a revert removes the run's queued command while the host is uploading, and
     assert.deepEqual(await folder(dayDir(root)), {});
     assert.equal(await hosts.enqueue(HOST, command), "stopped");
     assert.equal(await hosts.enqueue(HOST, { ...command, requestId: "run-2" }), "queued");
-  }, { onRunStopped: async (runId, hostIds) => { for (const hostId of hostIds) await hosts.removeRun(hostId, runId); } });
+  }, { onRunStopped: (runId, hostIds) => hosts.removeRunFrom(hostIds, runId) });
 });

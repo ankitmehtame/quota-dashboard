@@ -64,15 +64,11 @@ function validatedTimezone(value: string): string {
 
 const usageTimezone = validatedTimezone(process.env.USAGE_TIMEZONE?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC");
 const usageDataRoot = resolve(process.env.USAGE_DATA_DIR?.trim() || join(homedir(), ".local", "share", "quota-dashboard", "usage"));
-const usageStore = new FilesystemUsageStore({
+const usageStore: FilesystemUsageStore = new FilesystemUsageStore({
   dataRoot: usageDataRoot,
-  // Every host is tried, whatever happens on another. A revert runs only once the server has started (replayReverts at
-  // the end of this file), so remoteHosts is there and loaded by then.
-  onRunStopped: async (runId, hostIds) => {
-    const failed = (await Promise.allSettled(hostIds.map((hostId) => remoteHosts.removeRun(hostId, runId))))
-      .flatMap((outcome, index) => outcome.status === "rejected" ? [`${hostIds[index]} (${outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason)})`] : []);
-    if (failed.length) throw new Error(failed.join(", "));
-  },
+  // A revert runs only once the server has started (replayReverts at the end of this file), so remoteHosts is there and
+  // loaded by then.
+  onRunStopped: (runId, hostIds) => remoteHosts.removeRunFrom(hostIds, runId),
 });
 const openRouterUsageCollector = new OpenRouterUsageCollector(new OpenRouterUsageStore(join(dirname(usageDataRoot), "openrouter-usage")));
 const cursorUsageStore = new CursorUsageStore(join(dirname(usageDataRoot), "cursor-usage"));

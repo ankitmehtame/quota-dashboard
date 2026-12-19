@@ -901,7 +901,10 @@ request for one remote host returns 202 only once the command is in that host's 
 not be written. A refresh or all-host backfill returns 500 with `failedHosts` when a
 remote host's queue could not be written, or 429 with `fullHosts` when a host's queue is
 full. A `requestId` whose run was reverted on a remote host returns 409 with `stoppedHosts`,
-since that host's usage would be dropped: send a new `requestId`.
+since that host's usage would be dropped. 409 takes priority over 500, and 500 over 429, and
+the body lists all three kinds of host. An all-host request is still queued on every remote
+host not listed, so retry only the listed ones, each with its `hostId`: the `stoppedHosts`
+with a new `requestId`, the others with the same one.
 Analytics queries share pacing across hot and cold work and retry 429s with bounded
 backoff. Long ranges may take many minutes; failed dates remain eligible for retry.
 
