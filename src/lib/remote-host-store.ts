@@ -73,14 +73,22 @@ export type RemoteHostRecord = {
   commands: QueuedCommand[];
 };
 
-/** `coalesced`: merged into the same undelivered work, which still waits for its host, so it is worth a wake. */
-export type EnqueueResult = "queued" | "coalesced" | "duplicate" | "full" | "unknown";
+/**
+ * `coalesced`: merged into the same undelivered work, which still waits for its host, so it is worth a wake.
+ * `stopped`: a cold command whose own run a revert stopped on the host, so everything it sent would be dropped.
+ */
+export type EnqueueResult = "queued" | "coalesced" | "duplicate" | "full" | "unknown" | "stopped";
 
 export type RemoteHostStoreOptions = {
   directory: string;
   now?: () => number;
   maxHosts?: number;
   log?: (message: string) => void;
+  /**
+   * Whether a revert stopped the cold run `requestId` on the host (FilesystemUsageStore.isRunStopped). Called while the
+   * host is locked, so it must not call this store. Without it no run counts as stopped.
+   */
+  isRunStopped?: (requestId: string, hostId: string) => Promise<boolean>;
 };
 
 function emptyRecord(hostId: string): RemoteHostRecord {
@@ -212,7 +220,7 @@ export class RemoteHostStore {
    * no reader ever sees a command, lease or acknowledgement that is not on disk. Returns null for an unknown host when
    * `create` is false, or when a new host would pass the host limit.
    */
-  private transact<T>(hostId: string, create: boolean, change: (draft: RemoteHostRecord) => { result: T; write: boolean }): Promise<T | null> {
+  private transact<T>(hostId: string, create: boolean, change: (draft: RemoteHostRecord) => { result: T; write: boolean } | Promise<{ result: T; write: boolean }>): Promise<T | null> {
     const previous = this.locks.get(hostId) ?? Promise.resolve();
     const next = previous.catch(() => undefined).then(async (): Promise<T | null> => {
       const existing = this.hosts.get(hostId);
@@ -220,7 +228,7 @@ export class RemoteHostStore {
       if (!existing) this.creating.add(hostId);
       try {
         const draft = existing ? copyRecord(existing) : emptyRecord(hostId);
-        const { result, write } = change(draft);
+        const { result, write } = await change(draft);
         if (write) await this.write(draft);
         this.hosts.set(hostId, draft);
         return result;
@@ -361,10 +369,20 @@ export class RemoteHostStore {
   /**
    * Queue a command for a known host. Resolves once the queue is on disk, so a trigger sent next finds it. If the write
    * fails nothing changes and the error is thrown, so a retry is not mistaken for a duplicate.
+   *
+   * Whether a run is stopped is asked here, while the host is locked, and a revert calls removeRun only after its stop
+   * marker is on disk. So a command queued just before the marker is removed by the removeRun that follows, and one
+   * that comes after the marker sees it: no command of a stopped run stays in the queue, and no request is merged into
+   * one, whichever comes first. If it cannot be asked, the error is thrown and nothing changes.
    */
   async enqueue(hostId: string, command: RemoteCommand): Promise<EnqueueResult> {
-    const result = await this.transact(hostId, false, (record): { result: EnqueueResult; write: boolean } => {
-      const pruned = this.prune(record);
+    const result = await this.transact(hostId, false, async (record): Promise<{ result: EnqueueResult; write: boolean }> => {
+      const isStopped = async (queued: RemoteCommand) => queued.category === "cold" && await this.options.isRunStopped?.(queued.requestId, hostId) === true;
+      if (await isStopped(command)) return { result: "stopped", write: false };
+      const stopped = new Set<string>();
+      for (const queued of record.commands) if (await isStopped(queued)) stopped.add(queued.requestId);
+      const dropped = this.dropStopped(record, stopped);
+      const pruned = this.prune(record) || dropped;
       if (record.commands.some((queued) => queued.requestId === command.requestId || queued.aliases?.includes(command.requestId))) return { result: "duplicate", write: pruned };
       // The same work still waiting for its first delivery covers this request too. Its ID is kept, so a retry of it is
       // still a duplicate after the work goes out.
@@ -405,6 +423,30 @@ export class RemoteHostStore {
       return { result: due.map(({ requestId, category, from, to, mode }): RemoteCommand => ({ requestId, category, from, to, mode })), write: due.length > 0 || pruned };
     });
     return leased ?? [];
+  }
+
+  /**
+   * Remove the cold command of a run that a revert stopped on the host, delivered or not, and resolve to whether there
+   * was one. Requests merged into it go with it: their usage would have been written as this run's. Call it once the
+   * run's stop marker is on disk (see enqueue), and never inside withHost for the same host, whose lock it waits for.
+   */
+  async removeRun(hostId: string, runId: string): Promise<boolean> {
+    const removed = await this.transact(hostId, false, (record) => {
+      const dropped = this.dropStopped(record, new Set([runId]));
+      return { result: dropped, write: dropped };
+    });
+    return removed === true;
+  }
+
+  /** Drop the cold commands of stopped runs. A hot command is never part of a cold run, even with the same ID. */
+  private dropStopped(record: RemoteHostRecord, runIds: Set<string>): boolean {
+    const before = record.commands.length;
+    record.commands = record.commands.filter((command) => {
+      if (command.category !== "cold" || !runIds.has(command.requestId)) return true;
+      this.log(`[cold] [remote] [${command.requestId}] command dropped target=${record.hostId} reason=run-stopped${command.aliases?.length ? ` merged=${command.aliases.join(",")}` : ""}`);
+      return false;
+    });
+    return record.commands.length !== before;
   }
 
   /** Drop expired commands, and ones whose last allowed delivery ran out its lease. Returns whether any were dropped. */

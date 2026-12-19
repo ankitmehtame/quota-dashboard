@@ -78,6 +78,12 @@ export type UsageStoreOptions = {
    * Default REVERT_REPLAY_DELAY_MS.
    */
   revertReplayDelayMs?: number;
+  /**
+   * Called by every revert attempt once the run's stop markers are on disk and before any date changes, to remove what
+   * is still queued for the run on these hosts. No lock of the store is held. A failure is logged and the revert goes
+   * on: the stop marker already keeps out whatever the run still sends.
+   */
+  onRunStopped?: (runId: string, hostIds: string[]) => Promise<void>;
 };
 
 /** The wait before the next replay after `attempts` failed ones in a row: `base`, doubled each time, at most the cap. */
@@ -997,6 +1003,7 @@ export class FilesystemUsageStore {
   /** Guards everything under `.snapshots`. Always the innermost lock: never held while waiting for a date lock. */
   private snapshotLock: Promise<unknown> = Promise.resolve();
   private readonly replayDelayMs: number;
+  private readonly onRunStopped: UsageStoreOptions["onRunStopped"];
   /** The next replay of the revert journal, and when it is due. */
   private replayTimer: { timer: NodeJS.Timeout; due: number } | null = null;
   /** The replay running now, if any. */
@@ -1028,6 +1035,7 @@ export class FilesystemUsageStore {
     this.now = options.now || (() => new Date());
     this.log = options.log || ((message) => console.error(message));
     this.replayDelayMs = options.revertReplayDelayMs ?? REVERT_REPLAY_DELAY_MS;
+    this.onRunStopped = options.onRunStopped;
   }
 
   /** Stop scheduling replays of the revert journal. A replay already running finishes. */
@@ -1269,7 +1277,7 @@ export class FilesystemUsageStore {
    *
    * 1. Under the snapshot lock alone, stop the run on every host (reverted.json), so no later write of it can capture a
    *    date: the set of dates to restore is now fixed. Dates listed as pruned, or whose captured files are gone, are
-   *    `missing`.
+   *    `missing`. Then, with no lock held, `onRunStopped` removes the run's queued commands.
    * 2. Take the date locks of the dates still to restore, in ascending order, then the snapshot lock, and hold them
    *    all to the end. An ingest takes one date lock and only then the snapshot lock, so this cannot deadlock.
    * 3. Check every date before changing any. A date written since the capture by something other than this run
@@ -1321,6 +1329,11 @@ export class FilesystemUsageStore {
       return this.revertDates(runDir, hostIds);
     });
     if (!found) return null;
+    try {
+      await this.onRunStopped?.(runId, hostIds);
+    } catch (error) {
+      this.log(`Could not remove the queued commands of the stopped run ${runId} on ${hostIds.join(", ")}: ${error instanceof Error ? error.message : String(error)}`);
+    }
     const result: RevertResult = { refused: false, restored: [], restorable: [], conflicts: [], skipped: [], busy: [], missing: found.missing, undoRunIds: [], retrying: false };
     const open = found.dates.filter((target) => target.entry.revertPhase !== "done");
     for (const target of found.dates) {
@@ -2436,6 +2449,14 @@ export class FilesystemUsageStore {
       await rm(temp, { force: true }).catch(() => undefined);
     }
     return true;
+  }
+
+  /**
+   * True once a revert has stopped the run on the host: every cold write of it there is dropped from then on. Takes no
+   * lock, so it answers at once while a revert runs; the marker appears whole and is never removed.
+   */
+  isRunStopped(runId: string, hostId: string): Promise<boolean> {
+    return fileExists(join(this.dataRoot, SNAPSHOTS_DIR, snapshotRunFolder(runId), "hosts", hostId, "reverted.json"));
   }
 
   /**

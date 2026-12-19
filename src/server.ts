@@ -64,7 +64,16 @@ function validatedTimezone(value: string): string {
 
 const usageTimezone = validatedTimezone(process.env.USAGE_TIMEZONE?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC");
 const usageDataRoot = resolve(process.env.USAGE_DATA_DIR?.trim() || join(homedir(), ".local", "share", "quota-dashboard", "usage"));
-const usageStore = new FilesystemUsageStore({ dataRoot: usageDataRoot });
+const usageStore = new FilesystemUsageStore({
+  dataRoot: usageDataRoot,
+  // Every host is tried, whatever happens on another. A revert runs only once the server has started (replayReverts at
+  // the end of this file), so remoteHosts is there and loaded by then.
+  onRunStopped: async (runId, hostIds) => {
+    const failed = (await Promise.allSettled(hostIds.map((hostId) => remoteHosts.removeRun(hostId, runId))))
+      .flatMap((outcome, index) => outcome.status === "rejected" ? [`${hostIds[index]} (${outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason)})`] : []);
+    if (failed.length) throw new Error(failed.join(", "));
+  },
+});
 const openRouterUsageCollector = new OpenRouterUsageCollector(new OpenRouterUsageStore(join(dirname(usageDataRoot), "openrouter-usage")));
 const cursorUsageStore = new CursorUsageStore(join(dirname(usageDataRoot), "cursor-usage"));
 const MAX_IMPORT_BYTES = 10 * 1024 * 1024;
@@ -196,7 +205,7 @@ function clearRemoteWakeFailure(hostId: string): boolean {
 }
 // Under USAGE_DATA_DIR, so instances with different usage roots never share it. A host ID cannot start with a dot,
 // so the usage store never takes this directory for a host.
-const remoteHosts = new RemoteHostStore({ directory: join(usageDataRoot, ".remote-hosts"), log: (message) => dailyLogger.log(message) });
+const remoteHosts = new RemoteHostStore({ directory: join(usageDataRoot, ".remote-hosts"), log: (message) => dailyLogger.log(message), isRunStopped: (requestId, hostId) => usageStore.isRunStopped(requestId, hostId) });
 await remoteHosts.load();
 /**
  * Orders each hot run's commit (storing its dates, then setting its warning) with the usage API's read of the hot run
@@ -996,7 +1005,7 @@ async function dispatchRemoteCommand(command: RemoteCommand, httpId: string | un
     } catch {
       result = "failed";
     }
-    const reason = result === "duplicate" ? " duplicate=true" : result === "coalesced" ? " coalesced=true" : result === "full" ? " reason=queue-full" : result === "unknown" ? " reason=unknown-host" : result === "failed" ? " reason=write-failure" : "";
+    const reason = result === "duplicate" ? " duplicate=true" : result === "coalesced" ? " coalesced=true" : result === "full" ? " reason=queue-full" : result === "unknown" ? " reason=unknown-host" : result === "stopped" ? " reason=run-stopped" : result === "failed" ? " reason=write-failure" : "";
     dailyLogger.log(`[${category}] [remote] [${requestId}] command ${result === "queued" || result === "coalesced" || result === "duplicate" ? "queued" : "failed"}${reason}${httpId ? ` httpId=${httpId}` : ""} target=${target} range=${from}..${to} mode=${mode}`);
     // Undelivered work merged with this request is woken again too: the wake for it may have been missed.
     if (result === "queued" || result === "coalesced") void wakeRemoteHost(target, requestId, category);
@@ -1006,17 +1015,21 @@ async function dispatchRemoteCommand(command: RemoteCommand, httpId: string | un
 
 /**
  * Why a command did not reach every remote host it was meant for, or null when it did. A write failure is the
- * dashboard's fault (500); a full queue means the host is behind (429). Either way the caller does not get a 202.
+ * dashboard's fault (500); a full queue means the host is behind (429). A run that a revert stopped on a host takes
+ * nothing more there (409), which comes first: a retry under the same request ID can never succeed. Whichever it is, the
+ * caller does not get a 202.
  */
-function remoteDispatchFailure(results: Array<{ target: string; result: RemoteDispatchResult }>): { status: 500 | 429; body: { error: string; failedHosts: string[]; fullHosts: string[] } } | null {
+function remoteDispatchFailure(results: Array<{ target: string; result: RemoteDispatchResult }>): { status: 409 | 500 | 429; body: { error: string; failedHosts: string[]; fullHosts: string[]; stoppedHosts: string[] } } | null {
   const failedHosts = results.filter(({ result }) => result === "failed").map(({ target }) => target);
   const fullHosts = results.filter(({ result }) => result === "full").map(({ target }) => target);
-  if (!failedHosts.length && !fullHosts.length) return null;
+  const stoppedHosts = results.filter(({ result }) => result === "stopped").map(({ target }) => target);
+  if (!failedHosts.length && !fullHosts.length && !stoppedHosts.length) return null;
   const reasons = [
+    ...(stoppedHosts.length ? [`belongs to a run reverted on ${stoppedHosts.join(", ")}`] : []),
     ...(failedHosts.length ? [`could not be queued for ${failedHosts.join(", ")}`] : []),
     ...(fullHosts.length ? [`found a full queue on ${fullHosts.join(", ")}`] : []),
   ];
-  return { status: failedHosts.length ? 500 : 429, body: { error: `Command ${reasons.join(" and ")}`, failedHosts, fullHosts } };
+  return { status: stoppedHosts.length ? 409 : failedHosts.length ? 500 : 429, body: { error: `Command ${reasons.join(" and ")}`, failedHosts, fullHosts, stoppedHosts } };
 }
 
 /** Ask an always-on agent to fetch its commands now. Best effort: the command waits in the queue either way. */

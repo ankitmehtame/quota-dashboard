@@ -601,3 +601,44 @@ test("a remote agent's cached-pricing warning shows on its host until an online 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("a backfill whose run was reverted on a remote host returns 409, and a revert left unfinished removes its command at start", { timeout: 60_000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), "quota-remote-stopped-"));
+  const snapshots = join(root, "data", "usage", ".snapshots");
+  const folder = (runId: string) => join(snapshots, createHash("sha256").update(Buffer.from(runId, "utf16le")).digest("hex"), "hosts", "laptop");
+  const hostFile = join(root, "data", "usage", ".remote-hosts", "laptop.json");
+  const queued = { category: "cold", mode: "offline", queuedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 86_400_000).toISOString(), leasedUntil: null, deliveries: 0 };
+  await mkdir(folder("reverted-run"), { recursive: true });
+  await writeFile(join(folder("reverted-run"), "reverted.json"), JSON.stringify({ revertedAt: new Date().toISOString() }));
+  await writeFile(join(snapshots, "reverts.json"), JSON.stringify({ reverts: [{ runId: "cut-off-run", hostIds: ["laptop"], skipConflicts: false, attempts: 0 }] }));
+  await mkdir(join(root, "data", "usage", ".remote-hosts"), { recursive: true });
+  await writeFile(hostFile, JSON.stringify({ hostId: "laptop", lastSeen: new Date().toISOString(), commands: [
+    { ...queued, requestId: "cut-off-run", from: "2026-08-01", to: "2026-08-02" }, { ...queued, requestId: "live-run", from: "2026-08-03", to: "2026-08-04" },
+  ] }));
+  await writeFile(join(root, "data", "usage", ".remote-hosts", "desk.json"), JSON.stringify({ hostId: "desk", lastSeen: new Date().toISOString(), commands: [] }));
+  const { base, child, output } = await startServer(root, { REMOTE_API_TOKEN: TOKEN });
+  try {
+    const saved = async () => (JSON.parse(await readFile(hostFile, "utf8")) as { commands: Array<{ requestId: string }> }).commands.map((command) => command.requestId);
+    for (const deadline = Date.now() + 10_000; (await saved()).includes("cut-off-run");) {
+      assert.ok(Date.now() < deadline, output());
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.deepEqual(await saved(), ["live-run"]);
+    const backfill = (body: Record<string, unknown>) => fetch(`${base}/api/v1/usage/cold`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ from: "2026-08-10", to: "2026-08-11", ...body }) });
+    const refused = await backfill({ requestId: "reverted-run", hostId: "laptop" });
+    assert.equal(refused.status, 409);
+    assert.deepEqual(await refused.json(), { error: "Command belongs to a run reverted on laptop", failedHosts: [], fullHosts: [], stoppedHosts: ["laptop"], requestId: "reverted-run" });
+    assert.deepEqual(await saved(), ["live-run"]);
+    assert.equal((await backfill({ requestId: "new-run", hostId: "laptop" })).status, 202);
+    assert.deepEqual(await saved(), ["live-run", "new-run"]);
+    // Another host's queue cannot be written at the same time: still 409, since a retry under this ID cannot succeed.
+    await rm(join(root, "data", "usage", ".remote-hosts", "desk.json"));
+    await mkdir(join(root, "data", "usage", ".remote-hosts", "desk.json"));
+    const both = await backfill({ requestId: "reverted-run" });
+    assert.equal(both.status, 409);
+    assert.deepEqual(await both.json(), { error: "Command belongs to a run reverted on laptop and could not be queued for desk", failedHosts: ["desk"], fullHosts: [], stoppedHosts: ["laptop"], requestId: "reverted-run" });
+  } finally {
+    await stopServer(child);
+    await rm(root, { recursive: true, force: true });
+  }
+});
