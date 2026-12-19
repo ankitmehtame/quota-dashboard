@@ -891,21 +891,32 @@ upstream failure is still HTTP 200 with `quota.status` set to `error`. `POST
 /api/v1/usage/refresh` returns 202 after scheduling hot collection. `POST
 /api/v1/usage/cold` accepts JSON `from` and `to` (inclusive YYYY-MM-DD, at most
 370 days), `mode` (`offline` or `online`), and optional `hostId` and `requestId`.
-A `requestId` starting with `scheduled-` returns 400: that prefix is reserved for the
-remote agents' scheduled backfills (`scheduled-<YYYY-MM-DD>`), which take no snapshot of a
-date that held no usage.
+A `requestId` starting with `scheduled-` or `undo:` returns 400. The first prefix is
+reserved for the remote agents' scheduled backfills (`scheduled-<YYYY-MM-DD>`), which take
+no snapshot of a date that held no usage; the second for the undo runs a forced revert saves.
 Its 202 response means queued, not completed; `localAccepted: false` reports a full
 local queue for an all-host request, while a targeted local request returns 429. A
 request for one remote host returns 202 only once the command is in that host's queue:
 404 if the host has never checked in, 429 if its queue is full, and 500 if the queue could
 not be written. A refresh or all-host backfill returns 500 with `failedHosts` when a
 remote host's queue could not be written, or 429 with `fullHosts` when a host's queue is
-full. A `requestId` whose run was reverted on a remote host returns 409 with `stoppedHosts`,
-since that host's usage would be dropped. 409 takes priority over 500, and 500 over 429, and
-the body lists all three kinds of host. An all-host request is still queued on the other
-remote hosts it was sent to, so retry only the listed ones, each with its `hostId`: the
-`stoppedHosts` with a new `requestId`, the others with the same one. Hosts that have not
-checked in for 7 days are skipped and not listed.
+full. 500 takes priority over 429, and the body lists both kinds of host. The request is
+still queued everywhere else, so retry only the listed hosts, each with its `hostId` and the
+same `requestId`. Hosts that have not checked in for 7 days are skipped and not listed.
+
+A backfill's response names in `runIds`, as `{ "<hostId>": "<run ID>" }`, the run each host
+that took the request writes its usage as. That is the `requestId`, or the ID of an earlier
+request for the same range and mode that is still queued there (on the dashboard's own
+host, also one that is running) and now covers both. An error that lists hosts has it too,
+for the hosts that did take the request.
+
+A `requestId` whose run was reverted on any of the hosts asked for, the dashboard's own
+included, returns 409 with `stoppedHosts`, since that host's usage would be dropped. It is
+refused before anything is queued on any host, so retry with a new `requestId`. If the
+revert comes while the request is being queued, some hosts may have taken it: `runIds` lists
+them. If it cannot be read whether a run was reverted, the request returns 500 with
+`failedHosts`, also before anything is queued.
+
 Analytics queries share pacing across hot and cold work and retry 429s with bounded
 backoff. Long ranges may take many minutes; failed dates remain eligible for retry.
 

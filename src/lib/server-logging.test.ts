@@ -233,7 +233,9 @@ printf '{"daily":[]}\n'
       jobId = /scheduler check complete reason=queued jobId=(\S+)/.exec(await readLog(server.logs))?.[1] ?? "";
       return jobId !== "";
     }, 10_000, "scheduled job queued");
-    assert.equal((await cold(scheduledDate, "manual-request")).status, 202);
+    const merged = await cold(scheduledDate, "manual-request");
+    assert.equal(merged.status, 202);
+    assert.deepEqual(((await merged.json()) as { runIds: unknown }).runIds, { "local-box": jobId }, "its usage is written as the job it joined");
     await waitFor(async () => (await readLog(server.logs)).includes(`[manual-request] local enqueue deduplicated jobId=${jobId} upgraded=manual`), 10_000, "upgrade");
 
     await writeFile(join(server.root, "cold-gate"), "open");
@@ -285,7 +287,7 @@ test("the local scheduler leaves held dates empty, and fills a date once its hol
   }
 });
 
-test("a local cold job of a stopped run logs each skipped date with its reason", { timeout: 40_000 }, async () => {
+test("a local backfill of a reverted run is refused, and a job whose run is reverted while it runs logs each skipped date", { timeout: 40_000 }, async () => {
   const day = new Date(Date.now() - 10 * 86_400_000).toISOString().slice(0, 10);
   const stopped = (data: string) => join(data, ".snapshots", createHash("sha256").update(Buffer.from("stopped-request", "utf16le")).digest("hex"), "hosts", "local-box");
   const server = await startServer({
@@ -293,17 +295,35 @@ test("a local cold job of a stopped run logs each skipped date with its reason",
     hotIntervalMs: 60_000,
     coldIntervalMs: 60_000,
     localHostId: "local-box",
-    stub: "#!/bin/sh\nprintf '{\"daily\":[]}\\n'\n",
+    // Cold (offline) runs wait for the gate.
+    stub: `#!/bin/sh
+case " $* " in
+  *" --offline "*) while [ ! -e "$COLD_GATE" ]; do sleep 0.1; done ;;
+esac
+printf '{"daily":[]}\n'
+`,
+    // Every date is held, so the scheduler queues nothing.
     seed: async (data) => {
-      await mkdir(stopped(data), { recursive: true });
-      await writeFile(join(stopped(data), "reverted.json"), JSON.stringify({ revertedAt: new Date().toISOString() }));
+      await mkdir(join(data, ".snapshots", "holds"), { recursive: true });
+      await writeFile(join(data, ".snapshots", "holds", "local-box.json"), JSON.stringify({ dates: Array.from({ length: 60 }, (_, offset) => new Date(Date.now() - offset * 86_400_000).toISOString().slice(0, 10)) }));
     },
   });
   try {
-    const response = await fetch(`http://127.0.0.1:${server.port}/api/v1/usage/cold`, {
+    const backfill = () => fetch(`http://127.0.0.1:${server.port}/api/v1/usage/cold`, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ from: day, to: day, requestId: "stopped-request", hostId: "local-box" }),
     });
-    assert.equal(response.status, 202);
+    const accepted = await backfill();
+    assert.equal(accepted.status, 202);
+    assert.deepEqual(((await accepted.json()) as { runIds: unknown }).runIds, { "local-box": "stopped-request" });
+    await waitFor(async () => (await readLog(server.logs)).includes("[stopped-request] job start"), 10_000, "job start", async () => readLog(server.logs));
+    const data = join(server.root, "usage");
+    await mkdir(stopped(data), { recursive: true });
+    await writeFile(join(stopped(data), "reverted.json"), JSON.stringify({ revertedAt: new Date().toISOString() }));
+    const refused = await backfill();
+    assert.equal(refused.status, 409);
+    assert.deepEqual(await refused.json(), { error: "Command belongs to a run reverted on local-box", failedHosts: [], fullHosts: [], stoppedHosts: ["local-box"], requestId: "stopped-request", runIds: {} });
+    assert.equal((await readLog(server.logs)).match(/\[stopped-request\] local enqueue/g)?.length, 1, "the refused one never reached the queue");
+    await writeFile(join(server.root, "cold-gate"), "open");
     await waitFor(async () => (await readLog(server.logs)).includes(`[stopped-request] day ${day} skipped reason=run-stopped`), 20_000, "skip logged", async () => readLog(server.logs));
     const dayDir = join(server.root, "usage", "local-box", day.slice(0, 4), day.slice(5, 7), day.slice(8, 10));
     assert.equal(await readdir(dayDir).then(() => true, () => false), false, "nothing written");

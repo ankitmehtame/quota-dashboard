@@ -123,8 +123,8 @@ test("a warning write that fails after the run is recorded still takes effect, a
 test("queued commands are on disk before enqueue resolves, and survive a restart", async () => {
   await withStore(async (store, { directory, reopen }) => {
     await store.recordContact(checkIn(), null);
-    assert.equal(await store.enqueue("laptop", hot), "queued");
-    assert.equal(await store.enqueue("laptop", hot), "duplicate");
+    assert.equal((await store.enqueue("laptop", hot)).result, "queued");
+    assert.equal((await store.enqueue("laptop", hot)).result, "duplicate");
     const saved = JSON.parse(await readFile(join(directory, "laptop.json"), "utf8")) as { commands: Array<{ requestId: string }> };
     assert.deepEqual(saved.commands.map((command) => command.requestId), ["hot-1"]);
     const reopened = await reopen();
@@ -168,7 +168,7 @@ test("commands expire by category, and one that keeps failing is dropped after i
 
 test("only known hosts get commands, and new hosts stop at the limit", async () => {
   await withStore(async (store) => {
-    assert.equal(await store.enqueue("ghost", hot), "unknown");
+    assert.equal((await store.enqueue("ghost", hot)).result, "unknown");
     assert.equal(await store.recordContact(checkIn({ hostId: "one" }), null), "recorded");
     assert.equal(await store.touch("two"), true);
     assert.equal(store.full, true);
@@ -197,22 +197,38 @@ test("a command whose write fails is taken back out, so a retry queues it", asyn
     await assert.rejects(store.enqueue("laptop", hot));
     assert.equal(store.get("laptop")!.commands.length, 0);
     await rm(join(directory, "laptop.json"), { recursive: true });
-    assert.equal(await store.enqueue("laptop", hot), "queued");
+    assert.equal((await store.enqueue("laptop", hot)).result, "queued");
   });
 });
 
 test("the same work waiting for its first delivery is not queued twice", async () => {
   await withStore(async (store, { reopen }) => {
     await store.recordContact(checkIn(), null);
-    assert.equal(await store.enqueue("laptop", cold), "queued");
-    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), "coalesced");
+    assert.equal((await store.enqueue("laptop", cold)).result, "queued");
+    assert.equal((await store.enqueue("laptop", { ...cold, requestId: "cold-2" })).result, "coalesced");
     await store.lease("laptop");
     // A retry of the coalesced request is still a duplicate after the work went out, and after a restart.
-    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), "duplicate");
-    assert.equal(await (await reopen()).enqueue("laptop", { ...cold, requestId: "cold-2" }), "duplicate");
+    assert.equal((await store.enqueue("laptop", { ...cold, requestId: "cold-2" })).result, "duplicate");
+    assert.equal((await (await reopen()).enqueue("laptop", { ...cold, requestId: "cold-2" })).result, "duplicate");
     // Once the first is out, a new request for the same range is real new work.
-    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-3" }), "queued");
+    assert.equal((await store.enqueue("laptop", { ...cold, requestId: "cold-3" })).result, "queued");
   });
+});
+
+test("a request learns the run its usage is written as: its own, or the queued one that covers it", async () => {
+  const { stopped, isRunStopped } = stops();
+  await withStore(async (store, { reopen }) => {
+    await store.recordContact(checkIn(), null);
+    assert.deepEqual(await store.enqueue("laptop", cold), { result: "queued", runId: "cold-1" });
+    assert.deepEqual(await store.enqueue("laptop", cold), { result: "duplicate", runId: "cold-1" });
+    assert.deepEqual(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), { result: "coalesced", runId: "cold-1" });
+    await store.lease("laptop");
+    assert.deepEqual(await (await reopen()).enqueue("laptop", { ...cold, requestId: "cold-2" }), { result: "duplicate", runId: "cold-1" }, "a retry after the work went out, and after a restart");
+    stopped.add("cold-1");
+    assert.deepEqual(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), { result: "queued", runId: "cold-2" }, "on its own once that run is stopped");
+    assert.deepEqual(await store.enqueue("laptop", cold), { result: "stopped" });
+    assert.deepEqual(await store.enqueue("ghost", cold), { result: "unknown" });
+  }, undefined, isRunStopped);
 });
 
 test("a concurrent enqueue of the same command waits for the first write, and queues it if that write failed", async () => {
@@ -226,7 +242,7 @@ test("a concurrent enqueue of the same command waits for the first write, and qu
     await assert.rejects(second, "the second does not report a duplicate of a command that never reached disk");
     await rm(join(directory, "laptop.json"), { recursive: true });
     const [third, fourth] = await Promise.all([store.enqueue("laptop", hot), store.enqueue("laptop", hot)]);
-    assert.deepEqual([third, fourth], ["queued", "duplicate"]);
+    assert.deepEqual([third, fourth], [{ result: "queued", runId: "hot-1" }, { result: "duplicate", runId: "hot-1" }]);
   });
 });
 
@@ -261,7 +277,7 @@ test("polls refresh lastSeen in memory every time, but write it at most once a m
 test("a lease that cannot be written hands nothing out, and leaves the command due for the next poll", async () => {
   await withStore(async (store, { directory }) => {
     await store.recordContact(checkIn(), null);
-    assert.equal(await store.enqueue("laptop", hot), "queued");
+    assert.equal((await store.enqueue("laptop", hot)).result, "queued");
     await rm(join(directory, "laptop.json"));
     await mkdir(join(directory, "laptop.json"));
     await assert.rejects(store.lease("laptop"));
@@ -287,14 +303,14 @@ test("a lease running alongside a failed enqueue never hands out the rejected co
 test("merging never stops, and merged work lives as long as the newest request asks", async () => {
   await withStore(async (store, { advance }) => {
     await store.recordContact(checkIn(), null);
-    assert.equal(await store.enqueue("laptop", cold), "queued");
-    for (let index = 0; index < 40; index += 1) assert.equal(await store.enqueue("laptop", { ...cold, requestId: `again-${index}` }), "coalesced");
+    assert.equal((await store.enqueue("laptop", cold)).result, "queued");
+    for (let index = 0; index < 40; index += 1) assert.equal((await store.enqueue("laptop", { ...cold, requestId: `again-${index}` })).result, "coalesced");
     const [only] = store.get("laptop")!.commands;
     assert.equal(store.get("laptop")!.commands.length, 1);
     assert.equal(only.aliases!.length, 16);
     assert.equal(only.aliases!.at(-1), "again-39");
     advance(COMMAND_TTL_MS.cold - 60_000);
-    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "late" }), "coalesced");
+    assert.equal((await store.enqueue("laptop", { ...cold, requestId: "late" })).result, "coalesced");
     advance(120_000);
     assert.deepEqual((await store.lease("laptop")).map((command) => command.requestId), ["cold-1"], "still queued past the first request's 7 days");
   });
@@ -517,11 +533,11 @@ test("a cold command of a stopped run is not queued; a hot one with its ID is, a
     await store.recordContact(checkIn(), null);
     await store.recordContact(checkIn({ hostId: "desk" }), null);
     stopped.add("cold-1");
-    assert.equal(await store.enqueue("laptop", cold), "stopped");
+    assert.equal((await store.enqueue("laptop", cold)).result, "stopped");
     assert.deepEqual(ids(store), []);
-    assert.equal(await store.enqueue("laptop", { ...hot, requestId: "cold-1" }), "queued");
-    assert.equal(await store.enqueue("desk", cold), "queued");
-    assert.equal(await store.enqueue("ghost", cold), "unknown");
+    assert.equal((await store.enqueue("laptop", { ...hot, requestId: "cold-1" })).result, "queued");
+    assert.equal((await store.enqueue("desk", cold)).result, "queued");
+    assert.equal((await store.enqueue("ghost", cold)).result, "unknown");
   }, undefined, isRunStopped);
 });
 
@@ -530,14 +546,14 @@ test("a request is never merged into a stopped run's command, nor a duplicate of
   await withStore(async (store, { reopen }) => {
     await store.recordContact(checkIn(), null);
     await store.enqueue("laptop", cold);
-    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), "coalesced");
+    assert.equal((await store.enqueue("laptop", { ...cold, requestId: "cold-2" })).result, "coalesced");
     // Stopped, and its command not removed yet.
     stopped.add("cold-1");
-    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), "queued", "its own ID was merged into the stopped run");
+    assert.equal((await store.enqueue("laptop", { ...cold, requestId: "cold-2" })).result, "queued", "its own ID was merged into the stopped run");
     assert.deepEqual(ids(store), ["cold:cold-2"]);
-    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-3" }), "coalesced", "into the live one");
+    assert.equal((await store.enqueue("laptop", { ...cold, requestId: "cold-3" })).result, "coalesced", "into the live one");
     stopped.add("cold-2");
-    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-4" }), "queued", "the same work, but only a stopped run has it");
+    assert.equal((await store.enqueue("laptop", { ...cold, requestId: "cold-4" })).result, "queued", "the same work, but only a stopped run has it");
     assert.deepEqual(ids(await reopen()), ["cold:cold-4"]);
   }, undefined, isRunStopped);
 });
@@ -550,7 +566,7 @@ test("a stopped command dropped by a request that queues nothing itself is gone 
     await store.enqueue("laptop", { ...cold, requestId: "cold-2", to: "2026-08-30" });
     stopped.add("cold-1");
     // The stopped run has the same work, and a live command the same ID.
-    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), "duplicate");
+    assert.equal((await store.enqueue("laptop", { ...cold, requestId: "cold-2" })).result, "duplicate");
     assert.deepEqual([ids(store), ids(await reopen())], [["cold:cold-2"], ["cold:cold-2"]]);
   }, undefined, isRunStopped);
 });
@@ -566,7 +582,7 @@ test("an enqueue waiting behind the host's lock sees a run stopped meanwhile", a
     stopped.add("cold-1");
     release();
     await upload;
-    assert.equal(await waiting, "stopped");
+    assert.equal((await waiting).result, "stopped");
     assert.deepEqual(ids(store), []);
   }, undefined, isRunStopped);
 });
@@ -583,7 +599,7 @@ test("a command that passed the check just before its run was stopped is removed
   await withStore(async (store) => {
     hosts = store;
     await store.recordContact(checkIn(), null);
-    assert.equal(await store.enqueue("laptop", cold), "queued");
+    assert.equal((await store.enqueue("laptop", cold)).result, "queued");
     assert.equal(await removal, true);
     assert.deepEqual(ids(store), []);
   }, undefined, isRunStopped);
@@ -598,10 +614,10 @@ test("a run stopped while its own retry is being checked is not queued again", a
     await store.lease("laptop");
     // The first answer is still "not stopped"; the marker lands right after it.
     armed = true;
-    assert.equal(await store.enqueue("laptop", cold), "stopped");
+    assert.equal((await store.enqueue("laptop", cold)).result, "stopped");
     // Also when the queued command is already seen stopped. It stays for the revert's own removal, which waits behind
     // this, or for the next poll: refusing a request changes nothing.
-    assert.equal(await store.enqueue("laptop", cold), "stopped");
+    assert.equal((await store.enqueue("laptop", cold)).result, "stopped");
     assert.deepEqual([ids(store), ids(await reopen())], [["cold:cold-1"], ["cold:cold-1"]]);
   }, undefined, isRunStopped);
 });
@@ -618,7 +634,7 @@ test("a request of a stopped run is refused as such when the queue cannot be wri
     await rm(join(directory, "laptop.json"));
     await mkdir(join(directory, "laptop.json"));
     // There is a command of its run to drop and an expired hot one to prune, and neither is touched.
-    assert.equal(await store.enqueue("laptop", cold), "stopped");
+    assert.equal((await store.enqueue("laptop", cold)).result, "stopped");
     assert.deepEqual([store.get("laptop"), logs], [before, []]);
   }, undefined, isRunStopped);
 });
@@ -631,7 +647,7 @@ test("an expired command's unreadable stop marker blocks nothing", async () => {
     await store.enqueue("laptop", cold);
     advance(COMMAND_TTL_MS.cold);
     unreadable = true;
-    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), "queued", "the same work");
+    assert.equal((await store.enqueue("laptop", { ...cold, requestId: "cold-2" })).result, "queued", "the same work");
     assert.deepEqual(ids(store), ["cold:cold-2"]);
   }, undefined, isRunStopped);
 });
@@ -645,7 +661,7 @@ test("a clock set back during the check does not keep a stopped run's expired co
     stopped.add("cold-1");
     advance(COMMAND_TTL_MS.cold);
     setBack = () => advance(-1);
-    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), "queued", "the same work");
+    assert.equal((await store.enqueue("laptop", { ...cold, requestId: "cold-2" })).result, "queued", "the same work");
     assert.deepEqual(ids(store), ["cold:cold-2"]);
   }, undefined, isRunStopped);
 });
@@ -657,8 +673,8 @@ test("a stop marker that cannot be read blocks only the requests that match its 
     await store.recordContact(checkIn(), null);
     await store.enqueue("laptop", cold);
     unreadable = true;
-    assert.equal(await store.enqueue("laptop", hot), "queued");
-    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2", to: "2026-08-30" }), "queued", "other work");
+    assert.equal((await store.enqueue("laptop", hot)).result, "queued");
+    assert.equal((await store.enqueue("laptop", { ...cold, requestId: "cold-2", to: "2026-08-30" })).result, "queued", "other work");
     await assert.rejects(store.enqueue("laptop", { ...cold, requestId: "cold-3" }), /ENOTDIR/, "the same work");
     assert.deepEqual(ids(store), ["cold:cold-1", "hot:hot-1", "cold:cold-2"]);
   }, undefined, isRunStopped);
@@ -681,9 +697,9 @@ test("a request covered by a run that is stopped before that is saved is queued 
       await store.recordContact(checkIn(), null);
       await store.enqueue("laptop", cold);
       // Merged before: the request is a retry, so it is a duplicate rather than merged now.
-      if (merged) assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), "coalesced");
+      if (merged) assert.equal((await store.enqueue("laptop", { ...cold, requestId: "cold-2" })).result, "coalesced");
       armed = true;
-      assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), "queued");
+      assert.equal((await store.enqueue("laptop", { ...cold, requestId: "cold-2" })).result, "queued");
       await removal;
       assert.deepEqual([ids(store), ids(await reopen())], [["cold:cold-2"], ["cold:cold-2"]]);
     }, undefined, isRunStopped);
@@ -707,7 +723,7 @@ test("a request whose covering run cannot be checked again fails, and a retry se
       asked = 0;
       await assert.rejects(store.enqueue("laptop", { ...cold, requestId: "cold-2" }), /EIO/);
       if (reverted) assert.equal(await store.removeRun("laptop", "cold-1"), true);
-      assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), reverted ? "queued" : "duplicate");
+      assert.equal((await store.enqueue("laptop", { ...cold, requestId: "cold-2" })).result, reverted ? "queued" : "duplicate");
       assert.deepEqual(ids(store), [reverted ? "cold:cold-2" : "cold:cold-1"]);
     }, undefined, isRunStopped);
   }
@@ -721,9 +737,9 @@ test("one answer that a run is stopped is enough to refuse its request, but not 
     await store.enqueue("laptop", cold);
     stopped.add("cold-1");
     asked = 0;
-    assert.equal(await store.enqueue("laptop", cold), "stopped");
+    assert.equal((await store.enqueue("laptop", cold)).result, "stopped");
     asked = 0;
-    assert.equal(await store.enqueue("laptop", { ...hot, requestId: "cold-1" }), "queued");
+    assert.equal((await store.enqueue("laptop", { ...hot, requestId: "cold-1" })).result, "queued");
     assert.deepEqual(ids(store), ["hot:cold-1"]);
   }, undefined, isRunStopped);
 });
@@ -735,9 +751,9 @@ test("a request merged into a run that was delivered and then stopped is queued 
     await store.enqueue("laptop", cold);
     await store.enqueue("laptop", { ...cold, requestId: "cold-2" });
     await store.lease("laptop");
-    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), "duplicate");
+    assert.equal((await store.enqueue("laptop", { ...cold, requestId: "cold-2" })).result, "duplicate");
     stopped.add("cold-1");
-    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), "queued");
+    assert.equal((await store.enqueue("laptop", { ...cold, requestId: "cold-2" })).result, "queued");
     assert.deepEqual((await store.lease("laptop")).map((command) => command.requestId), ["cold-2"]);
   }, undefined, isRunStopped);
 });
@@ -751,7 +767,7 @@ test("a request of a stopped run is refused even if a matching command's stop ma
     unreadable = true;
     await assert.rejects(store.enqueue("laptop", { ...cold, requestId: "cold-2" }), /ENOTDIR/);
     stopped.add("cold-2");
-    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), "stopped");
+    assert.equal((await store.enqueue("laptop", { ...cold, requestId: "cold-2" })).result, "stopped");
     assert.deepEqual(ids(store), ["cold:cold-1"]);
   }, undefined, isRunStopped);
 });
@@ -768,6 +784,6 @@ test("an enqueue that cannot tell whether a run is stopped fails and changes not
       assert.deepEqual([ids(store), store.get("laptop")!.commands[0].aliases], [["cold:cold-1"], undefined]);
     }
     failing = null;
-    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), "coalesced");
+    assert.equal((await store.enqueue("laptop", { ...cold, requestId: "cold-2" })).result, "coalesced");
   }, undefined, isRunStopped);
 });

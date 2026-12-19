@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
 import fs from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -3612,7 +3613,7 @@ test("a revert removes the run's queued command while the host is uploading, and
     hosts = new RemoteHostStore({ directory: join(root, ".remote-hosts"), isRunStopped: (requestId, hostId) => store.isRunStopped(requestId, hostId) });
     await hosts.touch(HOST);
     const command = { requestId: "run", category: "cold" as const, from: DATE, to: DATE, mode: "offline" as const };
-    assert.equal(await hosts.enqueue(HOST, command), "queued");
+    assert.equal((await hosts.enqueue(HOST, command)).result, "queued");
     await store.ingest(cold("run", [["codex", 5]]));
     // A chunk of the run holds the host's lock and then wants the date's, as the server stores one.
     let revert!: ReturnType<typeof store.revert>;
@@ -3625,7 +3626,45 @@ test("a revert removes the run's queued command while the host is uploading, and
     assert.deepEqual((await revert).restored, [at(DATE)]);
     assert.deepEqual(hosts.get(HOST)!.commands, []);
     assert.deepEqual(await folder(dayDir(root)), {});
-    assert.equal(await hosts.enqueue(HOST, command), "stopped");
-    assert.equal(await hosts.enqueue(HOST, { ...command, requestId: "run-2" }), "queued");
+    assert.equal((await hosts.enqueue(HOST, command)).result, "stopped");
+    assert.equal((await hosts.enqueue(HOST, { ...command, requestId: "run-2" })).result, "queued");
   }, { onRunStopped: (runId, hostIds) => hosts.removeRunFrom(hostIds, runId) });
+});
+
+test("every ingest, revert and replay that changes usage files reports it, and nothing else does", async (t) => {
+  // What a reader finds when it is told: the revision, and the date's cost.
+  const seen: Array<[number, string]> = [];
+  let store!: FilesystemUsageStore;
+  let data = "";
+  const onChange = () => {
+    let cost = "none";
+    try { cost = String(JSON.parse(readFileSync(join(dayDir(data), "codex.json"), "utf8")).records[0].costUsd); } catch { /* no usage */ }
+    seen.push([store.revision, cost]);
+  };
+  const changes = async (run: () => Promise<unknown>) => {
+    const before = seen.length;
+    await run();
+    return seen.slice(before);
+  };
+  await withStore(async (opened, root) => {
+    store = opened;
+    data = root;
+    assert.deepEqual(await changes(() => store.ingest(cold("old", [["codex", 1]], { generatedAt: "2026-09-17T00:00:00.000Z" }))), [[1, "1"]]);
+    assert.deepEqual(await changes(() => store.ingest(cold("run", [["codex", 5]]))), [[2, "5"]]);
+    // Not written: an older upload, and one that fails before it replaces a file.
+    assert.deepEqual(await changes(() => store.ingest(cold("late", [["codex", 7]]), { skipIfStoredAfter: 0 })), []);
+    assert.deepEqual(await changes(() => failing(t, "rename", (path) => path.endsWith("codex.json"), () => assert.rejects(store.ingest(cold("failed", [["codex", 8]]))))), []);
+    assert.deepEqual(await changes(() => failing(t, "rename", (path) => path === join(dayDir(root), "raw.json"), () => assert.rejects(store.ingest(cold("partway", [["codex", 9]]))))), [[3, "9"]], "failed after a usage file was replaced");
+    assert.deepEqual(await changes(() => store.ingest(cold("run", [["codex", 5]]))), [[4, "5"]]);
+
+    // A refused revert changes nothing. One cut off partway, and the replay that finishes it, both do.
+    await store.ingest(cold("newer", [["codex", 6]], { generatedAt: "2026-09-18T11:00:00.000Z" }));
+    assert.deepEqual(await changes(async () => assert.equal((await store.revert("run", { hostIds: [HOST] })).refused, true)), []);
+    assert.deepEqual(await changes(() => store.revert("newer", { hostIds: [HOST] })), [[6, "5"]]);
+    const partway = await changes(() => failing(t, "rename", (path) => path === join(dayDir(root), "raw.json"), () => assert.rejects(store.revert("partway", { hostIds: [HOST], force: true }))));
+    assert.equal(partway.length, 1);
+    const replayed = await changes(() => store.replayReverts());
+    assert.equal(replayed.length, 1, "the replay");
+    assert.deepEqual(await changes(() => store.replayReverts()), [], "nothing left to replay");
+  }, { onChange });
 });
