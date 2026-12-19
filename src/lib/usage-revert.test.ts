@@ -3556,7 +3556,7 @@ test("every attempt of a revert reports the run's stopped hosts once their marke
 
 test("a revert that fails once the run is stopped still reports the stopped hosts, on every replay", async (t) => {
   const calls: string[][] = [];
-  await withStore(async (store, root) => {
+  await withStore(async (store, root, logs) => {
     await store.ingest(cold("run", [["codex", 5]]));
     const entry = entryPath(root, "run");
     const saved = await readFile(entry);
@@ -3576,6 +3576,16 @@ test("a revert that fails once the run is stopped still reports the stopped host
     calls.length = 0;
     await failing(t, "chmod", (path) => path.endsWith("reverted.json"), () => assert.rejects(store.revert("run-4", { hostIds: ["laptop-a"] }), /chmod failed/));
     assert.deepEqual(calls, [["laptop-a"]]);
+    // Stopped on both, so no marker needs to be checked again: one that cannot be does not hide its host.
+    calls.length = 0;
+    const isMarker = (hostId: string) => (path: string) => path.endsWith(join(hostId, "reverted.json"));
+    await failing(t, "stat", isMarker("laptop-b"), () => store.revert("run-5", { hostIds: ["laptop-a", "laptop-b"] }));
+    assert.deepEqual(calls, [["laptop-a", "laptop-b"]]);
+    // Stopped partway, and one host cannot be checked: the other is reported, and the log says which is left.
+    calls.length = 0;
+    await failing(t, "stat", isMarker("laptop-b"), () => failing(t, "rename", isMarker("laptop-c"), () => assert.rejects(store.revert("run-6", { hostIds: ["laptop-a", "laptop-b", "laptop-c"] }), /rename failed/)));
+    assert.deepEqual(calls, [["laptop-a"]]);
+    assert.ok(logs.includes("Could not check whether the run run-6 is stopped on laptop-b: stat failed"), logs.join("\n"));
     // Stopped on none: nothing to report.
     calls.length = 0;
     await failing(t, "rename", (path) => path.endsWith("reverted.json"), () => assert.rejects(store.revert("run-3", { hostIds: ["laptop-a"] }), /rename failed/));
@@ -3595,7 +3605,8 @@ test("a revert goes on when the run's queued commands cannot be removed, and log
   }, { onRunStopped: async () => { throw new Error("queue not written"); } });
 });
 
-test("a revert removes the run's queued command while the host is uploading, and the run cannot be queued again", async () => {
+// With a timeout: if the removal were called under a lock the upload waits for, neither would ever finish.
+test("a revert removes the run's queued command while the host is uploading, and the run cannot be queued again", { timeout: 10_000 }, async () => {
   let hosts!: RemoteHostStore;
   await withStore(async (store, root) => {
     hosts = new RemoteHostStore({ directory: join(root, ".remote-hosts"), isRunStopped: (requestId, hostId) => store.isRunStopped(requestId, hostId) });

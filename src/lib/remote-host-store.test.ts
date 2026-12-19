@@ -664,6 +664,60 @@ test("a stop marker that cannot be read blocks only the requests that match its 
   }, undefined, isRunStopped);
 });
 
+test("a request covered by a run that is stopped before that is saved is queued on its own", async () => {
+  for (const removes of [true, false]) for (const merged of [false, true]) {
+    let hosts!: RemoteHostStore;
+    let armed = false;
+    let removal: Promise<boolean> | undefined;
+    // The marker lands right after the request read "not stopped", and the revert's removal waits behind the request.
+    const { stopped, isRunStopped } = stops((requestId) => {
+      if (!armed || requestId !== "cold-1") return;
+      armed = false;
+      stopped.add("cold-1");
+      if (removes) removal = hosts.removeRun("laptop", "cold-1");
+    });
+    await withStore(async (store, { reopen }) => {
+      hosts = store;
+      await store.recordContact(checkIn(), null);
+      await store.enqueue("laptop", cold);
+      // Merged before: the request is a retry, so it is a duplicate rather than merged now.
+      if (merged) assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), "coalesced");
+      armed = true;
+      assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), "queued");
+      await removal;
+      assert.deepEqual([ids(store), ids(await reopen())], [["cold:cold-2"], ["cold:cold-2"]]);
+    }, undefined, isRunStopped);
+  }
+});
+
+test("a request merged into a run that was delivered and then stopped is queued on its own when retried", async () => {
+  const { stopped, isRunStopped } = stops();
+  await withStore(async (store) => {
+    await store.recordContact(checkIn(), null);
+    await store.enqueue("laptop", cold);
+    await store.enqueue("laptop", { ...cold, requestId: "cold-2" });
+    await store.lease("laptop");
+    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), "duplicate");
+    stopped.add("cold-1");
+    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), "queued");
+    assert.deepEqual((await store.lease("laptop")).map((command) => command.requestId), ["cold-2"]);
+  }, undefined, isRunStopped);
+});
+
+test("a request of a stopped run is refused even if a matching command's stop marker cannot be read", async () => {
+  const { stopped, isRunStopped } = stops((requestId) => { if (unreadable && requestId === "cold-1") throw new Error("ENOTDIR"); });
+  let unreadable = false;
+  await withStore(async (store) => {
+    await store.recordContact(checkIn(), null);
+    await store.enqueue("laptop", cold);
+    unreadable = true;
+    await assert.rejects(store.enqueue("laptop", { ...cold, requestId: "cold-2" }), /ENOTDIR/);
+    stopped.add("cold-2");
+    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), "stopped");
+    assert.deepEqual(ids(store), ["cold:cold-1"]);
+  }, undefined, isRunStopped);
+});
+
 test("an enqueue that cannot tell whether a run is stopped fails and changes nothing", async () => {
   let failing: string | null = null;
   const { isRunStopped } = stops((requestId) => { if (requestId === failing) throw new Error("EIO"); });
