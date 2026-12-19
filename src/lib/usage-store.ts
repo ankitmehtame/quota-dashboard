@@ -87,7 +87,8 @@ export type UsageStoreOptions = {
   onRunStopped?: (runId: string, hostIds: string[]) => Promise<void>;
   /**
    * Called after every ingest, revert or replay that changed a date's usage files, one that failed partway included,
-   * with `revision` already raised. A date's lock may be held: it must not wait for this store, and must not throw.
+   * with `revision` already raised. A revert that fails before its first change may call it too. A date's lock may be
+   * held: it must not wait for this store, and must not throw.
    */
   onChange?: () => void;
 };
@@ -678,6 +679,11 @@ async function rawRun(directory: string): Promise<{ runId: string | null; catego
     runId: isObject(raw) && typeof raw.runId === "string" ? raw.runId : null,
     category: isObject(raw) && typeof raw.category === "string" ? raw.category : null,
   };
+}
+
+/** Whether a cold run can be stored under this ID. Every ingest under another one is rejected. */
+export function isStorableRunId(value: string): boolean {
+  return value.trim().length > 0 && value.length <= MAX_ID_LENGTH && !isUndoRunId(value);
 }
 
 export function isUndoRunId(value: unknown): value is string {

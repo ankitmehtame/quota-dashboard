@@ -891,7 +891,7 @@ upstream failure is still HTTP 200 with `quota.status` set to `error`. `POST
 /api/v1/usage/refresh` returns 202 after scheduling hot collection. `POST
 /api/v1/usage/cold` accepts JSON `from` and `to` (inclusive YYYY-MM-DD, at most
 370 days), `mode` (`offline` or `online`), and optional `hostId` and `requestId`.
-A `requestId` starting with `scheduled-` or `undo:` returns 400. The first prefix is
+A blank `requestId`, or one starting with `scheduled-` or `undo:`, returns 400. The first prefix is
 reserved for the remote agents' scheduled backfills (`scheduled-<YYYY-MM-DD>`), which take
 no snapshot of a date that held no usage; the second for the undo runs a forced revert saves.
 Its 202 response means queued, not completed; `localAccepted: false` reports a full
@@ -901,14 +901,18 @@ request for one remote host returns 202 only once the command is in that host's 
 not be written. A refresh or all-host backfill returns 500 with `failedHosts` when a
 remote host's queue could not be written, or 429 with `fullHosts` when a host's queue is
 full. 500 takes priority over 429, and the body lists both kinds of host. The request is
-still queued everywhere else, so retry only the listed hosts, each with its `hostId` and the
-same `requestId`. Hosts that have not checked in for 7 days are skipped and not listed.
+still queued everywhere else. Retry a backfill only where it was not queued, with one
+request per host that has its `hostId` and the same `requestId`: the listed hosts, and the
+dashboard's own host if the body has `localAccepted: false`. Hosts that have not checked in
+for 7 days are skipped and not listed.
 
 A backfill's response names in `runIds`, as `{ "<hostId>": "<run ID>" }`, the run each host
 that took the request writes its usage as. That is the `requestId`, or the ID of an earlier
 request for the same range and mode that is still queued there (on the dashboard's own
 host, also one that is running) and now covers both. An error that lists hosts has it too,
-for the hosts that did take the request.
+for the hosts that did take the request. A host that is in both `failedHosts` and `runIds`
+saved the request as part of that run, but whether the run was reverted meanwhile could not
+be read: retry it like the others.
 
 A `requestId` whose run was reverted on any of the hosts asked for, the dashboard's own
 included, returns 409 with `stoppedHosts`, since that host's usage would be dropped. It is

@@ -2,10 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer as createTcpServer } from "node:net";
 import { createServer as createHttpServer, type IncomingMessage } from "node:http";
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { constants } from "node:fs";
-import { chmod, mkdtemp, mkdir, open, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { chmod, mkdtemp, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -25,14 +25,14 @@ async function freePort(): Promise<number> {
   return port;
 }
 
-async function startServer(root: string, env: Record<string, string>): Promise<{ base: string; child: ChildProcess; output: () => string }> {
+async function startServer(root: string, env: Record<string, string>, nodeArgs: string[] = []): Promise<{ base: string; child: ChildProcess; output: () => string }> {
   const port = await freePort();
   const binary = join(root, "ccusage-stub.sh");
   await mkdir(join(root, "home"), { recursive: true });
   await writeFile(join(root, "config.json"), JSON.stringify({ usageSources: { codex: { enabled: true } } }));
   await writeFile(binary, "#!/bin/sh\nprintf '{\"daily\":[]}\\n'\n");
   await chmod(binary, 0o700);
-  const child = spawn(process.execPath, [serverPath], {
+  const child = spawn(process.execPath, [...nodeArgs, serverPath], {
     env: {
       ...process.env,
       HOME: join(root, "home"),
@@ -669,7 +669,7 @@ test("a backfill whose run was reverted on a remote host returns 409, and a reve
     await mkdir(deskFile);
     const partly = await backfill({ requestId: "all-run" });
     assert.equal(partly.status, 500);
-    assert.deepEqual(await partly.json(), { error: "Command could not be queued for desk and found a full queue on busy", failedHosts: ["desk"], fullHosts: ["busy"], stoppedHosts: [], requestId: "all-run", runIds: { "local-box": "all-run", laptop: "new-run" } });
+    assert.deepEqual(await partly.json(), { error: "Command could not be queued for desk and found a full queue on busy", failedHosts: ["desk"], fullHosts: ["busy"], stoppedHosts: [], requestId: "all-run", localAccepted: true, runIds: { "local-box": "all-run", laptop: "new-run" } });
     // A retry under the same ID reaches the host that failed.
     await rm(deskFile, { recursive: true });
     await rename(`${deskFile}.kept`, deskFile);
@@ -689,80 +689,195 @@ test("a backfill whose run was reverted on a remote host returns 409, and a reve
   }
 });
 
-// A pipe stands in for one file each time, so the server stops at reading it until the test writes the contents.
+/**
+ * Pauses the server at a chosen read, for a fixed order of events. `arm` names the next one, as `<function> <path>`; the
+ * server stops once that call has its answer, which it gets only after `release`.
+ */
+async function holdReads(root: string): Promise<{ args: string[]; arm: (call: string) => Promise<void>; held: () => Promise<void>; release: () => Promise<void> }> {
+  const armed = join(root, "hold-armed");
+  const holding = join(root, "hold-holding");
+  const preload = join(root, "hold.mjs");
+  await writeFile(preload, `
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const armed = ${JSON.stringify(armed)}, holding = ${JSON.stringify(holding)};
+for (const name of ["readdir", "readFile", "stat"]) {
+  const original = fs.promises[name];
+  fs.promises[name] = async (...args) => {
+    try { return await original(...args); }
+    finally {
+      if (fs.existsSync(armed) && fs.readFileSync(armed, "utf8") === name + " " + args[0]) {
+        fs.renameSync(armed, holding);
+        while (fs.existsSync(holding)) await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    }
+  };
+}
+syncBuiltinESMExports();
+`);
+  return {
+    args: ["--import", preload],
+    arm: async (call) => {
+      await writeFile(`${armed}.new`, call);
+      await rename(`${armed}.new`, armed);
+    },
+    held: async () => {
+      for (const deadline = Date.now() + 10_000; !existsSync(holding);) {
+        assert.ok(Date.now() < deadline, "the server never made the armed read");
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    },
+    release: () => rm(holding),
+  };
+}
+
+const runFolder = (data: string, runId: string) => join(data, ".snapshots", createHash("sha256").update(Buffer.from(runId, "utf16le")).digest("hex"));
+
 test("a background revert clears the dashboard cache, and usage stored while a dashboard is built is not left out of it", { timeout: 60_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), "quota-dashboard-cache-"));
   const data = join(root, "data", "usage");
   const today = new Date().toISOString().slice(0, 10);
-  const dayDir = (hostId: string) => join(data, hostId, today.slice(0, 4), today.slice(5, 7), today.slice(8, 10));
-  const daily = (cost: number) => ({ daily: [{ date: today, agent: "codex", modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: 1, cost }] }] });
-  const usage = (hostId: string, runId: string, cost: number, ageMs: number) => ({ schemaVersion: 2 as const, hostId, date: today, timezone: "UTC", category: "cold", runId, generatedAt: new Date(Date.now() - ageMs).toISOString(), data: daily(cost) });
+  const daily = (costs: Record<string, number>) => ({ daily: Object.entries(costs).map(([agent, cost]) => ({ date: today, agent, modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: 1, cost }] })) });
+  const usage = (runId: string, cost: number, ageMs: number) => ({ schemaVersion: 2, hostId: "laptop", date: today, timezone: "UTC", category: "cold", runId, generatedAt: new Date(Date.now() - ageMs).toISOString(), data: daily({ codex: cost }) });
   const seeded = new FilesystemUsageStore({ dataRoot: data });
-  await seeded.ingest(usage("laptop", "old", 1, 120_000));
-  await seeded.ingest(usage("laptop", "run", 5, 60_000));
-  await seeded.ingest(usage("desk", "desk-run", 3, 60_000));
+  await seeded.ingest(usage("old", 1, 120_000));
+  await seeded.ingest(usage("run", 5, 60_000));
   seeded.close();
-  // The local scheduler queues nothing, so no local backfill clears the cache.
+  // Every date is held, so the local scheduler queues nothing and no local backfill clears the cache.
   await mkdir(join(data, ".snapshots", "holds"), { recursive: true });
   await writeFile(join(data, ".snapshots", "holds", "local-box.json"), JSON.stringify({ dates: Array.from({ length: 400 }, (_, offset) => new Date(Date.now() - offset * 86_400_000).toISOString().slice(0, 10)) }));
   await writeFile(join(data, ".snapshots", "reverts.json"), JSON.stringify({ reverts: [{ runId: "run", hostIds: ["laptop"], skipConflicts: false, attempts: 0 }] }));
   const config = join(root, "cache-config.json");
   await writeFile(config, JSON.stringify({ usageSources: { codex: { enabled: true } }, providers: Object.fromEntries(["codex", "openrouter", "ollama"].map((id) => [id, { enabled: false }])) }));
-
-  /** Put a pipe in a file's place. `held` resolves once the server is reading it, to what lets it go on. */
-  const pipe = async (path: string) => {
-    const contents = await readFile(path, "utf8");
-    await rename(path, `${path}.kept`);
-    execFileSync("mkfifo", [path]);
-    return async () => {
-      for (const deadline = Date.now() + 10_000; ;) {
-        // Without a reader this fails with ENXIO instead of waiting for one.
-        const writer = await open(path, constants.O_WRONLY | constants.O_NONBLOCK).catch(() => null);
-        if (writer) {
-          await rename(`${path}.kept`, path);
-          return async () => { await writer.writeFile(contents); await writer.close(); };
-        }
-        assert.ok(Date.now() < deadline, `nothing read ${path}`);
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      }
-    };
-  };
-  const replayHeld = await pipe(join(data, ".snapshots", createHash("sha256").update(Buffer.from("run", "utf16le")).digest("hex"), "run.json"));
-  const { base, child, output } = await startServer(root, { REMOTE_API_TOKEN: TOKEN, CONFIG_PATH: config });
-  const release: Array<() => Promise<void>> = [];
+  const reads = await holdReads(root);
+  // The revert replayed at start stops before it changes anything.
+  await reads.arm(`readFile ${join(runFolder(data, "run"), "run.json")}`);
+  const { base, child, output } = await startServer(root, { REMOTE_API_TOKEN: TOKEN, CONFIG_PATH: config }, reads.args);
   try {
-    const dashboard = async () => {
-      const value = await (await fetch(`${base}/api/v1/dashboard?days=1`)).json() as { usage: { records: Array<{ hostId: string; costUsd: number }> }; cache: { fetchedAt: string } };
-      return { cost: value.usage.records.find((record) => record.hostId === "laptop")?.costUsd, fetchedAt: value.cache.fetchedAt };
+    const dashboard = async (query = "") => {
+      const value = await (await fetch(`${base}/api/v1/dashboard?days=1${query}`)).json() as { usage: { records: Array<{ hostId: string; provider: string; costUsd: number }> }; cache: { fetchedAt: string } };
+      return { costs: Object.fromEntries(value.usage.records.filter((record) => record.hostId === "laptop").map((record) => [record.provider, record.costUsd])), fetchedAt: value.cache.fetchedAt };
     };
-    release.push(await replayHeld());
+    let sequence = 0;
+    const upload = async (costs: Record<string, number>) => {
+      sequence += 1;
+      const run = { category: "hot", runId: `hot-${sequence}`, generatedAt: new Date().toISOString(), range: { from: today, to: today }, days: [{ date: today, data: daily(costs) }] };
+      assert.equal((await post(base, ingestBody({ sequence, status: "ok", error: null, run }))).status, 200);
+    };
+    await reads.held();
     // The local hot run at start clears the cache as well: it must be over.
-    for (const deadline = Date.now() + 10_000; !output().includes("job complete status=success") && !(await readLogs(root)).includes("job complete status=success");) {
+    for (const deadline = Date.now() + 10_000; !(await readLogs(root)).includes("job complete status=success");) {
       assert.ok(Date.now() < deadline, output());
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
     const before = await dashboard();
-    assert.equal(before.cost, 5);
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(before.costs, { codex: 5 });
+    await new Promise((resolve) => setTimeout(resolve, 5));
     assert.equal((await dashboard()).fetchedAt, before.fetchedAt, "cached");
-    await release.pop()!();
-    for (const deadline = Date.now() + 10_000; (await dashboard()).cost !== 1;) {
+    await reads.release();
+    for (const deadline = Date.now() + 10_000; (await dashboard()).costs.codex !== 1;) {
       assert.ok(Date.now() < deadline, `the cached dashboard outlived the revert; ${output()}`);
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
 
-    // The build has read laptop's usage, or is about to, and waits for desk's.
-    const buildHeld = await pipe(join(dayDir("desk"), "codex.json"));
-    const building = fetch(`${base}/api/v1/dashboard?days=1&refresh=1`).then((response) => response.json());
-    release.push(await buildHeld());
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    const run = { category: "hot", runId: "hot-run", generatedAt: new Date().toISOString(), range: { from: today, to: today }, days: [{ date: today, data: daily(9) }] };
-    assert.equal((await post(base, ingestBody({ status: "ok", error: null, run }))).status, 200);
-    await release.pop()!();
-    await building;
-    assert.equal((await dashboard()).cost, 9, "the build from before the upload was not cached");
+    // Stored after the build read the date.
+    await reads.arm(`readFile ${join(data, "laptop", today.slice(0, 4), today.slice(5, 7), today.slice(8, 10), "codex.json")}`);
+    let building = dashboard("&refresh=1");
+    await reads.held();
+    await upload({ codex: 9 });
+    await reads.release();
+    assert.deepEqual((await building).costs, { codex: 1 }, "built from what was there before");
+    assert.deepEqual((await dashboard()).costs, { codex: 9 }, "and not cached");
+
+    // Stored after the build listed the tools, which it does before it reads any usage: the next read is of the Cursor
+    // imports.
+    await reads.arm(`readdir ${join(root, "data", "cursor-usage")}`);
+    building = dashboard("&refresh=1");
+    await reads.held();
+    await upload({ codex: 9, "new-tool": 4 });
+    await reads.release();
+    assert.deepEqual((await building).costs, { codex: 9 }, "the new tool was not listed yet");
+    assert.deepEqual((await dashboard()).costs, { codex: 9, "new-tool": 4 }, "and not cached");
   } finally {
-    for (const go of release) await go().catch(() => undefined);
+    await reads.release().catch(() => undefined);
+    await stopServer(child);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a backfill goes to the hosts it was checked for, and names the run it was saved under when that cannot be checked again", { timeout: 60_000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), "quota-backfill-hosts-"));
+  const data = join(root, "data", "usage");
+  const command = { category: "cold", mode: "offline", queuedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 86_400_000).toISOString(), leasedUntil: null, deliveries: 0 };
+  const queue = (hostId: string) => join(data, ".remote-hosts", `${hostId}.json`);
+  await mkdir(join(data, ".remote-hosts"), { recursive: true });
+  // Away for longer than a command would wait, so an all-host request skips it.
+  await writeFile(queue("returning"), JSON.stringify({ hostId: "returning", lastSeen: new Date(Date.now() - 8 * 86_400_000).toISOString(), commands: [] }));
+  // Saved before IDs no run can be stored under were refused.
+  await writeFile(queue("desk"), JSON.stringify({ hostId: "desk", lastSeen: new Date().toISOString(), commands: [
+    { ...command, requestId: "undo:legacy", from: "2026-08-01", to: "2026-08-02" }, { ...command, requestId: " ", from: "2026-08-03", to: "2026-08-04" }, { ...command, requestId: "live", from: "2026-08-05", to: "2026-08-06" },
+  ] }));
+  await mkdir(join(runFolder(data, "old-run"), "hosts", "returning"), { recursive: true });
+  await writeFile(join(runFolder(data, "old-run"), "hosts", "returning", "reverted.json"), JSON.stringify({ revertedAt: new Date().toISOString() }));
+  const reads = await holdReads(root);
+  // Local backfills (offline) run until the gate opens.
+  const gate = join(root, "gate");
+  const binary = join(root, "gated-ccusage.sh");
+  await writeFile(binary, `#!/bin/sh\ncase " $* " in *" --offline "*) while [ ! -e "${gate}" ]; do sleep 0.1; done ;; esac\nprintf '{"daily":[]}\\n'\n`);
+  await chmod(binary, 0o700);
+  const { base, child, output } = await startServer(root, { REMOTE_API_TOKEN: TOKEN, CCUSAGE_BIN: binary }, reads.args);
+  try {
+    const backfill = (body: Record<string, unknown>) => fetch(`${base}/api/v1/usage/cold`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    const queued = async (hostId: string) => (JSON.parse(await readFile(queue(hostId), "utf8")) as { commands: Array<{ requestId: string }> }).commands.map((entry) => entry.requestId);
+
+    // A host that checks in while the markers are read was not checked: it is left out, not refused halfway.
+    await reads.arm(`stat ${join(runFolder(data, "old-run"), "hosts", "local-box", "reverted.json")}`);
+    const everywhere = backfill({ requestId: "old-run", from: "2026-08-10", to: "2026-08-11" });
+    await reads.held();
+    assert.equal((await post(base, ingestBody({ hostId: "returning" }))).status, 200);
+    await reads.release();
+    const accepted = await everywhere;
+    assert.equal(accepted.status, 202, output());
+    assert.deepEqual(((await accepted.json()) as { runIds: unknown }).runIds, { "local-box": "old-run", desk: "old-run" });
+    assert.deepEqual(await queued("returning"), []);
+
+    // Commands no run can be stored under cover no request, and no new ones are taken.
+    assert.deepEqual(await queued("desk"), ["live", "old-run"]);
+    for (const [from, to] of [["2026-08-01", "2026-08-02"], ["2026-08-03", "2026-08-04"]]) {
+      const fresh = await backfill({ requestId: `fresh-${from}`, hostId: "desk", from, to });
+      assert.deepEqual(((await fresh.json()) as { runIds: unknown }).runIds, { desk: `fresh-${from}` });
+    }
+    const blank = await backfill({ requestId: "  ", from: "2026-08-10", to: "2026-08-11" });
+    assert.equal(blank.status, 400);
+
+    // Merged into a run whose marker is read once, before the merge, and cannot be read again after it.
+    const marker = join(runFolder(data, "live"), "hosts");
+    await reads.arm(`stat ${join(marker, "desk", "reverted.json")}`);
+    const merging = backfill({ requestId: "merged", hostId: "desk", from: "2026-08-05", to: "2026-08-06" });
+    await reads.held();
+    await mkdir(runFolder(data, "live"), { recursive: true });
+    await writeFile(marker, "");
+    await reads.release();
+    const unsettled = await merging;
+    assert.equal(unsettled.status, 500);
+    assert.deepEqual(await unsettled.json(), { error: "Command could not be queued for desk", failedHosts: ["desk"], fullHosts: [], stoppedHosts: [], requestId: "merged", runIds: { desk: "live" } });
+
+    // An error about another host also says when this one did not take the request.
+    let status = 202;
+    for (let day = 1; status === 202; day += 1) {
+      assert.ok(day <= 28, "the local queue never filled up");
+      const date = `2026-07-${String(day).padStart(2, "0")}`;
+      ({ status } = await backfill({ hostId: "local-box", from: date, to: date }));
+    }
+    assert.equal(status, 429);
+    await rm(queue("desk"));
+    await mkdir(queue("desk"));
+    const partly = await backfill({ requestId: "partly", from: "2026-08-20", to: "2026-08-21" });
+    assert.equal(partly.status, 500);
+    assert.deepEqual(await partly.json(), { error: "Command could not be queued for desk", failedHosts: ["desk"], fullHosts: [], stoppedHosts: [], requestId: "partly", localAccepted: false, runIds: { returning: "partly" } });
+  } finally {
+    await reads.release().catch(() => undefined);
+    await writeFile(gate, "");
     await stopServer(child);
     await rm(root, { recursive: true, force: true });
   }
