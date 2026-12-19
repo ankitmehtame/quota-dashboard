@@ -690,16 +690,41 @@ test("a request covered by a run that is stopped before that is saved is queued 
   }
 });
 
-test("a request whose covering run cannot be checked again is reported as it was saved", async () => {
+test("a request whose covering run cannot be checked again fails, and a retry settles it", async () => {
+  for (const reverted of [false, true]) {
+    let asked = 0;
+    const { stopped, isRunStopped } = stops((requestId) => {
+      if (requestId !== "cold-1") return;
+      asked += 1;
+      // The marker, if any, lands right after the first answer; the second one cannot be read.
+      if (asked === 1 && reverted) stopped.add("cold-1");
+      if (asked === 2) throw new Error("EIO");
+    });
+    await withStore(async (store) => {
+      await store.recordContact(checkIn(), null);
+      await store.enqueue("laptop", cold);
+      stopped.clear();
+      asked = 0;
+      await assert.rejects(store.enqueue("laptop", { ...cold, requestId: "cold-2" }), /EIO/);
+      if (reverted) assert.equal(await store.removeRun("laptop", "cold-1"), true);
+      assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), reverted ? "queued" : "duplicate");
+      assert.deepEqual(ids(store), [reverted ? "cold:cold-2" : "cold:cold-1"]);
+    }, undefined, isRunStopped);
+  }
+});
+
+test("one answer that a run is stopped is enough to refuse its request, but not a hot one with its ID", async () => {
   let asked = 0;
-  const { isRunStopped } = stops((requestId) => { if (requestId === "cold-1" && ++asked === 2) throw new Error("EIO"); });
-  await withStore(async (store, { logs }) => {
+  const { stopped, isRunStopped } = stops(() => { asked += 1; if (asked === 2) throw new Error("EIO"); });
+  await withStore(async (store) => {
     await store.recordContact(checkIn(), null);
     await store.enqueue("laptop", cold);
+    stopped.add("cold-1");
     asked = 0;
-    assert.equal(await store.enqueue("laptop", { ...cold, requestId: "cold-2" }), "coalesced");
-    assert.deepEqual(store.get("laptop")!.commands.map((command) => command.aliases), [["cold-2"]]);
-    assert.deepEqual(logs, ["[cold] [remote] [cold-1] stop marker not read target=laptop error=EIO"]);
+    assert.equal(await store.enqueue("laptop", cold), "stopped");
+    asked = 0;
+    assert.equal(await store.enqueue("laptop", { ...hot, requestId: "cold-1" }), "queued");
+    assert.deepEqual(ids(store), ["hot:cold-1"]);
   }, undefined, isRunStopped);
 });
 
