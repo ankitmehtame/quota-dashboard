@@ -174,7 +174,16 @@ test("a quota list too long for its space ends just past a whole row, never thro
   const source = app.slice(app.indexOf("function quotaWholeRowsHeight("), app.indexOf("/** Rows whose summary line"));
   const height = runInNewContext(`${source}; quotaWholeRowsHeight;`, {}) as (grid: unknown, cap: number) => number;
   // Rows 90px tall with 6px gaps start at 0, 96, 192 and 288.
-  const grid = (count: number, tall = 90) => ({ querySelectorAll: () => Array.from({ length: count }, (_, i) => ({ offsetTop: i === 0 ? 0 : tall + (i - 1) * 96 + 6, offsetHeight: i === 0 ? tall : 90 })) });
+  const rowsOf = (heights: number[], open = -1) => {
+    let top = 0;
+    return heights.map((offsetHeight, i) => {
+      const row = { offsetTop: top, offsetHeight, classList: { contains: (name: string) => name === "is-expanded" && i === open } };
+      top += offsetHeight + 6;
+      return row;
+    });
+  };
+  const grid = (count: number, tall = 90) => ({ querySelectorAll: () => rowsOf(Array.from({ length: count }, (_, i) => (i === 0 ? tall : 90))) });
+  const withOpen = (heights: number[], open: number) => ({ querySelectorAll: () => rowsOf(heights, open) });
   // Three whole rows and a 24px look at the fourth fit in 345px; the list stops there rather than at 345.
   assert.equal(height(grid(5), 345), 288 + 24);
   // Two rows fit when three and the look do not.
@@ -183,6 +192,10 @@ test("a quota list too long for its space ends just past a whole row, never thro
   assert.equal(height(grid(3), 345), 345);
   assert.equal(height(grid(3, 400), 345), 345);
   assert.equal(height(grid(0), 345), 345);
+  // An open second row running past the cap keeps the cap, rather than ending the list 24px into it (96 + 24).
+  assert.equal(height(withOpen([90, 400, 90, 90], 1), 345), 345);
+  // An open row that ends above the cap is a whole row like any other: rows start at 0, 96, 252 and 348.
+  assert.equal(height(withOpen([90, 150, 90, 90, 90], 1), 345), 252 + 24);
 });
 
 test("scrolling the quota list keeps a focused ring's tooltip with its ring only while the ring is in view", () => {
