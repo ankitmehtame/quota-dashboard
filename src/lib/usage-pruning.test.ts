@@ -1102,7 +1102,10 @@ test("stop-first scheduled run settles scheduled=true on capture and preserves l
     await store.ingest(cold("trigger-prune", [["codex", 3]], { date: "2026-09-15", generatedAt: nowIso() }));
     assert.equal(await exists(snapDir(root, schedId, DATE, hostB)), false, "host B pruned under scheduled limit");
 
-    // 2. Pre-upgrade stop-first record that already has scheduled: false without provisionalScheduled, plus unmarked legacy raw.json on host B.
+    // 2. Pre-upgrade stop-first record that ALREADY captured on host B before upgrading (run.json has scheduled: false
+    // without provisionalScheduled, and raw.json lacks snapshotCaptured):
+    // - Pruning classifies it as scheduled right away (honoring maxScheduledRuns=0 at day 8, without waiting 30 days)
+    //   and preserves legacy capture evidence across tombstone expiry.
     const legacyDate = "2026-09-12";
     const legacyId = `scheduled-${legacyDate}`;
     await store.revert(legacyId, { hostIds: [HOST] });
@@ -1115,10 +1118,10 @@ test("stop-first scheduled run settles scheduled=true on capture and preserves l
     delete rawB.snapshotCaptured;
     await writeFile(rawBPath, JSON.stringify(rawB));
 
-    // Age past manualMaxAgeMs (30d) so host B prunes, then past tombstoneMaxAgeMs (30d) so tombstone expires.
-    advanceDays(31);
+    // At day 8 (before manualMaxAgeMs=30d), prune must classify host B under scheduled limits (maxScheduledRuns=0)!
+    advanceDays(8);
     await store.ingest(cold("trigger-legacy-prune", [["codex", 5]], { date: "2026-09-16", generatedAt: nowIso() }));
-    assert.equal(await exists(snapDir(root, legacyId, legacyDate, hostB)), false);
+    assert.equal(await exists(snapDir(root, legacyId, legacyDate, hostB)), false, "pre-upgrade stop-first run pruned as scheduled at day 8");
     advanceDays(31);
     await store.ingest(cold("trigger-legacy-expire", [["codex", 6]], { date: "2026-09-16", generatedAt: nowIso() }));
     assert.equal(await exists(runDir(root, legacyId)), false, "stop-first legacy tombstone expired");
@@ -1127,6 +1130,41 @@ test("stop-first scheduled run settles scheduled=true on capture and preserves l
     await store.ingest(cold(legacyId, [["codex", 9]], { hostId: hostB, date: legacyDate, generatedAt: nowIso() }), { scheduled: true });
     assert.equal(await exists(join(snapDir(root, legacyId, legacyDate, hostB), "entry.json")), true, "recaptured after stop-first legacy expiry");
     assert.ok(logs.some((line) => line.includes(`unknown or expired run ${legacyId} on ${hostB}`)), logs.join("\n"));
+
+    // 3. Post-upgrade scheduled retry of a pre-upgrade stop-first run that already captured on host B settles run.json to scheduled=true.
+    const retryDate = "2026-09-13";
+    const retryId = `scheduled-${retryDate}`;
+    await store.revert(retryId, { hostIds: [HOST] });
+    await store.ingest(cold("seed-retry-b", [["codex", 1]], { hostId: hostB, date: retryDate, generatedAt: nowIso() }));
+    await store.ingest(cold(retryId, [["codex", 2]], { hostId: hostB, date: retryDate, generatedAt: nowIso() }), { scheduled: true });
+    await writeFile(join(runDir(root, retryId), "run.json"), JSON.stringify({ runId: retryId, createdAt: nowIso(), scheduled: false }));
+    await store.ingest(cold(retryId, [["codex", 2]], { hostId: hostB, date: retryDate, generatedAt: nowIso() }), { scheduled: true });
+    assert.equal((await readJsonFile(join(runDir(root, retryId), "run.json"))).scheduled, true, "scheduled retry settles pre-upgrade stop-first run.json");
+
+    // 4. Legacy manual capture on host A and scheduled capture on host B sharing a scheduled-<date> ID (no stop marker):
+    // run.json stays manual, yet tombstone expiry still preserves host B's legacy capture evidence for the named date.
+    const sharedDate = "2026-09-14";
+    const sharedId = `scheduled-${sharedDate}`;
+    await store.ingest(cold(sharedId, [["codex", 1]], { hostId: HOST, date: "2026-09-19", generatedAt: nowIso() }));
+    await store.ingest(cold("seed-shared-b", [["codex", 1]], { hostId: hostB, date: sharedDate, generatedAt: nowIso() }));
+    await store.ingest(cold(sharedId, [["codex", 3]], { hostId: hostB, date: sharedDate, generatedAt: nowIso() }), { scheduled: true });
+    const rawSharedBPath = join(root, hostB, "2026", "09", "14", "raw.json");
+    const rawSharedB = await readJsonFile(rawSharedBPath);
+    delete rawSharedB.snapshotCaptured;
+    await writeFile(rawSharedBPath, JSON.stringify(rawSharedB));
+    assert.equal((await readJsonFile(join(runDir(root, sharedId), "run.json"))).scheduled, false, "mixed manual+scheduled run stays manual");
+
+    advanceDays(31);
+    await store.ingest(cold("trigger-shared-prune", [["codex", 5]], { date: "2026-09-20", generatedAt: nowIso() }));
+    assert.equal(await exists(snapDir(root, sharedId, sharedDate, hostB)), false);
+    advanceDays(31);
+    await store.ingest(cold("trigger-shared-expire", [["codex", 6]], { date: "2026-09-20", generatedAt: nowIso() }));
+    assert.equal(await exists(runDir(root, sharedId)), false, "mixed run tombstone expired");
+
+    logs.length = 0;
+    await store.ingest(cold(sharedId, [["codex", 10]], { hostId: hostB, date: sharedDate, generatedAt: nowIso() }), { scheduled: true });
+    assert.equal(await exists(join(snapDir(root, sharedId, sharedDate, hostB), "entry.json")), true, "host B recaptured after mixed run tombstone expiry");
+    assert.ok(logs.some((line) => line.includes(`unknown or expired run ${sharedId} on ${hostB}`)), logs.join("\n"));
   }, { snapshotRetention: { maxScheduledRuns: 0 } });
 });
 
