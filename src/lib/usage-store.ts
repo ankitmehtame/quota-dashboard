@@ -1373,16 +1373,33 @@ export class FilesystemUsageStore {
     return false;
   }
 
+  /** True when any host folder of a run already holds a captured entry.json or prunedDates. */
+  private async hasAnyCapturedDate(runDir: string): Promise<boolean> {
+    const hostsDir = join(runDir, "hosts");
+    const hostIds = await this.listDirectories(hostsDir);
+    for (const hostId of hostIds) {
+      const hostDir = join(hostsDir, hostId);
+      const host = await readSnapshotHost(join(hostDir, "host.json")).catch(() => null);
+      if (host?.prunedDates?.length) return true;
+      for (const date of (await this.listDirectories(hostDir)).filter(isCalendarDate)) {
+        if (await fileExists(join(hostDir, date, "entry.json"))) return true;
+      }
+    }
+    return false;
+  }
+
   /**
    * True when an existing `scheduled: false` run without `provisionalScheduled` shows evidence of having been created
-   * by a pre-upgrade `stopRun` before any capture: at least one stop-only host has `revertedAt === createdAt` (the
-   * timestamp `stopRun` writes to both `run.json` and `reverted.json`), and no host holds any captured or pruned date
-   * other than the run's `scheduled-YYYY-MM-DD` date (or any date at all when the run ID does not name one).
+   * by a pre-upgrade `stopRun` before any capture: either no host folders exist yet (an interrupted initial stop before
+   * its first `reverted.json`), or at least one stop-only host has `revertedAt === createdAt` (the timestamp `stopRun`
+   * writes to both `run.json` and `reverted.json`) and no host holds any captured or pruned date other than the run's
+   * `scheduled-YYYY-MM-DD` date (or any date at all when the run ID does not name one).
    */
   private async isPreUpgradeStopFirstRun(runDir: string, runId: string, createdAt: string): Promise<boolean> {
     const namedDate = scheduledNamedDate(runId);
     const hostsDir = join(runDir, "hosts");
     const hostIds = await this.listDirectories(hostsDir);
+    if (hostIds.length === 0) return true;
     let hasInitialStopOnlyHost = false;
     for (const hostId of hostIds) {
       const hostDir = join(hostsDir, hostId);
@@ -2030,6 +2047,10 @@ export class FilesystemUsageStore {
         scheduled: hasKnownScheduled ? run.scheduled : false,
         ...(hasKnownScheduled ? {} : { provisionalScheduled: true as const }),
       });
+    } else if (run.scheduled === false && run.provisionalScheduled !== true && !(await this.hasAnyCapturedDate(runDir))) {
+      // Replaying an interrupted legacy initial stop (where run.json landed before the first reverted.json): no host
+      // has captured yet, so mark it provisional so a later scheduled capture on another host settles scheduled=true.
+      await writeJsonFile(runDir, join(runDir, "run.json"), { runId, createdAt: run.createdAt, scheduled: false, provisionalScheduled: true as const });
     }
     await ensurePrivateDirectory(join(runDir, "hosts"));
     for (const hostId of hostIds) {
