@@ -1088,11 +1088,14 @@ test("stop-first scheduled run settles scheduled=true on capture and preserves l
   await withClockStore("2026-09-01T12:00:00.000Z", async ({ store, root, logs, advanceDays, nowIso }) => {
     const hostB = "desk";
     const schedId = `scheduled-${DATE}`;
-    // 1. Stop scheduled run on host A before its first capture, then ingest as scheduled over existing usage on host B.
+    // 1. Stop scheduled run on host A before its first capture (plus an empty orphan date dir on host B from a failed
+    // pre-upgrade capture, with a pre-upgrade stop-first run.json lacking provisionalScheduled), then ingest on host B.
     await store.revert(schedId, { hostIds: [HOST] });
+    await writeFile(join(runDir(root, schedId), "run.json"), JSON.stringify({ runId: schedId, createdAt: nowIso(), scheduled: false }));
+    await mkdir(snapDir(root, schedId, DATE, hostB), { recursive: true });
     await store.ingest(cold("seed-b", [["codex", 1]], { hostId: hostB, date: DATE, generatedAt: nowIso() }));
     await store.ingest(cold(schedId, [["codex", 2]], { hostId: hostB, date: DATE, generatedAt: nowIso() }), { scheduled: true });
-    assert.equal((await readJsonFile(join(runDir(root, schedId), "run.json"))).scheduled, true, "run.json updated to scheduled=true on first real capture");
+    assert.equal((await readJsonFile(join(runDir(root, schedId), "run.json"))).scheduled, true, "run.json updated to scheduled=true even with orphan date dir");
 
     // Host B must be pruned under maxScheduledRuns=0 once finished (8 days), not kept as manual for 30 days.
     advanceDays(8);
@@ -1209,6 +1212,14 @@ test("transiently unreadable active undo run files keep source entry.json alive 
     const undone = await store.revert(undoId, { hostIds: [HOST] });
     assert.deepEqual(undone.restored, [{ hostId: HOST, date: "2026-09-11" }]);
     assert.deepEqual(undone.skipped, []);
+
+    // An unrelated run folder missing run.json must NOT prevent run-a from expiring once undoId itself has expired.
+    await mkdir(runDir(root, "unrelated-no-runjson"), { recursive: true });
+    advanceDays(35);
+    await store.ingest(cold("trigger-expire-both", [["codex", 5]], { date: "2026-09-16", generatedAt: nowIso() }));
+    assert.equal(await exists(runDir(root, undoId)), false, "reverted undo run expired");
+    await store.ingest(cold("trigger-expire-source", [["codex", 6]], { date: "2026-09-17", generatedAt: nowIso() }));
+    assert.equal(await exists(runDir(root, "run-a")), false, "source run expires despite unrelated missing run.json");
   });
 });
 

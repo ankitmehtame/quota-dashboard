@@ -1368,15 +1368,17 @@ export class FilesystemUsageStore {
     return false;
   }
 
-  /** True when any host folder of a run already holds a captured date directory or prunedDates. */
+  /** True when any host folder of a run already holds a captured entry.json or prunedDates. */
   private async hasAnyCapturedDate(runDir: string): Promise<boolean> {
     const hostsDir = join(runDir, "hosts");
     const hostIds = await this.listDirectories(hostsDir);
     for (const hostId of hostIds) {
       const hostDir = join(hostsDir, hostId);
-      if ((await this.listDirectories(hostDir)).some(isCalendarDate)) return true;
       const host = await readSnapshotHost(join(hostDir, "host.json")).catch(() => null);
       if (host?.prunedDates?.length) return true;
+      for (const date of (await this.listDirectories(hostDir)).filter(isCalendarDate)) {
+        if (await fileExists(join(hostDir, date, "entry.json"))) return true;
+      }
     }
     return false;
   }
@@ -3067,7 +3069,7 @@ export class FilesystemUsageStore {
       };
 
       const runs: ScannedRun[] = [];
-      let anyUnreadableScan = false;
+      const unreadableRunFolders = new Set<string>();
       let folders: string[];
       try {
         folders = (await this.listDirectories(root)).filter((name) => /^[0-9a-f]{64}$/.test(name));
@@ -3083,7 +3085,7 @@ export class FilesystemUsageStore {
           const value = await readJsonIfExists(join(runDir, "run.json"));
           if (value === undefined) {
             // A 64-hex folder lacking run.json may still hold intact host snapshots that revert-by-ID can restore.
-            anyUnreadableScan = true;
+            unreadableRunFolders.add(folder);
             continue;
           }
           if (!isObject(value) || typeof value.runId !== "string" || typeof value.createdAt !== "string"
@@ -3093,7 +3095,7 @@ export class FilesystemUsageStore {
           }
           runRecord = { runId: value.runId, createdAtMs: Date.parse(value.createdAt), scheduled: value.scheduled };
         } catch (error) {
-          anyUnreadableScan = true;
+          unreadableRunFolders.add(folder);
           this.log(`Skipping snapshot run ${folder} during pruning: ${error instanceof Error ? error.message : String(error)}`);
           continue;
         }
@@ -3103,7 +3105,7 @@ export class FilesystemUsageStore {
         try {
           hostDirs = await this.listDirectories(join(runDir, "hosts"));
         } catch (error) {
-          anyUnreadableScan = true;
+          unreadableRunFolders.add(folder);
           this.log(`Skipping snapshot run ${runRecord.runId} during pruning: ${error instanceof Error ? error.message : String(error)}`);
           continue;
         }
@@ -3349,9 +3351,10 @@ export class FilesystemUsageStore {
           }
         }
       }
+      const anyUnreadableScan = unreadableRunFolders.size > 0;
       const runsById = new Map(runs.map((run) => [run.runId, run]));
       const undoRunUnreadable = (undoRunId: string, hostId: string): boolean => {
-        if (anyUnreadableScan) return true;
+        if (unreadableRunFolders.has(snapshotRunFolder(undoRunId))) return true;
         const undoRun = runsById.get(undoRunId);
         if (!undoRun) return false;
         if (undoRun.unknownAge) return true;
