@@ -1131,17 +1131,45 @@ test("stop-first scheduled run settles scheduled=true on capture and preserves l
     assert.equal(await exists(join(snapDir(root, legacyId, legacyDate, hostB), "entry.json")), true, "recaptured after stop-first legacy expiry");
     assert.ok(logs.some((line) => line.includes(`unknown or expired run ${legacyId} on ${hostB}`)), logs.join("\n"));
 
-    // 3. Post-upgrade scheduled retry of a pre-upgrade stop-first run that already captured on host B settles run.json to scheduled=true.
+    // 3. Post-upgrade scheduled retry of a pre-upgrade stop-first run that already captured on TWO unstopped hosts settles run.json to scheduled=true.
+    const hostC = "workstation";
     const retryDate = "2026-09-13";
     const retryId = `scheduled-${retryDate}`;
     await store.revert(retryId, { hostIds: [HOST] });
     await store.ingest(cold("seed-retry-b", [["codex", 1]], { hostId: hostB, date: retryDate, generatedAt: nowIso() }));
+    await store.ingest(cold("seed-retry-c", [["codex", 1]], { hostId: hostC, date: retryDate, generatedAt: nowIso() }));
     await store.ingest(cold(retryId, [["codex", 2]], { hostId: hostB, date: retryDate, generatedAt: nowIso() }), { scheduled: true });
+    await store.ingest(cold(retryId, [["codex", 2]], { hostId: hostC, date: retryDate, generatedAt: nowIso() }), { scheduled: true });
     await writeFile(join(runDir(root, retryId), "run.json"), JSON.stringify({ runId: retryId, createdAt: nowIso(), scheduled: false }));
     await store.ingest(cold(retryId, [["codex", 2]], { hostId: hostB, date: retryDate, generatedAt: nowIso() }), { scheduled: true });
-    assert.equal((await readJsonFile(join(runDir(root, retryId), "run.json"))).scheduled, true, "scheduled retry settles pre-upgrade stop-first run.json");
+    assert.equal((await readJsonFile(join(runDir(root, retryId), "run.json"))).scheduled, true, "scheduled retry settles pre-upgrade stop-first run.json even with two captured hosts");
 
-    // 4. Legacy manual capture on host A and scheduled capture on host B sharing a scheduled-<date> ID (no stop marker):
+    // 4. Legacy manual run named scheduled-<date> WITHOUT any stop marker followed by a scheduled upload on the same
+    // host must STAY manual (not flipped to scheduled=true and not pruned at day 8 under maxScheduledRuns=0).
+    const manualSameHostDate = "2026-09-15";
+    const manualSameHostId = `scheduled-${manualSameHostDate}`;
+    await store.ingest(cold("seed-manual-same", [["codex", 1]], { hostId: hostB, date: manualSameHostDate, generatedAt: nowIso() }));
+    await store.ingest(cold(manualSameHostId, [["codex", 2]], { hostId: hostB, date: manualSameHostDate, generatedAt: nowIso() }));
+    await store.ingest(cold(manualSameHostId, [["codex", 2]], { hostId: hostB, date: manualSameHostDate, generatedAt: nowIso() }), { scheduled: true });
+    assert.equal((await readJsonFile(join(runDir(root, manualSameHostId), "run.json"))).scheduled, false, "manual run without stop marker is not promoted to scheduled");
+
+    // 5. Legacy manual run named scheduled-<date> captured on host B, then stopped on host A a day LATER (revertedAt !== createdAt),
+    // must STAY manual even if a scheduled upload arrives on host B and must NOT be pruned at day 8 under maxScheduledRuns=0.
+    const manualLaterStopDate = "2026-09-16";
+    const manualLaterStopId = `scheduled-${manualLaterStopDate}`;
+    await store.ingest(cold("seed-later-stop", [["codex", 1]], { hostId: hostB, date: manualLaterStopDate, generatedAt: nowIso() }));
+    await store.ingest(cold(manualLaterStopId, [["codex", 3]], { hostId: hostB, date: manualLaterStopDate, generatedAt: nowIso() }));
+    advanceDays(1);
+    await store.revert(manualLaterStopId, { hostIds: [HOST] });
+    await store.ingest(cold(manualLaterStopId, [["codex", 3]], { hostId: hostB, date: manualLaterStopDate, generatedAt: nowIso() }), { scheduled: true });
+    assert.equal((await readJsonFile(join(runDir(root, manualLaterStopId), "run.json"))).scheduled, false, "later stop marker does not promote manual run on scheduled upload");
+
+    advanceDays(8);
+    await store.ingest(cold("trigger-keep-manual", [["codex", 4]], { date: "2026-09-21", generatedAt: nowIso() }));
+    assert.equal(await exists(snapDir(root, manualSameHostId, manualSameHostDate, hostB)), true, "manual run without stop marker survives maxScheduledRuns=0 at day 8");
+    assert.equal(await exists(snapDir(root, manualLaterStopId, manualLaterStopDate, hostB)), true, "manual run with later stop marker survives maxScheduledRuns=0 at day 8");
+
+    // 6. Legacy manual capture on host A and scheduled capture on host B sharing a scheduled-<date> ID (no stop marker):
     // run.json stays manual, yet tombstone expiry still preserves host B's legacy capture evidence for the named date.
     const sharedDate = "2026-09-14";
     const sharedId = `scheduled-${sharedDate}`;
