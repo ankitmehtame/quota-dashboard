@@ -1725,20 +1725,20 @@ function sizeQuotaPanel(): void {
 /** The list's height when its rows do not all fit in `cap`: as many whole rows as fit, then a short look at the next one
  * under the fade, so no row is cut through its rings. The fade (styles.css) covers the look, the gap and part of the last
  * row's bottom padding. A list that fits, or whose first row alone is taller than `cap`, keeps `cap`, and so does one
- * with an open row in the part shown: its details take the room of whole rows, so rounding would make opening a row
- * shrink the list. */
+ * with an open row: opening a row scrolls it into view, wherever it is, and rounding would leave its details less room
+ * than the list has with every row closed. */
 function quotaWholeRowsHeight(grid: HTMLElement, cap: number): number {
   const PEEK = 24;
   const rows = Array.from(grid.querySelectorAll<HTMLElement>(".quota-row"));
   const last = rows[rows.length - 1];
   if (!last || last.offsetTop + last.offsetHeight <= cap) return cap;
+  if (rows.some((row) => row.classList.contains("is-expanded"))) return cap;
   let height = 0;
   for (const next of rows.slice(1)) {
     if (next.offsetTop + PEEK > cap) break;
     height = next.offsetTop + PEEK;
   }
-  if (!height) return cap;
-  return rows.some((row) => row.classList.contains("is-expanded") && row.offsetTop < height) ? cap : height;
+  return height || cap;
 }
 
 /** Rows whose summary line is mostly below the visible part of the list; an open row's details do not count. */

@@ -199,8 +199,10 @@ test("a quota list too long for its space ends just past a whole row, never thro
   assert.equal(height(withOpen([90, 249, 90, 90], 1), 345), 345);
   // And so does a short open row, which would otherwise end the list a row sooner (252 + 24) than with it closed (288 + 24).
   assert.equal(height(withOpen([90, 150, 90, 90, 90], 1), 345), 345);
-  // An open row below the part shown moves no row above it, so the list rounds as it does with every row closed.
-  assert.equal(height(withOpen([90, 90, 90, 90, 200], 4), 345), 288 + 24);
+  // So does an open row further down, which is scrolled into view when opened: switching from the second row to the fifth
+  // must not drop the list from the cap to the rounded height (192 + 24 at a 300px cap).
+  assert.equal(height(withOpen([90, 200, 90, 90, 90], 1), 300), 300);
+  assert.equal(height(withOpen([90, 90, 90, 90, 200], 4), 300), 300);
 });
 
 test("scrolling the quota list keeps a focused ring's tooltip with its ring only while the ring is in view", () => {
