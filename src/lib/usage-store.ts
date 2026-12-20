@@ -533,6 +533,8 @@ async function writeMarkerFile(directory: string, path: string, contents: string
  */
 const SNAPSHOTS_DIR = ".snapshots";
 const REMOVING_DIR = ".removing";
+/** Expired pre-upgrade captured scheduled writes whose live raw.json or .pending lacks snapshotCaptured. */
+const LEGACY_EXPIRED_FILE = "legacy-expired.json";
 const CAPTURE_DIR = /^cap-(\d+)$/;
 /** An undo entry's folder holding the date as the forced restore leaves it. */
 const LEFT_DIR = "left";
@@ -891,6 +893,33 @@ async function readHoldFile(path: string): Promise<string[]> {
   if (value === undefined) return [];
   if (!isObject(value) || !Array.isArray(value.dates) || !value.dates.every(isCalendarDate)) throw new Error(`Invalid refill hold ${path}`);
   return value.dates as string[];
+}
+
+type LegacyExpiredKey = { hostId: string; date: string; runId: string };
+
+async function readLegacyExpiredFile(path: string): Promise<LegacyExpiredKey[]> {
+  const value = await readJsonIfExists(path);
+  if (value === undefined) return [];
+  if (!isObject(value) || !Array.isArray(value.entries) || !value.entries.every((entry) => isObject(entry)
+    && typeof entry.hostId === "string" && entry.hostId !== "" && sanitizeHostId(entry.hostId) === entry.hostId
+    && typeof entry.date === "string" && isCalendarDate(entry.date)
+    && typeof entry.runId === "string" && entry.runId !== "")) {
+    throw new Error(`Invalid legacy expired scheduled record ${path}`);
+  }
+  return value.entries as LegacyExpiredKey[];
+}
+
+async function writeLegacyExpiredFile(root: string, entries: LegacyExpiredKey[]): Promise<void> {
+  const path = join(root, LEGACY_EXPIRED_FILE);
+  if (entries.length === 0) {
+    await rm(path, { force: true });
+    return;
+  }
+  const unique = new Map<string, LegacyExpiredKey>();
+  for (const entry of entries) unique.set(`${entry.hostId}\0${entry.date}\0${entry.runId}`, entry);
+  const sorted = [...unique.values()].sort((a, b) => a.hostId.localeCompare(b.hostId) || a.date.localeCompare(b.date) || a.runId.localeCompare(b.runId));
+  await ensurePrivateDirectory(root);
+  await writeJsonFile(root, path, { entries: sorted });
 }
 
 async function readJournalFile(path: string): Promise<RevertJournalEntry[]> {
@@ -1290,9 +1319,14 @@ export class FilesystemUsageStore {
       const ownCaptured = pending.bytes === null
         ? ownRaw && currentSnapshotCaptured
         : ownOutput && ((pending.marker?.kind === "ingest" && pending.marker.snapshotCaptured === true) || (ownRaw && currentSnapshotCaptured));
-      if (scheduled && ownOutput && !ownCaptured && !pruned) return { skipped: null, snapshotCaptured: false };
-      // A pruned date is captured even when empty: the run wrote it before, so a revert must be able to clear it.
-      if (scheduled && !pruned && !(await this.holdsUsage(directory))) return { skipped: null, snapshotCaptured: false };
+      let legacyExpired = false;
+      if (scheduled && ownOutput && !ownCaptured && !pruned) {
+        legacyExpired = (await readLegacyExpiredFile(join(this.dataRoot, SNAPSHOTS_DIR, LEGACY_EXPIRED_FILE)))
+          .some((item) => item.hostId === container.hostId && item.date === container.date && item.runId === container.runId);
+        if (!legacyExpired) return { skipped: null, snapshotCaptured: false };
+      }
+      // A pruned or expired legacy date is captured even when empty: the run wrote it before, so a revert must be able to clear it.
+      if (scheduled && !pruned && !legacyExpired && !(await this.holdsUsage(directory))) return { skipped: null, snapshotCaptured: false };
       if (host?.prunedAt) this.log(`Snapshot of run ${container.runId} on ${container.hostId} was pruned at ${host.prunedAt}; its earlier writes there can no longer be reverted`);
       const created = await this.touchSnapshotHost(container.runId, scheduled, runDir, hostDir, hostPath, host);
       await this.captureDate(directory, dateDir, entryPath, current, pending, identity);
@@ -2849,6 +2883,52 @@ export class FilesystemUsageStore {
     return take(0);
   }
 
+  /**
+   * True when the date folder still holds a cold raw.json or .pending for `runId` without `snapshotCaptured: true`
+   * (e.g. a pre-upgrade captured scheduled write). Fails closed on unexpected read errors so capture evidence is kept.
+   */
+  private async hasUnmarkedLegacyOwnOutput(hostId: string, date: string, runId: string): Promise<boolean> {
+    const directory = datePath(this.dataRoot, hostId, date);
+    try {
+      const raw = await readJsonIfExists(join(directory, "raw.json"));
+      if (isObject(raw) && raw.category === "cold" && raw.runId === runId && raw.snapshotCaptured !== true) return true;
+    } catch {
+      return true;
+    }
+    try {
+      const pending = await readPendingFile(join(directory, PENDING_FILE));
+      if (pending.unreadable) return true;
+      if (pending.marker?.kind === "ingest" && pending.marker.category === "cold" && pending.marker.runId === runId && pending.marker.snapshotCaptured !== true) return true;
+    } catch {
+      return true;
+    }
+    return false;
+  }
+
+  /** Remove entries from `legacy-expired.json` once their date no longer holds an unmarked legacy write for that run. */
+  private async pruneLegacyExpired(root: string): Promise<void> {
+    const path = join(root, LEGACY_EXPIRED_FILE);
+    let entries: LegacyExpiredKey[];
+    try {
+      entries = await readLegacyExpiredFile(path);
+    } catch (error) {
+      this.log(`Could not read ${path} during pruning: ${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
+    if (entries.length === 0) return;
+    const kept: LegacyExpiredKey[] = [];
+    for (const entry of entries) {
+      if (await this.hasUnmarkedLegacyOwnOutput(entry.hostId, entry.date, entry.runId)) kept.push(entry);
+    }
+    if (kept.length !== entries.length) {
+      try {
+        await writeLegacyExpiredFile(root, kept);
+      } catch (error) {
+        this.log(`Could not update ${path} during pruning: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
+
   /** Delete any staged run folders left behind by an interrupted tombstone removal. Never throws. */
   private async cleanRemoving(removingDir: string): Promise<void> {
     let names: string[];
@@ -3252,6 +3332,23 @@ export class FilesystemUsageStore {
           });
         if (!expired) continue;
         try {
+          if (run.scheduled) {
+            // Preserve capture evidence for pre-upgrade scheduled writes (whose raw.json/.pending lack snapshotCaptured)
+            // before removing the tombstone, so a later retry still captures and logs expiry.
+            const legacyMatches: LegacyExpiredKey[] = [];
+            for (const host of run.hosts) {
+              const dates = new Set<string>([...(host.record.prunedDates ?? []), ...host.entries.map((item) => item.date)]);
+              for (const date of dates) {
+                if (await this.hasUnmarkedLegacyOwnOutput(host.hostId, date, run.runId)) {
+                  legacyMatches.push({ hostId: host.hostId, date, runId: run.runId });
+                }
+              }
+            }
+            if (legacyMatches.length > 0) {
+              const existing = await readLegacyExpiredFile(join(root, LEGACY_EXPIRED_FILE));
+              await writeLegacyExpiredFile(root, [...existing, ...legacyMatches]);
+            }
+          }
           const staged = await this.withHostAdmissions(run.hosts.map((host) => host.hostId), async () => {
             if (run.hosts.some((host) => this.checkActiveCommand(run.runId, host.hostId))) return null;
             await ensurePrivateDirectory(removingDir);
@@ -3268,6 +3365,7 @@ export class FilesystemUsageStore {
         }
       }
       await rmdir(removingDir).catch(() => undefined);
+      await this.pruneLegacyExpired(root);
 
       const totalBytes = await this.directorySize(root);
       this.log(`Pruned snapshots: ${prunedParts} host part(s), ${cleanedRestored} restored capture(s), ${removedRuns} expired run(s), ${removedHolds} hold(s); .snapshots size ${totalBytes} bytes`);
