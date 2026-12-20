@@ -769,31 +769,63 @@ test("interrupted tombstone deletion hides the expired run immediately via atomi
     assert.equal((await store.listSnapshots()).runs.some((r) => r.runId === "stop-only"), false);
     assert.equal((await readdir(join(root, ".snapshots", ".removing"))).length, 1);
 
-    // Next prune finishes deleting .removing.
+    // Even when the live revert journal is corrupt, the next prune still cleans up already-staged folders in .removing.
+    const journalPath = join(root, ".snapshots", "reverts.json");
+    await writeFile(journalPath, "{broken");
     await store.ingest(cold("t2", [["codex", 2]], { date: "2026-09-11", generatedAt: nowIso() }));
-    assert.equal(await exists(join(root, ".snapshots", ".removing")), false, ".removing cleaned up");
+    assert.equal(await exists(join(root, ".snapshots", ".removing")), false, ".removing cleaned up despite corrupt journal");
+    await rm(journalPath, { force: true });
   });
 });
 
-test("after tombstone expiry, a same-date scheduled retry captures the existing state and logs the expired run", async () => {
+test("after tombstone expiry, a same-date scheduled retry captures and logs expiry on every host, while pre-upgrade uncaptured writes keep legacy behavior", async () => {
   await withClockStore("2026-09-01T12:00:00.000Z", async ({ store, root, logs, advanceDays, nowIso }) => {
+    const desk = "desk";
+    const schedId = `scheduled-${DATE}`;
     await store.ingest(cold("seed", [["codex", 1]], { date: DATE, generatedAt: nowIso() }));
-    await store.ingest(cold(`scheduled-${DATE}`, [["codex", 2]], { date: DATE, generatedAt: nowIso() }), { scheduled: true });
-    assert.equal(await exists(join(snapDir(root, `scheduled-${DATE}`), "entry.json")), true);
+    await store.ingest(cold("seed", [["codex", 1]], { hostId: desk, date: DATE, generatedAt: nowIso() }));
+    await store.ingest(cold(schedId, [["codex", 2]], { date: DATE, generatedAt: nowIso() }), { scheduled: true });
+    await store.ingest(cold(schedId, [["codex", 2]], { hostId: desk, date: DATE, generatedAt: nowIso() }), { scheduled: true });
+    assert.equal(await exists(join(snapDir(root, schedId, DATE, HOST), "entry.json")), true);
+    assert.equal(await exists(join(snapDir(root, schedId, DATE, desk), "entry.json")), true);
 
-    // Prune the scheduled run and let its tombstone expire.
+    // Prune the scheduled run and let its tombstone expire on both hosts.
     advanceDays(8);
     await store.ingest(cold("trigger-prune", [["codex", 3]], { date: "2026-09-15", generatedAt: nowIso() }));
-    assert.equal(await exists(snapDir(root, `scheduled-${DATE}`)), false);
+    assert.equal(await exists(snapDir(root, schedId, DATE, HOST)), false);
+    assert.equal(await exists(snapDir(root, schedId, DATE, desk)), false);
     advanceDays(31);
     await store.ingest(cold("trigger-expire", [["codex", 4]], { date: "2026-09-15", generatedAt: nowIso() }));
-    assert.equal(await exists(runDir(root, `scheduled-${DATE}`)), false, "tombstone expired");
+    assert.equal(await exists(runDir(root, schedId)), false, "tombstone expired");
 
-    // Ingest the same scheduled ID and date again with new data: must capture and log expiry.
+    // Ingest the same scheduled ID and date again on BOTH hosts: each must capture and log expiry.
     logs.length = 0;
-    await store.ingest(cold(`scheduled-${DATE}`, [["codex", 9]], { date: DATE, generatedAt: nowIso() }), { scheduled: true });
-    assert.equal(await exists(join(snapDir(root, `scheduled-${DATE}`), "entry.json")), true, "replacement snapshot captured");
-    assert.ok(logs.some((line) => line.includes(`unknown or expired run scheduled-${DATE}`)), logs.join("\n"));
+    await store.ingest(cold(schedId, [["codex", 9]], { date: DATE, generatedAt: nowIso() }), { scheduled: true });
+    await store.ingest(cold(schedId, [["codex", 9]], { hostId: desk, date: DATE, generatedAt: nowIso() }), { scheduled: true });
+    assert.equal(await exists(join(snapDir(root, schedId, DATE, HOST), "entry.json")), true, "host 1 replacement snapshot captured");
+    assert.equal(await exists(join(snapDir(root, schedId, DATE, desk), "entry.json")), true, "host 2 replacement snapshot captured");
+    assert.ok(logs.some((line) => line.includes(`unknown or expired run ${schedId} on ${HOST}`)), logs.join("\n"));
+    assert.ok(logs.some((line) => line.includes(`unknown or expired run ${schedId} on ${desk}`)), logs.join("\n"));
+
+    // Legacy pre-upgrade uncaptured scheduled writes (no snapshotCaptured field):
+    // 1. Complete legacy raw.json on an empty date, then retried after upgrade -> must not capture its own output.
+    const legacyCompleteDate = "2026-09-20";
+    const legacyCompleteId = `scheduled-${legacyCompleteDate}`;
+    const legacyCompleteDir = join(root, HOST, "2026", "09", "20");
+    await mkdir(legacyCompleteDir, { recursive: true });
+    await writeFile(join(legacyCompleteDir, "raw.json"), JSON.stringify(cold(legacyCompleteId, [["codex", 5]], { date: legacyCompleteDate, generatedAt: nowIso() })));
+    await store.ingest(cold(legacyCompleteId, [["codex", 5]], { date: legacyCompleteDate, generatedAt: nowIso() }), { scheduled: true });
+    assert.equal(await exists(runDir(root, legacyCompleteId)), false, "complete legacy uncaptured write is not captured on retry");
+
+    // 2. Interrupted legacy write (.pending + tool file, no raw.json, no snapshotCaptured), then retried -> must not capture partial output.
+    const legacyPartialDate = "2026-09-21";
+    const legacyPartialId = `scheduled-${legacyPartialDate}`;
+    const legacyPartialDir = join(root, HOST, "2026", "09", "21");
+    await mkdir(legacyPartialDir, { recursive: true });
+    await writeFile(join(legacyPartialDir, "codex.json"), JSON.stringify({ schemaVersion: 2, toolId: "codex", date: legacyPartialDate, records: [] }));
+    await writeFile(join(legacyPartialDir, ".pending"), JSON.stringify({ kind: "ingest", runId: legacyPartialId, generatedAt: nowIso(), category: "cold" }));
+    await store.ingest(cold(legacyPartialId, [["codex", 6]], { date: legacyPartialDate, generatedAt: nowIso() }), { scheduled: true });
+    assert.equal(await exists(runDir(root, legacyPartialId)), false, "interrupted legacy uncaptured write is not captured on retry");
   }, { snapshotRetention: { maxScheduledRuns: 0 } });
 });
 
