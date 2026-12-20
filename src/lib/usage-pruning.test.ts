@@ -826,6 +826,42 @@ test("after tombstone expiry, a same-date scheduled retry captures and logs expi
     await writeFile(join(legacyPartialDir, ".pending"), JSON.stringify({ kind: "ingest", runId: legacyPartialId, generatedAt: nowIso(), category: "cold" }));
     await store.ingest(cold(legacyPartialId, [["codex", 6]], { date: legacyPartialDate, generatedAt: nowIso() }), { scheduled: true });
     assert.equal(await exists(runDir(root, legacyPartialId)), false, "interrupted legacy uncaptured write is not captured on retry");
+
+    // 3. Pre-upgrade CAPTURED scheduled write (snapshot exists, but raw.json has no snapshotCaptured):
+    // after pruning and tombstone expiry, retrying the same scheduled ID captures the pre-retry usage and logs expiry,
+    // and the next prune cleans up legacy-expired.json once the new write carries snapshotCaptured.
+    const legacyCapDate = "2026-09-22";
+    const legacyCapId = `scheduled-${legacyCapDate}`;
+    await store.ingest(cold("seed-legacy", [["codex", 1]], { date: legacyCapDate, generatedAt: nowIso() }));
+    await store.ingest(cold(legacyCapId, [["codex", 7]], { date: legacyCapDate, generatedAt: nowIso() }), { scheduled: true });
+    // Strip snapshotCaptured from raw.json to match a captured write created by the pre-upgrade base version.
+    const legacyCapRawPath = join(root, HOST, "2026", "09", "22", "raw.json");
+    const legacyCapRaw = await readJsonFile(legacyCapRawPath);
+    delete legacyCapRaw.snapshotCaptured;
+    await writeFile(legacyCapRawPath, JSON.stringify(legacyCapRaw));
+
+    advanceDays(8);
+    await store.ingest(cold("trigger-legacy-prune", [["codex", 3]], { date: "2026-09-25", generatedAt: nowIso() }));
+    assert.equal(await exists(snapDir(root, legacyCapId, legacyCapDate, HOST)), false, "legacy scheduled snapshot pruned");
+    advanceDays(31);
+    await store.ingest(cold("trigger-legacy-expire", [["codex", 4]], { date: "2026-09-25", generatedAt: nowIso() }));
+    assert.equal(await exists(runDir(root, legacyCapId)), false, "legacy scheduled tombstone expired");
+    assert.equal(await exists(join(root, ".snapshots", "legacy-expired.json")), true, "legacy capture evidence preserved");
+
+    logs.length = 0;
+    await store.ingest(cold(legacyCapId, [["codex", 11]], { date: legacyCapDate, generatedAt: nowIso() }), { scheduled: true });
+    assert.equal(await exists(join(snapDir(root, legacyCapId, legacyCapDate, HOST), "entry.json")), true, "expired legacy captured run recaptured");
+    assert.ok(logs.some((line) => line.includes(`unknown or expired run ${legacyCapId} on ${HOST}`)), logs.join("\n"));
+    const reverted = await store.revert(legacyCapId, { hostIds: [HOST] });
+    assert.deepEqual(reverted.restored, [{ hostId: HOST, date: legacyCapDate }]);
+    assert.equal((await readJsonFile(join(root, HOST, "2026", "09", "22", "codex.json"))).records[0].costUsd, 7, "reverted back to pre-retry legacy usage");
+
+    // Once the date no longer holds an unmarked legacy write (or is rewritten with snapshotCaptured), the next prune cleans up legacy-expired.json.
+    await store.ingest(cold("trigger-legacy-gc", [["codex", 5]], { date: "2026-09-26", generatedAt: nowIso() }));
+    assert.equal(await exists(join(root, ".snapshots", "legacy-expired.json")), true, "kept while reverted raw.json still holds unmarked legacy write");
+    await store.ingest(cold("overwrite-legacy", [["codex", 12]], { date: legacyCapDate, generatedAt: nowIso() }));
+    await store.ingest(cold("trigger-legacy-gc-2", [["codex", 6]], { date: "2026-09-27", generatedAt: nowIso() }));
+    assert.equal(await exists(join(root, ".snapshots", "legacy-expired.json")), false, "legacy-expired.json removed once overwritten");
   }, { snapshotRetention: { maxScheduledRuns: 0 } });
 });
 
