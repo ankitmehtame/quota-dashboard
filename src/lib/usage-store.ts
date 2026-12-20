@@ -1147,6 +1147,8 @@ export class FilesystemUsageStore {
   private toolDiscovery: { revision: number; promise: Promise<string[]> } | null = null;
   /** One promise chain per host and date. Every write to a date folder runs in it, one at a time. */
   private readonly dateLocks = new Map<string, Promise<unknown>>();
+  /** Set while `hasUnmarkedLegacyOutput` reads live date files, so any date lock acquired mid-read marks the check inconclusive. */
+  private touchedDateLocks: Set<string> | null = null;
   /** Guards everything under `.snapshots`. Always the innermost lock: never held while waiting for a date lock. */
   private snapshotLock: Promise<unknown> = Promise.resolve();
   private readonly replayDelayMs: number;
@@ -1222,6 +1224,7 @@ export class FilesystemUsageStore {
 
   private async withDateLock<T>(hostId: string, date: string, run: () => Promise<T>): Promise<T> {
     const key = `${hostId}/${date}`;
+    this.touchedDateLocks?.add(key);
     const previous = this.dateLocks.get(key) || Promise.resolve();
     const current = previous.catch(() => undefined).then(run);
     this.dateLocks.set(key, current);
@@ -2895,20 +2898,31 @@ export class FilesystemUsageStore {
     remainingRuns: ReadonlyArray<{ unknownAge: boolean; hosts: ReadonlyArray<{ hostId: string; hostDir: string; unreadable: boolean; entries: ReadonlyArray<{ date: string; entry: SnapshotEntry }> }> }>,
     anyUnreadableScan: boolean,
   ): Promise<boolean> {
-    if (anyUnreadableScan || this.dateLocks.has(`${hostId}/${date}`)) return true;
+    const key = `${hostId}/${date}`;
+    if (anyUnreadableScan || this.dateLocks.has(key)) return true;
     const directory = datePath(this.dataRoot, hostId, date);
+    const touched = new Set<string>();
+    const previousTouched = this.touchedDateLocks;
+    this.touchedDateLocks = touched;
     try {
-      const raw = await readJsonIfExists(join(directory, "raw.json"));
-      if (isObject(raw) && raw.category === "cold" && raw.runId === runId && raw.snapshotCaptured !== true) return true;
-    } catch {
-      return true;
-    }
-    try {
-      const pending = await readPendingFile(join(directory, PENDING_FILE));
-      if (pending.unreadable) return true;
-      if (pending.marker?.kind === "ingest" && pending.marker.category === "cold" && pending.marker.runId === runId && pending.marker.snapshotCaptured !== true) return true;
-    } catch {
-      return true;
+      try {
+        const raw = await readJsonIfExists(join(directory, "raw.json"));
+        if (isObject(raw) && raw.category === "cold" && raw.runId === runId && raw.snapshotCaptured !== true) return true;
+      } catch {
+        return true;
+      }
+      try {
+        const pending = await readPendingFile(join(directory, PENDING_FILE));
+        if (pending.unreadable) return true;
+        if (pending.marker?.kind === "ingest" && pending.marker.category === "cold" && pending.marker.runId === runId && pending.marker.snapshotCaptured !== true) return true;
+      } catch {
+        return true;
+      }
+      // If any ingest or revert acquired this date's lock during the async reads (even if it already finished),
+      // the live read may have observed a temporary marker that was later restored.
+      if (this.dateLocks.has(key) || touched.has(key)) return true;
+    } finally {
+      this.touchedDateLocks = previousTouched;
     }
     for (const run of remainingRuns) {
       if (run.unknownAge) return true;

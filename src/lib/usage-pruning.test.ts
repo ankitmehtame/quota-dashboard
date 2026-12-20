@@ -961,6 +961,66 @@ test("legacy capture evidence survives an active write that temporarily replaces
     await store.ingest(cold(idB, [["codex", 10]], { date: dateB, generatedAt: nowIso() }), { scheduled: true });
     assert.equal(await exists(join(snapDir(root, idB, dateB, HOST), "entry.json")), true, "idB recaptured after failed hot write restored .pending");
     assert.ok(logs.some((line) => line.includes(`unknown or expired run ${idB} on ${HOST}`)), logs.join("\n"));
+
+    // Case C: hot write starts AFTER the initial dateLocks check, during hasUnmarkedLegacyOutput's raw.json read,
+    // replaces .pending, and fails after pruning finishes (both tombstone expiry and pruneLegacyExpired cleanup).
+    const dateC = "2026-09-12";
+    const idC = `scheduled-${dateC}`;
+    await store.ingest(cold("seed-c", [["codex", 1]], { date: dateC, generatedAt: nowIso() }));
+    await store.ingest(cold(idC, [["codex", 3]], { date: dateC, generatedAt: nowIso() }), { scheduled: true });
+    const dirC = join(root, HOST, "2026", "09", "12");
+    await rm(join(dirC, "raw.json"));
+    await writeFile(join(dirC, ".pending"), JSON.stringify({ kind: "ingest", runId: idC, generatedAt: nowIso(), category: "cold" }));
+    advanceDays(8);
+    await store.ingest(cold("prune-c", [["codex", 4]], { date: "2026-09-19", generatedAt: nowIso() }));
+    advanceDays(31);
+
+    const runMidReadRace = async (triggerId: string, triggerDate: string) => {
+      let startedHot = false;
+      let hotPromise!: Promise<unknown>;
+      let releaseHotC!: () => void;
+      const hotPausedC = new Promise<void>((resolve) => { releaseHotC = resolve; });
+      let hitHotRenameC!: () => void;
+      const reachedHotRenameC = new Promise<void>((resolve) => { hitHotRenameC = resolve; });
+      const origReadFile = fs.readFile;
+      const origRename = fs.rename;
+      const readMock = t.mock.method(fs, "readFile", async (...args: Parameters<typeof fs.readFile>) => {
+        if (!startedHot && String(args[0]) === join(dirC, "raw.json")) {
+          startedHot = true;
+          hotPromise = store.ingest({ ...cold(`hot-${triggerId}`, [["codex", 99]], { date: dateC, generatedAt: nowIso() }), category: "hot" });
+          await reachedHotRenameC;
+        }
+        return origReadFile(...args);
+      });
+      const renMock = t.mock.method(fs, "rename", async (from: import("node:fs").PathLike, to: import("node:fs").PathLike) => {
+        if (String(to) === join(dirC, "codex.json")) {
+          hitHotRenameC();
+          await hotPausedC;
+          throw Object.assign(new Error("hot mid-read rename failed"), { code: "EIO" });
+        }
+        return origRename(from, to);
+      });
+      syncBuiltinESMExports();
+      try {
+        await store.ingest(cold(triggerId, [["codex", 5]], { date: triggerDate, generatedAt: nowIso() }));
+        assert.equal(startedHot, true, "hot write started mid-read");
+        releaseHotC();
+        await assert.rejects(hotPromise, /hot mid-read rename failed/);
+      } finally {
+        readMock.mock.restore();
+        renMock.mock.restore();
+        syncBuiltinESMExports();
+      }
+    };
+
+    // First race during tombstone expiry, then race again during pruneLegacyExpired cleanup.
+    await runMidReadRace("expire-c", "2026-09-20");
+    assert.equal(await exists(runDir(root, idC)), false, "idC tombstone expired");
+    await runMidReadRace("gc-c", "2026-09-21");
+    logs.length = 0;
+    await store.ingest(cold(idC, [["codex", 10]], { date: dateC, generatedAt: nowIso() }), { scheduled: true });
+    assert.equal(await exists(join(snapDir(root, idC, dateC, HOST), "entry.json")), true, "idC recaptured after mid-read hot write failed");
+    assert.ok(logs.some((line) => line.includes(`unknown or expired run ${idC} on ${HOST}`)), logs.join("\n"));
   }, { snapshotRetention: { maxScheduledRuns: 0, manualMaxAgeMs: 60 * DAY_MS } });
 });
 
