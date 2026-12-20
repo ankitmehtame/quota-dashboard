@@ -1196,6 +1196,34 @@ test("stop-first scheduled run settles scheduled=true on capture and preserves l
   }, { snapshotRetention: { maxScheduledRuns: 0 } });
 });
 
+test("replaying an interrupted pre-upgrade initial stop settles scheduled=true on later capture and survives maxManualRuns=0", async () => {
+  await withClockStore("2026-09-01T12:00:00.000Z", async ({ store, root, advanceDays, nowIso }) => {
+    const hostB = "desk";
+    const schedDate = "2026-09-10";
+    const schedId = `scheduled-${schedDate}`;
+    // Seed a legacy interrupted initial stop: run.json (without provisionalScheduled) and pending revert journal, no reverted.json yet.
+    await mkdir(runDir(root, schedId), { recursive: true });
+    await writeFile(join(runDir(root, schedId), "run.json"), JSON.stringify({ runId: schedId, createdAt: nowIso(), scheduled: false }));
+    await writeFile(join(root, ".snapshots", "reverts.json"), JSON.stringify({
+      reverts: [{ runId: schedId, hostIds: [HOST], skipConflicts: false, attempts: 1 }],
+    }));
+
+    // Next day: replay finishes writing reverted.json (revertedAt is a day later than run.json.createdAt).
+    advanceDays(1);
+    await store.replayReverts();
+    assert.equal(await exists(join(hostDir(root, schedId, HOST), "reverted.json")), true);
+
+    // Unstopped host B captures the named date as scheduled; run.json must settle to scheduled=true and survive maxManualRuns=0.
+    await store.ingest(cold("seed-b", [["codex", 1]], { hostId: hostB, date: schedDate, generatedAt: nowIso() }));
+    await store.ingest(cold(schedId, [["codex", 2]], { hostId: hostB, date: schedDate, generatedAt: nowIso() }), { scheduled: true });
+    assert.equal((await readJsonFile(join(runDir(root, schedId), "run.json"))).scheduled, true, "replayed interrupted stop settled to scheduled=true");
+
+    advanceDays(8);
+    await store.ingest(cold("trigger", [["codex", 3]], { date: "2026-09-15", generatedAt: nowIso() }));
+    assert.equal(await exists(join(snapDir(root, schedId, schedDate, hostB), "entry.json")), true, "scheduled snapshot kept under maxScheduledRuns=14 despite maxManualRuns=0");
+  }, { snapshotRetention: { maxManualRuns: 0, maxScheduledRuns: 14 } });
+});
+
 test("missing run.json on a retained snapshot keeps legacy-expired.json, and marked .pending without live JSON bypasses empty-date shortcut", async () => {
   await withClockStore("2026-09-01T12:00:00.000Z", async ({ store, root, logs, advanceDays, nowIso }) => {
     // 1. Missing run.json on an overwriting manual run must not drop legacy capture evidence.
