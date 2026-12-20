@@ -856,13 +856,112 @@ test("after tombstone expiry, a same-date scheduled retry captures and logs expi
     assert.deepEqual(reverted.restored, [{ hostId: HOST, date: legacyCapDate }]);
     assert.equal((await readJsonFile(join(root, HOST, "2026", "09", "22", "codex.json"))).records[0].costUsd, 7, "reverted back to pre-retry legacy usage");
 
-    // Once the date no longer holds an unmarked legacy write (or is rewritten with snapshotCaptured), the next prune cleans up legacy-expired.json.
-    await store.ingest(cold("trigger-legacy-gc", [["codex", 5]], { date: "2026-09-26", generatedAt: nowIso() }));
-    assert.equal(await exists(join(root, ".snapshots", "legacy-expired.json")), true, "kept while reverted raw.json still holds unmarked legacy write");
+    // Once overwritten by a newer run, legacy-expired.json MUST stay while that newer run's snapshot can still restore
+    // the unmarked legacy output. Reverting the overwrite brings back the legacy raw.json; once the refill hold expires,
+    // retrying the legacy scheduled ID still captures and logs expiry.
     await store.ingest(cold("overwrite-legacy", [["codex", 12]], { date: legacyCapDate, generatedAt: nowIso() }));
-    await store.ingest(cold("trigger-legacy-gc-2", [["codex", 6]], { date: "2026-09-27", generatedAt: nowIso() }));
-    assert.equal(await exists(join(root, ".snapshots", "legacy-expired.json")), false, "legacy-expired.json removed once overwritten");
+    await store.ingest(cold("trigger-legacy-gc-kept", [["codex", 6]], { date: "2026-09-27", generatedAt: nowIso() }));
+    assert.equal(await exists(join(root, ".snapshots", "legacy-expired.json")), true, "kept while overwrite-legacy snapshot can still restore unmarked output");
+
+    // Revert overwrite-legacy (restores unmarked legacyCapId raw.json and adds refill hold), expire the hold, then retry.
+    const undoneOverwrite = await store.revert("overwrite-legacy", { hostIds: [HOST] });
+    assert.deepEqual(undoneOverwrite.restored, [{ hostId: HOST, date: legacyCapDate }]);
+    await rm(join(root, ".snapshots", "holds", `${HOST}.json`), { force: true });
+    // Expire legacyCapId's own previous revert tombstone before retrying.
+    advanceDays(31);
+    await store.ingest(cold("trigger-expire-reverted", [["codex", 7]], { date: "2026-09-28", generatedAt: nowIso() }));
+    assert.equal(await exists(runDir(root, legacyCapId)), false);
+    logs.length = 0;
+    await store.ingest(cold(legacyCapId, [["codex", 13]], { date: legacyCapDate, generatedAt: nowIso() }), { scheduled: true });
+    assert.equal(await exists(join(snapDir(root, legacyCapId, legacyCapDate, HOST), "entry.json")), true, "recaptured after newer run was reverted");
+    assert.ok(logs.some((line) => line.includes(`unknown or expired run ${legacyCapId} on ${HOST}`)), logs.join("\n"));
+
+    // Now overwrite with a new manual run, prune that manual run's snapshot so nothing can restore legacy output, and verify cleanup.
+    await store.ingest(cold("final-overwrite", [["codex", 14]], { date: legacyCapDate, generatedAt: nowIso() }));
+    advanceDays(35);
+    await store.ingest(cold("trigger-legacy-gc-clean", [["codex", 8]], { date: "2026-09-29", generatedAt: nowIso() }));
+    assert.equal(await exists(join(root, ".snapshots", "legacy-expired.json")), false, "legacy-expired.json removed once live date and all retained snapshots are clear");
   }, { snapshotRetention: { maxScheduledRuns: 0 } });
+});
+
+test("legacy capture evidence survives an active write that temporarily replaces .pending and then fails, and survives overwrite before expiry", async (t) => {
+  await withClockStore("2026-09-01T12:00:00.000Z", async ({ store, root, logs, advanceDays, nowIso }) => {
+    // Case A: legacy captured scheduled run overwritten by manual run B BEFORE A's tombstone expires.
+    const dateA = "2026-09-10";
+    const idA = `scheduled-${dateA}`;
+    await store.ingest(cold("seed-a", [["codex", 1]], { date: dateA, generatedAt: nowIso() }));
+    await store.ingest(cold(idA, [["codex", 2]], { date: dateA, generatedAt: nowIso() }), { scheduled: true });
+    const rawAPath = join(root, HOST, "2026", "09", "10", "raw.json");
+    const rawA = await readJsonFile(rawAPath);
+    delete rawA.snapshotCaptured;
+    await writeFile(rawAPath, JSON.stringify(rawA));
+
+    // Prune A (tombstone stays), then overwrite dateA with manual run B while A's tombstone is still alive.
+    advanceDays(8);
+    await store.ingest(cold("manual-b", [["codex", 5]], { date: dateA, generatedAt: nowIso() }));
+    assert.equal(await exists(snapDir(root, idA, dateA, HOST)), false);
+    // Advance 31 days (A's tombstone expires, while B is refreshed/kept via maxManualRuns=50 and age 31? Wait: B is 31d old, so keep B under manualMaxAgeMs=60d).
+    advanceDays(31);
+    await store.ingest(cold("trigger-a-expire", [["codex", 6]], { date: "2026-09-15", generatedAt: nowIso() }));
+    assert.equal(await exists(runDir(root, idA)), false, "A's tombstone expired");
+    assert.equal(await exists(join(root, ".snapshots", "legacy-expired.json")), true, "evidence recorded because B's snapshot still holds A's unmarked raw.json");
+
+    // Revert B (restores A's unmarked raw.json), drop hold, retry A -> must capture and log expiry!
+    assert.deepEqual((await store.revert("manual-b", { hostIds: [HOST] })).restored, [{ hostId: HOST, date: dateA }]);
+    await rm(join(root, ".snapshots", "holds", `${HOST}.json`), { force: true });
+    logs.length = 0;
+    await store.ingest(cold(idA, [["codex", 9]], { date: dateA, generatedAt: nowIso() }), { scheduled: true });
+    assert.equal(await exists(join(snapDir(root, idA, dateA, HOST), "entry.json")), true, "A recaptured after B reverted");
+    assert.ok(logs.some((line) => line.includes(`unknown or expired run ${idA} on ${HOST}`)), logs.join("\n"));
+
+    // Case B: interrupted legacy captured scheduled run (.pending + codex.json, no raw.json) while a hot ingest
+    // temporarily replaces .pending, pruning runs on another date, then the hot ingest fails and restores .pending.
+    const dateB = "2026-09-11";
+    const idB = `scheduled-${dateB}`;
+    await store.ingest(cold("seed-b", [["codex", 1]], { date: dateB, generatedAt: nowIso() }));
+    await store.ingest(cold(idB, [["codex", 3]], { date: dateB, generatedAt: nowIso() }), { scheduled: true });
+    const dirB = join(root, HOST, "2026", "09", "11");
+    await rm(join(dirB, "raw.json"));
+    await writeFile(join(dirB, ".pending"), JSON.stringify({ kind: "ingest", runId: idB, generatedAt: nowIso(), category: "cold" }));
+    advanceDays(8);
+    await store.ingest(cold("prune-b", [["codex", 4]], { date: "2026-09-16", generatedAt: nowIso() }));
+    advanceDays(31);
+
+    // Pause a hot ingest on dateB right after it writes its own .pending and before its first usage rename, then fail it.
+    let hitUsageRename!: () => void;
+    const reachedUsageRename = new Promise<void>((resolve) => { hitUsageRename = resolve; });
+    let releaseHot!: () => void;
+    const hotPaused = new Promise<void>((resolve) => { releaseHot = resolve; });
+    const originalRename = fs.rename;
+    const renameMock = t.mock.method(fs, "rename", async (from: import("node:fs").PathLike, to: import("node:fs").PathLike) => {
+      if (String(to) === join(dirB, "codex.json")) {
+        hitUsageRename();
+        await hotPaused;
+        throw Object.assign(new Error("hot rename failed"), { code: "EIO" });
+      }
+      return originalRename(from, to);
+    });
+    syncBuiltinESMExports();
+    try {
+      const hotPromise = store.ingest({ ...cold("hot-tmp", [["codex", 99]], { date: dateB, generatedAt: nowIso() }), category: "hot" });
+      await reachedUsageRename;
+      // While hot-tmp owns .pending on dateB, trigger pruning on another date to expire idB's tombstone.
+      await store.ingest(cold("expire-b", [["codex", 5]], { date: "2026-09-17", generatedAt: nowIso() }));
+      assert.equal(await exists(runDir(root, idB)), false, "idB tombstone expired during hot write");
+      // Also run a second prune while hot-tmp still owns .pending to exercise pruneLegacyExpired under active date lock.
+      await store.ingest(cold("gc-during-hot", [["codex", 6]], { date: "2026-09-18", generatedAt: nowIso() }));
+      releaseHot();
+      await assert.rejects(hotPromise, /hot rename failed/);
+    } finally {
+      renameMock.mock.restore();
+      syncBuiltinESMExports();
+    }
+    // hot-tmp restored idB's legacy .pending; retrying idB must capture and log expiry.
+    logs.length = 0;
+    await store.ingest(cold(idB, [["codex", 10]], { date: dateB, generatedAt: nowIso() }), { scheduled: true });
+    assert.equal(await exists(join(snapDir(root, idB, dateB, HOST), "entry.json")), true, "idB recaptured after failed hot write restored .pending");
+    assert.ok(logs.some((line) => line.includes(`unknown or expired run ${idB} on ${HOST}`)), logs.join("\n"));
+  }, { snapshotRetention: { maxScheduledRuns: 0, manualMaxAgeMs: 60 * DAY_MS } });
 });
 
 test("empty finished manual runs and empty host directories without host.json are cleaned up after tombstone age", async () => {

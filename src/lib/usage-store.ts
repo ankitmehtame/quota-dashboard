@@ -2884,10 +2884,18 @@ export class FilesystemUsageStore {
   }
 
   /**
-   * True when the date folder still holds a cold raw.json or .pending for `runId` without `snapshotCaptured: true`
-   * (e.g. a pre-upgrade captured scheduled write). Fails closed on unexpected read errors so capture evidence is kept.
+   * True when `(hostId, date)` holds, may be restored to, or is actively mutating an unmarked cold `raw.json` or
+   * `.pending` for `runId` (a pre-upgrade captured scheduled write lacking `snapshotCaptured: true`). Fails closed on
+   * active date locks, unreadable files, or unreadable snapshots so capture evidence is never dropped prematurely.
    */
-  private async hasUnmarkedLegacyOwnOutput(hostId: string, date: string, runId: string): Promise<boolean> {
+  private async hasUnmarkedLegacyOutput(
+    hostId: string,
+    date: string,
+    runId: string,
+    remainingRuns: ReadonlyArray<{ unknownAge: boolean; hosts: ReadonlyArray<{ hostId: string; hostDir: string; unreadable: boolean; entries: ReadonlyArray<{ date: string; entry: SnapshotEntry }> }> }>,
+    anyUnreadableScan: boolean,
+  ): Promise<boolean> {
+    if (anyUnreadableScan || this.dateLocks.has(`${hostId}/${date}`)) return true;
     const directory = datePath(this.dataRoot, hostId, date);
     try {
       const raw = await readJsonIfExists(join(directory, "raw.json"));
@@ -2902,11 +2910,36 @@ export class FilesystemUsageStore {
     } catch {
       return true;
     }
+    for (const run of remainingRuns) {
+      if (run.unknownAge) return true;
+      for (const host of run.hosts) {
+        if (host.hostId !== hostId) continue;
+        if (host.unreadable) return true;
+        for (const item of host.entries) {
+          if (item.date !== date || item.entry.revertPhase === "done") continue;
+          const marker = item.entry.beforePending;
+          if (marker === null && item.entry.capturedPending) return true;
+          if (marker?.kind === "ingest" && marker.category === "cold" && marker.runId === runId && marker.snapshotCaptured !== true) return true;
+          if (item.entry.before?.runId === runId || (item.entry.before === null && item.entry.files.includes("raw.json"))) {
+            try {
+              const raw = await readJsonIfExists(join(host.hostDir, date, item.entry.dir, "raw.json"));
+              if (isObject(raw) && raw.category === "cold" && raw.runId === runId && raw.snapshotCaptured !== true) return true;
+            } catch {
+              return true;
+            }
+          }
+        }
+      }
+    }
     return false;
   }
 
-  /** Remove entries from `legacy-expired.json` once their date no longer holds an unmarked legacy write for that run. */
-  private async pruneLegacyExpired(root: string): Promise<void> {
+  /** Remove entries from `legacy-expired.json` once neither the live date nor any retained snapshot can restore them. */
+  private async pruneLegacyExpired(
+    root: string,
+    remainingRuns: ReadonlyArray<{ unknownAge: boolean; hosts: ReadonlyArray<{ hostId: string; hostDir: string; unreadable: boolean; entries: ReadonlyArray<{ date: string; entry: SnapshotEntry }> }> }>,
+    anyUnreadableScan: boolean,
+  ): Promise<void> {
     const path = join(root, LEGACY_EXPIRED_FILE);
     let entries: LegacyExpiredKey[];
     try {
@@ -2918,7 +2951,7 @@ export class FilesystemUsageStore {
     if (entries.length === 0) return;
     const kept: LegacyExpiredKey[] = [];
     for (const entry of entries) {
-      if (await this.hasUnmarkedLegacyOwnOutput(entry.hostId, entry.date, entry.runId)) kept.push(entry);
+      if (await this.hasUnmarkedLegacyOutput(entry.hostId, entry.date, entry.runId, remainingRuns, anyUnreadableScan)) kept.push(entry);
     }
     if (kept.length !== entries.length) {
       try {
@@ -2997,6 +3030,7 @@ export class FilesystemUsageStore {
       };
 
       const runs: ScannedRun[] = [];
+      let anyUnreadableScan = false;
       let folders: string[];
       try {
         folders = (await this.listDirectories(root)).filter((name) => /^[0-9a-f]{64}$/.test(name));
@@ -3018,6 +3052,7 @@ export class FilesystemUsageStore {
           }
           runRecord = { runId: value.runId, createdAtMs: Date.parse(value.createdAt), scheduled: value.scheduled };
         } catch (error) {
+          anyUnreadableScan = true;
           this.log(`Skipping snapshot run ${folder} during pruning: ${error instanceof Error ? error.message : String(error)}`);
           continue;
         }
@@ -3027,6 +3062,7 @@ export class FilesystemUsageStore {
         try {
           hostDirs = await this.listDirectories(join(runDir, "hosts"));
         } catch (error) {
+          anyUnreadableScan = true;
           this.log(`Skipping snapshot run ${runRecord.runId} during pruning: ${error instanceof Error ? error.message : String(error)}`);
           continue;
         }
@@ -3316,6 +3352,7 @@ export class FilesystemUsageStore {
       // Remove runs whose every host part is an expired tombstone or an expired empty host part (left behind after
       // failed captures or abandoned provisional undo saves). Stage each removal via atomic rename into `.removing` so
       // a crash never leaves a half-deleted folder visible in `.snapshots`.
+      const removedRunDirs = new Set<string>();
       for (const run of runs) {
         if (run.protected || run.unknownAge || run.hosts.some((host) => host.unreadable)) continue;
         const emptyMaxAgeMs = isUndoRunId(run.runId) ? this.retention.finishedAgeMs : this.retention.tombstoneMaxAgeMs;
@@ -3334,12 +3371,14 @@ export class FilesystemUsageStore {
         try {
           if (run.scheduled) {
             // Preserve capture evidence for pre-upgrade scheduled writes (whose raw.json/.pending lack snapshotCaptured)
-            // before removing the tombstone, so a later retry still captures and logs expiry.
+            // before removing the tombstone, including when a retained snapshot can restore that output or a write is
+            // currently in flight on that date.
+            const remainingForRun = runs.filter((other) => other !== run && !removedRunDirs.has(other.runDir));
             const legacyMatches: LegacyExpiredKey[] = [];
             for (const host of run.hosts) {
               const dates = new Set<string>([...(host.record.prunedDates ?? []), ...host.entries.map((item) => item.date)]);
               for (const date of dates) {
-                if (await this.hasUnmarkedLegacyOwnOutput(host.hostId, date, run.runId)) {
+                if (await this.hasUnmarkedLegacyOutput(host.hostId, date, run.runId, remainingForRun, anyUnreadableScan)) {
                   legacyMatches.push({ hostId: host.hostId, date, runId: run.runId });
                 }
               }
@@ -3357,6 +3396,7 @@ export class FilesystemUsageStore {
             return target;
           });
           if (staged === null) continue;
+          removedRunDirs.add(run.runDir);
           removedRuns++;
           await rm(staged, { recursive: true, force: true })
             .catch((error) => this.log(`Could not delete staged snapshot run ${staged}: ${error instanceof Error ? error.message : String(error)}`));
@@ -3365,7 +3405,7 @@ export class FilesystemUsageStore {
         }
       }
       await rmdir(removingDir).catch(() => undefined);
-      await this.pruneLegacyExpired(root);
+      await this.pruneLegacyExpired(root, runs.filter((other) => !removedRunDirs.has(other.runDir)), anyUnreadableScan);
 
       const totalBytes = await this.directorySize(root);
       this.log(`Pruned snapshots: ${prunedParts} host part(s), ${cleanedRestored} restored capture(s), ${removedRuns} expired run(s), ${removedHolds} hold(s); .snapshots size ${totalBytes} bytes`);
