@@ -1084,6 +1084,134 @@ test("concurrent pruning ingests, revert and replay settle without deadlocking",
   }, { snapshotRetention: { finishedAgeMs: 0, maxManualRuns: 3 } });
 });
 
+test("stop-first scheduled run settles scheduled=true on capture and preserves legacy capture evidence for pre-upgrade stop-first records", async () => {
+  await withClockStore("2026-09-01T12:00:00.000Z", async ({ store, root, logs, advanceDays, nowIso }) => {
+    const hostB = "desk";
+    const schedId = `scheduled-${DATE}`;
+    // 1. Stop scheduled run on host A before its first capture, then ingest as scheduled over existing usage on host B.
+    await store.revert(schedId, { hostIds: [HOST] });
+    await store.ingest(cold("seed-b", [["codex", 1]], { hostId: hostB, date: DATE, generatedAt: nowIso() }));
+    await store.ingest(cold(schedId, [["codex", 2]], { hostId: hostB, date: DATE, generatedAt: nowIso() }), { scheduled: true });
+    assert.equal((await readJsonFile(join(runDir(root, schedId), "run.json"))).scheduled, true, "run.json updated to scheduled=true on first real capture");
+
+    // Host B must be pruned under maxScheduledRuns=0 once finished (8 days), not kept as manual for 30 days.
+    advanceDays(8);
+    await store.ingest(cold("trigger-prune", [["codex", 3]], { date: "2026-09-15", generatedAt: nowIso() }));
+    assert.equal(await exists(snapDir(root, schedId, DATE, hostB)), false, "host B pruned under scheduled limit");
+
+    // 2. Pre-upgrade stop-first record that already has scheduled: false without provisionalScheduled, plus unmarked legacy raw.json on host B.
+    const legacyDate = "2026-09-12";
+    const legacyId = `scheduled-${legacyDate}`;
+    await store.revert(legacyId, { hostIds: [HOST] });
+    await store.ingest(cold("seed-legacy-b", [["codex", 1]], { hostId: hostB, date: legacyDate, generatedAt: nowIso() }));
+    await store.ingest(cold(legacyId, [["codex", 4]], { hostId: hostB, date: legacyDate, generatedAt: nowIso() }), { scheduled: true });
+    // Simulate pre-upgrade on-disk state: run.json has scheduled: false and raw.json lacks snapshotCaptured.
+    await writeFile(join(runDir(root, legacyId), "run.json"), JSON.stringify({ runId: legacyId, createdAt: nowIso(), scheduled: false }));
+    const rawBPath = join(root, hostB, "2026", "09", "12", "raw.json");
+    const rawB = await readJsonFile(rawBPath);
+    delete rawB.snapshotCaptured;
+    await writeFile(rawBPath, JSON.stringify(rawB));
+
+    // Age past manualMaxAgeMs (30d) so host B prunes, then past tombstoneMaxAgeMs (30d) so tombstone expires.
+    advanceDays(31);
+    await store.ingest(cold("trigger-legacy-prune", [["codex", 5]], { date: "2026-09-16", generatedAt: nowIso() }));
+    assert.equal(await exists(snapDir(root, legacyId, legacyDate, hostB)), false);
+    advanceDays(31);
+    await store.ingest(cold("trigger-legacy-expire", [["codex", 6]], { date: "2026-09-16", generatedAt: nowIso() }));
+    assert.equal(await exists(runDir(root, legacyId)), false, "stop-first legacy tombstone expired");
+
+    logs.length = 0;
+    await store.ingest(cold(legacyId, [["codex", 9]], { hostId: hostB, date: legacyDate, generatedAt: nowIso() }), { scheduled: true });
+    assert.equal(await exists(join(snapDir(root, legacyId, legacyDate, hostB), "entry.json")), true, "recaptured after stop-first legacy expiry");
+    assert.ok(logs.some((line) => line.includes(`unknown or expired run ${legacyId} on ${hostB}`)), logs.join("\n"));
+  }, { snapshotRetention: { maxScheduledRuns: 0 } });
+});
+
+test("missing run.json on a retained snapshot keeps legacy-expired.json, and marked .pending without live JSON bypasses empty-date shortcut", async () => {
+  await withClockStore("2026-09-01T12:00:00.000Z", async ({ store, root, logs, advanceDays, nowIso }) => {
+    // 1. Missing run.json on an overwriting manual run must not drop legacy capture evidence.
+    const dateA = "2026-09-10";
+    const idA = `scheduled-${dateA}`;
+    await store.ingest(cold("seed-a", [["codex", 1]], { date: dateA, generatedAt: nowIso() }));
+    await store.ingest(cold(idA, [["codex", 2]], { date: dateA, generatedAt: nowIso() }), { scheduled: true });
+    const rawAPath = join(root, HOST, "2026", "09", "10", "raw.json");
+    const rawA = await readJsonFile(rawAPath);
+    delete rawA.snapshotCaptured;
+    await writeFile(rawAPath, JSON.stringify(rawA));
+
+    advanceDays(8);
+    await store.ingest(cold("prune-a", [["codex", 3]], { date: "2026-09-15", generatedAt: nowIso() }));
+    advanceDays(31);
+    await store.ingest(cold("expire-a", [["codex", 4]], { date: "2026-09-15", generatedAt: nowIso() }));
+    assert.equal(await exists(runDir(root, idA)), false);
+    assert.equal(await exists(join(root, ".snapshots", "legacy-expired.json")), true);
+
+    await store.ingest(cold("manual-no-runjson", [["codex", 5]], { date: dateA, generatedAt: nowIso() }));
+    await rm(join(runDir(root, "manual-no-runjson"), "run.json"));
+    await store.ingest(cold("trigger-gc", [["codex", 6]], { date: "2026-09-16", generatedAt: nowIso() }));
+    assert.equal(await exists(join(root, ".snapshots", "legacy-expired.json")), true, "legacy evidence kept when another run folder lacks run.json");
+
+    // Reverting manual-no-runjson by ID restores A's unmarked raw.json; retrying A still captures and logs expiry.
+    assert.deepEqual((await store.revert("manual-no-runjson", { hostIds: [HOST] })).restored, [{ hostId: HOST, date: dateA }]);
+    await rm(join(root, ".snapshots", "holds", `${HOST}.json`), { force: true });
+    logs.length = 0;
+    await store.ingest(cold(idA, [["codex", 9]], { date: dateA, generatedAt: nowIso() }), { scheduled: true });
+    assert.equal(await exists(join(snapDir(root, idA, dateA, HOST), "entry.json")), true, "A recaptured after revert of run without run.json");
+    assert.ok(logs.some((line) => line.includes(`unknown or expired run ${idA} on ${HOST}`)), logs.join("\n"));
+
+    // 2. Expired captured scheduled run leaving only a marked .pending (snapshotCaptured: true) and no live JSON
+    // must bypass the empty-date shortcut and capture + log expiry on retry.
+    const dateB = "2026-09-11";
+    const idB = `scheduled-${dateB}`;
+    const dirB = join(root, HOST, "2026", "09", "11");
+    await mkdir(dirB, { recursive: true });
+    await writeFile(join(dirB, ".pending"), JSON.stringify({ kind: "ingest", runId: idB, generatedAt: nowIso(), category: "cold", snapshotCaptured: true }));
+    logs.length = 0;
+    await store.ingest(cold(idB, [["codex", 8]], { date: dateB, generatedAt: nowIso() }), { scheduled: true });
+    assert.equal(await exists(join(snapDir(root, idB, dateB, HOST), "entry.json")), true, "marked .pending without live JSON still captured");
+    assert.ok(logs.some((line) => line.includes(`unknown or expired run ${idB} on ${HOST}`)), logs.join("\n"));
+  }, { snapshotRetention: { maxScheduledRuns: 0 } });
+});
+
+test("transiently unreadable active undo run files keep source entry.json alive for saveSource", async (t) => {
+  await withClockStore("2026-09-01T12:00:00.000Z", async ({ store, root, advanceDays, nowIso }) => {
+    await store.ingest(cold("seed", [["codex", 1]], { date: "2026-09-10", generatedAt: nowIso() }));
+    await store.ingest(cold("seed", [["codex", 1]], { date: "2026-09-11", generatedAt: nowIso() }));
+    await store.ingest(cold("run-a", [["codex", 2]], { date: "2026-09-10", generatedAt: nowIso() }));
+    await store.ingest(cold("run-a", [["codex", 2]], { date: "2026-09-11", generatedAt: nowIso() }));
+    await store.ingest(cold("newer", [["codex", 3]], { date: "2026-09-11", generatedAt: nowIso() }));
+
+    await store.revert("run-a", { hostIds: [HOST], skipConflicts: true });
+    advanceDays(20);
+    const forced = await store.revert("run-a", { hostIds: [HOST], force: true });
+    const undoId = forced.undoRunIds[0];
+    assert.ok(undoId);
+
+    // Day 31: run-a's revertedAt is past 30 days while undoId is active. Make undoId's entry.json and then run.json
+    // transiently unreadable during pruning; run-a must survive both passes.
+    advanceDays(11);
+    const origReadFile = fs.readFile;
+    for (const blocked of [join(snapDir(root, undoId, "2026-09-11"), "entry.json"), join(runDir(root, undoId), "run.json")]) {
+      const mock = t.mock.method(fs, "readFile", async (...args: Parameters<typeof fs.readFile>) => {
+        if (String(args[0]) === blocked) throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+        return origReadFile(...args);
+      });
+      syncBuiltinESMExports();
+      try {
+        await store.ingest(cold(`trigger-${blocked.endsWith("run.json") ? "run" : "entry"}`, [["codex", 4]], { date: "2026-09-15", generatedAt: nowIso() }));
+      } finally {
+        mock.mock.restore();
+        syncBuiltinESMExports();
+      }
+      assert.equal(await exists(join(snapDir(root, "run-a", "2026-09-11"), "entry.json")), true, `source entry kept when ${blocked} is unreadable`);
+    }
+
+    const undone = await store.revert(undoId, { hostIds: [HOST] });
+    assert.deepEqual(undone.restored, [{ hostId: HOST, date: "2026-09-11" }]);
+    assert.deepEqual(undone.skipped, []);
+  });
+});
+
 test("hasSnapshotOtherThan still detects another date after that date was pruned", async () => {
   await withClockStore("2026-09-01T12:00:00.000Z", async ({ store, advanceDays, nowIso }) => {
     await store.ingest(cold("scheduled-2026-09-10", [["codex", 1]], { date: "2026-09-11", generatedAt: nowIso() }));
