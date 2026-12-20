@@ -185,6 +185,10 @@ No machine-specific absolute paths or identifiers are stored in the application.
 - `CCUSAGE_COLD_TIMEOUT_MS` (local cold command timeout; defaults to 1800000)
 - `CCUSAGE_COLD_INTERVAL_MS` (local cold scheduler interval; defaults to 86400000)
 - `CCUSAGE_COLD_MODE` (`offline` or `online`, defaults to `offline`)
+- `SNAPSHOT_MAX_AGE_DAYS` (days to keep finished manual cold snapshots before pruning; must be greater than `0`, defaults to `30`)
+- `SNAPSHOT_MAX_MANUAL_RUNS` (maximum finished manual cold runs to keep, including `undo:` runs; accepts `0`, defaults to `50`)
+- `SNAPSHOT_MAX_SCHEDULED_RUNS` (maximum finished scheduled cold runs to keep across all scheduled runs that took a snapshot; accepts `0`, defaults to `14`)
+- `SNAPSHOT_TOMBSTONE_DAYS` (days to keep tombstones and stopped or reverted host records after the last prune or revert; must be greater than `0`, defaults to `30`)
 - `LOCAL_HOST_ID` (defaults to the sanitized system hostname)
 - `REMOTE_API_TOKEN` (enables remote usage; agents send it as a bearer token. Without it the remote endpoints return 404)
 - `REMOTE_STALE_AFTER_SECONDS` (a remote host shows as offline once it has not checked in for this long; defaults to `1500`)
@@ -967,7 +971,8 @@ the dashboard's own host fetches too) and Cursor imports stay as they are.
   again with `skipConflicts: true` to restore only the other dates, or with `force: true` to
   restore the conflicting ones too.
 - `force` first saves what it overwrites, as a run of its own whose ID starts with `undo:`.
-  The response names these in `undoRunIds`. Revert that ID to bring the overwritten usage back.
+  The response names these in `undoRunIds`. Revert that ID to bring the overwritten usage back,
+  until the undo run is pruned under the manual limits below (30 days by default).
 - A 200 response lists the dates as `restored`, `skipped` (conflicts left as they are), `busy`
   (being restored by another revert; send the request again later) and `missing` (the snapshot
   is pruned or damaged). With `retrying: true`, the dashboard tries the revert again in the
@@ -989,13 +994,16 @@ Snapshots are pruned whenever a new run is recorded, except for `undo:` runs. Pr
 per host within a run, and never touches a host part that is less than 7 days old, still has a
 queued or running command, or belongs to a run with an unfinished revert.
 
-- Finished manual runs are pruned once the run is over 30 days old (`SNAPSHOT_MAX_AGE_DAYS`),
-  then at most 50 are kept (`SNAPSHOT_MAX_MANUAL_RUNS`).
-- Finished scheduled runs keep at most 14 (`SNAPSHOT_MAX_SCHEDULED_RUNS`).
+- Finished manual runs, including `undo:` runs, are pruned once the run is over 30 days old
+  (`SNAPSHOT_MAX_AGE_DAYS`, must be greater than `0`), then at most 50 are kept
+  (`SNAPSHOT_MAX_MANUAL_RUNS`, accepts `0`).
+- Finished scheduled runs share one limit and keep at most 14 (`SNAPSHOT_MAX_SCHEDULED_RUNS`,
+  accepts `0`).
 - Stopped or reverted hosts keep their stop marker and any unrestored dates for 30 days after
-  the revert (`SNAPSHOT_TOMBSTONE_DAYS`); captured files of restored dates are deleted once
-  that host part is finished.
+  the revert (`SNAPSHOT_TOMBSTONE_DAYS`, must be greater than `0`); captured files of restored
+  dates are deleted once that host part is finished.
 - Once every host part of a run is pruned, the run keeps its records and `prunedDates` for 30
   days after the last prune or revert (`SNAPSHOT_TOMBSTONE_DAYS`), then the folder is removed.
-- Refill holds for dates outside the rolling window are removed. The server logs the total size
-  of `.snapshots` after each prune.
+- Refill holds older than the rolling window are removed (`CCUSAGE_DAYS` for the dashboard's
+  own host, and at least 370 days for remote hosts). The server logs the total size of
+  `.snapshots` after each prune.

@@ -172,6 +172,11 @@ export class RemoteHostStore {
   private readonly hosts = new Map<string, RemoteHostRecord>();
   /** Each host's transaction chain: changes to one host run one at a time. */
   private readonly locks = new Map<string, Promise<unknown>>();
+  /**
+   * Per-host cold command admission chain, shared with snapshot retirement. Always innermost (never acquires `locks`),
+   * so snapshot pruning can serialize against cold command admission without deadlocking with `storeHotRun`.
+   */
+  private readonly admissionLocks = new Map<string, Promise<unknown>>();
   /** New hosts whose first transaction is running, so concurrent newcomers cannot pass the host limit. */
   private readonly creating = new Set<string>();
   /** When each host's record was last written, so polls do not rewrite it every few seconds. */
@@ -234,24 +239,48 @@ export class RemoteHostStore {
   }
 
   /**
+   * Serialize a host's cold command admission with snapshot retirement for that host. Never acquires a host transaction
+   * lock, so callers holding a snapshot lock can run inside this without deadlocking against `storeHotRun` or `enqueue`.
+   */
+  async withAdmission<T>(hostId: string, run: () => Promise<T>): Promise<T> {
+    const previous = this.admissionLocks.get(hostId) ?? Promise.resolve();
+    const next = previous.catch(() => undefined).then(run);
+    this.admissionLocks.set(hostId, next);
+    try {
+      return await next;
+    } finally {
+      if (this.admissionLocks.get(hostId) === next) this.admissionLocks.delete(hostId);
+    }
+  }
+
+  /**
    * Change one host's record as a transaction. Changes for a host run one at a time, each on a copy of the record. The
    * copy is written to disk and only then becomes the record everyone else sees, so a failed write changes nothing and
    * no reader ever sees a command, lease or acknowledgement that is not on disk. Returns null for an unknown host when
    * `create` is false, or when a new host would pass the host limit. What `change` passes to `log` is logged once the
    * copy is in place, so the log never tells of a change that was not made.
    */
-  private transact<T>(hostId: string, create: boolean, change: (draft: RemoteHostRecord, log: (message: string) => void) => { result: T; write: boolean } | Promise<{ result: T; write: boolean }>): Promise<T | null> {
+  private transact<T>(
+    hostId: string,
+    create: boolean,
+    change: (draft: RemoteHostRecord, log: (message: string) => void) => { result: T; write: boolean } | Promise<{ result: T; write: boolean }>,
+    coldAdmission = false,
+  ): Promise<T | null> {
     const previous = this.locks.get(hostId) ?? Promise.resolve();
     const next = previous.catch(() => undefined).then(async (): Promise<T | null> => {
       const existing = this.hosts.get(hostId);
       if (!existing && (!create || this.hosts.size + this.creating.size >= this.maxHosts)) return null;
       if (!existing) this.creating.add(hostId);
-      try {
+      const apply = async () => {
         const draft = existing ? copyRecord(existing) : emptyRecord(hostId);
         const messages: string[] = [];
         const { result, write } = await change(draft, (message) => messages.push(message));
         if (write) await this.write(draft);
         this.hosts.set(hostId, draft);
+        return { result, messages };
+      };
+      try {
+        const { result, messages } = coldAdmission ? await this.withAdmission(hostId, apply) : await apply();
         for (const message of messages) this.log(message);
         return result;
       } finally {
@@ -467,7 +496,7 @@ export class RemoteHostStore {
       leaveStopping();
       record.commands.push({ ...command, queuedAt: new Date(now).toISOString(), expiresAt: new Date(now + COMMAND_TTL_MS[command.category]).toISOString(), leasedUntil: null, deliveries: 0 });
       return { result: { enqueued: { result: "queued", runId: command.requestId } }, write: true };
-    });
+    }, command.category === "cold");
     return outcome ?? { enqueued: { result: "unknown" } };
   }
 

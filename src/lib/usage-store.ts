@@ -138,6 +138,11 @@ export type UsageStoreOptions = {
    */
   hasActiveCommand?: (runId: string, hostId: string) => boolean;
   /**
+   * Serialize snapshot retirement for `hostId` against cold command admission for that host. Called under the snapshot
+   * lock, so it must never wait on a date lock or a host transaction lock (see RemoteHostStore.withAdmission).
+   */
+  withCommandAdmission?: <T>(hostId: string, run: () => Promise<T>) => Promise<T>;
+  /**
    * The oldest calendar date (YYYY-MM-DD) still inside the rolling window for `hostId` at `now`. Refill holds older
    * than this date are removed during snapshot pruning. Defaults to `DEFAULT_ROLLING_DAYS` ending at `now` in UTC.
    */
@@ -202,8 +207,12 @@ const PENDING_FILE = ".pending";
 const STORED_AHEAD_TOLERANCE_MS = 60_000;
 
 export type PendingMarker =
-  /** `category` tells a cold write from a hot one with the same run ID. Markers written before it existed have none. */
-  | { kind: "ingest"; runId: string; generatedAt: string; category?: string }
+  /**
+   * `category` tells a cold write from a hot one with the same run ID. Markers written before it existed have none.
+   * `snapshotSkipped` marks an intentionally uncaptured scheduled write (to an empty date), so a retry knows it is not
+   * a previously captured scheduled run whose tombstone expired.
+   */
+  | { kind: "ingest"; runId: string; generatedAt: string; category?: string; snapshotSkipped?: true }
   | { kind: "revert"; runId: string }
   /**
    * Left by abandonRevert in place of the revert's own marker: the date may mix what that revert found with what it
@@ -523,6 +532,7 @@ async function writeMarkerFile(directory: string, path: string, contents: string
  * temp file and a rename, and deletions are `rm`), so a linked file keeps its old content.
  */
 const SNAPSHOTS_DIR = ".snapshots";
+const REMOVING_DIR = ".removing";
 const CAPTURE_DIR = /^cap-(\d+)$/;
 /** An undo entry's folder holding the date as the forced restore leaves it. */
 const LEFT_DIR = "left";
@@ -820,7 +830,9 @@ function identityOf(raw: unknown): RunIdentity {
 
 function isPendingMarker(value: unknown): value is PendingMarker {
   return isObject(value) && typeof value.runId === "string"
-    && (value.kind === "revert" || (value.kind === "abandoned" && (value.plain === undefined || value.plain === true)) || (value.kind === "ingest" && typeof value.generatedAt === "string"));
+    && (value.kind === "revert"
+      || (value.kind === "abandoned" && (value.plain === undefined || value.plain === true))
+      || (value.kind === "ingest" && typeof value.generatedAt === "string" && (value.snapshotSkipped === undefined || value.snapshotSkipped === true)));
 }
 
 /** Read a JSON file, or undefined when it does not exist. Any other failure, including invalid JSON, throws. */
@@ -1112,6 +1124,7 @@ export class FilesystemUsageStore {
   private readonly onRunStopped: UsageStoreOptions["onRunStopped"];
   private readonly onChange: UsageStoreOptions["onChange"];
   private readonly hasActiveCommand: UsageStoreOptions["hasActiveCommand"];
+  private readonly withCommandAdmission: UsageStoreOptions["withCommandAdmission"];
   private readonly holdWindowStart: (hostId: string, now: Date) => string;
   private readonly retention: ResolvedSnapshotRetention;
   /** The next replay of the revert journal, and when it is due. */
@@ -1148,6 +1161,7 @@ export class FilesystemUsageStore {
     this.onRunStopped = options.onRunStopped;
     this.onChange = options.onChange;
     this.hasActiveCommand = options.hasActiveCommand;
+    this.withCommandAdmission = options.withCommandAdmission;
     this.holdWindowStart = options.holdWindowStart ?? ((_hostId, now) => rollingDateRange("UTC", now, DEFAULT_ROLLING_DAYS).from);
     this.retention = resolveSnapshotRetention(options.snapshotRetention);
   }
@@ -1198,13 +1212,22 @@ export class FilesystemUsageStore {
   /**
    * Snapshot a date before a cold run writes it, so the run can be reverted. Runs under the date's lock, before the
    * ingest changes anything, and takes the snapshot lock itself. `current` is the date's raw.json identity,
-   * `currentCold` whether that raw.json is a cold run's, and `pending` its `.pending` file as found. A failure fails the ingest: a write that could not be captured could not
-   * be undone.
-   * Returns why the write must be skipped instead: the run was stopped on this host by a revert, or the run is
-   * scheduled and the date is held after a revert. Both are checked under the snapshot lock, in the same step as the
-   * capture, so once a revert has written its stop marker no write of the run can capture a date.
+   * `currentCold` whether that raw.json is a cold run's, `currentSnapshotSkipped` whether that raw.json was written by
+   * a scheduled run that intentionally skipped capturing an empty date, and `pending` its `.pending` file as found. A
+   * failure fails the ingest: a write that could not be captured could not be undone.
+   * Returns why the write must be skipped instead (`skipped`), or whether a scheduled write intentionally skipped
+   * taking a snapshot (`snapshotSkipped`). Both stop markers and refill holds are checked under the snapshot lock, in
+   * the same step as the capture, so once a revert has written its stop marker no write of the run can capture a date.
    */
-  private async capture(container: RawUsageContainer, directory: string, current: RunIdentity, currentCold: boolean, pending: PendingFile, scheduled: boolean): Promise<"run-stopped" | "refill-hold" | null> {
+  private async capture(
+    container: RawUsageContainer,
+    directory: string,
+    current: RunIdentity,
+    currentCold: boolean,
+    currentSnapshotSkipped: boolean,
+    pending: PendingFile,
+    scheduled: boolean,
+  ): Promise<{ skipped: "run-stopped" | "refill-hold" | null; snapshotSkipped: boolean }> {
     const runDir = join(this.dataRoot, SNAPSHOTS_DIR, snapshotRunFolder(container.runId));
     const hostDir = join(runDir, "hosts", container.hostId);
     const dateDir = join(hostDir, container.date);
@@ -1215,8 +1238,8 @@ export class FilesystemUsageStore {
     // this first; checked again here for any other caller.
     if (container.runId.startsWith(UNDO_RUN_PREFIX)) throw new Error(`Run IDs starting with "${UNDO_RUN_PREFIX}" are kept for undo runs: ${container.runId}`);
     return this.withSnapshotLock(async () => {
-      if (await fileExists(join(hostDir, "reverted.json"))) return "run-stopped";
-      if (scheduled && (await readHoldFile(this.holdPath(container.hostId))).includes(container.date)) return "refill-hold";
+      if (await fileExists(join(hostDir, "reverted.json"))) return { skipped: "run-stopped", snapshotSkipped: false };
+      if (scheduled && (await readHoldFile(this.holdPath(container.hostId))).includes(container.date)) return { skipped: "refill-hold", snapshotSkipped: false };
       const host = await readSnapshotHost(hostPath);
       // A date listed as pruned has no entry to rely on: pruning may have stopped partway through deleting it, or a
       // capture may have stopped before taking the date off the list. Either way it is captured afresh.
@@ -1245,28 +1268,31 @@ export class FilesystemUsageStore {
             await writeJsonFile(dateDir, entryPath, { ...entry, writes: [...entry.writes, identity] });
           }
           if (created) await this.pruneSnapshots(container.runId);
-          return null;
+          return { skipped: null, snapshotSkipped: false };
         }
         // Capture again, so a revert restores the state just before this write and keeps the other write's changes.
         const created = await this.touchSnapshotHost(container.runId, scheduled, runDir, hostDir, hostPath, host);
         await this.captureDate(directory, dateDir, entryPath, current, pending, identity);
         if (created) await this.pruneSnapshots(container.runId);
-        return null;
+        return { skipped: null, snapshotSkipped: false };
       }
       // A scheduled run that skipped an empty date can find its own output there on a retry: complete, after a lost
-      // response (raw.json is its own and no marker), or partial, after an interrupted write (its own cold marker, and
-      // raw.json missing or its own; any other write would have replaced the marker). Capturing now would save that
-      // output as the state to go back to. Another run's marker or raw.json means that run wrote. A marker without a
-      // category is from before captures existed, when a scheduled attempt did not check that the date was empty, so
-      // it may sit over another run's partial files: it is not taken as this run's. A date whose entry was pruned
-      // is captured again: its first state is gone, and this write must still be revertible.
+      // response (raw.json is its own with snapshotSkipped and no marker), or partial, after an interrupted write (its
+      // own cold marker with snapshotSkipped, and raw.json missing or its own uncaptured write; any other write would
+      // have replaced the marker). Capturing now would save that output as the state to go back to. A previously
+      // captured scheduled run whose snapshot and tombstone later expired did NOT write snapshotSkipped, so its retry
+      // captures the current state and logs the expired run. A date whose entry was pruned is captured again: its first
+      // state is gone, and this write must still be revertible.
       const ownRaw = current !== null && currentCold && current.runId === container.runId;
       const ownOutput = pending.bytes === null
         ? ownRaw
         : pending.marker?.kind === "ingest" && pending.marker.category === "cold" && pending.marker.runId === container.runId && (current === null || ownRaw);
-      if (scheduled && ownOutput && !pruned) return null;
+      const ownUncaptured = pending.bytes === null
+        ? ownRaw && currentSnapshotSkipped
+        : ownOutput && pending.marker?.kind === "ingest" && pending.marker.snapshotSkipped === true && (current === null || currentSnapshotSkipped);
+      if (scheduled && ownUncaptured && !pruned) return { skipped: null, snapshotSkipped: true };
       // A pruned date is captured even when empty: the run wrote it before, so a revert must be able to clear it.
-      if (scheduled && !pruned && !(await this.holdsUsage(directory))) return null;
+      if (scheduled && !pruned && !(await this.holdsUsage(directory))) return { skipped: null, snapshotSkipped: true };
       if (host?.prunedAt) this.log(`Snapshot of run ${container.runId} on ${container.hostId} was pruned at ${host.prunedAt}; its earlier writes there can no longer be reverted`);
       const created = await this.touchSnapshotHost(container.runId, scheduled, runDir, hostDir, hostPath, host);
       await this.captureDate(directory, dateDir, entryPath, current, pending, identity);
@@ -1278,12 +1304,12 @@ export class FilesystemUsageStore {
         const generatedAtMs = Date.parse(container.generatedAt);
         const stale = Number.isFinite(generatedAtMs) && this.now().getTime() - generatedAtMs >= this.retention.finishedAgeMs;
         const noCommand = !scheduled && this.hasActiveCommand !== undefined && !this.checkActiveCommand(container.runId, container.hostId);
-        if (stale || ownRaw || noCommand) {
+        if (stale || ownOutput || noCommand) {
           this.log(`Snapshot capture for unknown or expired run ${container.runId} on ${container.hostId} for ${container.date}; starting a new run record`);
         }
       }
       if (created) await this.pruneSnapshots(container.runId);
-      return null;
+      return { skipped: null, snapshotSkipped: false };
     });
   }
 
@@ -2480,16 +2506,31 @@ export class FilesystemUsageStore {
     const previousToolIds = previousRaw === null ? new Set<string>() : rawToolIds(previousRaw);
     // Before the first change, and after everything that can reject the write without touching the folder. A skipped
     // write leaves the folder as it found it, so the folder is created only after this.
+    let snapshotSkipped = false;
     if (container.category === "cold") {
-      const skipped = await this.capture(container, directory, identityOf(previousRaw), isObject(previousRaw) && previousRaw.category === "cold", previousPending, options.scheduled === true);
-      if (skipped) return { written: false, hostId, date: container.date, skipped };
+      const outcome = await this.capture(
+        container,
+        directory,
+        identityOf(previousRaw),
+        isObject(previousRaw) && previousRaw.category === "cold",
+        isObject(previousRaw) && previousRaw.snapshotSkipped === true,
+        previousPending,
+        options.scheduled === true,
+      );
+      if (outcome.skipped) return { written: false, hostId, date: container.date, skipped: outcome.skipped };
+      snapshotSkipped = outcome.snapshotSkipped;
     }
     await this.ensureDateDirectory(hostId, container.date);
 
     if (previousPending.unreadable) this.log(`Replacing an unreadable write marker ${pendingPath}`);
     const missingToolIds = [...previousToolIds].filter((toolId) => !grouped.has(toolId));
     const shouldArchive = missingToolIds.length > 0;
-    const rawContents = JSON.stringify(container);
+    const rawObject = snapshotSkipped
+      ? { ...container, snapshotSkipped: true }
+      : "snapshotSkipped" in container
+        ? Object.fromEntries(Object.entries(container).filter(([key]) => key !== "snapshotSkipped"))
+        : container;
+    const rawContents = JSON.stringify(rawObject);
     const tempFiles: Array<{ temp: string; target: string; namesArchive?: boolean }> = [];
     const retained: Array<{ target: string; value: Record<string, unknown> }> = [];
     let archivedRawFile: string | undefined;
@@ -2498,7 +2539,13 @@ export class FilesystemUsageStore {
     // Set once this ingest starts writing its marker, and once its first usage file is in place.
     let markerWritten = false;
     let changed = false;
-    const marker: PendingMarker = { kind: "ingest", runId: container.runId, generatedAt: container.generatedAt, category: container.category };
+    const marker: PendingMarker = {
+      kind: "ingest",
+      runId: container.runId,
+      generatedAt: container.generatedAt,
+      category: container.category,
+      ...(snapshotSkipped ? { snapshotSkipped: true as const } : {}),
+    };
     try {
       for (const toolId of toolIds) {
         const normalized = containerForFile(container, toolId, grouped.get(toolId) || []);
@@ -2789,6 +2836,36 @@ export class FilesystemUsageStore {
     }
   }
 
+  private withHostAdmission<T>(hostId: string, run: () => Promise<T>): Promise<T> {
+    return this.withCommandAdmission ? this.withCommandAdmission(hostId, run) : run();
+  }
+
+  private withHostAdmissions<T>(hostIds: string[], run: () => Promise<T>): Promise<T> {
+    if (!this.withCommandAdmission) return run();
+    const sorted = [...new Set(hostIds)].sort();
+    const take = (index: number): Promise<T> => index === sorted.length
+      ? run()
+      : this.withHostAdmission(sorted[index], () => take(index + 1));
+    return take(0);
+  }
+
+  /** Delete any staged run folders left behind by an interrupted tombstone removal. Never throws. */
+  private async cleanRemoving(removingDir: string): Promise<void> {
+    let names: string[];
+    try {
+      names = await readdir(removingDir);
+    } catch (error) {
+      if (errorCode(error) !== "ENOENT") this.log(`Could not list ${removingDir} during pruning: ${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
+    for (const name of names) {
+      const target = join(removingDir, name);
+      await rm(target, { recursive: true, force: true })
+        .catch((error) => this.log(`Could not delete staged snapshot folder ${target}: ${error instanceof Error ? error.message : String(error)}`));
+    }
+    await rmdir(removingDir).catch(() => undefined);
+  }
+
   /**
    * Prune old snapshots, interrupted prunes, expired tombstones and holds outside the rolling window, then log the
    * total size of `.snapshots`. Called under the snapshot lock whenever a new non-undo run's `run.json` is created.
@@ -2796,6 +2873,7 @@ export class FilesystemUsageStore {
    */
   private async pruneSnapshots(excludeRunId?: string): Promise<void> {
     const root = join(this.dataRoot, SNAPSHOTS_DIR);
+    const removingDir = join(root, REMOVING_DIR);
     try {
       const now = this.now();
       const nowMs = now.getTime();
@@ -2809,6 +2887,7 @@ export class FilesystemUsageStore {
       }
       const journaledRunIds = new Set(journal.map((entry) => entry.runId));
       const protectedUndoRunIds = new Set<string>();
+      await this.cleanRemoving(removingDir);
       const removedHolds = await this.pruneHolds(join(root, "holds"), now);
 
       type ScannedHost = {
@@ -2826,6 +2905,7 @@ export class FilesystemUsageStore {
         orphanDates: string[];
       };
       type ScannedRun = {
+        folder: string;
         runDir: string;
         runId: string;
         createdAtMs: number;
@@ -2901,9 +2981,14 @@ export class FilesystemUsageStore {
             if (reverted && revertedAtMs !== null) {
               record = { lastWriteAt: new Date(revertedAtMs).toISOString() };
             } else {
-              unknownAge = true;
-              this.log(`Skipping snapshot host ${hostId} of run ${runRecord.runId} during pruning: missing host.json`);
-              continue;
+              const items = await readdir(hostDir).catch(() => null);
+              if (items !== null && items.length === 0) {
+                record = { lastWriteAt: new Date(runRecord.createdAtMs).toISOString() };
+              } else {
+                unknownAge = true;
+                this.log(`Skipping snapshot host ${hostId} of run ${runRecord.runId} during pruning: missing host.json`);
+                continue;
+              }
             }
           }
           const lastWriteAtMs = Date.parse(record.lastWriteAt);
@@ -2987,6 +3072,7 @@ export class FilesystemUsageStore {
         }
 
         runs.push({
+          folder,
           runDir,
           runId: runRecord.runId,
           createdAtMs: runRecord.createdAtMs,
@@ -3022,11 +3108,21 @@ export class FilesystemUsageStore {
         }
       }
 
-      const pruneHostPart = async (host: ScannedHost, datesToPrune: string[]): Promise<boolean> => {
+      const pruneHostPart = async (runId: string, host: ScannedHost, datesToPrune: string[]): Promise<boolean> => {
         if (datesToPrune.length === 0) return false;
         const nextPrunedDates = [...new Set([...(host.record.prunedDates ?? []), ...datesToPrune])].sort();
         const updated: SnapshotHost = { ...host.record, prunedAt: nowIso, prunedDates: nextPrunedDates };
-        await writeJsonFile(host.hostDir, join(host.hostDir, "host.json"), updated);
+        // Re-check active commands and commit host.json under the host's admission lock so a cold command queued during
+        // the scan or in flight cannot lose its existing snapshot.
+        const committed = await this.withHostAdmission(host.hostId, async () => {
+          if (this.checkActiveCommand(runId, host.hostId)) return false;
+          await writeJsonFile(host.hostDir, join(host.hostDir, "host.json"), updated);
+          return true;
+        });
+        if (!committed) {
+          host.finished = false;
+          return false;
+        }
         host.record = updated;
         host.prunedAtMs = nowMs;
         const deleted = new Set<string>();
@@ -3075,7 +3171,7 @@ export class FilesystemUsageStore {
       for (const candidate of toPrune) {
         for (const host of candidate.prunableHosts) {
           try {
-            if (await pruneHostPart(host, host.entries.map((item) => item.date))) prunedParts++;
+            if (await pruneHostPart(candidate.run.runId, host, host.entries.map((item) => item.date))) prunedParts++;
           } catch (error) {
             host.unreadable = true;
             this.log(`Could not prune snapshot host ${host.hostId} of run ${candidate.run.runId}: ${error instanceof Error ? error.message : String(error)}`);
@@ -3121,10 +3217,12 @@ export class FilesystemUsageStore {
             }
           }
           if (host.revertedAtMs !== null && nowMs - host.revertedAtMs >= this.retention.tombstoneMaxAgeMs) {
-            const unrestored = host.entries.filter((item) => item.entry.revertPhase !== "done").map((item) => item.date);
+            const unrestored = host.entries
+              .filter((item) => item.entry.revertPhase !== "done" && !referencedByActiveUndo.has(`${run.runId}\0${host.hostId}\0${item.date}`))
+              .map((item) => item.date);
             if (unrestored.length > 0) {
               try {
-                if (await pruneHostPart(host, unrestored)) prunedParts++;
+                if (await pruneHostPart(run.runId, host, unrestored)) prunedParts++;
               } catch (error) {
                 host.unreadable = true;
                 this.log(`Could not prune expired reverted snapshot ${host.hostDir}: ${error instanceof Error ? error.message : String(error)}`);
@@ -3134,36 +3232,41 @@ export class FilesystemUsageStore {
         }
       }
 
-      // Remove runs whose every host part is an expired tombstone, and empty undo runs left behind after abandon.
+      // Remove runs whose every host part is an expired tombstone or an expired empty host part (left behind after
+      // failed captures or abandoned provisional undo saves). Stage each removal via atomic rename into `.removing` so
+      // a crash never leaves a half-deleted folder visible in `.snapshots`.
       for (const run of runs) {
         if (run.protected || run.unknownAge || run.hosts.some((host) => host.unreadable)) continue;
-        const expiredTombstone = run.hosts.length === 0
-          ? nowMs - run.createdAtMs >= this.retention.tombstoneMaxAgeMs
+        const emptyMaxAgeMs = isUndoRunId(run.runId) ? this.retention.finishedAgeMs : this.retention.tombstoneMaxAgeMs;
+        const expired = run.hosts.length === 0
+          ? nowMs - run.createdAtMs >= emptyMaxAgeMs
           : run.hosts.every((host) => {
             if (!host.finished) return false;
             if (host.entries.some((item) => item.entry.revertPhase !== "done")) return false;
             if (host.entries.some((item) => referencedByActiveUndo.has(`${run.runId}\0${host.hostId}\0${item.date}`))) return false;
             const markerMs = Math.max(host.prunedAtMs ?? -Infinity, host.revertedAtMs ?? -Infinity);
-            return Number.isFinite(markerMs) && nowMs - markerMs >= this.retention.tombstoneMaxAgeMs;
+            if (Number.isFinite(markerMs)) return nowMs - markerMs >= this.retention.tombstoneMaxAgeMs;
+            return host.entries.length === 0 && !host.reverted && !(host.record.prunedDates?.length)
+              && nowMs - host.lastWriteAtMs >= emptyMaxAgeMs;
           });
-        const emptyAbandonedUndo = !expiredTombstone && isUndoRunId(run.runId) && (run.hosts.length === 0
-          ? nowMs - run.createdAtMs >= this.retention.finishedAgeMs
-          : run.hosts.every((host) => host.finished && host.entries.length === 0 && !host.reverted && host.prunedAtMs === null && !(host.record.prunedDates?.length)));
-        if (!expiredTombstone && !emptyAbandonedUndo) continue;
+        if (!expired) continue;
         try {
-          // Delete host entries and folders before run.json so a crash leaves a run record the next prune can finish.
-          for (const host of run.hosts) {
-            for (const item of host.entries) {
-              await rm(join(host.hostDir, item.date, "entry.json"), { force: true });
-            }
-          }
-          await rm(join(run.runDir, "hosts"), { recursive: true, force: true });
-          await rm(run.runDir, { recursive: true, force: true });
+          const staged = await this.withHostAdmissions(run.hosts.map((host) => host.hostId), async () => {
+            if (run.hosts.some((host) => this.checkActiveCommand(run.runId, host.hostId))) return null;
+            await ensurePrivateDirectory(removingDir);
+            const target = join(removingDir, `${run.folder}-${randomUUID()}`);
+            await rename(run.runDir, target);
+            return target;
+          });
+          if (staged === null) continue;
           removedRuns++;
+          await rm(staged, { recursive: true, force: true })
+            .catch((error) => this.log(`Could not delete staged snapshot run ${staged}: ${error instanceof Error ? error.message : String(error)}`));
         } catch (error) {
           this.log(`Could not remove expired snapshot run ${run.runId}: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
+      await rmdir(removingDir).catch(() => undefined);
 
       const totalBytes = await this.directorySize(root);
       this.log(`Pruned snapshots: ${prunedParts} host part(s), ${cleanedRestored} restored capture(s), ${removedRuns} expired run(s), ${removedHolds} hold(s); .snapshots size ${totalBytes} bytes`);
