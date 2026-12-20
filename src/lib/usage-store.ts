@@ -1295,7 +1295,7 @@ export class FilesystemUsageStore {
             || (sameIdentity(current, entry.before) && !(await entryHasPending(entry, join(dateDir, entry.dir))) && await unchangedSinceCapture(directory, join(dateDir, entry.dir), entry.files))));
         if (known) {
           // A chunk retry, a lease redelivery or a reused run ID with nothing in between: the capture stands.
-          const created = await this.touchSnapshotHost(container.runId, scheduled, runDir, hostDir, hostPath, host);
+          const created = await this.touchSnapshotHost(container.runId, scheduled, runDir, hostDir, hostPath, host, container.hostId);
           if (!entry.writes.some((write) => sameIdentity(write, identity))) {
             await writeJsonFile(dateDir, entryPath, { ...entry, writes: [...entry.writes, identity] });
           }
@@ -1303,7 +1303,7 @@ export class FilesystemUsageStore {
           return { skipped: null, snapshotCaptured: scheduled };
         }
         // Capture again, so a revert restores the state just before this write and keeps the other write's changes.
-        const created = await this.touchSnapshotHost(container.runId, scheduled, runDir, hostDir, hostPath, host);
+        const created = await this.touchSnapshotHost(container.runId, scheduled, runDir, hostDir, hostPath, host, container.hostId);
         await this.captureDate(directory, dateDir, entryPath, current, pending, identity);
         if (created) await this.pruneSnapshots(container.runId);
         return { skipped: null, snapshotCaptured: scheduled };
@@ -1331,7 +1331,7 @@ export class FilesystemUsageStore {
       // A pruned, previously captured, or expired legacy date is captured even when empty: the run wrote it before, so a revert must be able to clear it.
       if (scheduled && !pruned && !ownCaptured && !legacyExpired && !(await this.holdsUsage(directory))) return { skipped: null, snapshotCaptured: false };
       if (host?.prunedAt) this.log(`Snapshot of run ${container.runId} on ${container.hostId} was pruned at ${host.prunedAt}; its earlier writes there can no longer be reverted`);
-      const created = await this.touchSnapshotHost(container.runId, scheduled, runDir, hostDir, hostPath, host);
+      const created = await this.touchSnapshotHost(container.runId, scheduled, runDir, hostDir, hostPath, host, container.hostId);
       await this.captureDate(directory, dateDir, entryPath, current, pending, identity);
       if (pruned) {
         const latest = await readSnapshotHost(hostPath);
@@ -1368,11 +1368,12 @@ export class FilesystemUsageStore {
     return false;
   }
 
-  /** True when any host folder of a run already holds a captured entry.json or prunedDates. */
-  private async hasAnyCapturedDate(runDir: string): Promise<boolean> {
+  /** True when any host folder of a run (other than `excludeHostId`) already holds a captured entry.json or prunedDates. */
+  private async hasAnyCapturedDate(runDir: string, excludeHostId?: string): Promise<boolean> {
     const hostsDir = join(runDir, "hosts");
     const hostIds = await this.listDirectories(hostsDir);
     for (const hostId of hostIds) {
+      if (hostId === excludeHostId) continue;
       const hostDir = join(hostsDir, hostId);
       const host = await readSnapshotHost(join(hostDir, "host.json")).catch(() => null);
       if (host?.prunedDates?.length) return true;
@@ -1388,7 +1389,7 @@ export class FilesystemUsageStore {
    * here, so it also writes run.json afresh when it is missing, unreadable, invalid or another run's: unlike an entry,
    * it holds nothing that cannot be rebuilt. Returns true when a new run.json was written.
    */
-  private async touchSnapshotHost(runId: string, scheduled: boolean, runDir: string, hostDir: string, hostPath: string, host: SnapshotHost | null): Promise<boolean> {
+  private async touchSnapshotHost(runId: string, scheduled: boolean, runDir: string, hostDir: string, hostPath: string, host: SnapshotHost | null, hostId: string): Promise<boolean> {
     await ensurePrivateDirectory(join(this.dataRoot, SNAPSHOTS_DIR));
     await ensurePrivateDirectory(runDir);
     const run = await readJsonIfExists(join(runDir, "run.json")).catch((error) => {
@@ -1398,9 +1399,9 @@ export class FilesystemUsageStore {
     const created = !isObject(run) || run.runId !== runId || typeof run.createdAt !== "string" || !Number.isFinite(Date.parse(run.createdAt)) || typeof run.scheduled !== "boolean";
     if (created) {
       await writeJsonFile(runDir, join(runDir, "run.json"), { runId, createdAt: this.now().toISOString(), scheduled });
-    } else if (run.provisionalScheduled === true || (scheduled && !run.scheduled && !(await this.hasAnyCapturedDate(runDir)))) {
+    } else if (run.provisionalScheduled === true || (scheduled && !run.scheduled && !(await this.hasAnyCapturedDate(runDir, hostId)))) {
       // A run stopped on another host before its first capture had no way to know whether it was scheduled; settle it
-      // once the first real capture lands (including pre-upgrade stop-first records without provisionalScheduled).
+      // on capture or retry (including pre-upgrade stop-first records that already captured on this host).
       await writeJsonFile(runDir, join(runDir, "run.json"), { runId, createdAt: run.createdAt, scheduled });
     }
     await ensurePrivateDirectory(join(runDir, "hosts"));
@@ -2323,7 +2324,7 @@ export class FilesystemUsageStore {
     const undoDir = join(this.dataRoot, SNAPSHOTS_DIR, snapshotRunFolder(undoRunId));
     const hostDir = join(undoDir, "hosts", hostId);
     const hostPath = join(hostDir, "host.json");
-    await this.touchSnapshotHost(undoRunId, false, undoDir, hostDir, hostPath, await readSnapshotHost(hostPath));
+    await this.touchSnapshotHost(undoRunId, false, undoDir, hostDir, hostPath, await readSnapshotHost(hostPath), hostId);
     const dateDir = join(hostDir, date);
     await ensurePrivateDirectory(dateDir);
     const directory = datePath(this.dataRoot, hostId, date);
@@ -3302,6 +3303,25 @@ export class FilesystemUsageStore {
         return true;
       };
 
+      const scheduledNamedDate = (runId: string): string | null => {
+        const match = /^scheduled-(\d{4}-\d{2}-\d{2})$/.exec(runId);
+        return match && isCalendarDate(match[1]) ? match[1] : null;
+      };
+      const isStopFirstPreUpgradeScheduled = (run: ScannedRun): boolean => {
+        if (run.scheduled || isUndoRunId(run.runId)) return false;
+        const namedDate = scheduledNamedDate(run.runId);
+        if (namedDate === null) return false;
+        if (!run.hosts.some((host) => host.reverted && host.entries.length === 0 && !(host.record.prunedDates?.length))) return false;
+        let sawNamedDate = false;
+        for (const host of run.hosts) {
+          for (const date of [...(host.record.prunedDates ?? []), ...host.entries.map((item) => item.date)]) {
+            if (date !== namedDate) return false;
+            sawNamedDate = true;
+          }
+        }
+        return sawNamedDate;
+      };
+
       // Active (non-reverted) finished parts: prune by age (manual) and count (manual & scheduled).
       type CandidateRun = { run: ScannedRun; newestWriteMs: number; prunableHosts: ScannedHost[] };
       const manualCandidates: CandidateRun[] = [];
@@ -3311,7 +3331,7 @@ export class FilesystemUsageStore {
         const prunableHosts = run.hosts.filter((host) => !host.reverted && host.finished && !host.unreadable && host.entries.length > 0);
         if (prunableHosts.length === 0) continue;
         const newestWriteMs = run.hosts.reduce((newest, host) => Math.max(newest, host.lastWriteAtMs), run.createdAtMs);
-        (run.scheduled ? scheduledCandidates : manualCandidates).push({ run, newestWriteMs, prunableHosts });
+        (run.scheduled || isStopFirstPreUpgradeScheduled(run) ? scheduledCandidates : manualCandidates).push({ run, newestWriteMs, prunableHosts });
       }
 
       const toPrune: CandidateRun[] = [];
@@ -3429,17 +3449,21 @@ export class FilesystemUsageStore {
           });
         if (!expired) continue;
         try {
+          const namedDate = scheduledNamedDate(run.runId);
           const mayBeStopFirstScheduled = !run.scheduled && !isUndoRunId(run.runId)
             && run.hosts.some((host) => host.reverted && host.entries.length === 0 && !(host.record.prunedDates?.length));
-          if (run.scheduled || mayBeStopFirstScheduled) {
+          if (run.scheduled || mayBeStopFirstScheduled || namedDate !== null) {
             // Preserve capture evidence for pre-upgrade scheduled writes (whose raw.json/.pending lack snapshotCaptured)
-            // before removing the tombstone, including when a retained snapshot can restore that output or a write is
-            // currently in flight on that date.
+            // before removing the tombstone, including when a retained snapshot can restore that output, a write is
+            // currently in flight on that date, or an older manual run shared a scheduled-<date> ID on another host.
             const remainingForRun = runs.filter((other) => other !== run && !removedRunDirs.has(other.runDir));
             const legacyMatches: LegacyExpiredKey[] = [];
             for (const host of run.hosts) {
-              const dates = new Set<string>([...(host.record.prunedDates ?? []), ...host.entries.map((item) => item.date)]);
-              for (const date of dates) {
+              const allDates = new Set<string>([...(host.record.prunedDates ?? []), ...host.entries.map((item) => item.date)]);
+              const datesToCheck = run.scheduled || mayBeStopFirstScheduled
+                ? allDates
+                : namedDate !== null && allDates.has(namedDate) ? [namedDate] : [];
+              for (const date of datesToCheck) {
                 if (await this.hasUnmarkedLegacyOutput(host.hostId, date, run.runId, remainingForRun, anyUnreadableScan)) {
                   legacyMatches.push({ hostId: host.hostId, date, runId: run.runId });
                 }
