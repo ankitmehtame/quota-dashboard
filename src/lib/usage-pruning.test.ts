@@ -977,6 +977,8 @@ test("legacy capture evidence survives an active write that temporarily replaces
 
     const runMidReadRace = async (triggerId: string, triggerDate: string) => {
       let startedHot = false;
+      let hotPausedAtRename = false;
+      let hotFinishedBeforeReturn = false;
       let hotPromise!: Promise<unknown>;
       let releaseHotC!: () => void;
       const hotPausedC = new Promise<void>((resolve) => { releaseHotC = resolve; });
@@ -989,8 +991,17 @@ test("legacy capture evidence survives an active write that temporarily replaces
           startedHot = true;
           hotPromise = store.ingest({ ...cold(`hot-${triggerId}`, [["codex", 99]], { date: dateC, generatedAt: nowIso() }), category: "hot" });
           await reachedHotRenameC;
+          hotPausedAtRename = true;
         }
-        return origReadFile(...args);
+        const res = await origReadFile(...args);
+        if (hotPausedAtRename && !hotFinishedBeforeReturn && String(args[0]) === join(dirC, ".pending")) {
+          // Pruning just read the hot write's temporary .pending; now let the hot write fail, restore the legacy
+          // .pending, and release its date lock BEFORE readPendingFile resolves, so only touched.has(key) catches it.
+          hotFinishedBeforeReturn = true;
+          releaseHotC();
+          await assert.rejects(hotPromise, /hot mid-read rename failed/);
+        }
+        return res;
       });
       const renMock = t.mock.method(fs, "rename", async (from: import("node:fs").PathLike, to: import("node:fs").PathLike) => {
         if (String(to) === join(dirC, "codex.json")) {
@@ -1004,8 +1015,7 @@ test("legacy capture evidence survives an active write that temporarily replaces
       try {
         await store.ingest(cold(triggerId, [["codex", 5]], { date: triggerDate, generatedAt: nowIso() }));
         assert.equal(startedHot, true, "hot write started mid-read");
-        releaseHotC();
-        await assert.rejects(hotPromise, /hot mid-read rename failed/);
+        assert.equal(hotFinishedBeforeReturn, true, "hot write released date lock before readPendingFile resolved");
       } finally {
         readMock.mock.restore();
         renMock.mock.restore();
