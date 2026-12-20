@@ -194,7 +194,10 @@ test("a quota list too long for its space ends just past a whole row, never thro
   assert.equal(height(grid(0), 345), 345);
   // An open second row running past the cap keeps the cap, rather than ending the list 24px into it (96 + 24).
   assert.equal(height(withOpen([90, 400, 90, 90], 1), 345), 345);
-  // An open row that ends above the cap is a whole row like any other: rows start at 0, 96, 252 and 348.
+  // So does an open row ending under the cap when the next row's look does not fit, as the list would end 24px into it.
+  assert.equal(height(withOpen([90, 240, 90, 90], 1), 345), 345);
+  assert.equal(height(withOpen([90, 249, 90, 90], 1), 345), 345);
+  // An open row that ends above the rounded height is a whole row like any other: rows start at 0, 96, 252 and 348.
   assert.equal(height(withOpen([90, 150, 90, 90, 90], 1), 345), 252 + 24);
 });
 
