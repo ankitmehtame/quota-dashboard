@@ -5,10 +5,12 @@ import { fetchClaude, resolveClaudeCredentials } from "./claude.js";
 import { fetchGrok, resolveGrokCredentials } from "./grok.js";
 import { fetchAntigravity, isAgyInstalled } from "./antigravity.js";
 import { fetchOpenRouter, resolveOpenRouterKeys, selectOpenRouterKeys, filterInactiveOpenRouterKeys } from "./openrouter.js";
+import { fetchOpenCodeGo, isOpenCodeGoConfigured } from "./opencode-go.js";
 export { fetchClaude, resolveClaudeCredentials, parseClaudeQuota, parseClaudeResetCredits, parseRetryAfter } from "./claude.js";
 export { fetchGrok, resolveGrokCredentials, parseGrokQuota } from "./grok.js";
+export { fetchOpenCodeGo, isOpenCodeGoConfigured, resolveOpenCodeGoCredentials, parseOpenCodeGoConsoleStatus, parseOpenCodeGoUsage } from "./opencode-go.js";
 
-import { type ProviderId, clampPercent, formatMoney, numberOrNull, usageWindow, type ProviderResult, type QuotaWindow, type RateLimitResetCredit } from "./core.js";
+import { type ProviderId, formatMoney, numberOrNull, usageWindow, type ProviderResult, type QuotaWindow, type RateLimitResetCredit } from "./core.js";
 
 type JsonObject = Record<string, unknown>;
 
@@ -102,43 +104,6 @@ export async function fetchOllama(): Promise<ProviderResult> {
       : result(true, [], "Ollama balance response did not include valid monthly credits");
   } catch (error) {
     return result(true, [], errorMessage(error, "Ollama request failed"));
-  }
-}
-
-function parseNumber(body: string, field: string): number | null {
-  const match = body.match(new RegExp(`["']?${field}["']?\\s*:\\s*["']?(-?\\d+(?:\\.\\d+)?)`));
-  const value = match ? Number(match[1]) : null;
-  return Number.isFinite(value) ? value : null;
-}
-
-function parseOpenCodeGo(body: string, now = Date.now()): QuotaWindow[] {
-  const normalized = body.replaceAll("&quot;", '"').replaceAll("\\u0022", '"').replaceAll('\\"', '"');
-  const patterns = { "5h": ["rollingUsage", 18_000], weekly: ["weeklyUsage", 604_800], monthly: ["monthlyUsage", 2_592_000] };
-  const windows = [];
-  for (const [name, [field, seconds]] of Object.entries(patterns)) {
-    const escaped = String(field).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const match = normalized.match(new RegExp(`["']?${escaped}["']?\\s*:\\s*(?:\\$R\\[\\d+\\]\\s*=\\s*)?\\{([^{}]*)\\}`, "s"));
-    if (!match) continue;
-    const percent = parseNumber(match[1], "usagePercent");
-    const resetInSec = parseNumber(match[1], "resetInSec");
-    if (percent === null || resetInSec === null) continue;
-    windows.push(usageWindow({ name, usedPercent: clampPercent(percent ?? NaN), resetAt: new Date(now + Math.max(0, resetInSec) * 1000).toISOString(), windowSeconds: Number(seconds) }));
-  }
-  return windows;
-}
-
-async function fetchOpenCodeGo(): Promise<ProviderResult> {
-  const workspaceId = process.env.OPENCODE_GO_WORKSPACE_ID?.trim();
-  const authCookie = process.env.OPENCODE_GO_AUTH_COOKIE?.trim();
-  if (!workspaceId || !authCookie) return result(false, [], "OpenCode Go workspace ID and auth cookie are required");
-  try {
-    const response = await fetch(`https://opencode.ai/workspace/${encodeURIComponent(workspaceId)}/go`, { headers: { Accept: "text/html,application/xhtml+xml", Cookie: `auth=${authCookie}`, "User-Agent": "QuotaDashboard/1.0" }, redirect: "manual", signal: AbortSignal.timeout(15_000) });
-    if (response.status === 401 || response.status === 403 || (response.status >= 300 && response.status < 400)) return result(true, [], "OpenCode Go authentication failed");
-    if (!response.ok) return result(true, [], `OpenCode Go returned HTTP ${response.status}`);
-    const windows = parseOpenCodeGo(await response.text());
-    return windows.length ? result(true, windows) : result(true, [], "OpenCode Go usage data could not be parsed");
-  } catch (error) {
-    return result(true, [], errorMessage(error, "OpenCode Go request failed"));
   }
 }
 
@@ -271,7 +236,7 @@ export function parseCodexQuota(payload: unknown): QuotaWindow[] {
   return windows;
 }
 
-export const PROVIDER_FETCHERS: Record<ProviderId, () => Promise<ProviderResult>> = { claude: fetchClaude, codex: fetchCodex, openrouter: fetchOpenRouter, "opencode-go": fetchOpenCodeGo, ollama: fetchOllama, grok: () => fetchGrok(), antigravity: () => fetchAntigravity() };
+export const PROVIDER_FETCHERS: Record<ProviderId, () => Promise<ProviderResult>> = { claude: fetchClaude, codex: fetchCodex, openrouter: fetchOpenRouter, "opencode-go": () => fetchOpenCodeGo(), ollama: fetchOllama, grok: () => fetchGrok(), antigravity: () => fetchAntigravity() };
 
 export async function isProviderConfigured(id: ProviderId): Promise<boolean> {
   if (id === "claude") return Boolean((await resolveClaudeCredentials()).accessToken);
@@ -284,7 +249,7 @@ export async function isProviderConfigured(id: ProviderId): Promise<boolean> {
       return selectOpenRouterKeys(all, process.env.OPENROUTER_QUOTA_KEYS, "all").some((entry) => active.has(entry.id) && !entry.error && Boolean(entry.key));
     } catch { return false; }
   }
-  if (id === "opencode-go") return Boolean(process.env.OPENCODE_GO_WORKSPACE_ID?.trim() && process.env.OPENCODE_GO_AUTH_COOKIE?.trim());
+  if (id === "opencode-go") return isOpenCodeGoConfigured();
   if (id === "ollama") return Boolean(process.env.OLLAMA_API_KEY?.trim());
   if (id === "codex") {
     const auth = await readJson(process.env.CODEX_AUTH_PATH || join(homedir(), ".codex", "auth.json"));
@@ -293,5 +258,3 @@ export async function isProviderConfigured(id: ProviderId): Promise<boolean> {
   }
   return false;
 }
-
-export { parseOpenCodeGo };
