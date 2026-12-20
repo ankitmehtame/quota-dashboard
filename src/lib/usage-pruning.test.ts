@@ -1,10 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+import { RemoteHostStore } from "./remote-host-store.js";
+import { REMOTE_SCHEMA_VERSION } from "../remote/protocol.js";
 
 import {
   FilesystemUsageStore,
@@ -539,9 +542,309 @@ test("prune errors on one corrupt run do not stop pruning healthy runs, and hard
     assert.equal(await exists(badHostRun), true, "run with corrupt host skipped");
     assert.ok(logs.some((line) => line.includes("Skipping snapshot run")), logs.join("\n"));
     assert.ok(logs.some((line) => line.includes("Skipping snapshot host")), logs.join("\n"));
-    const sizeMatch = logs.map((line) => /\.snapshots size (\d+) bytes/.exec(line)).find(Boolean);
-    assert.ok(sizeMatch && Number(sizeMatch[1]) > 0, logs.join("\n"));
+
+    // Verify hard-link deduplication: create a 4096-byte file inside .snapshots, measure size, then add a hard link to
+    // the exact same inode and verify the logged size stays identical (only changing by the next trigger run's own files).
+    const payloadA = join(root, ".snapshots", "dedup-a.bin");
+    const payloadB = join(root, ".snapshots", "dedup-b.bin");
+    await writeFile(payloadA, "x".repeat(4096));
+    logs.length = 0;
+    await store.ingest(cold("size-check-1", [["codex", 3]], { date: "2026-09-12", generatedAt: nowIso() }));
+    const sizeBefore = Number(/\.snapshots size (\d+) bytes/.exec(logs.find((line) => line.includes(".snapshots size")) ?? "")?.[1]);
+    assert.ok(sizeBefore >= 4096, logs.join("\n"));
+
+    await link(payloadA, payloadB);
+    logs.length = 0;
+    // Another run with identical byte sizes on an empty date so the delta is strictly the new run's metadata, never +4096.
+    await store.ingest(cold("size-check-2", [["codex", 3]], { date: "2026-09-13", generatedAt: nowIso() }));
+    const sizeWithLink = Number(/\.snapshots size (\d+) bytes/.exec(logs.find((line) => line.includes(".snapshots size")) ?? "")?.[1]);
+    await rm(payloadB);
+    logs.length = 0;
+    await store.ingest(cold("size-check-3", [["codex", 3]], { date: "2026-09-14", generatedAt: nowIso() }));
+    const sizeWithoutLink = Number(/\.snapshots size (\d+) bytes/.exec(logs.find((line) => line.includes(".snapshots size")) ?? "")?.[1]);
+
+    const deltaWithLink = sizeWithLink - sizeBefore;
+    const deltaWithoutLink = sizeWithoutLink - sizeWithLink;
+    assert.equal(deltaWithLink, deltaWithoutLink, `hard link must not add 4096 bytes: before=${sizeBefore}, withLink=${sizeWithLink}, withoutLink=${sizeWithoutLink}`);
   });
+});
+
+test("a cold command admitted between the prune scan and retirement commit (or in flight) protects its snapshot", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "quota-dashboard-prune-race-"));
+  let current = Date.parse("2026-09-01T12:00:00.000Z");
+  const remoteHosts = new RemoteHostStore({ directory: join(root, ".remote-hosts"), now: () => current });
+  await remoteHosts.recordContact({
+    schemaVersion: REMOTE_SCHEMA_VERSION,
+    hostId: HOST,
+    publisherId: "p1",
+    sequence: 1,
+    sentAt: new Date(current).toISOString(),
+    timezone: "UTC",
+  }, null);
+  let beforeRetirement: (() => Promise<void>) | null = null;
+  const store = new FilesystemUsageStore({
+    dataRoot: root,
+    now: () => new Date(current),
+    log: () => undefined,
+    hasActiveCommand: (runId, hostId) => remoteHosts.hasActiveColdCommand(hostId, runId),
+    withCommandAdmission: async (hostId, run) => {
+      if (beforeRetirement) {
+        const hook = beforeRetirement;
+        beforeRetirement = null;
+        await hook();
+      }
+      return remoteHosts.withAdmission(hostId, run);
+    },
+  });
+  try {
+    await store.ingest(cold("race-run", [["codex", 1]], { generatedAt: new Date(current).toISOString() }));
+    current += 35 * DAY_MS;
+
+    // 1. Admit a cold command strictly after the prune scan (host.finished is already true) and before retirement commits.
+    let admittedAfterScan = false;
+    beforeRetirement = async () => {
+      admittedAfterScan = true;
+      const enq = await remoteHosts.enqueue(HOST, {
+        requestId: "race-run",
+        category: "cold",
+        from: DATE,
+        to: DATE,
+        mode: "offline",
+      });
+      assert.equal(enq.result, "queued");
+      assert.equal(remoteHosts.hasActiveColdCommand(HOST, "race-run"), true);
+    };
+    await store.ingest(cold("trigger-1", [["codex", 3]], { date: "2026-09-12", generatedAt: new Date(current).toISOString() }));
+    assert.equal(admittedAfterScan, true);
+    assert.equal(await exists(join(snapDir(root, "race-run"), "entry.json")), true, "snapshot kept when command admitted after scan");
+
+    // 2. Command whose queue write is in flight when retirement arrives: prune waits for the write, then sees the command.
+    await remoteHosts.removeRun(HOST, "race-run");
+    let releaseQueueWrite!: () => void;
+    const queueWritePaused = new Promise<void>((resolve) => { releaseQueueWrite = resolve; });
+    let hitQueueWrite!: () => void;
+    const reachedQueueWrite = new Promise<void>((resolve) => { hitQueueWrite = resolve; });
+    const originalRename = fs.rename;
+    const queueWriteMock = t.mock.method(fs, "rename", async (from: import("node:fs").PathLike, to: import("node:fs").PathLike) => {
+      if (String(to) === join(root, ".remote-hosts", `${HOST}.json`)) {
+        hitQueueWrite();
+        await queueWritePaused;
+      }
+      return originalRename(from, to);
+    });
+    syncBuiltinESMExports();
+    try {
+      const enqueueInFlight = remoteHosts.enqueue(HOST, {
+        requestId: "race-run",
+        category: "cold",
+        from: DATE,
+        to: DATE,
+        mode: "offline",
+      });
+      await reachedQueueWrite;
+      assert.equal(remoteHosts.hasActiveColdCommand(HOST, "race-run"), false, "command not yet in memory while write is in flight");
+      let pruneFinished = false;
+      const prunePromise = store.ingest(cold("trigger-inflight", [["codex", 5]], { date: "2026-09-14", generatedAt: new Date(current).toISOString() }))
+        .then((res) => { pruneFinished = true; return res; });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      assert.equal(pruneFinished, false, "prune waits for in-flight cold command admission");
+      releaseQueueWrite();
+      await Promise.all([enqueueInFlight, prunePromise]);
+    } finally {
+      queueWriteMock.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.equal(remoteHosts.hasActiveColdCommand(HOST, "race-run"), true);
+    assert.equal(await exists(join(snapDir(root, "race-run"), "entry.json")), true, "snapshot kept when enqueue write was in flight");
+
+    // 3. Retirement paused mid-host.json rename: enqueue waits until retirement commits.
+    await remoteHosts.removeRun(HOST, "race-run");
+    let enqueueResolved = false;
+    let releaseRename!: () => void;
+    const renamePaused = new Promise<void>((resolve) => { releaseRename = resolve; });
+    let hitRename!: () => void;
+    const reachedRename = new Promise<void>((resolve) => { hitRename = resolve; });
+    const renameMock = t.mock.method(fs, "rename", async (from: import("node:fs").PathLike, to: import("node:fs").PathLike) => {
+      if (String(to) === join(hostDir(root, "race-run"), "host.json")) {
+        hitRename();
+        await renamePaused;
+      }
+      return originalRename(from, to);
+    });
+    syncBuiltinESMExports();
+    let enqueuePromise!: Promise<unknown>;
+    try {
+      const triggerPromise = store.ingest(cold("trigger-2", [["codex", 4]], { date: "2026-09-13", generatedAt: new Date(current).toISOString() }));
+      await reachedRename;
+      enqueuePromise = remoteHosts.enqueue(HOST, {
+        requestId: "race-run",
+        category: "cold",
+        from: DATE,
+        to: DATE,
+        mode: "offline",
+      }).then((res) => { enqueueResolved = true; return res; });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      assert.equal(enqueueResolved, false, "enqueue must wait until retirement commits");
+      assert.equal(remoteHosts.hasActiveColdCommand(HOST, "race-run"), false);
+      releaseRename();
+      await Promise.all([triggerPromise, enqueuePromise]);
+    } finally {
+      renameMock.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.equal(enqueueResolved, true);
+    assert.deepEqual((await readJsonFile(join(hostDir(root, "race-run"), "host.json"))).prunedDates, [DATE]);
+  } finally {
+    store.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("abandoned source entry referenced by an active undo run is kept past revertedAt so the undo still restores", async (t) => {
+  await withClockStore("2026-09-01T12:00:00.000Z", async ({ store, root, advanceDays, nowIso }) => {
+    await store.ingest(cold("seed", [["codex", 1]], { date: "2026-09-10", generatedAt: nowIso() }));
+    await store.ingest(cold("seed", [["codex", 1]], { date: "2026-09-11", generatedAt: nowIso() }));
+    await store.ingest(cold("run-a", [["codex", 2]], { date: "2026-09-10", generatedAt: nowIso() }));
+    await store.ingest(cold("run-a", [["codex", 2]], { date: "2026-09-11", generatedAt: nowIso() }));
+    await store.ingest(cold("newer", [["codex", 3]], { date: "2026-09-11", generatedAt: nowIso() }));
+
+    // Day 0: stop run-a with skipConflicts (sets revertedAt = Day 0, restores 09-10, leaves 09-11).
+    await store.revert("run-a", { hostIds: [HOST], skipConflicts: true });
+
+    // Day 25: forced revert of 09-11 fails right after swapping the marker (before writing revertPhase: "done"), then is abandoned.
+    advanceDays(25);
+    const originalRename = fs.rename;
+    const failFinish = t.mock.method(fs, "rename", async (from: import("node:fs").PathLike, to: import("node:fs").PathLike) => {
+      if (String(to) === join(snapDir(root, "run-a", "2026-09-11"), "entry.json") && String(from).includes(".tmp-")) {
+        const text = await readFile(from, "utf8");
+        if (text.includes('"revertPhase":"done"')) throw Object.assign(new Error("crash"), { code: "EIO" });
+      }
+      return originalRename(from, to);
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(store.revert("run-a", { hostIds: [HOST], force: true }), /crash/);
+    } finally {
+      failFinish.mock.restore();
+      syncBuiltinESMExports();
+    }
+    const abandoned = await store.abandonRevert("run-a");
+    assert.deepEqual(abandoned.abandoned, [{ hostId: HOST, date: "2026-09-11" }]);
+    const sourceEntry = await readJsonFile(join(snapDir(root, "run-a", "2026-09-11"), "entry.json"));
+    assert.equal(sourceEntry.revertPhase, "abandoned");
+    const undoId = sourceEntry.forced.undoRunId as string;
+
+    // Day 31: run-a's revertedAt is 31 days old, but undoId is only 6 days old (still active).
+    advanceDays(6);
+    await store.ingest(cold("trigger", [["codex", 4]], { date: "2026-09-15", generatedAt: nowIso() }));
+    assert.equal(await exists(join(snapDir(root, "run-a", "2026-09-11"), "entry.json")), true, "abandoned source entry kept for active undo");
+
+    // Reverting undoId without force succeeds cleanly rather than being skipped as superseded.
+    const undone = await store.revert(undoId, { hostIds: [HOST] });
+    assert.deepEqual(undone.restored, [{ hostId: HOST, date: "2026-09-11" }]);
+    assert.deepEqual(undone.skipped, []);
+  });
+});
+
+test("interrupted tombstone deletion hides the expired run immediately via atomic rename and cleans up .removing on the next prune", async (t) => {
+  await withClockStore("2026-09-01T12:00:00.000Z", async ({ store, root, advanceDays, nowIso }) => {
+    await store.revert("stop-only", { hostIds: [HOST] });
+    advanceDays(35);
+
+    const originalRm = fs.rm;
+    const rmMock = t.mock.method(fs, "rm", async (target: import("node:fs").PathLike, options?: import("node:fs").RmOptions) => {
+      if (String(target).includes(".removing")) throw Object.assign(new Error("delete interrupted"), { code: "EIO" });
+      return originalRm(target, options);
+    });
+    syncBuiltinESMExports();
+    try {
+      await store.ingest(cold("t1", [["codex", 1]], { date: DATE, generatedAt: nowIso() }));
+    } finally {
+      rmMock.mock.restore();
+      syncBuiltinESMExports();
+    }
+
+    // Already out of the live namespace and hidden from listSnapshots!
+    assert.equal(await exists(runDir(root, "stop-only")), false);
+    assert.equal((await store.listSnapshots()).runs.some((r) => r.runId === "stop-only"), false);
+    assert.equal((await readdir(join(root, ".snapshots", ".removing"))).length, 1);
+
+    // Next prune finishes deleting .removing.
+    await store.ingest(cold("t2", [["codex", 2]], { date: "2026-09-11", generatedAt: nowIso() }));
+    assert.equal(await exists(join(root, ".snapshots", ".removing")), false, ".removing cleaned up");
+  });
+});
+
+test("after tombstone expiry, a same-date scheduled retry captures the existing state and logs the expired run", async () => {
+  await withClockStore("2026-09-01T12:00:00.000Z", async ({ store, root, logs, advanceDays, nowIso }) => {
+    await store.ingest(cold("seed", [["codex", 1]], { date: DATE, generatedAt: nowIso() }));
+    await store.ingest(cold(`scheduled-${DATE}`, [["codex", 2]], { date: DATE, generatedAt: nowIso() }), { scheduled: true });
+    assert.equal(await exists(join(snapDir(root, `scheduled-${DATE}`), "entry.json")), true);
+
+    // Prune the scheduled run and let its tombstone expire.
+    advanceDays(8);
+    await store.ingest(cold("trigger-prune", [["codex", 3]], { date: "2026-09-15", generatedAt: nowIso() }));
+    assert.equal(await exists(snapDir(root, `scheduled-${DATE}`)), false);
+    advanceDays(31);
+    await store.ingest(cold("trigger-expire", [["codex", 4]], { date: "2026-09-15", generatedAt: nowIso() }));
+    assert.equal(await exists(runDir(root, `scheduled-${DATE}`)), false, "tombstone expired");
+
+    // Ingest the same scheduled ID and date again with new data: must capture and log expiry.
+    logs.length = 0;
+    await store.ingest(cold(`scheduled-${DATE}`, [["codex", 9]], { date: DATE, generatedAt: nowIso() }), { scheduled: true });
+    assert.equal(await exists(join(snapDir(root, `scheduled-${DATE}`), "entry.json")), true, "replacement snapshot captured");
+    assert.ok(logs.some((line) => line.includes(`unknown or expired run scheduled-${DATE}`)), logs.join("\n"));
+  }, { snapshotRetention: { maxScheduledRuns: 0 } });
+});
+
+test("empty finished manual runs and empty host directories without host.json are cleaned up after tombstone age", async () => {
+  await withClockStore("2026-09-01T12:00:00.000Z", async ({ store, root, advanceDays, nowIso }) => {
+    await store.ingest(cold("empty-manual", [["codex", 1]], { generatedAt: nowIso() }));
+    // Simulate a manual run whose only date directory was lost (no entries, no prunedAt, no stop marker).
+    await rm(snapDir(root, "empty-manual"), { recursive: true, force: true });
+
+    // Also create a run with an empty host directory lacking host.json.
+    const emptyHostRun = runDir(root, "empty-host-dir");
+    await mkdir(join(emptyHostRun, "hosts", HOST), { recursive: true });
+    await writeFile(join(emptyHostRun, "run.json"), JSON.stringify({ runId: "empty-host-dir", createdAt: nowIso(), scheduled: false }));
+
+    // And a multi-host run mixing an expired tombstone host with an empty host part.
+    const mixedRun = runDir(root, "mixed-empty-tombstone");
+    await mkdir(join(mixedRun, "hosts", HOST), { recursive: true });
+    await mkdir(join(mixedRun, "hosts", "desk"), { recursive: true });
+    await writeFile(join(mixedRun, "run.json"), JSON.stringify({ runId: "mixed-empty-tombstone", createdAt: nowIso(), scheduled: false }));
+    await writeFile(join(mixedRun, "hosts", HOST, "host.json"), JSON.stringify({ lastWriteAt: nowIso(), prunedAt: nowIso(), prunedDates: [DATE] }));
+    await writeFile(join(mixedRun, "hosts", "desk", "host.json"), JSON.stringify({ lastWriteAt: nowIso() }));
+
+    advanceDays(31);
+    await store.ingest(cold("trigger", [["codex", 2]], { date: "2026-09-12", generatedAt: nowIso() }));
+    assert.equal(await exists(runDir(root, "empty-manual")), false, "empty manual run removed");
+    assert.equal(await exists(emptyHostRun), false, "run with empty host dir removed");
+    assert.equal(await exists(mixedRun), false, "mixed expired tombstone + empty host run removed");
+  });
+});
+
+test("concurrent pruning ingests, revert and replay settle without deadlocking", async () => {
+  await withClockStore("2026-09-01T12:00:00.000Z", async ({ store, nowIso }) => {
+    await store.ingest(cold("seed", [["codex", 1]], { date: "2026-09-10", generatedAt: nowIso() }));
+    await store.ingest(cold("target", [["codex", 2]], { date: "2026-09-10", generatedAt: nowIso() }));
+    await store.ingest(cold("target", [["codex", 2]], { date: "2026-09-11", generatedAt: nowIso() }));
+
+    const tasks: Array<Promise<unknown>> = [
+      store.revert("target", { hostIds: [HOST], skipConflicts: true }),
+      store.replayReverts(),
+    ];
+    for (let i = 0; i < 16; i++) {
+      tasks.push(store.ingest(cold(`concurrent-${i}`, [["codex", i + 3]], { date: i % 2 === 0 ? "2026-09-10" : "2026-09-12", generatedAt: nowIso() })));
+    }
+    const outcomes = await Promise.allSettled(tasks);
+    for (const outcome of outcomes) {
+      if (outcome.status === "rejected") assert.equal((outcome.reason as Error).name, "DateBusyError", String(outcome.reason));
+    }
+    const listed = await store.listSnapshots();
+    assert.deepEqual(listed.reverts, []);
+    assert.deepEqual(listed.unreadable, []);
+  }, { snapshotRetention: { finishedAgeMs: 0, maxManualRuns: 3 } });
 });
 
 test("hasSnapshotOtherThan still detects another date after that date was pruned", async () => {

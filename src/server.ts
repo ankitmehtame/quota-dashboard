@@ -100,12 +100,17 @@ const usageStore: FilesystemUsageStore = new FilesystemUsageStore({
   onChange: () => dashboardCache.clear(),
   hasActiveCommand: (runId, hostId) => (hostId === localHostId && [...localColdJobIds.values()].includes(runId))
     || remoteHosts.hasActiveColdCommand(hostId, runId),
+  withCommandAdmission: (hostId, run) => remoteHosts.withAdmission(hostId, run),
   holdWindowStart: (hostId, now) => {
-    const tz = hostId === localHostId ? usageTimezone : remoteHosts.get(hostId)?.timezone;
+    if (hostId === localHostId) return rollingDateRange(usageTimezone, now, localRollingDays).from;
+    // Remote agents configure their own rolling window independently of the dashboard's CCUSAGE_DAYS, so keep remote
+    // refill holds for at least DEFAULT_ROLLING_DAYS.
+    const remoteDays = Math.max(localRollingDays, DEFAULT_ROLLING_DAYS);
+    const tz = remoteHosts.get(hostId)?.timezone;
     if (tz) {
-      try { return rollingDateRange(tz, now, localRollingDays).from; } catch { /* Fall through to the westernmost offset. */ }
+      try { return rollingDateRange(tz, now, remoteDays).from; } catch { /* Fall through to the westernmost offset. */ }
     }
-    return rollingDateRange("Etc/GMT+12", now, localRollingDays).from;
+    return rollingDateRange("Etc/GMT+12", now, remoteDays).from;
   },
   snapshotRetention: {
     finishedAgeMs: COMMAND_TTL_MS.cold,
@@ -722,7 +727,7 @@ async function scheduleLocalColdDate(checkId: string): Promise<void> {
   for (let date = newestColdDate; date >= rolling.from; date = previousDate(date)) {
     if (!coveredDates.has(date) && !heldDates.has(date)) {
       const requestId = randomUUID();
-      const { result } = queueLocalCold(date, date, localColdMode === "offline", requestId, true);
+      const { result } = await remoteHosts.withAdmission(localHostId, async () => queueLocalCold(date, date, localColdMode === "offline", requestId, true));
       logColdLocal(checkId, `scheduler check complete reason=${result === "accepted" ? "queued" : result} jobId=${requestId}`, false, true);
       return;
     }
@@ -1476,7 +1481,7 @@ async function handleApi(request: import("node:http").IncomingMessage, response:
       const runIds = new Map<string, string>();
       let localAccepted: boolean | undefined;
       if (local) {
-        const queued = queueLocalCold(from, to, mode === "offline", requestId);
+        const queued = await remoteHosts.withAdmission(localHostId, async () => queueLocalCold(from, to, mode === "offline", requestId));
         const queueResult = queued.result;
         if ("runId" in queued) runIds.set(localHostId, queued.runId);
         if (queueResult === "shutdown") return json(response, 503, { error: "Server is shutting down" });

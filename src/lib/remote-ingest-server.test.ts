@@ -1233,6 +1233,7 @@ test("server snapshot pruning honors environment limits, protects queued remote 
     const dayMs = 86_400_000;
     const daysAgo = (days: number) => new Date(Date.now() - days * dayMs).toISOString();
     const dateAgo = (days: number) => new Date(Date.now() - days * dayMs).toISOString().slice(0, 10);
+    const veryOldDate = dateAgo(380);
     const oldDate = dateAgo(20);
     const recentDate = dateAgo(5);
     const keptHoldDate = dateAgo(4);
@@ -1274,8 +1275,10 @@ test("server snapshot pruning honors environment limits, protects queued remote 
       deliveries: 0,
     });
     await writeFile(deskFile, JSON.stringify(deskRecord, null, 2));
-    // Add one expired refill hold (outside CCUSAGE_DAYS=10) and one in-window hold for laptop (on a different date from the manual trigger).
-    await writeFile(join(data, ".snapshots", "holds", "laptop.json"), JSON.stringify({ dates: [oldDate, keptHoldDate] }));
+    // Remote host keeps holds for at least 370 days even when the dashboard's CCUSAGE_DAYS=10: veryOldDate expires, oldDate and keptHoldDate stay.
+    await writeFile(join(data, ".snapshots", "holds", "laptop.json"), JSON.stringify({ dates: [veryOldDate, oldDate, keptHoldDate] }));
+    // Local host honors CCUSAGE_DAYS=10: oldDate expires while keptHoldDate stays.
+    await writeFile(join(data, ".snapshots", "holds", "local-box.json"), JSON.stringify({ dates: [oldDate, keptHoldDate] }));
     return {
       env: {
         CCUSAGE_DAYS: "10",
@@ -1298,7 +1301,7 @@ test("server snapshot pruning honors environment limits, protects queued remote 
     assert.equal((await post(server.base, ingestBody({ run }))).status, 200);
     await logged(server.root, "Pruned snapshots:");
     const logs = await readLogs(server.root);
-    assert.match(logs, /Pruned snapshots: 2 host part\(s\), 0 restored capture\(s\), 1 expired run\(s\), \d+ hold\(s\); \.snapshots size \d+ bytes/);
+    assert.match(logs, /Pruned snapshots: 2 host part\(s\), 0 restored capture\(s\), 1 expired run\(s\), 2 hold\(s\); \.snapshots size \d+ bytes/);
 
     const listed = (await server.call("/snapshots")).body.runs as Array<{ requestId: string; hosts: Array<{ hostId: string; dates: unknown[]; prunedDates: string[] }> }>;
     const aged = listed.find((r) => r.requestId === "aged-manual")!;
@@ -1312,8 +1315,11 @@ test("server snapshot pruning honors environment limits, protects queued remote 
     assert.equal(listed.some((r) => r.requestId === "expired-tombstone"), false, "tombstone removed past SNAPSHOT_TOMBSTONE_DAYS");
     assert.equal(existsSync(runFolder(server.data, "expired-tombstone")), false);
 
-    const holds = JSON.parse(await readFile(join(server.data, ".snapshots", "holds", "laptop.json"), "utf8")) as { dates: string[] };
-    assert.deepEqual(holds.dates, [server.dates[1]], "expired hold removed and in-window hold kept");
+    const laptopHolds = JSON.parse(await readFile(join(server.data, ".snapshots", "holds", "laptop.json"), "utf8")) as { dates: string[] };
+    assert.equal(laptopHolds.dates.length, 2, "remote hold keeps dates within 370 days despite CCUSAGE_DAYS=10");
+    assert.ok(laptopHolds.dates.includes(server.dates[1]));
+    const localHolds = JSON.parse(await readFile(join(server.data, ".snapshots", "holds", "local-box.json"), "utf8")) as { dates: string[] };
+    assert.deepEqual(localHolds.dates, [server.dates[1]], "local hold pruned past CCUSAGE_DAYS=10");
   } finally {
     await server.stop();
   }
