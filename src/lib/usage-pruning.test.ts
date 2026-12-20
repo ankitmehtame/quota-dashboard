@@ -1196,12 +1196,12 @@ test("stop-first scheduled run settles scheduled=true on capture and preserves l
   }, { snapshotRetention: { maxScheduledRuns: 0 } });
 });
 
-test("replaying an interrupted pre-upgrade initial stop settles scheduled=true on later capture and survives maxManualRuns=0", async () => {
+test("replaying an interrupted pre-upgrade initial stop settles scheduled=true on later capture (before or after replay), and an unreadable host does not block targeted revert", async (t) => {
   await withClockStore("2026-09-01T12:00:00.000Z", async ({ store, root, advanceDays, nowIso }) => {
     const hostB = "desk";
     const schedDate = "2026-09-10";
     const schedId = `scheduled-${schedDate}`;
-    // Seed a legacy interrupted initial stop: run.json (without provisionalScheduled) and pending revert journal, no reverted.json yet.
+    // 1. Seed a legacy interrupted initial stop: run.json (without provisionalScheduled) and pending revert journal, no reverted.json yet.
     await mkdir(runDir(root, schedId), { recursive: true });
     await writeFile(join(runDir(root, schedId), "run.json"), JSON.stringify({ runId: schedId, createdAt: nowIso(), scheduled: false }));
     await writeFile(join(root, ".snapshots", "reverts.json"), JSON.stringify({
@@ -1218,9 +1218,46 @@ test("replaying an interrupted pre-upgrade initial stop settles scheduled=true o
     await store.ingest(cold(schedId, [["codex", 2]], { hostId: hostB, date: schedDate, generatedAt: nowIso() }), { scheduled: true });
     assert.equal((await readJsonFile(join(runDir(root, schedId), "run.json"))).scheduled, true, "replayed interrupted stop settled to scheduled=true");
 
+    // 2. Interrupted initial stop left an empty host directory for host A before reverted.json, AND host B captures BEFORE replay runs.
+    const schedDate2 = "2026-09-11";
+    const schedId2 = `scheduled-${schedDate2}`;
+    await mkdir(hostDir(root, schedId2, HOST), { recursive: true });
+    await writeFile(join(runDir(root, schedId2), "run.json"), JSON.stringify({ runId: schedId2, createdAt: nowIso(), scheduled: false }));
+    await writeFile(join(root, ".snapshots", "reverts.json"), JSON.stringify({
+      reverts: [{ runId: schedId2, hostIds: [HOST], skipConflicts: false, attempts: 1 }],
+    }));
+    await store.ingest(cold("seed-b2", [["codex", 1]], { hostId: hostB, date: schedDate2, generatedAt: nowIso() }));
+    await store.ingest(cold(schedId2, [["codex", 2]], { hostId: hostB, date: schedDate2, generatedAt: nowIso() }), { scheduled: true });
+    await store.replayReverts();
+    assert.equal((await readJsonFile(join(runDir(root, schedId2), "run.json"))).scheduled, true, "capture before replay with empty host dir settles scheduled=true");
+
     advanceDays(8);
     await store.ingest(cold("trigger", [["codex", 3]], { date: "2026-09-15", generatedAt: nowIso() }));
     assert.equal(await exists(join(snapDir(root, schedId, schedDate, hostB), "entry.json")), true, "scheduled snapshot kept under maxScheduledRuns=14 despite maxManualRuns=0");
+    assert.equal(await exists(join(snapDir(root, schedId2, schedDate2, hostB), "entry.json")), true, "capture-before-replay scheduled snapshot kept under maxScheduledRuns=14");
+
+    // 3. An unreadable snapshot directory on host A (sorting BEFORE host B!) must NOT block a targeted revert of host B.
+    const blockedHost = "aaa-blocked";
+    const manualId = "manual-unreadable-peer";
+    await store.ingest(cold("seed-peer", [["codex", 1]], { hostId: blockedHost, date: "2026-09-16", generatedAt: nowIso() }));
+    await store.ingest(cold("seed-peer", [["codex", 1]], { hostId: hostB, date: "2026-09-16", generatedAt: nowIso() }));
+    await store.ingest(cold(manualId, [["codex", 4]], { hostId: blockedHost, date: "2026-09-16", generatedAt: nowIso() }));
+    await store.ingest(cold(manualId, [["codex", 5]], { hostId: hostB, date: "2026-09-16", generatedAt: nowIso() }));
+    const blockedDir = hostDir(root, manualId, blockedHost);
+    const origReaddir = fs.readdir;
+    const mock = t.mock.method(fs, "readdir", async (...args: Parameters<typeof fs.readdir>) => {
+      if (String(args[0]) === blockedDir) throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+      return origReaddir(...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      const reverted = await store.revert(manualId, { hostIds: [hostB] });
+      assert.deepEqual(reverted.restored, [{ hostId: hostB, date: "2026-09-16" }]);
+      assert.equal(await exists(join(hostDir(root, manualId, hostB), "reverted.json")), true);
+    } finally {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
   }, { snapshotRetention: { maxManualRuns: 0, maxScheduledRuns: 14 } });
 });
 

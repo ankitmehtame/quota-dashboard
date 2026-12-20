@@ -1373,51 +1373,63 @@ export class FilesystemUsageStore {
     return false;
   }
 
-  /** True when any host folder of a run already holds a captured entry.json or prunedDates. */
+  /**
+   * True when any host folder of a run already holds a captured entry.json or prunedDates. Fails closed (returns true)
+   * on unreadable files or directories so an unreadable snapshot on another host never blocks a targeted revert.
+   */
   private async hasAnyCapturedDate(runDir: string): Promise<boolean> {
-    const hostsDir = join(runDir, "hosts");
-    const hostIds = await this.listDirectories(hostsDir);
-    for (const hostId of hostIds) {
-      const hostDir = join(hostsDir, hostId);
-      const host = await readSnapshotHost(join(hostDir, "host.json")).catch(() => null);
-      if (host?.prunedDates?.length) return true;
-      for (const date of (await this.listDirectories(hostDir)).filter(isCalendarDate)) {
-        if (await fileExists(join(hostDir, date, "entry.json"))) return true;
+    try {
+      const hostsDir = join(runDir, "hosts");
+      const hostIds = await this.listDirectories(hostsDir);
+      for (const hostId of hostIds) {
+        const hostDir = join(hostsDir, hostId);
+        const host = await readSnapshotHost(join(hostDir, "host.json"));
+        if (host?.prunedDates?.length) return true;
+        for (const date of (await this.listDirectories(hostDir)).filter(isCalendarDate)) {
+          if (await fileExists(join(hostDir, date, "entry.json"))) return true;
+        }
       }
+      return false;
+    } catch {
+      return true;
     }
-    return false;
   }
 
   /**
    * True when an existing `scheduled: false` run without `provisionalScheduled` shows evidence of having been created
-   * by a pre-upgrade `stopRun` before any capture: either no host folders exist yet (an interrupted initial stop before
-   * its first `reverted.json`), or at least one stop-only host has `revertedAt === createdAt` (the timestamp `stopRun`
-   * writes to both `run.json` and `reverted.json`) and no host holds any captured or pruned date other than the run's
-   * `scheduled-YYYY-MM-DD` date (or any date at all when the run ID does not name one).
+   * by a pre-upgrade `stopRun` before any capture: either no host holds any captured or pruned date yet (including an
+   * interrupted initial stop that left an empty host directory before writing `reverted.json`), or at least one
+   * stop-only host has `revertedAt === createdAt` and no host holds any date other than the run's `scheduled-YYYY-MM-DD`
+   * date. Fails closed (returns false) on unreadable files or directories so another host never blocks capture.
    */
   private async isPreUpgradeStopFirstRun(runDir: string, runId: string, createdAt: string): Promise<boolean> {
-    const namedDate = scheduledNamedDate(runId);
-    const hostsDir = join(runDir, "hosts");
-    const hostIds = await this.listDirectories(hostsDir);
-    if (hostIds.length === 0) return true;
-    let hasInitialStopOnlyHost = false;
-    for (const hostId of hostIds) {
-      const hostDir = join(hostsDir, hostId);
-      const host = await readSnapshotHost(join(hostDir, "host.json")).catch(() => null);
-      const prunedDates = host?.prunedDates ?? [];
-      const capturedDates: string[] = [];
-      for (const date of (await this.listDirectories(hostDir)).filter(isCalendarDate)) {
-        if (await fileExists(join(hostDir, date, "entry.json"))) capturedDates.push(date);
+    try {
+      const namedDate = scheduledNamedDate(runId);
+      const hostsDir = join(runDir, "hosts");
+      const hostIds = await this.listDirectories(hostsDir);
+      let hasAnyCaptured = false;
+      let hasInitialStopOnlyHost = false;
+      for (const hostId of hostIds) {
+        const hostDir = join(hostsDir, hostId);
+        const host = await readSnapshotHost(join(hostDir, "host.json"));
+        const prunedDates = host?.prunedDates ?? [];
+        const capturedDates: string[] = [];
+        for (const date of (await this.listDirectories(hostDir)).filter(isCalendarDate)) {
+          if (await fileExists(join(hostDir, date, "entry.json"))) capturedDates.push(date);
+        }
+        const allDates = [...prunedDates, ...capturedDates];
+        if (allDates.length === 0) {
+          const stop = await readJsonIfExists(join(hostDir, "reverted.json"));
+          if (isObject(stop) && stop.revertedAt === createdAt) hasInitialStopOnlyHost = true;
+        } else {
+          hasAnyCaptured = true;
+          if (namedDate === null || allDates.some((date) => date !== namedDate)) return false;
+        }
       }
-      const allDates = [...prunedDates, ...capturedDates];
-      if (allDates.length === 0) {
-        const stop = await readJsonIfExists(join(hostDir, "reverted.json")).catch(() => undefined);
-        if (isObject(stop) && stop.revertedAt === createdAt) hasInitialStopOnlyHost = true;
-      } else if (namedDate === null || allDates.some((date) => date !== namedDate)) {
-        return false;
-      }
+      return !hasAnyCaptured || hasInitialStopOnlyHost;
+    } catch {
+      return false;
     }
-    return hasInitialStopOnlyHost;
   }
 
   /**
