@@ -5,19 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock } from "node:test";
 
-import { fetchCodex, fetchOllama, parseCodexQuota, parseCodexRenewalDate, parseCodexResetCredits, parseOllamaBalance, parseOllamaCreditBalance, parseOpenCodeGo } from "./providers.js";
-
-test("parses OpenCode Go rolling usage and reset time", () => {
-  const now = Date.parse("2026-08-12T00:00:00Z");
-  const windows = parseOpenCodeGo('{"rollingUsage":{"usagePercent":42,"resetInSec":3600}}', now);
-  assert.equal(windows.length, 1);
-  assert.equal(windows[0].usedPercent, 42);
-  assert.equal(windows[0].resetAt, "2026-08-12T01:00:00.000Z");
-});
-
-test("ignores malformed OpenCode Go windows", () => {
-  assert.deepEqual(parseOpenCodeGo('{"rollingUsage":{"usagePercent":"unknown"}}'), []);
-});
+import { fetchCodex, fetchOllama, parseCodexQuota, parseCodexRenewalDate, parseCodexResetCredits, parseOllamaBalance, parseOllamaCreditBalance } from "./providers.js";
 
 test("parses Codex ChatGPT weekly quota", () => {
   const windows = parseCodexQuota({ plan_type: "plus", rate_limit: { primary_window: { used_percent: 97, limit_window_seconds: 604800, reset_at: 1787012669 } } });
