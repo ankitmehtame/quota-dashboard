@@ -287,8 +287,12 @@ test("explains why a Console sign-in could not be used", needsSqlite, async (t) 
   assert.match((await read({ status: 401 })).error, /sign-in expired/);
   assert.match((await read({ status: 502 })).error, /HTTP 502/);
   assert.match((await read({ body: null })).error, /unreadable response/);
-  assert.match((await read({ body: { product: "free", access: null } })).error, /No active OpenCode Go subscription/);
-  assert.match((await read({ body: { product: "go", access: {} } })).error, /unreadable response/);
+  for (const body of [{ product: "free", access: null }, { product: "zen", access: { meters: {} } }, { product: null }, { product: "go", access: null }]) {
+    assert.match((await read({ body })).error, /No active OpenCode Go subscription/, JSON.stringify(body));
+  }
+  for (const body of [{}, [], { access: null }, { product: 1, access: null }, { product: "go" }, { product: "go", access: false }, { product: "go", access: {} }]) {
+    assert.match((await read({ body })).error, /unreadable response/, JSON.stringify(body));
+  }
   assert.match((await read({ body: { product: "go", access: { meters: {} } } })).error, /could not be parsed/);
 });
 
@@ -311,6 +315,7 @@ test("uses the separate OpenCode Go key only when the selected account has no Go
   assert.match((await read(signIn({ expires: 1 }), {})).error ?? "", /sign-in expired/);
   assert.match((await read(signIn(), { [`${CONSOLE_URL} oauth-access`]: { status: 401 } })).error ?? "", /sign-in expired/);
   assert.match((await read(signIn(), { [`${CONSOLE_URL} oauth-access`]: { status: 502 } })).error ?? "", /HTTP 502/);
+  assert.match((await read(signIn(), { [`${CONSOLE_URL} oauth-access`]: { body: { product: "go" } } })).error ?? "", /unreadable response/);
   assert.match((await read(consoleKey, { [`${USAGE_URL} console-key`]: { status: 401 } })).error ?? "", /authentication failed/);
   assert.match((await read(consoleKey, { [`${USAGE_URL} console-key`]: { status: 500 } })).error ?? "", /HTTP 500/);
 });
