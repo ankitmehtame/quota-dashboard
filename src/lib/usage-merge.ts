@@ -86,6 +86,8 @@ export function aggregateByModel(records: UsageRecord[]): UsageRecord[] {
     for (const field of TOKEN_FIELDS) total[field] += row[field];
     total.costUsd += row.costUsd;
     total.missingPricing ||= row.missingPricing;
+    // Two finite amounts can still add up to Infinity.
+    assertAmounts(total);
     if (row.hostId !== undefined) total.hostId = row.hostId;
   }
   return [...combined.values()].sort((a, b) => compareText(a.provider, b.provider) || compareText(a.model, b.model));
