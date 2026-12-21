@@ -543,5 +543,14 @@ test("usage shows Gemini as Antigravity and Cursor as Grok Build without touchin
   };
   const mergedBoth = JSON.parse(JSON.stringify(runInNewContext(`${presentation}; mergeUsageSources(usage)`, { usage: cursorAndGrok, state: undefined })));
   assert.deepEqual(mergedBoth.providers, ["grok"]);
-  assert.deepEqual(mergedBoth.sources, [{ provider: "grok", complete: true, snapshotCoverage: true, error: null }]);
+  assert.deepEqual(mergedBoth.sources, [{ provider: "grok", complete: true, lastDateComplete: true, snapshotCoverage: true, error: null }]);
+  for (const [cursorLast, grokLast, expected] of [[true, true, true], [false, true, false], [true, false, false]]) {
+    const usage = { ...cursorAndGrok, sources: [
+      { provider: "cursor", complete: false, lastDateComplete: cursorLast, snapshotCoverage: false },
+      { provider: "grok", complete: true, lastDateComplete: grokLast, snapshotCoverage: true },
+    ] };
+    const [merged] = JSON.parse(JSON.stringify(runInNewContext(`${presentation}; mergeUsageSources(usage)`, { usage, state: undefined }))).sources;
+    assert.equal(merged.complete, false);
+    assert.equal(merged.lastDateComplete, expected);
+  }
 });

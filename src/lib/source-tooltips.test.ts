@@ -6,11 +6,12 @@ import { runInNewContext } from "node:vm";
 const app = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
 const helpers = app.slice(app.indexOf("function recordTokens("), app.indexOf("function emptyUsageDay("));
 const tooltip = app.slice(app.indexOf("function sourceUsageTooltip("), app.indexOf("function bindSourceTooltips("));
+const coverage = app.slice(app.indexOf("function isOpenRouterUsageSource("), app.indexOf("function compactUsageDateRange("));
 const presentation = app.slice(app.indexOf("const usageSourceNames ="), app.indexOf("const HOT_USAGE_POLL_INTERVAL_MS"));
 const record = (date: string, provider: string, hostId: string, costUsd: number, inputTokens: number, missingPricing = false) => ({ date, provider, hostId, costUsd, inputTokens, cachedInputTokens: 10, cacheCreationTokens: 20, outputTokens: 30, reasoningTokens: 40, missingPricing });
 
 function render(overrides = {}, selected = ["one"], provider = "codex", range = "relative-7") {
-  return runInNewContext(`${helpers}\n${presentation}\n${tooltip}\nsourceUsageTooltip(usage, provider, selected);`, {
+  return runInNewContext(`${helpers}\n${presentation}\n${coverage}\n${tooltip}\nsourceUsageTooltip(usage, provider, selected);`, {
     state: { range, sourceSelections: new Map([["codex", false]]) },
     usage: { providers: ["codex", "opencode"], to: "2026-10-19", hosts: [{ hostId: "one", status: "ok" }], records: [record("2026-10-18", "codex", "one", 4, 100000), record("2026-10-19", "codex", "one", 1.37, 77010), record("2026-10-19", "codex", "two", 100, 100), record("2026-10-19", "opencode", "one", 100, 100)], ...overrides },
     provider, selected: new Set(selected), escapeHtml: (value: string) => value.replace(/</g, "&lt;"), usagePresetLabel: () => "Last 7 days",
@@ -37,7 +38,7 @@ test("Today selection shows only the Today so far row", () => {
 });
 
 test("zero-usage underlines follow the range and machines, not the toggle state", () => {
-  const check = (records: unknown[] | undefined, hosts = [{ hostId: "one", status: "ok" }], selected = ["one"]) => runInNewContext(`${helpers}\n${tooltip}\nsourceUsageIsZero(usage, 'codex', selected);`, {
+  const check = (records: unknown[] | undefined, hosts = [{ hostId: "one", status: "ok" }], selected = ["one"]) => runInNewContext(`${helpers}\n${coverage}\n${tooltip}\nsourceUsageIsZero(usage, 'codex', selected);`, {
     usage: { providers: ["codex"], hosts, records }, selected: new Set(selected),
   });
   assert.equal(check([]), true);
@@ -61,4 +62,29 @@ test("tooltips distinguish healthy zero, deselection, unavailable records, and i
   assert.match(html, /incomplete usage/);
   assert.match(html, /Pricing unavailable/);
   assert.match(render({}, ["one"], "<custom>"), /&lt;custom>/);
+});
+
+test("tooltips and zero underlines use each source's own coverage", () => {
+  const openRouterId = `openrouter-${"a".repeat(24)}`;
+  const isZero = (usage: unknown, provider: string) => runInNewContext(`${helpers}\n${coverage}\n${tooltip}\nsourceUsageIsZero(usage, provider, selected);`, { usage, provider, selected: new Set(["one"]) });
+  const zeroRows = (html: string) => (html.match(/\$0\.00 · 0 tokens/g) || []).length;
+  const unavailableRows = (html: string) => (html.match(/Usage unavailable/g) || []).length;
+  for (const provider of [openRouterId, "cursor"]) {
+    for (const [source, healthy, zero, unavailable] of [
+      [{ complete: false, lastDateComplete: false }, true, 0, 2],
+      [{ complete: false, lastDateComplete: true }, true, 1, 1],
+      [{ complete: true, lastDateComplete: true }, true, 2, 0],
+      [{ complete: true, lastDateComplete: true }, false, 2, 0],
+    ] as const) {
+      const usage = { records: [], providers: ["codex", provider], hosts: [{ hostId: "one", status: healthy ? "ok" : "offline" }],
+        sources: [{ provider: "codex", complete: true, snapshotCoverage: true }, { provider, snapshotCoverage: false, ...source }] };
+      const html = render(usage, ["one"], provider);
+      assert.equal(zeroRows(html), zero);
+      assert.equal(unavailableRows(html), unavailable);
+      assert.equal(isZero(usage, provider), source.complete);
+      // Another source's gap does not affect Codex, which follows its hosts.
+      assert.equal(zeroRows(render(usage, ["one"], "codex")), healthy ? 2 : 0);
+      assert.equal(isZero(usage, "codex"), healthy);
+    }
+  }
 });

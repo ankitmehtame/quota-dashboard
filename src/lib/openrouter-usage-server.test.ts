@@ -14,7 +14,7 @@ import type { UsageRecord } from "./usage.js";
 const keyIdOf = (secret: string) => createHash("sha256").update(secret).digest("hex");
 type Call = { path: string; authorization: string; body: any };
 type UsageBody = { usageSources?: Record<string, { enabled: boolean }>; usageSourceLabels?: Record<string, string>;
-  timezone: string; usage: { status: string; error: string | null; records: Array<UsageRecord & { hostId?: string }>; sources?: Array<{ provider: string; complete?: boolean; snapshotCoverage?: boolean; error?: string | null }>; sourceLabels: Record<string, string>; byProvider: Array<{ provider: string; costUsd: number }> } };
+  timezone: string; usage: { status: string; error: string | null; records: Array<UsageRecord & { hostId?: string }>; sources?: Array<{ provider: string; complete?: boolean; lastDateComplete?: boolean; snapshotCoverage?: boolean; error?: string | null }>; sourceLabels: Record<string, string>; byProvider: Array<{ provider: string; costUsd: number }> } };
 
 async function freePort(): Promise<number> {
   const socket = createServer();
@@ -26,7 +26,7 @@ async function freePort(): Promise<number> {
 }
 
 /** Spawn the real server against a fake OpenRouter analytics endpoint. */
-async function harness(env: Record<string, string>, enabledSources: string[] = []) {
+async function harness(env: Record<string, string>, enabledSources: string[] = [], prepare?: (setup: { root: string; setRows: (rows: Record<string, unknown>) => Promise<void> }) => Promise<void>) {
   const root = await mkdtemp(join(tmpdir(), "quota-openrouter-usage-"));
   const home = join(root, "home");
   await mkdir(home);
@@ -61,6 +61,9 @@ globalThis.fetch = async (url, init) => {
   throw new Error("Unexpected upstream URL");
 };
 `);
+  const setRows = (rows: Record<string, unknown>) => writeFile(rowsPath, JSON.stringify(rows));
+  // Runs before the server process exists, so startup jobs always see this state.
+  await prepare?.({ root, setRows });
   const port = await freePort();
   const child = spawn(process.execPath, ["--import", preload, fileURLToPath(new URL("../server.js", import.meta.url))], {
     env: { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("OPENROUTER_"))), HOME: home, HOST: "127.0.0.1", PORT: String(port),
@@ -106,7 +109,6 @@ globalThis.fetch = async (url, init) => {
       clearTimeout(timer);
     }
   };
-  const setRows = (rows: Record<string, unknown>) => writeFile(rowsPath, JSON.stringify(rows));
   const everything = async () => JSON.stringify([responses, output, await readFile(configPath, "utf8"),
     (await Promise.all((await readdir(join(root, "logs")).catch(() => [])).map((name) => readFile(join(root, "logs", name), "utf8")))).join("\n")]);
   return { root, api, calls, queries, waitFor, start, stop, setRows, everything, cleanup: async () => { await stop(); await rm(root, { recursive: true, force: true }); } };
@@ -188,6 +190,7 @@ test("server collects hot and cold OpenRouter usage per key, groups by label and
     const sourceOf = (body: UsageBody, id: string) => body.usage.sources?.find((source) => source.provider === id);
     assert.equal(sourceOf(first, idOf("Home"))?.snapshotCoverage, false);
     assert.equal(sourceOf(first, idOf("Home"))?.complete, false);
+    assert.equal(sourceOf(first, idOf("Home"))?.lastDateComplete, true, "older missing dates do not affect the fetched last date");
     const coveredThree = await h.api("usage?days=3") as UsageBody;
     assert.equal(sourceOf(coveredThree, idOf("Home"))?.snapshotCoverage, false);
     assert.equal(sourceOf(coveredThree, idOf("Home"))?.complete, true);
@@ -221,6 +224,8 @@ test("server collects hot and cold OpenRouter usage per key, groups by label and
     const partialThree = await h.api("usage?days=3") as UsageBody;
     assert.equal(sourceOf(partialThree, idOf("Home"))?.complete, true);
     assert.equal(sourceOf(partialThree, idOf("Work"))?.complete, false);
+    assert.equal(sourceOf(partialThree, idOf("Home"))?.lastDateComplete, true);
+    assert.equal(sourceOf(partialThree, idOf("Work"))?.lastDateComplete, false);
     const partialProvider = (label: string) => partial.usage.records.filter((record) => record.provider === idOf(label));
     assert.ok(newestTwo(partialProvider("Home")).every((record) => record.costUsd === 30));
     assert.ok(partialProvider("Work").length === 3 && partialProvider("Work").every((record) => record.costUsd === 4));
@@ -427,15 +432,19 @@ test("cold scheduler retries a failed refresh on an already settled cold date an
     USAGE_TIMEZONE: "UTC", CCUSAGE_DAYS: "3", CCUSAGE_COLD_INTERVAL_MS: "200",
     OPENROUTER_KEY_1: "HOME_KEY", OPENROUTER_KEY_1_LABEL: "Home",
     OPENROUTER_KEY_2: "WORK_KEY", OPENROUTER_KEY_2_LABEL: "Work",
-  }, ["codex"]);
+  }, ["codex"], async ({ root, setRows }) => {
+    // Settled snapshots from an earlier run, so no startup cold job can absorb the manual refresh below.
+    const store = new OpenRouterUsageStore(join(root, "openrouter-usage"));
+    for (const secret of ["HOME_KEY", "WORK_KEY"]) await store.write(openRouterKeyHash(secret), settled, "UTC", []);
+    await setRows({ [`${workKey}:${settled}`]: { status: 500 } });
+  });
   const idOf = (body: UsageBody, label: string) => Object.entries(body.usage.sourceLabels).find(([, value]) => value === label)![0];
   const completeOf = (body: UsageBody, label: string) => body.usage.sources?.find((source) => source.provider === idOf(body, label))?.complete;
-  // Settled snapshots from an earlier run, so no startup cold job can absorb the manual refresh below.
-  const store = new OpenRouterUsageStore(join(h.root, "openrouter-usage"));
-  for (const secret of ["HOME_KEY", "WORK_KEY"]) await store.write(openRouterKeyHash(secret), settled, "UTC", []);
-  await h.setRows({ [`${workKey}:${settled}`]: { status: 500 } });
+  const settledQueries = async () => (await h.queries()).filter((call) => call.body.time_range.start.slice(0, 10) === settled).length;
   try {
     await h.start;
+    await h.waitFor(async () => (await h.queries()).length >= 4, "startup hot queries");
+    assert.equal(await settledQueries(), 0, "seeded snapshots leave no startup cold job for the settled date");
     await h.api("usage/cold", "POST", { from: settled, to: settled });
     await h.waitFor(async () => {
       const body = await h.api("usage?days=3") as UsageBody;

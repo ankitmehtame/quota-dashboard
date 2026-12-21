@@ -256,3 +256,23 @@ test("usage details dialog closes on a press that starts and ends on its backdro
   pointer("pointerdown", 90); pointer("click", 90);
   assert.equal(dialog.closeCount, 1);
 });
+
+test("open details treat missing records as zero only when the model's own source is covered", () => {
+  const cases = [
+    ["cursor", "selected", { complete: false, lastDateComplete: true }, /Daily breakdown unavailable/],
+    ["cursor", "today", { complete: false, lastDateComplete: true }, /No usage in the current scope/],
+    ["cursor", "today", { complete: false, lastDateComplete: false }, /Daily breakdown unavailable/],
+    ["codex", "selected", { complete: false, lastDateComplete: false }, /No usage in the current scope/],
+  ] as const;
+  for (const [provider, modelsRange, cursor, expected] of cases) {
+    const view = integration([row("2026-10-08", "model-x", provider, "a", 2)]);
+    view.context.usage.providers = ["codex", "cursor"];
+    view.context.usage.sources = [{ provider: "codex", complete: true, snapshotCoverage: true }, { provider: "cursor", snapshotCoverage: false, ...cursor }];
+    view.run(`renderTopModels(usage, usage.hosts, usage.hosts, filterUsageByHosts(usage, new Set(["a"])), new Set(["a"]));`);
+    view.rows()[0].listeners.click[0]({});
+    view.context.state.modelsRange = modelsRange;
+    view.context.usage.records = [];
+    view.run(`renderTopModels(usage, usage.hosts, usage.hosts, filterUsageByHosts(usage, new Set(["a"])), new Set(["a"]));`);
+    assert.match(view.get("#model-details-content").innerHTML, expected);
+  }
+});
