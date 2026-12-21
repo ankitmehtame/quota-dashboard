@@ -299,3 +299,19 @@ test("the average line's tooltip follows the line when the page scrolls or the c
   chart.redraw();
   assert.deepEqual([chart.average(), chart.active()], [true, "average"]);
 });
+
+test("page scrolls, sideways chart scrolls and resizes all check the average line's tooltip again", () => {
+  const wiring = app.slice(app.indexOf("function repositionActiveChartTooltip("), app.indexOf('window.addEventListener("beforeunload"'));
+  const listeners = new Map<string, () => void>();
+  const target = (name: string) => ({ addEventListener: (type: string, listener: () => void) => listeners.set(`${name} ${type}`, listener) });
+  let checks = 0;
+  runInNewContext(wiring, {
+    window: target("window"), $: (selector: string) => target(selector), updateAverageLineTooltip: () => { checks++; },
+    activeChartTooltip: null, activeQuotaTooltip: null, activeHostStatusPopover: null,
+  });
+  for (const event of ["window scroll", "window resize", ".chart-scroll scroll"]) {
+    checks = 0;
+    listeners.get(event)!();
+    assert.equal(checks, 1, event);
+  }
+});
