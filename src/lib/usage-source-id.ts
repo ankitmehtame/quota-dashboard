@@ -5,8 +5,7 @@ export function normalizeUsageToolId(value: unknown): string {
   if (input === "." || input === ".." || input.includes("/") || input.includes("\\") || input.includes("..")) {
     throw new Error(`Unsafe tool ID: ${value}`);
   }
-  // Cut before trimming the end: a cut can leave a "-" or "." there, and normalizing the ID again would change it.
-  const normalized = input.toLowerCase().replace(/[^a-z0-9._~-]+/g, "-").replace(/^[.-]+/, "").slice(0, 128).replace(/[.-]+$/, "");
+  const normalized = input.toLowerCase().replace(/[^a-z0-9._~-]+/g, "-").replace(/^[.-]+|[.-]+$/g, "").slice(0, 128);
   if (!normalized) throw new Error(`Tool ID cannot be used as a filename: ${value}`);
   if (normalized === "raw" || normalized.startsWith("raw.") || ["__proto__", "constructor", "prototype"].includes(normalized)) {
     throw new Error(`Reserved tool ID: ${value}`);

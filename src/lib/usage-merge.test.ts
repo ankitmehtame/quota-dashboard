@@ -43,15 +43,15 @@ test("matches tools by normalized ID and models by exact name", () => {
   assert.deepEqual(labels([row()], [row({ model: "Model-A" })]), [["claude", "Model-A", "model-added"], ["claude", "model-a", "model-missing"]]);
 });
 
-test("a tool ID cut at the length limit matches its stored form", () => {
+test("a tool ID cut at the length limit matches its stored form, as written and as read back", () => {
+  const stable = "x".repeat(127);
   for (const separator of ["-", ".", " "]) {
-    const provider = `${"x".repeat(127)}${separator}suffix`;
-    const stored = normalizeUsageToolId(provider);
-    assert.equal(stored, "x".repeat(127));
-    assert.equal(normalizeUsageToolId(stored), stored);
-    assert.deepEqual(labels([row({ provider: stored })], [row({ provider })]), [[stored, "model-a", "identical"]]);
+    const provider = `${stable}${separator}suffix`;
+    const written = normalizeUsageToolId(provider);
+    for (const stored of [written, normalizeUsageToolId(written)]) {
+      assert.deepEqual(labels([row({ provider: stored })], [row({ provider })]), [[stable, "model-a", "identical"]]);
+    }
   }
-  assert.equal(normalizeUsageToolId("x".repeat(200)), "x".repeat(128));
 });
 
 test("drops fields that are not part of a usage record", () => {

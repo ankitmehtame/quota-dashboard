@@ -36,6 +36,14 @@ function compareText(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+/**
+ * An ID cut at the length limit can end in "-" or ".", which a second pass removes. The store reads such an ID back in
+ * its second form, so both sides take that form here.
+ */
+function stableToolId(provider: string): string {
+  return normalizeUsageToolId(normalizeUsageToolId(provider));
+}
+
 function recordKey(record: UsageRecord): string {
   return JSON.stringify([record.provider, record.model]);
 }
@@ -66,7 +74,7 @@ export function aggregateByModel(records: UsageRecord[]): UsageRecord[] {
     const row: UsageRecord = {
       ...(record.hostId === undefined ? {} : { hostId: record.hostId }),
       date: record.date,
-      provider: normalizeUsageToolId(record.provider),
+      provider: stableToolId(record.provider),
       model: record.model,
       inputTokens: record.inputTokens,
       cachedInputTokens: record.cachedInputTokens,
