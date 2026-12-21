@@ -665,6 +665,23 @@ test("several OpenRouter keys share one row that refreshes the whole provider an
   assert.equal(html.match(/<div class="quota-foot">Retry after /g)?.length, 2);
 });
 
+test("each Codex account has its own row, status and open state, and the default one keeps the provider's row key", () => {
+  const account = (id: string, label: string, extra: Record<string, unknown> = {}) => ({ id, label, configured: true, status: "ok", error: null, planType: `${id} plan`,
+    windows: parseCodexQuota({ rate_limit: { primary_window: { used_percent: 12, limit_window_seconds: 18_000 } } }), ...extra });
+  const quota = { codexAccounts: [account("default", "Personal"), account("account-1", "Work <1>"),
+    account("account-2", "Broken", { status: "error", error: "Codex quota returned HTTP 503", windows: [] })] };
+  const html = renderBadge({ quotaExpanded: "codex:account-1" }, quota, "partial", true, "codex");
+  assert.deepEqual([...html.matchAll(/data-row-key="([^"]+)"/g)].map(([, key]) => key), ["codex", "codex:account-1", "codex:account-2"]);
+  assert.deepEqual([...html.matchAll(/class="quota-row-title">([^<]*(?:&lt;[^<]*)?)</g)].map(([, title]) => title.replace(/^.* · /, "")), ["Personal", "Work &lt;1&gt;", "Broken"]);
+  assert.equal(html.match(/aria-expanded="true"/g)?.length, 1);
+  assert.match(html, /data-toggle-row="codex:account-1"[^>]*aria-expanded="true"/);
+  assert.match(html, /account-1 plan subscription/);
+  // One account's failure marks its own row only, and every row refreshes the provider.
+  assert.equal(html.match(/quota-row-status is-danger/g)?.length, 1);
+  assert.match(html, /quota-row-message is-danger">Codex quota returned HTTP 503</);
+  assert.equal(html.match(/data-refresh-provider="codex"/g)?.length, 3);
+});
+
 const refresher = app.slice(app.indexOf("const refreshedQuotaTimers ="), app.indexOf('$("#quota-grid").addEventListener('));
 
 function setupRefresh(result: Record<string, unknown>, options: { disableDuringFetch?: boolean; status?: number } = {}) {

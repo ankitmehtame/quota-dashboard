@@ -1,11 +1,11 @@
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock } from "node:test";
 
-import { fetchCodex, fetchOllama, parseCodexQuota, parseCodexRenewalDate, parseCodexResetCredits, parseOllamaBalance, parseOllamaCreditBalance } from "./providers.js";
+import { fetchCodex, fetchOllama, isProviderConfigured, parseCodexQuota, parseCodexRenewalDate, parseCodexResetCredits, parseOllamaBalance, parseOllamaCreditBalance, resolveCodexAccounts } from "./providers.js";
 
 test("parses Codex ChatGPT weekly quota", () => {
   const windows = parseCodexQuota({ plan_type: "plus", rate_limit: { primary_window: { used_percent: 97, limit_window_seconds: 604800, reset_at: 1787012669 } } });
@@ -137,6 +137,132 @@ test("fetchCodex omits unavailable renewal dates without changing quota windows"
     else process.env.CODEX_AUTH_PATH = originalAuthPath;
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+/** A home directory for Codex logins, with the process environment pointing at it until the test ends. */
+async function codexHome(t: TestContext, env: Record<string, string> = {}) {
+  const home = await mkdtemp(join(tmpdir(), "quota-dashboard-codex-accounts-"));
+  const original = { ...process.env };
+  for (const name of Object.keys(process.env)) if (name.startsWith("CODEX_")) delete process.env[name];
+  Object.assign(process.env, { HOME: home }, env);
+  t.after(async () => {
+    mock.restoreAll();
+    for (const name of Object.keys(process.env)) if (!(name in original)) delete process.env[name];
+    Object.assign(process.env, original);
+    await rm(home, { recursive: true, force: true });
+  });
+  const login = async (directory: string, name: string) => {
+    await mkdir(join(home, directory), { recursive: true });
+    await writeFile(join(home, directory, "auth.json"), JSON.stringify({ tokens: { access_token: `${name}-access`, refresh_token: `${name}-refresh`, account_id: name } }));
+  };
+  const saved = async (directory: string) => JSON.parse(await readFile(join(home, directory, "auth.json"), "utf8")).tokens;
+  return { home, login, saved };
+}
+
+const codexUsage = (usedPercent: number, plan = "plus") => Response.json({ plan_type: plan,
+  rate_limit: { primary_window: { used_percent: usedPercent, limit_window_seconds: 18_000, reset_at: 1787012669 } } });
+const bearer = (init?: RequestInit) => new Headers(init?.headers).get("authorization");
+
+test("Codex accounts are the default login and the numbered ones, in number order", async (t) => {
+  const { home, login } = await codexHome(t);
+  await login(".codex", "main");
+  assert.deepEqual(await resolveCodexAccounts({}, home), [{ id: "default", label: "Default", path: join(home, ".codex/auth.json"), error: null }]);
+  const accounts = await resolveCodexAccounts({
+    CODEX_ACCOUNT_10_AUTH_PATH: "/ten/auth.json", CODEX_ACCOUNT_2_LABEL: " Work\n", CODEX_ACCOUNT_2_AUTH_PATH: "~/.codex-work/auth.json",
+    CODEX_ACCOUNT_3_LABEL: "No path", CODEX_ACCOUNT_X_AUTH_PATH: "/ignored",
+  }, home);
+  assert.deepEqual(accounts.map(({ id, label, path, error }) => [id, label, path, error]), [
+    ["default", "Default", join(home, ".codex/auth.json"), null],
+    ["account-2", "Work", join(home, ".codex-work/auth.json"), null],
+    ["account-3", "No path", "", "CODEX_ACCOUNT_3_AUTH_PATH is missing or empty"],
+    ["account-10", "Account 10", "/ten/auth.json", null],
+  ]);
+});
+
+test("a numbered entry for the default Codex login names it, and any other repeated file is an error", async (t) => {
+  const { home, login } = await codexHome(t);
+  await login(".codex", "main");
+  await login(".codex-work", "work");
+  await symlink(join(home, ".codex-work"), join(home, "linked"));
+  const accounts = await resolveCodexAccounts({
+    CODEX_ACCOUNT_1_LABEL: "Personal", CODEX_ACCOUNT_1_AUTH_PATH: "~/.codex/auth.json",
+    CODEX_ACCOUNT_2_LABEL: "Work", CODEX_ACCOUNT_2_AUTH_PATH: "~/.codex-work/auth.json",
+    CODEX_ACCOUNT_3_LABEL: "Linked", CODEX_ACCOUNT_3_AUTH_PATH: "~/linked/auth.json",
+    CODEX_ACCOUNT_4_LABEL: "Again", CODEX_ACCOUNT_4_AUTH_PATH: "~/.codex/auth.json",
+  }, home);
+  assert.deepEqual(accounts.map(({ id, label }) => [id, label]), [["default", "Personal"], ["account-2", "Work"], ["account-3", "Linked"], ["account-4", "Again"]]);
+  assert.equal(accounts[1].error, null);
+  assert.match(accounts[2].error!, /same login file as CODEX_ACCOUNT_2_AUTH_PATH/);
+  assert.match(accounts[3].error!, /same login file as the default Codex login/);
+});
+
+test("the default Codex login gets no row when it is not configured and only numbered accounts are", async (t) => {
+  const { home } = await codexHome(t);
+  const numbered = { CODEX_ACCOUNT_1_AUTH_PATH: "~/.codex-work/auth.json" };
+  assert.deepEqual((await resolveCodexAccounts(numbered, home)).map(({ id }) => id), ["account-1"]);
+  assert.deepEqual((await resolveCodexAccounts({ ...numbered, CODEX_AUTH_PATH: "/set/auth.json" }, home)).map(({ id }) => id), ["default", "account-1"]);
+});
+
+test("Codex is configured when any account has a login", async (t) => {
+  const { login } = await codexHome(t, { CODEX_ACCOUNT_1_AUTH_PATH: "~/.codex-work/auth.json" });
+  assert.equal(await isProviderConfigured("codex"), false);
+  await login(".codex-work", "work");
+  assert.equal(await isProviderConfigured("codex"), true);
+});
+
+test("one Codex account keeps the single-account result", async (t) => {
+  const { login } = await codexHome(t);
+  await login(".codex", "main");
+  mock.method(globalThis, "fetch", async (input: string | URL | Request) => String(input).endsWith("/usage") ? codexUsage(12) : Response.json({ credits: [] }));
+  const result = await fetchCodex();
+  assert.equal(result.status, "ok");
+  assert.equal("codexAccounts" in result, false);
+});
+
+test("several Codex accounts are fetched with their own logins and renewed into their own files", async (t) => {
+  const { login, saved } = await codexHome(t, { CODEX_ACCOUNT_1_LABEL: "Work", CODEX_ACCOUNT_1_AUTH_PATH: "~/.codex-work/auth.json" });
+  await login(".codex", "main");
+  await login(".codex-work", "work");
+  mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+    if (String(input) === "https://auth.openai.com/oauth/token") {
+      const name = (init!.body as URLSearchParams).get("refresh_token")!.replace("-refresh", "");
+      return Response.json({ access_token: `${name}-fresh`, refresh_token: `${name}-rotated` });
+    }
+    const [, name, state] = /^Bearer (\w+)-(\w+)$/.exec(bearer(init)!)!;
+    assert.equal(new Headers(init?.headers).get("chatgpt-account-id"), name);
+    if (state !== "fresh") return new Response(null, { status: 401 });
+    if (String(input).endsWith("/usage")) return name === "main" ? codexUsage(12) : codexUsage(80, "pro");
+    return Response.json({ credits: [{ id: name, title: `${name} reset`, status: "available" }] });
+  });
+  const result = await fetchCodex();
+  assert.equal(result.status, "ok");
+  assert.equal(result.error, null);
+  assert.equal(result.windows[0].usedPercent, 12);
+  assert.deepEqual(result.codexAccounts?.map((entry) => [entry.id, entry.label, entry.windows[0].usedPercent, entry.planType, entry.resetCredits?.[0].title]),
+    [["default", "Default", 12, "plus", "main reset"], ["account-1", "Work", 80, "pro", "work reset"]]);
+  for (const [directory, name] of [[".codex", "main"], [".codex-work", "work"]]) {
+    assert.deepEqual(await saved(directory), { access_token: `${name}-fresh`, refresh_token: `${name}-rotated`, account_id: name });
+  }
+  assert.doesNotMatch(JSON.stringify(result), /-fresh|-rotated|auth\.json/);
+});
+
+test("a failing Codex account does not hide the others or lend its place to them", async (t) => {
+  const { login } = await codexHome(t, { CODEX_ACCOUNT_1_LABEL: "Work", CODEX_ACCOUNT_1_AUTH_PATH: "~/.codex-work/auth.json" });
+  await login(".codex", "main");
+  await login(".codex-work", "work");
+  let failing = ["work"];
+  mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) =>
+    failing.some((name) => bearer(init)!.includes(name)) ? new Response(null, { status: 503 })
+      : String(input).endsWith("/usage") ? codexUsage(12) : Response.json({ credits: [] }));
+  const second = await fetchCodex();
+  assert.deepEqual([second.status, second.error, second.windows.length], ["partial", "One or more Codex accounts need attention", 1]);
+  assert.deepEqual(second.codexAccounts?.map((entry) => [entry.status, entry.error]), [["ok", null], ["error", "Codex quota returned HTTP 503"]]);
+  failing = ["main"];
+  const first = await fetchCodex();
+  assert.deepEqual([first.status, first.error, first.windows.length], ["partial", "Codex quota returned HTTP 503", 0]);
+  assert.equal(first.codexAccounts?.[1].windows[0].usedPercent, 12);
+  failing = ["main", "work"];
+  assert.equal((await fetchCodex()).status, "error");
 });
 
 const ollamaBalance = {

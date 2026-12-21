@@ -38,6 +38,8 @@ export type ProviderResult = {
   fetchedAt: string;
   windows: QuotaWindow[];
   openrouterKeys?: OpenRouterKeyResult[];
+  /** Every Codex account, set only when more than one is configured. The fields above stay those of the first one. */
+  codexAccounts?: CodexAccountResult[];
   creditBalance?: { includedUsd: number; purchasedUsd: number | null };
   planType?: string | null;
   subscriptionActiveUntil?: string | null;
@@ -46,6 +48,11 @@ export type ProviderResult = {
   cooldownUntil?: number;
   stale?: boolean;
   cached?: boolean;
+};
+
+export type CodexAccountResult = Pick<ProviderResult, "configured" | "status" | "error" | "fetchedAt" | "windows" | "planType" | "subscriptionActiveUntil" | "resetCredits"> & {
+  id: string;
+  label: string;
 };
 
 export type OpenRouterKeyResult = Pick<ProviderResult, "configured" | "status" | "error" | "fetchedAt" | "windows"> & {
@@ -61,6 +68,14 @@ export type OpenRouterKeyResult = Pick<ProviderResult, "configured" | "status" |
   /** The id of an earlier entry holding the same key, so the browser does not count its spend twice. */
   duplicateOf?: string;
 };
+
+/** The result without reset credits that have expired, since a cached or saved result can outlive them. */
+export function withLiveResetCredits(quota: ProviderResult, now: number): ProviderResult {
+  const live = <T extends Pick<ProviderResult, "resetCredits">>(value: T): T => value.resetCredits
+    ? { ...value, resetCredits: value.resetCredits.filter((credit) => !credit.expiresAt || !(Date.parse(credit.expiresAt) <= now)) } : value;
+  const result = live(quota);
+  return result.codexAccounts ? { ...result, codexAccounts: result.codexAccounts.map(live) } : result;
+}
 
 export type ProviderConfig = { enabled: boolean };
 export type UsageSourceConfig = { enabled: boolean };
