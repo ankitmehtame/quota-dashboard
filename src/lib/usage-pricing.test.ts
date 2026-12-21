@@ -293,3 +293,56 @@ test("daily average and reference line hide when any selected host has incomplet
   assert.equal(noProviders("#usage-average").hidden, false);
   assert.equal(noProviders("#usage-average-value").textContent, "$0.00");
 });
+
+test("OpenRouter-only ranges keep daily average and chart line when ccusage snapshots are incomplete", () => {
+  const openRouterId = `openrouter-${"a".repeat(24)}`;
+  const sevenDayRecords = (provider: string, dailyCost: number) => parseCcusage({
+    daily: Array.from({ length: 7 }, (_, index) => ({
+      date: `2026-10-0${index + 3}`,
+      agent: provider,
+      modelBreakdowns: [{ modelName: "paid", cost: dailyCost, inputTokens: 10 }],
+    })),
+  }).map((record) => ({ ...record, hostId: "local" }));
+  const render = (usage: unknown, sourceSelections: Array<[string, boolean]> = []) => {
+    const elements = new Map<string, { textContent: string; innerHTML: string; hidden: boolean }>();
+    const get = (selector: string) => {
+      if (!elements.has(selector)) elements.set(selector, { textContent: "", innerHTML: "", hidden: false });
+      return elements.get(selector)!;
+    };
+    const context = {
+      usage, state: { range: "relative-7", modelsRange: "selected", representation: "day", days: 7, chartScrollLeft: 0, hostSelections: new Map(), sourceSelections: new Map(sourceSelections) },
+      document: { querySelector: () => null, querySelectorAll: () => [] },
+      $: (selector: string) => Object.assign(get(selector), { querySelectorAll: () => [], setAttribute() {}, classList: { add() {} }, showModal() {} }),
+      escapeHtml: String, closeHostStatusPopover() {}, bindChartTooltips() {}, activeChartTooltip: null, activeQuotaTooltip: null, activeModelDetails: null,
+    };
+    runInNewContext(`${presentation}\n${formatting}\n${dates}\n${rendering}\nrenderUsage(usage);`, context);
+    return get;
+  };
+  const openRouterOnly = render({
+    records: sevenDayRecords(openRouterId, 6),
+    from: "2026-10-03", to: "2026-10-09",
+    providers: [openRouterId],
+    sourceLabels: { [openRouterId]: "Home" },
+    hosts: [{ hostId: "local", status: "ok", usable: true, complete: false, missingDates: ["2026-10-03"] }],
+  });
+  assert.equal(openRouterOnly("#usage-total").textContent, "$42.00");
+  assert.equal(openRouterOnly("#usage-average").hidden, false);
+  assert.equal(openRouterOnly("#usage-average-value").textContent, "$6.00");
+  assert.match(openRouterOnly("#usage-chart").innerHTML, /chart-average-line/);
+
+  const mixedUsage = {
+    records: [...sevenDayRecords("codex", 1), ...sevenDayRecords(openRouterId, 6)],
+    from: "2026-10-03", to: "2026-10-09",
+    providers: ["codex", openRouterId],
+    sourceLabels: { [openRouterId]: "Home" },
+    hosts: [{ hostId: "local", status: "ok", usable: true, complete: false, missingDates: ["2026-10-03"] }],
+  };
+  const bothOn = render(mixedUsage);
+  assert.equal(bothOn("#usage-average").hidden, true);
+  assert.doesNotMatch(bothOn("#usage-chart").innerHTML, /chart-average-line/);
+  const codexOff = render(mixedUsage, [["codex", false]]);
+  assert.equal(codexOff("#usage-total").textContent, "$42.00");
+  assert.equal(codexOff("#usage-average").hidden, false);
+  assert.equal(codexOff("#usage-average-value").textContent, "$6.00");
+  assert.match(codexOff("#usage-chart").innerHTML, /chart-average-line/);
+});

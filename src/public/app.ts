@@ -518,8 +518,14 @@ function usageRangeDayCount(from: string | undefined, to: string | undefined): n
   return Math.round((end.getTime() - start.getTime()) / 86_400_000) + 1;
 }
 
+function isOpenRouterUsageSource(provider: string, usage: Usage): boolean {
+  return /^openrouter-[a-f0-9]{24}$/.test(provider) || Boolean(usage.sourceLabels && Object.hasOwn(usage.sourceLabels, provider));
+}
+
 function usageRangeComplete(usage: Usage, hosts: UsageHost[], selectedHostIds: Set<string>, noHostsSelected: boolean): boolean {
   if (usage.providers?.length === 0 || noHostsSelected) return true;
+  const usesSnapshotCoverage = !usage.providers || usage.providers.some((provider) => !isOpenRouterUsageSource(provider, usage));
+  if (!usesSnapshotCoverage) return true;
   return !hosts.some((host) => selectedHostIds.has(host.hostId) && host.complete === false);
 }
 

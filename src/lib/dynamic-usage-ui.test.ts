@@ -37,7 +37,8 @@ test("usage date stays inline without an arbitrary width cap and cannot wrap int
   assert.match(html, /<div class="usage-total-row">\s*<strong id="usage-total">\$0\.00<\/strong>\s*<span class="usage-average" id="usage-average" hidden><span class="visually-hidden">Daily average <\/span><span id="usage-average-value">\$0\.00<\/span><span class="usage-average-unit">\/day<\/span><\/span>\s*<\/div>/);
   assert.match(html, /class="usage-caption"><span id="usage-total-caption">Today<\/span> · <span id="usage-total-date" class="usage-date">—<\/span><\/span>/);
   assert.match(styles, /\.chart-topline \.usage-average\[hidden\]\s*\{\s*display:\s*none;\s*\}/);
-  assert.match(styles, /\.chart-topline \.usage-average span:not\(\.visually-hidden\)\s*\{/);
+  assert.match(styles, /\.chart-topline \.usage-average span:where\(:not\(\.visually-hidden\)\)\s*\{/);
+  assert.match(styles, /\.chart-topline \.usage-average \.usage-average-unit\s*\{[^}]*font-weight:\s*400;[^}]*color:\s*var\(--faint\);/);
   assert.match(styles, /\.usage-caption span\s*\{[^}]*display:\s*inline;/);
   assert.match(styles, /\.usage-caption \.usage-date\s*\{[^}]*display:\s*inline-block;[^}]*white-space:\s*nowrap;/);
   assert.doesNotMatch(styles, /\.usage-metric span\s*\{[^}]*max-width:/);
