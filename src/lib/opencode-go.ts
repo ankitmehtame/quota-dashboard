@@ -64,6 +64,7 @@ const CREDENTIAL_IMPORT_MIGRATION = "20260805200742_import_legacy_credentials";
 const NOT_CONFIGURED = "OpenCode Go credentials are not configured";
 const STORE_UNREADABLE = "OpenCode's credential database could not be read; set OPENCODE_GO_API_KEY instead";
 const STORE_UNSUPPORTED = "Reading OpenCode's credential database requires Node.js 22.13 or newer; update Node.js or set OPENCODE_GO_API_KEY";
+const SIGN_IN_UNSUPPORTED = "The account selected in OpenCode cannot be used for OpenCode Go quota; sign in to opencode.ai with opencode auth login, or set OPENCODE_GO_API_KEY";
 const NO_SUBSCRIPTION = "No active OpenCode Go subscription for this OpenCode account or API key";
 const CONSOLE_SIGN_IN_EXPIRED = "OpenCode Console sign-in expired; open OpenCode to renew it, or run opencode auth login";
 const API_KEY_EXPIRED = "OpenCode Go API key expired; create a new key in OpenCode Console";
@@ -128,7 +129,11 @@ function result(configured: boolean, windows: QuotaWindow[] = [], error: string 
   };
 }
 
-type StoredCredentials = Pick<OpenCodeGoCredentials, "consoleOAuth" | "consoleApiKey" | "goApiKey"> & { account: string | null };
+type StoredCredentials = Pick<OpenCodeGoCredentials, "consoleOAuth" | "consoleApiKey" | "goApiKey"> & {
+  account: string | null;
+  /** OpenCode has a Console account selected, but it is for another server, has no workspace, or has no usable token. */
+  unusableAccount: boolean;
+};
 
 /** A credential for another Console server must never be sent to opencode.ai. The retired host maps onto the default one. */
 function usesDefaultConsole(metadata: unknown): boolean {
@@ -167,17 +172,20 @@ async function readDatabaseCredentials(databasePath: string): Promise<StoredCred
     if (!database.prepare("SELECT id FROM migration WHERE id = ?").get(CREDENTIAL_IMPORT_MIGRATION)) return null;
     // Same choice as OpenCode: the active credential, or the newest when none is marked active.
     const select = database.prepare("SELECT value FROM credential WHERE integration_id = ? ORDER BY active DESC, time_created DESC, id DESC LIMIT 1");
-    const read = (integration: string): JsonObject => {
+    const read = (integration: string): JsonObject | null => {
       const value = select.get(integration)?.value;
-      if (typeof value !== "string") return {};
+      if (typeof value !== "string") return null;
       try { return objectValue(JSON.parse(value)); } catch { return {}; }
     };
     const signIn = read("opencode");
+    const consoleOAuth = parseConsoleOAuth(signIn ?? {});
+    const consoleApiKey = parseStoredKey(signIn ?? {});
     return {
-      consoleOAuth: parseConsoleOAuth(signIn),
-      consoleApiKey: parseStoredKey(signIn),
-      goApiKey: parseStoredKey(read("opencode-go")),
-      account: nonEmptyString(objectValue(signIn.metadata).accountID),
+      consoleOAuth,
+      consoleApiKey,
+      goApiKey: parseStoredKey(read("opencode-go") ?? {}),
+      account: nonEmptyString(objectValue(signIn?.metadata).accountID),
+      unusableAccount: signIn !== null && !consoleOAuth && !consoleApiKey,
     };
   } finally {
     database.close();
@@ -196,12 +204,13 @@ async function readLegacyCredentials(authPath: string): Promise<StoredCredential
     const entry = objectValue(auth[id]);
     return entry.type === "oauth" || !usesDefaultConsole(entry.metadata) ? null : nonEmptyString(entry.key) ?? nonEmptyString(entry.token);
   };
-  return { consoleOAuth: null, consoleApiKey: read("opencode"), goApiKey: read("opencode-go"), account: null };
+  const consoleApiKey = read("opencode");
+  return { consoleOAuth: null, consoleApiKey, goApiKey: read("opencode-go"), account: null, unusableAccount: auth.opencode !== undefined && !consoleApiKey };
 }
 
 export async function resolveOpenCodeGoCredentials(env: NodeJS.ProcessEnv = process.env): Promise<OpenCodeGoCredentials> {
   const envApiKey = nonEmptyString(env.OPENCODE_GO_API_KEY);
-  let stored: StoredCredentials = { consoleOAuth: null, consoleApiKey: null, goApiKey: null, account: null };
+  let stored: StoredCredentials = { consoleOAuth: null, consoleApiKey: null, goApiKey: null, account: null, unusableAccount: false };
   let error: string | null = null;
   if (!envApiKey) {
     const dataHome = nonEmptyString(env.XDG_DATA_HOME) ?? join(homedir(), ".local", "share");
@@ -209,6 +218,8 @@ export async function resolveOpenCodeGoCredentials(env: NodeJS.ProcessEnv = proc
     const databasePath = resolve(dirname(authPath), nonEmptyString(env.OPENCODE_DB) ?? "opencode.db");
     try {
       stored = await readDatabaseCredentials(databasePath) ?? await readLegacyCredentials(authPath);
+      // The separate Go key may belong to someone else, so it must not stand in for the selected account.
+      if (stored.unusableAccount) error = SIGN_IN_UNSUPPORTED;
     } catch (cause) {
       // Falling back to auth.json here could silently report a previous account, so say what is wrong instead.
       error = (cause as NodeJS.ErrnoException)?.code === "ERR_UNKNOWN_BUILTIN_MODULE" ? STORE_UNSUPPORTED : STORE_UNREADABLE;
