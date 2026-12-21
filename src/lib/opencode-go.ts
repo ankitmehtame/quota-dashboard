@@ -73,17 +73,20 @@ const KEY_AUTH_FAILED = "OpenCode Go authentication failed";
 // Only these messages reach the browser. Other exceptions can quote the request, including its Authorization header.
 class OpenCodeGoError extends Error {}
 
-// Lengths in seconds. A monthly window has none: it is one calendar month, so its length depends on its reset date.
+const MONTH_SECONDS = 2_592_000;
+
+// Nominal lengths in seconds. The browser tells the windows apart by them. A real month can be shorter or longer, so a
+// monthly window also gets a start, which the browser uses instead of the length to work out the time elapsed.
 const CONSOLE_WINDOW_METERS = [
   ["5h", "fiveHour", 18_000],
   ["weekly", "week", 604_800],
-  ["monthly", "month", null],
+  ["monthly", "month", MONTH_SECONDS],
 ] as const;
 
 const API_KEY_WINDOW_FIELDS = [
   ["5h", "rolling", 18_000],
   ["weekly", "weekly", 604_800],
-  ["monthly", "monthly", null],
+  ["monthly", "monthly", MONTH_SECONDS],
 ] as const;
 
 function objectValue(value: unknown): JsonObject {
@@ -232,23 +235,18 @@ export async function resolveOpenCodeGoCredentials(env: NodeJS.ProcessEnv = proc
   return { configured: Boolean(envApiKey || consoleOAuth || consoleApiKey || goApiKey || error), identity, envApiKey, consoleOAuth, consoleApiKey, goApiKey, error };
 }
 
-/** The length of a window, and the start of a monthly one: the reported start when it is at most 31 days before the
- * reset. Otherwise a monthly window is taken to start one UTC calendar month before its reset, or on that month's last
- * day when it has no such date. */
-function windowPeriod(resetAt: string, seconds: number | null, reportedStart: string | null = null): Partial<Pick<QuotaWindow, "windowStart" | "windowSeconds">> {
-  if (seconds !== null) return { windowSeconds: seconds };
+/** The start of a monthly window: the reported start when it is at most 31 days before the reset. Otherwise the window is
+ * taken to start one UTC calendar month before its reset, or on that month's last day when it has no such date. Null when
+ * that is before the earliest date JavaScript can hold. */
+function monthStart(resetAt: string, reportedStart: string | null = null): string | null {
   const end = new Date(resetAt);
-  let start = new Date(reportedStart ?? NaN);
-  const reportedSeconds = (end.getTime() - start.getTime()) / 1000;
-  if (!(reportedSeconds > 0 && reportedSeconds <= 31 * 86_400)) {
-    start = new Date(end);
-    // Day 0 of the reset's month is the last day of the month before.
-    start.setUTCDate(0);
-    start.setUTCDate(Math.min(start.getUTCDate(), end.getUTCDate()));
-  }
-  // The month before the earliest date JavaScript can hold is not a date. That window gets no start or length.
-  if (!Number.isFinite(start.getTime())) return {};
-  return { windowStart: start.toISOString(), windowSeconds: (end.getTime() - start.getTime()) / 1000 };
+  const reportedSeconds = reportedStart === null ? NaN : (end.getTime() - Date.parse(reportedStart)) / 1000;
+  if (reportedSeconds > 0 && reportedSeconds <= 31 * 86_400) return reportedStart;
+  const start = new Date(end);
+  // Day 0 of the reset's month is the last day of the month before.
+  start.setUTCDate(0);
+  start.setUTCDate(Math.min(start.getUTCDate(), end.getUTCDate()));
+  return Number.isFinite(start.getTime()) ? start.toISOString() : null;
 }
 
 export function parseOpenCodeGoConsoleStatus(payload: unknown): QuotaWindow[] {
@@ -268,7 +266,8 @@ export function parseOpenCodeGoConsoleStatus(payload: unknown): QuotaWindow[] {
     const resetAt = parseTimestamp(meter.resetsAt);
     if (limit === null || limit <= 0 || used === null || used < 0 || resetAt === null) continue;
     const usedPercent = clampPercent(Math.round((used / limit) * 10_000) / 100);
-    windows.push(usageWindow({ name, usedPercent, resetAt, ...windowPeriod(resetAt, windowSeconds, accessEnd === resetAt ? accessStart : null) }));
+    const windowStart = name === "monthly" ? monthStart(resetAt, accessEnd === resetAt ? accessStart : null) : null;
+    windows.push(usageWindow({ name, usedPercent, windowStart, resetAt, windowSeconds }));
   }
   return windows;
 }
@@ -283,7 +282,8 @@ export function parseOpenCodeGoUsage(payload: unknown): QuotaWindow[] {
     const percent = strictNumber(entry.percent);
     const resetAt = parseTimestamp(entry.resetsAt);
     if (percent === null || resetAt === null) continue;
-    windows.push(usageWindow({ name, usedPercent: clampPercent(percent), resetAt, ...windowPeriod(resetAt, windowSeconds) }));
+    const windowStart = name === "monthly" ? monthStart(resetAt) : null;
+    windows.push(usageWindow({ name, usedPercent: clampPercent(percent), windowStart, resetAt, windowSeconds }));
   }
   return windows;
 }
