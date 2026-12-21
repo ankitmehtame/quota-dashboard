@@ -496,12 +496,15 @@ test("OpenRouter-only ranges keep daily average and chart line when ccusage snap
   const remoteHost = { hostId: "remote", status: "ok", usable: true, local: false, complete: true };
   const localHost = { hostId: "local", status: "ok", usable: true, local: true, complete: true };
   const twoHosts = { ...range, records: remoteCodex, providers: ["codex", openRouterId], sources: [completeCodex, incompleteOpenRouter], hosts: [localHost, remoteHost] };
-  const remoteOnly = render(twoHosts, [], "today", [["local", false]]);
-  assert.equal(remoteOnly("#today-total").textContent, "$1.00");
-  assert.equal(remoteOnly("#today-caption").textContent, "Today so far");
-  assert.equal(remoteOnly("#usage-average").hidden, false);
-  assert.match(remoteOnly("#usage-chart").innerHTML, /chart-average-line/);
-  for (const view of [render(twoHosts, [], "today"), render({ ...twoHosts, hosts: [{ ...localHost, status: "error", usable: false }, remoteHost] }, [], "today")]) {
+  const localDown = { ...twoHosts, hosts: [{ ...localHost, status: "error", usable: false }, remoteHost] };
+  // The choice to leave out the local host still holds after that host becomes unusable.
+  for (const remoteOnly of [render(twoHosts, [], "today", [["local", false]]), render(localDown, [], "today", [["local", false]])]) {
+    assert.equal(remoteOnly("#today-total").textContent, "$1.00");
+    assert.equal(remoteOnly("#today-caption").textContent, "Today so far");
+    assert.equal(remoteOnly("#usage-average").hidden, false);
+    assert.match(remoteOnly("#usage-chart").innerHTML, /chart-average-line/);
+  }
+  for (const view of [render(twoHosts, [], "today"), render(localDown, [], "today"), render(localDown, [], "today", [["local", true]])]) {
     assert.equal(view("#today-caption").textContent, "Today so far · partial");
     assert.equal(view("#usage-average").hidden, true);
   }
