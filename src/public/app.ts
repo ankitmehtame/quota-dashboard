@@ -557,10 +557,14 @@ function usageRangeCoverage(usage: Usage, hosts: UsageHost[], selectedHostIds: S
   const selectedProviders = usage.providers;
   if (!selectedProviders) return { complete: !hosts.some((host) => selectedHostIds.has(host.hostId) && host.complete === false), sourcesComplete: true, usesSnapshotCoverage: true };
   const sourceById = new Map((usage.sources || []).map((source) => [source.provider, source]));
+  // OpenRouter usage always belongs to the local host, so deselecting that host
+  // leaves nothing to cover. An unusable local host was not the viewer's choice.
+  const localHostDeselected = hosts.some((host) => host.local && hostUsable(usage, host) && !selectedHostIds.has(host.hostId));
   let usesSnapshotCoverage = false;
   for (const provider of selectedProviders) {
     const source = sourceById.get(provider);
     const openRouter = isOpenRouterUsageSource(provider, usage);
+    if (openRouter && localHostDeselected) continue;
     const sourceComplete = lastDateOnly ? source?.lastDateComplete ?? source?.complete : source?.complete;
     if (openRouter ? sourceComplete !== true : sourceComplete === false) return { complete: false, sourcesComplete: false, usesSnapshotCoverage };
     const needsSnapshots = source?.snapshotCoverage ?? (!openRouter && provider !== "cursor");
@@ -577,7 +581,7 @@ function emptyUsageKnown(usage: Usage, hosts: UsageHost[], selectedHostIds: Set<
   if (!sourcesComplete) return false;
   if (!usesSnapshotCoverage) return true;
   const selectedHosts = hosts.filter((host) => selectedHostIds.has(host.hostId));
-  return everyHost ? selectedHosts.every(hostHealthy) : selectedHosts.some(hostHealthy);
+  return everyHost ? selectedHosts.length > 0 && selectedHosts.every(hostHealthy) : selectedHosts.some(hostHealthy);
 }
 
 function compactUsageDateRange(from: string | undefined, to: string | undefined): string {
@@ -2193,7 +2197,7 @@ function renderTopModels(usage: Usage, hosts: UsageHost[], usableHosts: UsageHos
   else if (today) emptyMessage = !today.known ? "Today's usage is unavailable." : today.partial ? "No model breakdown available for today's incomplete usage." : "No model usage today.";
   // Missing model records establish zero only when the selected data is trustworthy.
   const emptyDetailsKnown = (provider: string): boolean => usage.providers?.length === 0 || noHostsSelected
-    || (selectedHostIds.size > 0 && emptyUsageKnown({ ...usage, providers: [provider] }, hosts, selectedHostIds, { lastDateOnly: todayOnly, everyHost: true }));
+    || emptyUsageKnown({ ...usage, providers: [provider] }, hosts, selectedHostIds, { lastDateOnly: todayOnly, everyHost: true });
   $("#models-list").innerHTML = models?.length ? models.map((model, index) => `<button class="model-row" type="button" aria-haspopup="dialog" aria-controls="model-details-dialog" data-model="${escapeHtml(model.model)}" data-provider="${escapeHtml(model.provider)}" data-model-index="${index}"><span class="model-rank">${String(index + 1).padStart(2, "0")}</span><span class="model-name"><span class="model-name-text" title="${escapeHtml(model.model)}">${escapeHtml(model.model)}</span>${model.provider ? `<small class="model-provider">${sourceIcon(model.provider)}<span class="model-provider-name" title="${escapeHtml(sourceNames(model.provider))}">${escapeHtml(sourceNames(model.provider))}</span></small>` : ""}</span><span class="model-value">${modelSpend(model)}</span></button>`).join("") : `<div class="quota-empty">${escapeHtml(emptyMessage)}</div>`;
   document.querySelectorAll<HTMLButtonElement>("#models-list .model-row").forEach((button) => button.addEventListener("click", () => {
     const model = models?.[Number(button.dataset.modelIndex)];
@@ -2260,25 +2264,30 @@ function bindModelDetailsDialog(): void {
   });
 }
 
+// Deselecting every usable host is a valid zero. Having no usable host is not.
+function allHostsDeselected(usage: Usage, selectedHostIds: Set<string>): boolean {
+  return selectedHostIds.size === 0 && (usage.hosts || []).some((host) => hostUsable(usage, host));
+}
+
 function sourceUsageTooltip(usage: Usage, provider: string, selectedHostIds: Set<string>): string {
   const hosts = (usage.hosts || []).filter((host) => selectedHostIds.has(host.hostId));
   const records = recordsForHosts(usage, selectedHostIds).filter((record) => record.provider === provider);
   const currentRecords = records.filter((record) => record.date === usage.to);
-  const emptySelection = selectedHostIds.size === 0;
+  const emptySelection = allHostsDeselected(usage, selectedHostIds);
   const sourceUsage = { ...usage, providers: [provider] };
   const row = (label: string, items: UsageRecord[], known: boolean): string => {
     const total = summarizeSelectedRecords(items);
     const value = known ? `${spend(total.totalCostUsd, total.missingPricing)} · ${total.totalTokens?.toLocaleString("en-US")} tokens` : "Usage unavailable";
     return `<span class="agent-tooltip-row"><span class="agent-tooltip-label">${escapeHtml(label)}</span><span class="agent-tooltip-value">${value}</span></span>`;
   };
-  const periodKnown = emptySelection || Boolean(usage.records && (records.length || emptyUsageKnown(sourceUsage, hosts, selectedHostIds)));
-  const todayKnown = emptySelection || Boolean(usage.records && usage.to && (currentRecords.length || emptyUsageKnown(sourceUsage, hosts, selectedHostIds, { lastDateOnly: true })));
+  const periodKnown = emptySelection || Boolean(usage.records && (records.length || emptyUsageKnown(sourceUsage, usage.hosts || [], selectedHostIds)));
+  const todayKnown = emptySelection || Boolean(usage.records && usage.to && (currentRecords.length || emptyUsageKnown(sourceUsage, usage.hosts || [], selectedHostIds, { lastDateOnly: true })));
   const partial = hosts.some((host) => !hostHealthy(host));
   return `<span class="agent-tooltip-heading">${hasSourceIcon(provider) ? sourceIcon(provider) : ""}<strong>${escapeHtml(usageSourceName(provider))}</strong></span>${state.range === "today" ? "" : row(usagePresetLabel(state.range), records, periodKnown)}${row("Today so far", currentRecords, todayKnown)}${partial ? '<span class="agent-tooltip-note">Selected machines have incomplete usage.</span>' : ""}${records.some((record) => record.missingPricing) ? '<span class="agent-tooltip-note">+ Pricing unavailable for some usage.</span>' : ""}`;
 }
 
 function sourceUsageIsZero(usage: Usage, provider: string, selectedHostIds: Set<string>): boolean {
-  if (!selectedHostIds.size) return true;
+  if (allHostsDeselected(usage, selectedHostIds)) return true;
   if (!usage.records) return false;
   const records = recordsForHosts(usage, selectedHostIds).filter((record) => record.provider === provider);
   if (records.some((record) => record.costUsd !== 0 || recordTokens(record) !== 0 || record.missingPricing)) return false;

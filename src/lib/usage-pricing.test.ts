@@ -303,14 +303,14 @@ test("OpenRouter-only ranges keep daily average and chart line when ccusage snap
       modelBreakdowns: [{ modelName: "paid", cost: dailyCost, inputTokens: 10 }],
     })),
   }).map((record) => ({ ...record, hostId: "local" }));
-  const render = (usage: unknown, sourceSelections: Array<[string, boolean]> = [], modelsRange = "selected") => {
+  const render = (usage: unknown, sourceSelections: Array<[string, boolean]> = [], modelsRange = "selected", hostSelections: Array<[string, boolean]> = []) => {
     const elements = new Map<string, { textContent: string; innerHTML: string; hidden: boolean }>();
     const get = (selector: string) => {
       if (!elements.has(selector)) elements.set(selector, { textContent: "", innerHTML: "", hidden: false });
       return elements.get(selector)!;
     };
     const context = {
-      usage, state: { range: "relative-7", modelsRange, representation: "day", days: 7, chartScrollLeft: 0, hostSelections: new Map(), sourceSelections: new Map(sourceSelections) },
+      usage, state: { range: "relative-7", modelsRange, representation: "day", days: 7, chartScrollLeft: 0, hostSelections: new Map(hostSelections), sourceSelections: new Map(sourceSelections) },
       document: { querySelector: () => null, querySelectorAll: () => [] },
       $: (selector: string) => Object.assign(get(selector), { querySelectorAll: () => [], setAttribute() {}, classList: { add() {} }, showModal() {} }),
       escapeHtml: String, closeHostStatusPopover() {}, bindChartTooltips() {}, activeChartTooltip: null, activeQuotaTooltip: null, activeModelDetails: null,
@@ -490,6 +490,21 @@ test("OpenRouter-only ranges keep daily average and chart line when ccusage snap
   assert.equal(olderGapZero("#today-total").textContent, "$0.00");
   assert.equal(olderGapZero("#today-caption").textContent, "Today so far");
   assert.match(olderGapZero("#models-list").innerHTML, /No model usage today/);
+
+  // OpenRouter usage belongs to the local host, so its gaps matter only while that host is part of the view.
+  const remoteCodex = sevenDayRecords("codex", 1).map((record) => ({ ...record, hostId: "remote" }));
+  const remoteHost = { hostId: "remote", status: "ok", usable: true, local: false, complete: true };
+  const localHost = { hostId: "local", status: "ok", usable: true, local: true, complete: true };
+  const twoHosts = { ...range, records: remoteCodex, providers: ["codex", openRouterId], sources: [completeCodex, incompleteOpenRouter], hosts: [localHost, remoteHost] };
+  const remoteOnly = render(twoHosts, [], "today", [["local", false]]);
+  assert.equal(remoteOnly("#today-total").textContent, "$1.00");
+  assert.equal(remoteOnly("#today-caption").textContent, "Today so far");
+  assert.equal(remoteOnly("#usage-average").hidden, false);
+  assert.match(remoteOnly("#usage-chart").innerHTML, /chart-average-line/);
+  for (const view of [render(twoHosts, [], "today"), render({ ...twoHosts, hosts: [{ ...localHost, status: "error", usable: false }, remoteHost] }, [], "today")]) {
+    assert.equal(view("#today-caption").textContent, "Today so far · partial");
+    assert.equal(view("#usage-average").hidden, true);
+  }
 });
 
 test("Cursor-only imports keep daily average after mergeUsageSources while Grok Build and Cursor errors honor coverage", () => {

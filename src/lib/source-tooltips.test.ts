@@ -5,7 +5,7 @@ import { runInNewContext } from "node:vm";
 
 const app = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
 const helpers = app.slice(app.indexOf("function recordTokens("), app.indexOf("function emptyUsageDay("));
-const tooltip = app.slice(app.indexOf("function sourceUsageTooltip("), app.indexOf("function bindSourceTooltips("));
+const tooltip = app.slice(app.indexOf("function allHostsDeselected("), app.indexOf("function bindSourceTooltips("));
 const coverage = app.slice(app.indexOf("function isOpenRouterUsageSource("), app.indexOf("function compactUsageDateRange("));
 const presentation = app.slice(app.indexOf("const usageSourceNames ="), app.indexOf("const HOT_USAGE_POLL_INTERVAL_MS"));
 const record = (date: string, provider: string, hostId: string, costUsd: number, inputTokens: number, missingPricing = false) => ({ date, provider, hostId, costUsd, inputTokens, cachedInputTokens: 10, cacheCreationTokens: 20, outputTokens: 30, reasoningTokens: 40, missingPricing });
@@ -38,7 +38,7 @@ test("Today selection shows only the Today so far row", () => {
 });
 
 test("zero-usage underlines follow the range and machines, not the toggle state", () => {
-  const check = (records: unknown[] | undefined, hosts = [{ hostId: "one", status: "ok" }], selected = ["one"]) => runInNewContext(`${helpers}\n${coverage}\n${tooltip}\nsourceUsageIsZero(usage, 'codex', selected);`, {
+  const check = (records: unknown[] | undefined, hosts: Array<{ hostId: string; status: string; usable?: boolean }> = [{ hostId: "one", status: "ok" }], selected = ["one"]) => runInNewContext(`${helpers}\n${coverage}\n${tooltip}\nsourceUsageIsZero(usage, 'codex', selected);`, {
     usage: { providers: ["codex"], hosts, records }, selected: new Set(selected),
   });
   assert.equal(check([]), true);
@@ -48,7 +48,9 @@ test("zero-usage underlines follow the range and machines, not the toggle state"
   assert.equal(check([record("2026-10-19", "codex", "one", 0, 0, true)]), false);
   assert.equal(check(undefined), false);
   assert.equal(check([], [{ hostId: "one", status: "offline" }]), false);
-  assert.equal(check([], [], []), true);
+  assert.equal(check([], [{ hostId: "one", status: "ok", usable: true }], []), true);
+  assert.equal(check([], [{ hostId: "one", status: "offline", usable: false }], []), false, "no usable machine cannot establish zero");
+  assert.equal(check([], [], []), false);
   const styles = readFileSync(new URL("../public/styles.css", import.meta.url), "utf8");
   assert.match(styles, /\[aria-pressed="true"\]\[data-zero-usage="true"\]::after\s*\{\s*opacity: \.3;/);
 });
@@ -86,5 +88,25 @@ test("tooltips and zero underlines use each source's own coverage", () => {
       assert.equal(zeroRows(render(usage, ["one"], "codex")), healthy ? 2 : 0);
       assert.equal(isZero(usage, "codex"), healthy);
     }
+  }
+});
+
+test("tooltips match the headline without usable machines and when the local machine is deselected", () => {
+  const openRouterId = `openrouter-${"a".repeat(24)}`;
+  const isZero = (usage: unknown, provider: string, selected: string[]) => runInNewContext(`${helpers}\n${coverage}\n${tooltip}\nsourceUsageIsZero(usage, provider, selected);`, { usage, provider, selected: new Set(selected) });
+  const usageWith = (complete: boolean, localUsable: boolean) => ({ records: [], providers: ["codex", openRouterId],
+    hosts: [{ hostId: "local", status: localUsable ? "ok" : "error", usable: localUsable, local: true }, { hostId: "remote", status: "ok", usable: localUsable, local: false }],
+    sources: [{ provider: "codex", complete: true, snapshotCoverage: true }, { provider: openRouterId, complete, lastDateComplete: complete, snapshotCoverage: false }] });
+  for (const [complete, localUsable, selected, provider, zero] of [
+    [false, false, [], openRouterId, false],
+    [true, false, [], openRouterId, true],
+    [true, false, [], "codex", false],
+    [false, true, [], openRouterId, true],
+    [false, true, ["remote"], openRouterId, true],
+    [false, true, ["local", "remote"], openRouterId, false],
+  ] as Array<[boolean, boolean, string[], string, boolean]>) {
+    const usage = usageWith(complete, localUsable);
+    assert.match(render(usage, selected, provider), zero ? /\$0\.00 · 0 tokens/ : /Usage unavailable/);
+    assert.equal(isZero(usage, provider, selected), zero);
   }
 });

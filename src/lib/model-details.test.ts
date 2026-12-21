@@ -276,3 +276,17 @@ test("open details treat missing records as zero only when the model's own sourc
     assert.match(view.get("#model-details-content").innerHTML, expected);
   }
 });
+
+test("open details without a usable machine rely on the model's own source", () => {
+  for (const [provider, complete, expected] of [["cursor", true, /No usage in the current scope/], ["cursor", false, /Daily breakdown unavailable/], ["codex", true, /Daily breakdown unavailable/]] as const) {
+    const view = integration([row("2026-10-08", "model-x", provider, "a", 2)]);
+    view.context.usage.providers = ["codex", "cursor"];
+    view.context.usage.sources = [{ provider: "codex", complete: true, snapshotCoverage: true }, { provider: "cursor", complete, lastDateComplete: complete, snapshotCoverage: false }];
+    view.run(`renderTopModels(usage, usage.hosts, usage.hosts, filterUsageByHosts(usage, new Set(["a"])), new Set(["a"]));`);
+    view.rows()[0].listeners.click[0]({});
+    view.context.usage.records = [];
+    view.context.usage.hosts = [{ hostId: "a", status: "error", usable: false }];
+    view.run(`renderTopModels(usage, usage.hosts, [], filterUsageByHosts(usage, new Set()), new Set());`);
+    assert.match(view.get("#model-details-content").innerHTML, expected);
+  }
+});
