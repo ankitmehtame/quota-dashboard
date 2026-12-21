@@ -70,8 +70,11 @@
               <div class="chart-topline">
                 <div class="usage-metrics" role="group" aria-label="Usage totals" aria-live="polite" aria-atomic="true">
                   <div class="usage-metric">
-                    <strong id="usage-total">$0.00</strong>
-                    <span class="usage-caption"><span id="usage-total-caption">Estimated spend · Today</span> · <span id="usage-total-date" class="usage-date">—</span></span>
+                    <div class="usage-total-row">
+                      <strong id="usage-total">$0.00</strong>
+                      <span class="usage-average" id="usage-average" hidden><span id="usage-average-value">$0.00</span><span class="usage-average-unit">/day</span></span>
+                    </div>
+                    <span class="usage-caption"><span id="usage-total-caption">Today</span> · <span id="usage-total-date" class="usage-date">—</span></span>
                   </div>
                   <div class="usage-metric today-metric" id="today-metric" hidden>
                     <strong id="today-total">$0.00</strong>
