@@ -655,6 +655,16 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
 /* Names wrap to a second line rather than cut the part that tells similar keys apart. */
 .quota-row-title { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow-wrap: break-word; line-height: 1.25; }
 .quota-row-titles { display: grid; min-width: 0; }
+.quota-row-heading { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.quota-row-heading .quota-row-title { min-width: 0; }
+/* Marks the Codex account OpenCode is using. A press up to 5px outside the 20px circle still lands on it. */
+.quota-in-use { position: relative; flex: 0 0 auto; display: grid; place-items: center; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 50%; background: color-mix(in srgb, var(--action) 20%, transparent); cursor: default; }
+.quota-in-use::before { content: ''; position: absolute; inset: -5px; }
+.quota-in-use:hover { background: color-mix(in srgb, var(--action) 36%, transparent); }
+.quota-in-use:focus-visible { outline: 2px solid var(--action); outline-offset: 1px; }
+.quota-in-use-tip.is-positioned { width: min(220px, calc(100vw - 16px)); text-align: left; }
+/* A line under a provider's rows that is about none of them. */
+.quota-provider-note { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; margin: 0; padding: 2px 16px 6px; color: var(--muted); font-size: 12px; line-height: 1.4; }
 .quota-row-note { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: 12px; font-weight: 400; white-space: nowrap; }
 .quota-cell { min-width: 0; }
 .quota-cell-reading { display: flex; align-items: baseline; gap: 8px; min-width: 0; overflow: hidden; white-space: nowrap; }
@@ -808,6 +818,7 @@ button.quota-reset-chip.is-expiring:hover { border-color: var(--orange); color: 
   .quota-columns { display: none; }
   .quota-grid { display: flex; flex-direction: column; gap: 6px; scroll-padding-top: 0; }
   .quota-row { display: block; padding: 10px 12px; }
+  .quota-provider-note { padding: 0 12px 4px; }
   .quota-row-summary, .quota-subrow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
   .quota-row-summary::after { content: ''; order: 2; flex-basis: 100%; }
   .quota-row-name { order: 1; flex: 1 1 0; }

@@ -127,7 +127,7 @@ test("fetchCodex omits unavailable renewal dates without changing quota windows"
 async function codexHome(t: TestContext, env: Record<string, string> = {}) {
   const home = await mkdtemp(join(tmpdir(), "quota-dashboard-codex-accounts-"));
   const original = { ...process.env };
-  for (const name of Object.keys(process.env)) if (name.startsWith("CODEX_")) delete process.env[name];
+  for (const name of Object.keys(process.env)) if (/^(CODEX_|OPENCODE_|XDG_DATA_HOME$)/.test(name)) delete process.env[name];
   Object.assign(process.env, { HOME: home }, env);
   t.after(async () => {
     mock.restoreAll();
@@ -413,6 +413,105 @@ test("several Codex accounts are fetched with their own logins and renewed into 
     assert.deepEqual(await saved(directory), { access_token: `${name}-fresh`, refresh_token: `${name}-rotated`, account_id: name });
   }
   assert.doesNotMatch(JSON.stringify(result), /-fresh|-rotated|auth\.json/);
+});
+
+// Node.js releases before 22.13 cannot load node:sqlite, so tests that need a database are skipped there.
+const sqlite = await import("node:sqlite").catch(() => null);
+const needsSqlite = { skip: sqlite ? false : "requires node:sqlite" };
+
+/** Two or three signed-in Codex accounts, and a writer for the OpenAI logins in OpenCode's database, newest last. */
+async function openCodeHome(t: TestContext, env: Record<string, string> = {}) {
+  const { home, login } = await codexHome(t, { CODEX_ACCOUNT_1_LABEL: "Work", CODEX_ACCOUNT_1_AUTH_PATH: "~/.codex-work/auth.json", ...env });
+  await login(".codex", "main");
+  await login(".codex-work", "work");
+  const directory = join(home, ".local", "share", "opencode");
+  await mkdir(directory, { recursive: true });
+  const databasePath = join(directory, "opencode.db");
+  const writeLogins = (logins: Array<{ account: string; active?: number; type?: string }>, migration = "20260805200742_import_legacy_credentials") => {
+    const database = new sqlite!.DatabaseSync(databasePath);
+    database.exec(`DROP TABLE IF EXISTS migration; DROP TABLE IF EXISTS credential;
+      CREATE TABLE migration (id TEXT PRIMARY KEY);
+      CREATE TABLE credential (id text PRIMARY KEY, integration_id text, value text, active integer, time_created integer);`);
+    database.prepare("INSERT INTO migration VALUES (?)").run(migration);
+    logins.forEach(({ account, active, type = "oauth" }, index) => database.prepare("INSERT INTO credential VALUES (?, 'openai', ?, ?, ?)")
+      .run(`cred_${index}`, JSON.stringify({ type, access: "opencode-access", refresh: "opencode-refresh", metadata: { accountID: account, email: "person@example.com" } }), active ?? null, index));
+    database.close();
+  };
+  const tokens: Array<string | null> = [];
+  mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+    tokens.push(bearer(init));
+    return String(input).endsWith("/usage") ? codexUsage(12) : Response.json({ credits: [] });
+  });
+  /** The IDs of the marked rows, and whether the result says OpenCode's account is not listed. */
+  const read = async () => {
+    const result = await fetchCodex();
+    assert.deepEqual([result.status, result.error], ["ok", null]);
+    assert.doesNotMatch(JSON.stringify(result), /"(main|work|other)"|opencode-|person@/);
+    assert.ok(tokens.every((token) => !token?.includes("opencode")));
+    return [result.codexAccounts?.filter((entry) => entry.inUseByOpenCode).map((entry) => entry.id), result.openCodeAccountUnlisted ?? false];
+  };
+  return { home, login, databasePath, writeLogins, read };
+}
+
+test("the Codex account OpenCode uses is marked, and follows a switch at the next read", needsSqlite, async (t) => {
+  const { databasePath, writeLogins, read } = await openCodeHome(t);
+  writeLogins([{ account: "work", active: 1 }, { account: "main", active: 0 }]);
+  const before = await readFile(databasePath);
+  assert.deepEqual(await read(), [["account-1"], false]);
+  assert.deepEqual(await readFile(databasePath), before);
+  writeLogins([{ account: "work", active: 0 }, { account: "main", active: 1 }]);
+  assert.deepEqual(await read(), [["default"], false]);
+  // OpenCode uses the newest login when none is marked active.
+  writeLogins([{ account: "main" }, { account: "work" }]);
+  assert.deepEqual(await read(), [["account-1"], false]);
+});
+
+test("an OpenCode account that no Codex row has is reported, unless a row's own account is unknown", needsSqlite, async (t) => {
+  const { home, writeLogins, read } = await openCodeHome(t);
+  writeLogins([{ account: "other", active: 1 }]);
+  assert.deepEqual(await read(), [[], true]);
+  // The signed-out row could be the account OpenCode uses.
+  await rm(join(home, ".codex-work", "auth.json"));
+  const result = await fetchCodex();
+  assert.equal("openCodeAccountUnlisted" in result, false);
+});
+
+test("no Codex row is marked when several have OpenCode's account ID", needsSqlite, async (t) => {
+  const { login, writeLogins, read } = await openCodeHome(t, { CODEX_ACCOUNT_2_AUTH_PATH: "~/.codex-team/auth.json" });
+  await login(".codex-team", "work");
+  writeLogins([{ account: "work", active: 1 }]);
+  assert.deepEqual(await read(), [[], false]);
+  writeLogins([{ account: "main", active: 1 }]);
+  assert.deepEqual(await read(), [["default"], false]);
+});
+
+test("a missing, unreadable, changed or unused OpenCode database leaves the Codex rows as they are", needsSqlite, async (t) => {
+  const { databasePath, writeLogins, read } = await openCodeHome(t);
+  const none = [[], false];
+  assert.deepEqual(await read(), none);
+  await writeFile(databasePath, "not a database, but long enough to be read as one".repeat(100));
+  assert.deepEqual(await read(), none);
+  await rm(databasePath);
+  writeLogins([{ account: "work", active: 1 }], "another_migration");
+  assert.deepEqual(await read(), none);
+  writeLogins([{ account: "work", active: 1, type: "key" }]);
+  assert.deepEqual(await read(), none);
+  writeLogins([]);
+  assert.deepEqual(await read(), none);
+  writeLogins([{ account: "work", active: 1 }]);
+  const database = new sqlite!.DatabaseSync(databasePath);
+  database.exec("ALTER TABLE credential RENAME COLUMN active TO selected");
+  database.close();
+  assert.deepEqual(await read(), none);
+});
+
+test("one Codex account is not compared with OpenCode's", needsSqlite, async (t) => {
+  const { writeLogins } = await openCodeHome(t);
+  delete process.env.CODEX_ACCOUNT_1_LABEL;
+  delete process.env.CODEX_ACCOUNT_1_AUTH_PATH;
+  writeLogins([{ account: "other", active: 1 }]);
+  const result = await fetchCodex();
+  assert.equal("codexAccounts" in result || "openCodeAccountUnlisted" in result, false);
 });
 
 test("a failing Codex account does not hide the others or lend it their measurements", async (t) => {

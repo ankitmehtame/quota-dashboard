@@ -41,6 +41,8 @@ export type ProviderResult = {
   /** Every Codex account, set only when there is more than one. The windows, plan, renewal and reset credits of the result itself are
    * the default account's; its configured and status cover them all, and its error is set when any fails. */
   codexAccounts?: CodexAccountResult[];
+  /** Set when OpenCode uses a ChatGPT account that is none of codexAccounts. */
+  openCodeAccountUnlisted?: true;
   creditBalance?: { includedUsd: number; purchasedUsd: number | null };
   planType?: string | null;
   subscriptionActiveUntil?: string | null;
@@ -54,6 +56,8 @@ export type ProviderResult = {
 export type CodexAccountResult = Pick<ProviderResult, "configured" | "status" | "error" | "fetchedAt" | "windows" | "planType" | "subscriptionActiveUntil" | "resetCredits"> & {
   id: string;
   label: string;
+  /** Set on the account OpenCode is using. */
+  inUseByOpenCode?: true;
 };
 
 export type OpenRouterKeyResult = Pick<ProviderResult, "configured" | "status" | "error" | "fetchedAt" | "windows"> & {

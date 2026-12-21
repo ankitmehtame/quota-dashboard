@@ -682,6 +682,21 @@ test("each Codex account has its own row, status and open state, and the default
   assert.equal(html.match(/data-refresh-provider="codex"/g)?.length, 3);
 });
 
+test("the Codex account OpenCode uses has a mark with a tooltip, and an unlisted one has a note under the rows", () => {
+  const account = (id: string, extra: Record<string, unknown> = {}) => ({ id, label: id, configured: true, status: "ok", error: null, windows: [], ...extra });
+  const render = (quota: Record<string, unknown>) => renderBadge({}, quota, "ok", true, "codex");
+  const marked = render({ codexAccounts: [account("default"), account("account-1", { inUseByOpenCode: true })] });
+  assert.equal(marked.match(/class="quota-in-use"/g)?.length, 1);
+  assert.ok(marked.indexOf('class="quota-in-use"') > marked.indexOf('data-row-key="codex:account-1"'));
+  assert.match(marked, /<button class="quota-in-use"[^>]*aria-label="In use by OpenCode"[^>]*aria-describedby="quota-in-use-tip-codex_account-1-more"/);
+  assert.match(marked, /id="quota-in-use-tip-codex_account-1" role="tooltip" hidden>/);
+  assert.doesNotMatch(marked, /quota-provider-note/);
+  const unlisted = render({ codexAccounts: [account("default"), account("account-1")], openCodeAccountUnlisted: true });
+  assert.doesNotMatch(unlisted, /quota-in-use/);
+  assert.match(unlisted, /<\/article><p class="quota-provider-note">.*OpenCode is using a Codex account not listed here\.<\/span><\/p>$/);
+  assert.doesNotMatch(render({ codexAccounts: [account("default"), account("account-1")] }), /quota-in-use|quota-provider-note/);
+});
+
 const refresher = app.slice(app.indexOf("const refreshedQuotaTimers ="), app.indexOf('$("#quota-grid").addEventListener('));
 
 function setupRefresh(result: Record<string, unknown>, options: { disableDuringFetch?: boolean; status?: number } = {}) {

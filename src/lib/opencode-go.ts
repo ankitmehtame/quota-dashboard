@@ -154,8 +154,15 @@ function parseConsoleOAuth(value: JsonObject): OpenCodeConsoleCredential | null 
   return { access, orgID, expires: strictNumber(value.expires) };
 }
 
-/** Reads the credentials OpenCode v2 keeps in its SQLite database. Null means auth.json is still in use. */
-async function readDatabaseCredentials(databasePath: string): Promise<StoredCredentials | null> {
+function openCodePaths(env: NodeJS.ProcessEnv): { authPath: string; databasePath: string } {
+  const dataHome = nonEmptyString(env.XDG_DATA_HOME) ?? join(homedir(), ".local", "share");
+  const authPath = nonEmptyString(env.OPENCODE_AUTH_PATH) ?? join(dataHome, "opencode", "auth.json");
+  return { authPath, databasePath: resolve(dirname(authPath), nonEmptyString(env.OPENCODE_DB) ?? "opencode.db") };
+}
+
+/** Opens OpenCode v2's SQLite database read-only and passes `use` a reader that returns an integration's selected login.
+ * Null means auth.json is still in use. */
+async function withDatabaseCredentials<T>(databasePath: string, use: (read: (integration: string) => JsonObject | null) => T): Promise<T | null> {
   try {
     await checkAccess(databasePath);
   } catch (error) {
@@ -177,6 +184,14 @@ async function readDatabaseCredentials(databasePath: string): Promise<StoredCred
       if (typeof value !== "string") return null;
       try { return objectValue(JSON.parse(value)); } catch { return {}; }
     };
+    return use(read);
+  } finally {
+    database.close();
+  }
+}
+
+function readDatabaseCredentials(databasePath: string): Promise<StoredCredentials | null> {
+  return withDatabaseCredentials(databasePath, (read) => {
     const signIn = read("opencode");
     const consoleOAuth = parseConsoleOAuth(signIn ?? {});
     const consoleApiKey = parseStoredKey(signIn ?? {});
@@ -187,8 +202,19 @@ async function readDatabaseCredentials(databasePath: string): Promise<StoredCred
       account: nonEmptyString(objectValue(signIn?.metadata).accountID),
       unusableAccount: signIn !== null && !consoleOAuth && !consoleApiKey,
     };
-  } finally {
-    database.close();
+  });
+}
+
+/** The ChatGPT account ID of the OpenAI login OpenCode is using. Null when OpenCode uses an API key or has no such login,
+ * and when its database is missing, unreadable or laid out differently. The ID stays server-side. */
+export async function readOpenCodeChatGptAccountId(env: NodeJS.ProcessEnv = process.env): Promise<string | null> {
+  try {
+    return await withDatabaseCredentials(openCodePaths(env).databasePath, (read) => {
+      const login = read("openai");
+      return login?.type === "oauth" ? nonEmptyString(objectValue(login.metadata).accountID) : null;
+    });
+  } catch {
+    return null;
   }
 }
 
@@ -213,9 +239,7 @@ export async function resolveOpenCodeGoCredentials(env: NodeJS.ProcessEnv = proc
   let stored: StoredCredentials = { consoleOAuth: null, consoleApiKey: null, goApiKey: null, account: null, unusableAccount: false };
   let error: string | null = null;
   if (!envApiKey) {
-    const dataHome = nonEmptyString(env.XDG_DATA_HOME) ?? join(homedir(), ".local", "share");
-    const authPath = nonEmptyString(env.OPENCODE_AUTH_PATH) ?? join(dataHome, "opencode", "auth.json");
-    const databasePath = resolve(dirname(authPath), nonEmptyString(env.OPENCODE_DB) ?? "opencode.db");
+    const { authPath, databasePath } = openCodePaths(env);
     try {
       stored = await readDatabaseCredentials(databasePath) ?? await readLegacyCredentials(authPath);
       // The separate Go key may belong to someone else, so it must not stand in for the selected account.

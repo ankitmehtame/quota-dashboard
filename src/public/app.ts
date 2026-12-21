@@ -14,7 +14,7 @@ type UsageRecord = PricingStatus & { hostId?: string; date: string; provider: st
 type UsageHost = { hostId: string; generatedAt?: string | null; category?: string | null; status: string; severity?: "warning" | "error" | null; error?: string | null; warning?: string | null; stale?: boolean; local?: boolean; active?: boolean; included?: boolean; complete?: boolean; missingDates?: string[]; usable?: boolean; disabledReason?: string | null; unreachable?: boolean };
 type UsageSourceStatus = { provider: string; status?: string; severity?: string | null; error?: string | null; complete?: boolean; lastDateComplete?: boolean; snapshotCoverage?: boolean };
 type Usage = PricingStatus & { totalCostUsd: number; totalTokens?: number; from?: string; to?: string; providers?: string[]; sources?: UsageSourceStatus[]; sourceLabels?: Record<string, string>; analyticsRefreshing?: boolean; daily?: UsageDay[]; byModel?: UsageModel[]; byProvider?: Array<PricingStatus & { provider: string; costUsd: number; totalTokens: number }>; records?: UsageRecord[]; error?: string | null; hosts?: UsageHost[] };
-type Dashboard = { version: string; providerOrder: string[]; providers: Record<string, Provider>; quotas: Record<string, { windows?: QuotaWindow[]; openrouterKeys?: OpenRouterKeyResult[]; codexAccounts?: CodexAccountResult[]; accountBalanceUsd?: number; sharedMonthlyUsd?: number; sharedKeys?: number; sharedFetchedAt?: string; byokWindows?: QuotaWindow[]; effectiveBudget?: OpenRouterKeyResult["effectiveBudget"]; spendingLimit?: OpenRouterKeyResult["spendingLimit"]; creditBalance?: { includedUsd: number; purchasedUsd: number | null }; planType?: string; subscriptionActiveUntil?: string | null; resetCredits?: Array<{ id: string; title: string; description?: string | null; expiresAt?: string | null }>; fetchedAt?: string; error?: string | null; status?: string; errorKind?: string; cooldownUntil?: number; stale?: boolean; cached?: boolean }>; usage: Usage; serverNow: string; cache?: { fetchedAt?: string } };
+type Dashboard = { version: string; providerOrder: string[]; providers: Record<string, Provider>; quotas: Record<string, { windows?: QuotaWindow[]; openrouterKeys?: OpenRouterKeyResult[]; codexAccounts?: CodexAccountResult[]; inUseByOpenCode?: boolean; openCodeAccountUnlisted?: boolean; accountBalanceUsd?: number; sharedMonthlyUsd?: number; sharedKeys?: number; sharedFetchedAt?: string; byokWindows?: QuotaWindow[]; effectiveBudget?: OpenRouterKeyResult["effectiveBudget"]; spendingLimit?: OpenRouterKeyResult["spendingLimit"]; creditBalance?: { includedUsd: number; purchasedUsd: number | null }; planType?: string; subscriptionActiveUntil?: string | null; resetCredits?: Array<{ id: string; title: string; description?: string | null; expiresAt?: string | null }>; fetchedAt?: string; error?: string | null; status?: string; errorKind?: string; cooldownUntil?: number; stale?: boolean; cached?: boolean }>; usage: Usage; serverNow: string; cache?: { fetchedAt?: string } };
 type UsageResponse = { version: string; apiVersion: number; serverNow: string; timezone: string; from: string; to: string; usage: Usage };
 type ProvidersResponse = { providerOrder: string[]; providers: Record<string, Provider>; usageSources: Record<string, UsageSourceConfig>; usageSourceLabels?: Record<string, string>; remoteTriggerPort?: number };
 type AppState = { days: number; range: string; modelsRange: "today" | "selected"; representation: ChartRepresentation; dashboard: Dashboard | null; hostSelections: Map<string, boolean>; sourceSelections: Map<string, boolean>; chartScrollLeft: number; serverClock?: { time: number; monotonic: number; wall: number; resyncing?: boolean }; quotaRefreshing: Set<string>; quotaRefreshed: Set<string>; quotaGridRefreshing: boolean; quotaExpanded?: string | null };
@@ -417,7 +417,7 @@ function bindQuotaTooltipDismissal(): void {
 }
 
 function bindQuotaTooltips(): void {
-  document.querySelectorAll<HTMLElement>(".quota-now-marker, .quota-ring, .quota-reset-chip, .quota-pace").forEach((marker) => {
+  document.querySelectorAll<HTMLElement>(".quota-now-marker, .quota-ring, .quota-reset-chip, .quota-pace, .quota-in-use").forEach((marker) => {
     const tooltip = marker.querySelector<HTMLElement>(".quota-now-tooltip");
     if (tooltip) bindQuotaTooltipTrigger(marker, tooltip);
   });
@@ -1511,6 +1511,13 @@ function resetCreditsChip(credits: ReturnType<typeof activeResetCredits>, now: n
   return `<button class="quota-reset-chip is-expiring" ${attributes} aria-label="${escapeHtml(`Reset expires in ${left}. Show resets`)}">⏳ <span class="quota-chip-long">Reset expires in </span>${escapeHtml(left)}${tooltip}</button>`;
 }
 
+/** A small mark beside the name of the Codex account OpenCode is using; its tooltip says so in words. */
+function openCodeMark(key: string): string {
+  const tipId = `quota-in-use-tip-${key.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+  // The empty title keeps the name's own title from showing over the tooltip.
+  return `<button class="quota-in-use" type="button" title="" data-focus-key="${escapeHtml(`in-use:${key}`)}" aria-label="In use by OpenCode" aria-describedby="${tipId}-more">${sourceIcon("opencode", 12)}<span class="quota-now-tooltip quota-in-use-tip" id="${tipId}" role="tooltip" hidden><strong>In use by OpenCode</strong><span id="${tipId}-more">OpenCode is signed in to this Codex account.</span></span></button>`;
+}
+
 function quotaRefreshButton(key: string, id: string, provider: Provider, status: string, cooldownUntil: number | undefined, now: number): string {
   if (status !== "connected" && status !== "error") return "";
   const refreshing = Boolean(state.quotaRefreshing?.has(id));
@@ -1613,7 +1620,7 @@ function quotaRow(key: string, id: string, provider: Provider, quota: Quota, pro
   const balanceNote = id === "openrouter" && quota?.accountBalanceUsd !== undefined ? `${remainingMoney(quota.accountBalanceUsd)} balance` : "";
   // The title gives the full name, which a narrow column can cut (OpenRouter key labels in particular).
   const nameTitle = [provider.shortName, provider.description].filter(Boolean).join(" · ");
-  const name = `<div class="quota-row-name" title="${escapeHtml(nameTitle)}">${sourceIcon(id, 20)}<span class="quota-row-titles"><span class="quota-row-title">${escapeHtml(provider.shortName)}</span>${balanceNote ? `<span class="quota-row-note">${escapeHtml(balanceNote)}</span>` : ""}${statusNote}</span></div>`;
+  const name = `<div class="quota-row-name" title="${escapeHtml(nameTitle)}">${sourceIcon(id, 20)}<span class="quota-row-titles"><span class="quota-row-heading"><span class="quota-row-title">${escapeHtml(provider.shortName)}</span>${quota?.inUseByOpenCode ? openCodeMark(key) : ""}</span>${balanceNote ? `<span class="quota-row-note">${escapeHtml(balanceNote)}</span>` : ""}${statusNote}</span></div>`;
   const classes = ["quota-row", expanded ? "is-expanded" : "", expiring ? "has-expiring-reset" : ""].filter(Boolean).join(" ");
   return `<article class="${classes}" data-row-key="${escapeHtml(key)}" data-tool="${escapeHtml(toolId(id))}" style="--tool-color:${toolColorValue(id)}"><div class="quota-row-summary">${name}${summaryCells}${actions}</div><div class="quota-row-details" id="${escapeHtml(detailsId)}"${expanded ? "" : " hidden"}>${quotaDetails(id, provider, quota, windows, grouped, now, refreshedAt, quota?.cooldownUntil ?? providerQuota?.cooldownUntil, key)}</div></article>`;
 }
@@ -1692,8 +1699,9 @@ function quotaRows(id: string, provider: Provider, quota: Quota): string {
   }
   if (id === "codex" && quota?.codexAccounts?.length) {
     // The default account keeps the provider's row key, so its row stays open or focused when others come and go.
+    const unlisted = quota.openCodeAccountUnlisted ? `<p class="quota-provider-note">${sourceIcon("opencode", 14)}<span>OpenCode is using a Codex account not listed here.</span></p>` : "";
     return quota.codexAccounts.map((entry) => quotaRow(entry.id === "default" ? id : `${id}:${entry.id}`, id,
-      { ...provider, shortName: `${provider.shortName} · ${entry.label}`, configured: entry.configured, status: entry.status }, entry, quota)).join("");
+      { ...provider, shortName: `${provider.shortName} · ${entry.label}`, configured: entry.configured, status: entry.status }, entry, quota)).join("") + unlisted;
   }
   return quotaRow(id, id, provider, quota);
 }
