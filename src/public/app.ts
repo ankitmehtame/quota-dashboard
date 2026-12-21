@@ -3648,4 +3648,6 @@ function repositionActiveChartTooltip(): void {
 
 window.addEventListener("resize", repositionActiveChartTooltip);
 window.addEventListener("scroll", repositionActiveChartTooltip, { passive: true });
+// On narrow screens the chart scrolls sideways in its own box, and that scroll does not reach the window.
+$(".chart-scroll").addEventListener("scroll", repositionActiveChartTooltip, { passive: true });
 window.addEventListener("beforeunload", stopHotUsagePolling);
