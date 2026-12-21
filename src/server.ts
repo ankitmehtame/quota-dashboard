@@ -558,7 +558,7 @@ function queueOpenRouterHot(force: boolean): void {
   let invalidate = false;
   openRouterHotPromise = (async () => {
     if (!await openRouterUsageCollector.enabled()) {
-      invalidate = openRouterRefreshErrors.hot !== null || openRouterRefreshErrors.cold.size > 0 || openRouterGlobalRefreshFailed || openRouterGlobalColdFailedDates.size > 0;
+      invalidate = openRouterRefreshErrors.hot !== null || openRouterRefreshErrors.cold.size > 0 || openRouterGlobalRefreshFailed || openRouterGlobalColdFailedDates.size > 0 || openRouterUsageCollector.failedRefreshDates(usageTimezone).length > 0;
       openRouterRefreshErrors.hot = null; openRouterRefreshErrors.cold.clear();
       openRouterGlobalRefreshFailed = false; openRouterGlobalColdFailedDates.clear();
       openRouterUsageCollector.clearRefreshFailures(); return;
@@ -567,7 +567,8 @@ function queueOpenRouterHot(force: boolean): void {
     const range = localDateRange(2, usageTimezone);
     const results = await Promise.all(dateList(range.from, range.to).map(async (date) => {
       const result = await openRouterUsageCollector.refresh(date, usageTimezone);
-      if (!result.failed) { openRouterRefreshErrors.cold.delete(date); openRouterGlobalColdFailedDates.delete(date); }
+      if (result.failed) openRouterRefreshErrors.cold.set(date, result.error ?? "OpenRouter usage refresh failed");
+      else { openRouterRefreshErrors.cold.delete(date); openRouterGlobalColdFailedDates.delete(date); }
       return result;
     }));
     openRouterGlobalRefreshFailed = false;
@@ -587,7 +588,7 @@ async function drainOpenRouterCold(): Promise<void> {
   if (openRouterColdRunning) return;
   openRouterColdRunning = true;
   try {
-    if (!await openRouterUsageCollector.enabled()) { openRouterColdQueue.length = 0; if (openRouterRefreshErrors.cold.size || openRouterGlobalColdFailedDates.size) { openRouterRefreshErrors.cold.clear(); openRouterGlobalColdFailedDates.clear(); openRouterUsageCollector.clearRefreshFailures(); dashboardCache.clear(); } return; }
+    if (!await openRouterUsageCollector.enabled()) { openRouterColdQueue.length = 0; if (openRouterRefreshErrors.cold.size || openRouterGlobalColdFailedDates.size || openRouterUsageCollector.failedRefreshDates(usageTimezone).length) { openRouterRefreshErrors.cold.clear(); openRouterGlobalColdFailedDates.clear(); openRouterUsageCollector.clearRefreshFailures(); dashboardCache.clear(); } return; }
     for (let job = openRouterColdQueue[0]; job && !shuttingDown; job = openRouterColdQueue[0]) {
       for (const date of dateList(job.from, job.to).reverse()) {
         if (shuttingDown) break;
@@ -725,9 +726,11 @@ async function scheduleLocalColdDate(checkId: string): Promise<void> {
     oldestAttempt = Infinity;
     // Keep historical failures eligible, but reserve alternating turns for the
     // rolling window so a large failed manual range cannot monopolize backfill.
-    for (const date of openRouterRefreshErrors.cold.keys()) {
+    const failedHistoricalDates = new Set([...openRouterRefreshErrors.cold.keys(), ...openRouterUsageCollector.failedRefreshDates(usageTimezone)]);
+    for (const date of failedHistoricalDates) {
       if (date >= rolling.from && date <= newestColdDate) continue;
       if (date > newestColdDate) continue; // Hot refresh owns today and yesterday.
+      if (!openRouterRefreshErrors.cold.has(date) && !await openRouterUsageCollector.needsRefresh(date, usageTimezone).catch(() => false)) continue;
       const attempted = openRouterColdAttempts.get(date) ?? 0;
       if (attempted < oldestAttempt) { candidate = date; oldestAttempt = attempted; }
     }
@@ -735,7 +738,7 @@ async function scheduleLocalColdDate(checkId: string): Promise<void> {
     candidate = rollingCandidate && historicalCandidate ? (preferHistoricalCold ? historicalCandidate : rollingCandidate) : rollingCandidate ?? historicalCandidate;
     if (rollingCandidate && historicalCandidate) preferHistoricalCold = !preferHistoricalCold;
     if (candidate) { openRouterColdAttempts.set(candidate, Date.now()); queueOpenRouterCold(candidate, candidate); }
-    for (const date of openRouterColdAttempts.keys()) if ((date < rolling.from || date > newestColdDate) && !openRouterRefreshErrors.cold.has(date)) openRouterColdAttempts.delete(date);
+    for (const date of openRouterColdAttempts.keys()) if ((date < rolling.from || date > newestColdDate) && !failedHistoricalDates.has(date)) openRouterColdAttempts.delete(date);
   }
   const coveredDates = await usageStore.readStoredDates(localHostId, rolling.from, newestColdDate);
   // A date a revert restored is held: refilling it would bring back the usage the revert removed.

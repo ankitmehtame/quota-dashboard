@@ -45,6 +45,15 @@ export class OpenRouterUsageCollector {
     this.refreshFailures.clear();
   }
 
+  failedRefreshDates(timezone: string): string[] {
+    const prefix = `${timezone}:`;
+    const dates: string[] = [];
+    for (const key of this.refreshFailures.keys()) {
+      if (key.startsWith(prefix)) dates.push(key.slice(prefix.length));
+    }
+    return dates;
+  }
+
   private async selection(): Promise<Selection> {
     const entries = await resolveOpenRouterKeys(this.env);
     return { ...resolveOpenRouterUsageSelection(entries, this.env.OPENROUTER_USAGE_KEYS, this.env.OPENROUTER_INACTIVE_KEYS),
@@ -151,13 +160,15 @@ export class OpenRouterUsageCollector {
     return { entries, error };
   }
 
-  /** Only actively polled keys need cold backfill; unfinished or never-fetched days do. */
+  /** Only actively polled keys need cold backfill; unfinished, failed, or never-fetched days do. */
   async needsRefresh(date: string, timezone: string): Promise<boolean> {
     const selection = await this.selection();
-    if (!selection.managed) return false;
+    if (!selection.managed || !selection.active.length) return false;
     const settled = Date.parse(openRouterDayRange(date, timezone).end) + DAY_SETTLE_MS;
     // A day still in progress is the hot job's business.
     if (this.now() < settled) return false;
+    const failed = this.refreshFailures.get(`${timezone}:${date}`);
+    if (failed === null || (failed && selection.active.some((entry) => failed.has(openRouterKeyHash(entry.key!))))) return true;
     const snapshots = await Promise.all(selection.active.map((entry) => this.store.read(openRouterKeyHash(entry.key!), date, timezone).catch(() => null)));
     return snapshots.some((snapshot) => snapshot === null || Date.parse(snapshot.fetchedAt) < settled);
   }
