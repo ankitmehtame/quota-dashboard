@@ -92,7 +92,7 @@ test("parses OpenCode Console Go status meters", () => {
     [
       { name: "5h", usedPercent: 25, resetAt: "2026-12-21T05:00:00.000Z", windowSeconds: 18_000 },
       { name: "weekly", usedPercent: 33.33, resetAt: "2026-12-27T00:00:00.000Z", windowSeconds: 604_800 },
-      { name: "monthly", usedPercent: 100, resetAt: "2027-01-01T00:00:00.000Z", windowSeconds: 2_592_000 },
+      { name: "monthly", usedPercent: 100, resetAt: "2027-01-01T00:00:00.000Z", windowSeconds: 2_678_400 },
     ],
   );
 });
@@ -122,10 +122,27 @@ test("parses OpenCode Go usage API windows", () => {
     [
       { name: "5h", usedPercent: 42, resetAt: "2026-12-21T05:00:00.000Z", windowSeconds: 18_000 },
       { name: "weekly", usedPercent: 18, resetAt: "2026-12-27T00:00:00.000Z", windowSeconds: 604_800 },
-      { name: "monthly", usedPercent: 9, resetAt: "2027-01-01T00:00:00.000Z", windowSeconds: 2_592_000 },
+      { name: "monthly", usedPercent: 9, resetAt: "2027-01-01T00:00:00.000Z", windowSeconds: 2_678_400 },
     ],
   );
   assert.deepEqual(parseOpenCodeGoUsage({ usage: { rolling: { percent: "unknown", resetsAt: "2026-12-21T05:00:00Z" } } }), []);
+});
+
+test("a monthly window starts one calendar month before its reset", () => {
+  for (const [resetsAt, windowStart, days] of [
+    ["2027-01-20T15:18:07.000Z", "2026-12-20T15:18:07.000Z", 31],
+    ["2026-12-20T15:18:07.000Z", "2026-11-20T15:18:07.000Z", 30],
+    ["2027-03-20T15:18:07.000Z", "2027-02-20T15:18:07.000Z", 28],
+    ["2027-03-31T15:18:07.000Z", "2027-02-28T15:18:07.000Z", 31],
+    ["2028-03-31T15:18:07.000Z", "2028-02-29T15:18:07.000Z", 31],
+  ] as const) {
+    const [usage] = parseOpenCodeGoUsage({ usage: { monthly: { percent: 9, resetsAt } } });
+    const [status] = parseOpenCodeGoConsoleStatus({ access: { meters: { month: { usedMicroCents: 9, limitMicroCents: 100, resetsAt } } } });
+    for (const window of [usage, status]) {
+      assert.equal(window.windowStart, windowStart);
+      assert.equal(window.windowSeconds, days * 86_400);
+    }
+  }
 });
 
 test("one out-of-range reset time does not discard the other windows", () => {
