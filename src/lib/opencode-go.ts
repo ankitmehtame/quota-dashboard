@@ -206,7 +206,9 @@ function readDatabaseCredentials(databasePath: string): Promise<StoredCredential
 }
 
 /** The ChatGPT account ID of the OpenAI login OpenCode is using. Null when OpenCode uses an API key or has no such login,
- * and when its database is missing, unreadable or laid out differently. The ID stays server-side. */
+ * and when its database is missing, unreadable or laid out differently. Also null for OpenCode's "Sign in with ChatGPT"
+ * (chatgpt-token-sharing), which saves no account ID: its email is no substitute, as one person can have several
+ * accounts. The ID stays server-side. */
 export async function readOpenCodeChatGptAccountId(env: NodeJS.ProcessEnv = process.env): Promise<string | null> {
   try {
     return await withDatabaseCredentials(openCodePaths(env).databasePath, (read) => {
