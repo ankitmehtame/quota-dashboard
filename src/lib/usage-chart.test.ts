@@ -302,8 +302,12 @@ test("a thin segment under the average line's hover area keeps its own tooltip b
   assert.equal(sliver.average(), false);
   sliver.move(5, 60);
   assert.equal(sliver.average(), true);
+  // With exactly one pixel outside, the first row past the hover area already belongs to the next segment.
+  const onePixel = hoverChart({ top: 20, bottom: 100 }, 60, { top: 58, bottom: 67 });
+  onePixel.move(5, 65);
+  assert.equal(onePixel.average(), false);
   // A segment that reaches further out of the hover area can show its tooltip there, so the whole area stays with the line.
-  const thicker = hoverChart({ top: 20, bottom: 100 }, 60, { top: 58, bottom: 67 });
+  const thicker = hoverChart({ top: 20, bottom: 100 }, 60, { top: 58, bottom: 68 });
   thicker.move(5, 65);
   assert.equal(thicker.average(), true);
 });
