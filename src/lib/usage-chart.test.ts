@@ -89,8 +89,9 @@ for (const representation of ["day", "week", "month"]) {
     assert.match(html, /\$36\.72/);
     const stacks = stackGeometry(html);
     assert.equal(stacks.length, 2);
-    assert.ok(Math.abs(stacks[0].height - 36.16 / 36.72 * 100) < 1e-10);
-    assert.equal(stacks[1].height, 100);
+    // The axis runs to $40, the round value above the tallest bar.
+    assert.ok(Math.abs(stacks[0].height - 36.16 / 40 * 100) < 1e-10);
+    assert.ok(Math.abs(stacks[1].height - 36.72 / 40 * 100) < 1e-10);
     assert.ok(stacks[0].height < stacks[1].height);
     for (const stack of stacks) {
       let offset = 0;

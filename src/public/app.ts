@@ -758,6 +758,25 @@ function formatTimeRelative(time: string | number | null | undefined, now = esti
   return `${formatDateTime(timestamp, now)} (${compactDuration(now - timestamp)} ago)`;
 }
 
+/** The usage chart's scale: the smallest round step that covers `highest` in at most five intervals, and its labels
+ * from the top down. Steps are counted in cents, so they add up exactly. */
+function usageAxis(highest: number): { max: number; intervals: number; labels: string[] } {
+  if (!(highest > 0) || !Number.isFinite(highest)) return { max: 0, intervals: 4, labels: [] };
+  const intervalsOf = (step: number) => Math.ceil(highest * 100 / step - 1e-9);
+  let step = 1;
+  for (let power = 1; ; power *= 10) {
+    // Steps of 1, 2.5 and 5, then ten times those. A 2.5 step stops at four intervals, so amounts over $10 use
+    // multiples of $5 and amounts over $100 multiples of $50. Half a cent cannot be shown, so 2 cents replaces 2.5.
+    const steps: Array<[number, number]> = [[power, 5], power === 1 ? [2, 5] : [2.5 * power, 4], [5 * power, 5]];
+    const fit = steps.find(([size, limit]) => intervalsOf(size) <= limit);
+    if (fit) { step = fit[0]; break; }
+  }
+  const intervals = intervalsOf(step);
+  const digits = step % 100 === 0 ? 0 : 2;
+  const format = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", minimumFractionDigits: digits, maximumFractionDigits: digits });
+  return { max: intervals * step / 100, intervals, labels: Array.from({ length: intervals + 1 }, (_, index) => format.format((intervals - index) * step / 100)) };
+}
+
 function formatTokens(value: number | null | undefined): string {
   return (value || 0).toLocaleString();
 }
@@ -2423,8 +2442,9 @@ function renderUsage(usage: Usage, scrollMode: "newest" | "preserve" = "preserve
   const hasUsage = Boolean(selectedUsage.records?.length || selectedUsage.daily?.length);
   const buckets = hasUsage ? usageBuckets(selectedUsage, representation) : [];
   const providers = [...new Set([...enabledSources, ...(enabledSources.size > 0 ? ["shared"] : [])])];
-  const max = Math.max(...buckets.map((bucket) => bucket.costUsd), 0);
-  $("#chart-scale").innerHTML = max > 0 ? [max, max * .75, max * .5, max * .25, 0].map((value) => `<span>${money(value)}</span>`).join("") : "";
+  const axis = usageAxis(Math.max(...buckets.map((bucket) => bucket.costUsd), 0));
+  const max = axis.max;
+  $("#chart-scale").innerHTML = axis.labels.map((label) => `<span>${label}</span>`).join("");
   const dateTicks = [...new Set([0, Math.floor((buckets.length - 1) / 2), buckets.length - 1])].filter((index) => index >= 0 && index < buckets.length);
   $("#chart-dates").innerHTML = dateTicks.map((index) => `<span>${escapeHtml(formatCalendarDay(buckets[index].from, false))}</span>`).join("");
   const usageTooltip = (bucket: UsageBucket, hoveredProvider: string, segments: Array<PricingStatus & { provider: string; costUsd: number; totalTokens: number }>): string => {
@@ -2462,6 +2482,7 @@ function renderUsage(usage: Usage, scrollMode: "newest" | "preserve" = "preserve
     return `<button class="chart-column" type="button" data-bucket-index="${bucketIndex}" aria-label="${escapeHtml(label)}: ${spend(displayedTotal, bucket.missingPricing)}${bucket.missingPricing ? ", Pricing unavailable" : ""}"><div class="chart-stack" style="height:${stackHeight}%">${markup}</div></button>`;
   }).join("") + averageLine : `<div class="chart-empty">${escapeHtml(noHostsSelected ? "No usage hosts selected" : usage.error || "No usage data in this range")}</div>`;
   const chartColumnCount = chart.querySelectorAll(":scope > .chart-column").length;
+  chartScroll?.style.setProperty("--chart-intervals", String(axis.intervals));
   chartScroll?.style.setProperty("--chart-min-width", `${Math.max(1, chartColumnCount) * 15}px`);
   activeChartTooltip = null;
   bindChartTooltips(chart);

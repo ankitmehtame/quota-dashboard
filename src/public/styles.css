@@ -492,9 +492,10 @@ h2 { font-size: 22px; line-height: 1.3; letter-spacing: -.025em; font-weight: 50
 .usage-host-pill.warning .usage-host-alert:hover, .usage-host-pill.warning .usage-host-alert[aria-expanded="true"] { color: var(--orange); }
 .usage-host-pill.informational .usage-host-alert:hover, .usage-host-pill.informational .usage-host-alert[aria-expanded="true"] { color: var(--action); }
 .chart-plot { display: flex; gap: 10px; min-height: 235px; margin-top: 18px; }
-.chart-scale { flex: 0 0 48px; display: flex; flex-direction: column; justify-content: space-between; height: 185px; padding-top: 7px; color: var(--muted); font-size: 12px; text-align: right; }
+/* The labels reach half a line past the chart at both ends, so each one is centered on its gridline. */
+.chart-scale { flex: 0 0 48px; display: flex; flex-direction: column; justify-content: space-between; height: 193px; padding-top: 2px; color: var(--muted); font-size: 12px; line-height: 16px; text-align: right; }
 .chart-scroll { flex: 1; }
-.chart { height: 175px; background: repeating-linear-gradient(to top, transparent 0, transparent calc(25% - 1px), var(--line) calc(25% - 1px), var(--line) 25%); }
+.chart { height: 175px; background: repeating-linear-gradient(to top, transparent 0, transparent calc(100% / var(--chart-intervals, 4) - 1px), var(--line) calc(100% / var(--chart-intervals, 4) - 1px), var(--line) calc(100% / var(--chart-intervals, 4))); }
 .chart-average-line { position: absolute; left: 0; right: 0; bottom: var(--average-y); height: 2px; transform: translateY(1px); pointer-events: none; z-index: 2; background: repeating-linear-gradient(to right, var(--text) 0 5px, var(--bg) 5px 9px); box-shadow: 0 0 0 1px color-mix(in srgb, var(--bg) 75%, transparent); }
 .chart-axis { font-size: 12px; color: var(--muted); }
 .chart-axis span:only-child { margin-inline: auto; }
@@ -505,7 +506,7 @@ h2 { font-size: 22px; line-height: 1.3; letter-spacing: -.025em; font-weight: 50
   .chart-plot { flex: 1 1 auto; }
   .chart-scroll { display: flex; flex-direction: column; }
   .chart-scroll .chart { flex: 1 1 175px; min-height: 175px; }
-  .chart-scale { height: auto; margin-bottom: calc(25px + var(--chart-scrollbar, 0px)); }
+  .chart-scale { height: auto; margin-bottom: calc(17px + var(--chart-scrollbar, 0px)); }
 }
 .card-title { font-size: 16px; }
 .model-rank, .model-provider { font-size: 12px; }
