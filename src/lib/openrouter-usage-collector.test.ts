@@ -55,7 +55,7 @@ test("a failed or inconsistent refresh preserves the last successful snapshot, w
     f.behaviour.fail.clear();
     f.behaviour.rows.set("id-of-secret-one", []);
     assert.equal((await f.collector.refresh(DATE, "UTC")).error, null);
-    assert.deepEqual((await f.collector.read([DATE], "UTC")).entries, [{ label: "Home", records: [] }]);
+    assert.deepEqual((await f.collector.read([DATE], "UTC")).entries, [{ label: "Home", records: [], complete: true }]);
   } finally { await f.cleanup(); }
 });
 
@@ -210,6 +210,32 @@ test("a corrupt snapshot is reported while other snapshots and keys are still re
     // Corrupt data is refetched by cold backfill rather than trusted.
     f.queried.length = 0;
     assert.equal(await f.collector.needsRefresh("2026-11-11", "UTC"), true);
+    assert.equal(result.entries[0].complete, false);
+  } finally { await f.cleanup(); }
+});
+
+test("OpenRouter entry completeness tracks fetched snapshots, empty zeros, corrupt files, and inactive keys", async () => {
+  const f = await fixture({ OPENROUTER_KEY_1: "one", OPENROUTER_KEY_1_LABEL: "Home", OPENROUTER_KEY_2: "two", OPENROUTER_KEY_2_LABEL: "Home" });
+  const dates = Array.from({ length: 7 }, (_, index) => `2026-11-0${index + 1}`);
+  try {
+    await f.collector.refresh(dates[5], "UTC");
+    await f.collector.refresh(dates[6], "UTC");
+    const partial = await f.collector.read(dates, "UTC");
+    assert.equal(partial.error, null);
+    assert.equal(partial.entries[0].complete, false);
+
+    // Mark the second key inactive; remaining active key needs all seven days, including empty-record zeros.
+    f.env.OPENROUTER_INACTIVE_KEYS = "2";
+    f.behaviour.rows.set("id-of-one", []);
+    for (const date of dates.slice(0, 5)) await f.collector.refresh(date, "UTC");
+    const complete = await f.collector.read(dates, "UTC");
+    assert.equal(complete.error, null);
+    assert.equal(complete.entries[0].complete, true);
+
+    // If an active key still lacks one day while inactive key lacks all five, it stays incomplete.
+    const missingOne = await f.collector.read([...dates, "2026-11-08"], "UTC");
+    assert.equal(missingOne.error, null);
+    assert.equal(missingOne.entries[0].complete, false);
   } finally { await f.cleanup(); }
 });
 

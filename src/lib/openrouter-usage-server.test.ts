@@ -14,7 +14,7 @@ import type { UsageRecord } from "./usage.js";
 const keyIdOf = (secret: string) => createHash("sha256").update(secret).digest("hex");
 type Call = { path: string; authorization: string; body: any };
 type UsageBody = { usageSources?: Record<string, { enabled: boolean }>; usageSourceLabels?: Record<string, string>;
-  timezone: string; usage: { status: string; error: string | null; records: Array<UsageRecord & { hostId?: string }>; sourceLabels: Record<string, string>; byProvider: Array<{ provider: string; costUsd: number }> } };
+  timezone: string; usage: { status: string; error: string | null; records: Array<UsageRecord & { hostId?: string }>; sources?: Array<{ provider: string; complete?: boolean; snapshotCoverage?: boolean; error?: string | null }>; sourceLabels: Record<string, string>; byProvider: Array<{ provider: string; costUsd: number }> } };
 
 async function freePort(): Promise<number> {
   const socket = createServer();
@@ -185,6 +185,13 @@ test("server collects hot and cold OpenRouter usage per key, groups by label and
     // This harness has no ccusage, so the local host reports its own failure; OpenRouter adds none.
     assert.doesNotMatch(first.usage.error ?? "", /OpenRouter/);
     assert.ok(first.usage.records.every((record) => !("hash" in record)));
+    const sourceOf = (body: UsageBody, id: string) => body.usage.sources?.find((source) => source.provider === id);
+    assert.equal(sourceOf(first, idOf("Home"))?.snapshotCoverage, false);
+    assert.equal(sourceOf(first, idOf("Home"))?.complete, false);
+    const coveredThree = await h.api("usage?days=3") as UsageBody;
+    assert.equal(sourceOf(coveredThree, idOf("Home"))?.snapshotCoverage, false);
+    assert.equal(sourceOf(coveredThree, idOf("Home"))?.complete, true);
+    assert.equal(sourceOf(coveredThree, idOf("Work"))?.complete, true);
 
     // Repeated dashboard views use stored snapshots; they do not requery OpenRouter.
     const before = (await h.queries()).length;
@@ -211,6 +218,9 @@ test("server collects hot and cold OpenRouter usage per key, groups by label and
     const partial = await h.api("usage?days=30") as UsageBody;
     assert.equal(partial.usage.status, "partial");
     assert.match(partial.usage.error!, /One or more OpenRouter usage keys could not be refreshed$/);
+    const partialThree = await h.api("usage?days=3") as UsageBody;
+    assert.equal(sourceOf(partialThree, idOf("Home"))?.complete, false);
+    assert.equal(sourceOf(partialThree, idOf("Work"))?.complete, false);
     const partialProvider = (label: string) => partial.usage.records.filter((record) => record.provider === idOf(label));
     assert.ok(newestTwo(partialProvider("Home")).every((record) => record.costUsd === 30));
     assert.ok(partialProvider("Work").length === 3 && partialProvider("Work").every((record) => record.costUsd === 4));
@@ -225,6 +235,9 @@ test("server collects hot and cold OpenRouter usage per key, groups by label and
     await h.waitFor(async () => !/OpenRouter/.test((await h.api("usage?days=30") as UsageBody).usage.error ?? ""), "recovered error");
     const recovered = await h.api("usage?days=30") as UsageBody;
     assert.ok(recovered.usage.sourceLabels[idOf("Home")]);
+    const recoveredThree = await h.api("usage?days=3") as UsageBody;
+    assert.equal(sourceOf(recoveredThree, idOf("Home"))?.complete, true);
+    assert.equal(sourceOf(recoveredThree, idOf("Work"))?.complete, true);
     const recoveredHome = recovered.usage.records.filter((record) => record.provider === idOf("Home"));
     assert.equal(recoveredHome.length, 1, "hot days replaced by empty results; only the cold day remains");
     assert.deepEqual(newestTwo(recovered.usage.records.filter((record) => record.provider === idOf("Work"))).map((record) => record.costUsd), [5, 5]);

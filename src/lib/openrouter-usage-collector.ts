@@ -3,7 +3,7 @@ import { resolveOpenRouterKeys, resolveOpenRouterUsageSelection, type KeyConfig 
 import { OpenRouterUsageStore } from "./openrouter-usage-store.js";
 import type { UsageRecord } from "./usage.js";
 
-export type OpenRouterUsageEntry = { label: string; records: UsageRecord[] };
+export type OpenRouterUsageEntry = { label: string; records: UsageRecord[]; complete: boolean };
 export type OpenRouterRefreshResult = { attempted: number; succeeded: number; failed: number; error: string | null };
 export type OpenRouterReadResult = { entries: OpenRouterUsageEntry[]; error: string | null };
 
@@ -102,20 +102,31 @@ export class OpenRouterUsageCollector {
       return { entries: [], error: null };
     }
     let error: string | null = selection.managed && selection.incomplete ? "One or more OpenRouter usage keys are incomplete" : null;
-    const groups = new Map<string, UsageRecord[]>();
+    const groups = new Map<string, { records: UsageRecord[]; complete: boolean }>();
     await Promise.all(selection.visible.map(async (entry) => {
       const hash = openRouterKeyHash(entry.key!);
+      const active = selection.active.includes(entry);
       const records: UsageRecord[] = [];
+      let complete = true;
       for (const date of dates) {
-        try { records.push(...(await this.store.read(hash, date, timezone))?.records ?? []); }
-        catch { error = "OpenRouter usage data could not be fully read"; }
+        try {
+          const snapshot = await this.store.read(hash, date, timezone);
+          if (snapshot) records.push(...snapshot.records);
+          else if (active) complete = false;
+        } catch {
+          complete = false;
+          error = "OpenRouter usage data could not be fully read";
+        }
       }
-      const retained = records.length > 0 || (selection.managed && selection.active.includes(entry)) || await this.store.has(hash, timezone).catch(() => false);
-      if (retained) groups.set(entry.label, [...(groups.get(entry.label) ?? []), ...records]);
+      const retained = records.length > 0 || (selection.managed && active) || await this.store.has(hash, timezone).catch(() => false);
+      if (retained) {
+        const current = groups.get(entry.label);
+        groups.set(entry.label, { records: [...(current?.records ?? []), ...records], complete: (current?.complete ?? true) && complete });
+      }
     }));
     // Entry order is deterministic regardless of which reads finished first.
     const order = selection.visible.map((entry) => entry.label);
-    const entries = [...groups].sort((a, b) => order.indexOf(a[0]) - order.indexOf(b[0])).map(([label, records]) => ({ label, records: combine(records) }));
+    const entries = [...groups].sort((a, b) => order.indexOf(a[0]) - order.indexOf(b[0])).map(([label, group]) => ({ label, records: combine(group.records), complete: group.complete }));
     if (!error && selection.incomplete && entries.length) error = "One or more OpenRouter usage keys are incomplete";
     return { entries, error };
   }
