@@ -11,7 +11,7 @@ const presentation = app.slice(app.indexOf("const usageSourceNames ="), app.inde
 const pricing = app.slice(app.indexOf("function spend("), app.indexOf("function modelSpend("));
 const sourceFilter = app.slice(app.indexOf("function filterUsageBySources("), app.indexOf("function summarizeSelectedRecords("));
 
-function renderChart(days: Array<{ date: string; costs: number[]; tokens?: number[]; missingPricing?: boolean[] }>, representation = "day", providers = ["codex", "opencode", "hermes", "antigravity"], hosts: Array<{ hostId: string; status?: string; usable?: boolean; complete?: boolean }> = []): string {
+function renderChart(days: Array<{ date: string; costs: number[]; tokens?: number[]; missingPricing?: boolean[] }>, representation = "day", providers = ["codex", "opencode", "hermes", "antigravity"], hosts: Array<{ hostId: string; status?: string; usable?: boolean; complete?: boolean }> = [], page: { scale?: string; properties?: Record<string, string> } = {}): string {
   const buckets = days.map(({ date, costs, tokens, missingPricing }) => ({
     date, from: date, to: date, days: [],
     missingPricing: missingPricing?.some(Boolean) || false,
@@ -23,9 +23,11 @@ function renderChart(days: Array<{ date: string; costs: number[]; tokens?: numbe
   const elements = new Map<string, { innerHTML?: string; textContent?: string }>();
   const usage = { from: days[0].date, to: days.at(-1)!.date, daily: buckets, providers, hosts, totalCostUsd: buckets.reduce((total, bucket) => total + bucket.costUsd, 0) };
   const usableHosts = hosts.filter((host) => host.usable !== false);
+  const properties: Record<string, string> = {};
+  const scroll = { style: { setProperty: (name: string, value: string) => { properties[name] = value; } }, addEventListener() {}, scrollLeft: 0, scrollWidth: 0, clientWidth: 0, offsetHeight: 0, clientHeight: 0, parentElement: null };
   runInNewContext(`${dates}\n${presentation}\n${pricing}\n${sourceFilter}\n${renderer}\nrenderUsage(usage);`, {
     usage, state: { chartScrollLeft: 0, hostSelections: new Map(), sourceSelections: new Map() },
-    document: { querySelector: () => null, querySelectorAll: () => [] },
+    document: { querySelector: (selector: string) => selector === ".chart-scroll" ? scroll : null, querySelectorAll: () => [] },
     $: (selector: string) => {
       if (selector === "#usage-chart") return chart;
       if (!elements.has(selector)) elements.set(selector, {});
@@ -41,8 +43,10 @@ function renderChart(days: Array<{ date: string; costs: number[]; tokens?: numbe
     usageBuckets: () => buckets,
     usageBucketLabel: (bucket: { date: string }) => bucket.date,
     usageSourceNames: {}, escapeHtml: String, money: (value: number) => `$${value.toFixed(2)}`, formatTokens: String,
-    activeChartTooltip: null,
+    activeChartTooltip: null, requestAnimationFrame() {}, window: { addEventListener() {} },
   });
+  page.scale = elements.get("#chart-scale")?.innerHTML;
+  page.properties = properties;
   return chart.innerHTML;
 }
 
@@ -149,8 +153,9 @@ test("empty and token-only buckets stay finite and within their stacks", () => {
 test("today-only view retains separate provider bars", () => {
   const html = renderChart([{ date: "2026-10-05", costs: [20, 10, 0] }]);
   assert.equal([...html.matchAll(/class="chart-column today-harness"/g)].length, 2);
-  assert.match(html, /height:66\.666/);
-  assert.match(html, /height:33\.333/);
+  // Each source has its own bar, so the axis runs to $20, the tallest bar, and not to the day's $30.
+  assert.match(html, /height:100%;bottom:0/);
+  assert.match(html, /height:50%;bottom:0/);
 });
 
 test("today-only bars align to the bottom of reversed flex stacks", () => {
@@ -187,4 +192,110 @@ test("daily average line spans calendar days and stays hidden for single-day, gr
   assert.match(rule, /z-index:\s*2/);
   assert.match(rule, /repeating-linear-gradient\(to right,\s*var\(--text\)[^,]*,\s*var\(--bg\)/);
   assert.match(rule, /box-shadow:[^;]*var\(--bg\)/);
+});
+
+test("the chart draws one gridline interval for each step of its scale", () => {
+  for (const [cost, intervals] of [[12, 3], [18, 4], [42, 5]]) {
+    const page: { scale?: string; properties?: Record<string, string> } = {};
+    renderChart([{ date: "2026-10-04", costs: [cost] }, { date: "2026-10-05", costs: [1] }], "day", undefined, [], page);
+    assert.equal(page.properties!["--chart-intervals"], String(intervals));
+    assert.equal(page.scale!.match(/<span>/g)!.length, intervals + 1);
+  }
+  const styles = readFileSync(new URL("../public/styles.css", import.meta.url), "utf8");
+  const grid = [...styles.matchAll(/^\.chart \{([^}]+)\}/gm)].at(-1)![1];
+  assert.match(grid, /var\(--line\) calc\(100% \/ var\(--chart-intervals, 4\)\)\)/);
+});
+
+const tooltips = app.slice(app.indexOf("const AVERAGE_LINE_HOVER_PX"), app.indexOf("function positionQuotaTooltip("));
+
+/** A chart 100px tall with one bar and an average line, and a mouse to point at it. */
+function hoverChart(bar: { top: number; bottom: number }, lineY: number) {
+  const box = (top: number, bottom: number) => ({ getBoundingClientRect: () => ({ top, bottom, height: bottom - top }) });
+  const line = { y: lineY, getBoundingClientRect() { return { top: this.y - 1, bottom: this.y + 1, height: 2 }; } };
+  const classes = new Set<string>();
+  const averageTooltip = { name: "average" };
+  const barTooltip = { name: "bar" };
+  const enters: Array<() => void> = [];
+  const segment = {
+    querySelector: () => barTooltip,
+    addEventListener: (type: string, listener: () => void) => { if (type === "pointerenter") enters.push(listener); },
+    closest: (selector: string) => selector === ".chart-stack" ? box(bar.top, bar.bottom) : segment,
+  };
+  const chart: Record<string, any> = {
+    classList: { add: (name: string) => classes.add(name), remove: (name: string) => classes.delete(name), contains: (name: string) => classes.has(name) },
+    querySelector: (selector: string) => selector === ".chart-average-line" ? line : averageTooltip,
+    querySelectorAll: () => [segment],
+    contains: (element: unknown) => element === chart || element === segment,
+    closest: () => null,
+  };
+  const context: Record<string, any> = {
+    chart, activeChartTooltip: null, positioned: [],
+    positionChartTooltip: (_anchor: unknown, tooltip: { name: string }) => context.positioned.push(tooltip.name),
+    // The bar covers x from 0 to 10; the rest of the chart is empty.
+    document: { elementFromPoint: (x: number, y: number) => y < 0 || y > 100 ? {} : x <= 10 && y >= bar.top && y <= bar.bottom ? segment : chart },
+  };
+  runInNewContext(`${tooltips}\nbindChartTooltips(chart);`, context);
+  return {
+    line,
+    move: (x: number, y: number, pointerType = "mouse") => chart.onpointermove({ pointerType, clientX: x, clientY: y }),
+    leave: () => chart.onpointerleave(),
+    enterBar: () => enters.at(-1)!(),
+    update: () => runInNewContext("updateAverageLineTooltip(chart)", context),
+    redraw: () => { context.activeChartTooltip = null; runInNewContext("bindChartTooltips(chart)", context); },
+    average: () => classes.has("average-hover"),
+    active: () => context.activeChartTooltip?.tooltip.name ?? null,
+  };
+}
+
+test("the average line's tooltip opens on the line and gives way to the bar's off it", () => {
+  const chart = hoverChart({ top: 20, bottom: 100 }, 60);
+  chart.move(5, 80);
+  assert.equal(chart.average(), false);
+  chart.move(5, 66);
+  assert.deepEqual([chart.average(), chart.active()], [true, "average"]);
+  // Crossing onto a bar along the line keeps the average's tooltip the one that later moves with the page.
+  chart.enterBar();
+  assert.equal(chart.active(), "average");
+  chart.move(5, 67);
+  assert.deepEqual([chart.average(), chart.active()], [false, "bar"]);
+  chart.move(50, 60);
+  assert.equal(chart.average(), true);
+  chart.leave();
+  assert.deepEqual([chart.average(), chart.active()], [false, null]);
+});
+
+test("only a mouse opens the average line's tooltip", () => {
+  const chart = hoverChart({ top: 20, bottom: 100 }, 60);
+  for (const pointerType of ["touch", "pen"]) {
+    chart.move(5, 60, pointerType);
+    assert.equal(chart.average(), false);
+  }
+});
+
+test("a short bar under the average line's hover area keeps its own tooltip", () => {
+  const chart = hoverChart({ top: 96, bottom: 100 }, 95);
+  for (const y of [96, 98, 100]) {
+    chart.move(5, y);
+    assert.equal(chart.average(), false);
+  }
+  // Beside and above the bar, the line still answers.
+  chart.move(50, 98);
+  assert.equal(chart.average(), true);
+  chart.move(5, 98);
+  assert.deepEqual([chart.average(), chart.active()], [false, "bar"]);
+  chart.move(5, 92);
+  assert.equal(chart.average(), true);
+});
+
+test("the average line's tooltip follows the line when the page scrolls or the chart is redrawn under a still mouse", () => {
+  const chart = hoverChart({ top: 20, bottom: 100 }, 60);
+  chart.move(5, 60);
+  chart.redraw();
+  assert.deepEqual([chart.average(), chart.active()], [true, "average"]);
+  chart.line.y = 30;
+  chart.update();
+  assert.deepEqual([chart.average(), chart.active()], [false, "bar"]);
+  chart.line.y = 58;
+  chart.redraw();
+  assert.deepEqual([chart.average(), chart.active()], [true, "average"]);
 });
