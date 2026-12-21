@@ -1,6 +1,6 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock } from "node:test";
@@ -64,10 +64,9 @@ test("ignores malformed Codex reset credits payloads", () => {
   assert.deepEqual(parseCodexResetCredits({ credits: [{ id: 123, status: "available" }, "invalid"] }), []);
 });
 
-test("refreshes Codex credentials after an unauthorized quota response", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "quota-dashboard-codex-"));
-  const authPath = join(directory, "auth.json");
-  const originalAuthPath = process.env.CODEX_AUTH_PATH;
+test("refreshes Codex credentials after an unauthorized quota response", async (t) => {
+  const { home } = await codexHome(t);
+  const authPath = join(home, "auth.json");
   await writeFile(authPath, JSON.stringify({ auth_mode: "chatgpt", tokens: {
     access_token: "expired-access",
     refresh_token: "old-refresh",
@@ -90,33 +89,25 @@ test("refreshes Codex credentials after an unauthorized quota response", async (
     }
     return new Response(JSON.stringify({ credits: [] }), { status: 200 });
   });
-  try {
-    const result = await fetchCodex();
-    assert.equal(result.error, null);
-    assert.equal(result.windows[0].usedPercent, 12);
-    assert.equal(result.subscriptionActiveUntil, "2026-08-25T13:45:22.000Z");
-    assert.equal(requests[0].headers.authorization, "Bearer expired-access");
-    assert.equal(requests[1].headers["content-type"], "application/x-www-form-urlencoded");
-    assert.match(requests[1].body, /grant_type=refresh_token/);
-    assert.match(requests[1].body, /client_id=app_EMoamEEZ73f0CkXaXp7hrann/);
-    assert.equal(requests[2].headers.authorization, "Bearer fresh-access");
-    assert.equal(requests[2].headers.originator, "codex_cli_rs");
-    const savedAuth = JSON.parse(await readFile(authPath, "utf8"));
-    assert.equal(savedAuth.tokens.access_token, "fresh-access");
-    assert.equal(savedAuth.tokens.refresh_token, "rotated-refresh");
-    assert.equal(savedAuth.tokens.id_token, "fresh-id");
-  } finally {
-    mock.restoreAll();
-    if (originalAuthPath === undefined) delete process.env.CODEX_AUTH_PATH;
-    else process.env.CODEX_AUTH_PATH = originalAuthPath;
-    await rm(directory, { recursive: true, force: true });
-  }
+  const result = await fetchCodex();
+  assert.equal(result.error, null);
+  assert.equal(result.windows[0].usedPercent, 12);
+  assert.equal(result.subscriptionActiveUntil, "2026-08-25T13:45:22.000Z");
+  assert.equal(requests[0].headers.authorization, "Bearer expired-access");
+  assert.equal(requests[1].headers["content-type"], "application/x-www-form-urlencoded");
+  assert.match(requests[1].body, /grant_type=refresh_token/);
+  assert.match(requests[1].body, /client_id=app_EMoamEEZ73f0CkXaXp7hrann/);
+  assert.equal(requests[2].headers.authorization, "Bearer fresh-access");
+  assert.equal(requests[2].headers.originator, "codex_cli_rs");
+  const savedAuth = JSON.parse(await readFile(authPath, "utf8"));
+  assert.equal(savedAuth.tokens.access_token, "fresh-access");
+  assert.equal(savedAuth.tokens.refresh_token, "rotated-refresh");
+  assert.equal(savedAuth.tokens.id_token, "fresh-id");
 });
 
-test("fetchCodex omits unavailable renewal dates without changing quota windows", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "quota-dashboard-codex-renewal-"));
-  const authPath = join(directory, "auth.json");
-  const originalAuthPath = process.env.CODEX_AUTH_PATH;
+test("fetchCodex omits unavailable renewal dates without changing quota windows", async (t) => {
+  const { home } = await codexHome(t);
+  const authPath = join(home, "auth.json");
   await writeFile(authPath, JSON.stringify({ tokens: { access_token: "access", account_id: "account" } }));
   process.env.CODEX_AUTH_PATH = authPath;
   let renewal: unknown;
@@ -124,18 +115,11 @@ test("fetchCodex omits unavailable renewal dates without changing quota windows"
   mock.method(globalThis, "fetch", async (input: string | URL | Request) => new Response(JSON.stringify(
     String(input).endsWith("/usage") ? { ...payload, subscription_active_until: renewal } : { credits: [] },
   )));
-  try {
-    for (renewal of [undefined, null, "invalid", "2026-02-29T00:00:00Z", "2026-08-25"]) {
-      const result = await fetchCodex();
-      assert.equal(result.error, null);
-      assert.equal(result.subscriptionActiveUntil, null);
-      assert.deepEqual(result.windows, parseCodexQuota(payload));
-    }
-  } finally {
-    mock.restoreAll();
-    if (originalAuthPath === undefined) delete process.env.CODEX_AUTH_PATH;
-    else process.env.CODEX_AUTH_PATH = originalAuthPath;
-    await rm(directory, { recursive: true, force: true });
+  for (renewal of [undefined, null, "invalid", "2026-02-29T00:00:00Z", "2026-08-25"]) {
+    const result = await fetchCodex();
+    assert.equal(result.error, null);
+    assert.equal(result.subscriptionActiveUntil, null);
+    assert.deepEqual(result.windows, parseCodexQuota(payload));
   }
 });
 
@@ -184,23 +168,70 @@ test("a numbered entry for the default Codex login names it, and any other repea
   await login(".codex", "main");
   await login(".codex-work", "work");
   await symlink(join(home, ".codex-work"), join(home, "linked"));
+  await link(join(home, ".codex-work/auth.json"), join(home, "hard-link.json"));
   const accounts = await resolveCodexAccounts({
     CODEX_ACCOUNT_1_LABEL: "Personal", CODEX_ACCOUNT_1_AUTH_PATH: "~/.codex/auth.json",
     CODEX_ACCOUNT_2_LABEL: "Work", CODEX_ACCOUNT_2_AUTH_PATH: "~/.codex-work/auth.json",
     CODEX_ACCOUNT_3_LABEL: "Linked", CODEX_ACCOUNT_3_AUTH_PATH: "~/linked/auth.json",
     CODEX_ACCOUNT_4_LABEL: "Again", CODEX_ACCOUNT_4_AUTH_PATH: "~/.codex/auth.json",
+    CODEX_ACCOUNT_5_LABEL: "Hard", CODEX_ACCOUNT_5_AUTH_PATH: "~/hard-link.json",
   }, home);
-  assert.deepEqual(accounts.map(({ id, label }) => [id, label]), [["default", "Personal"], ["account-2", "Work"], ["account-3", "Linked"], ["account-4", "Again"]]);
+  assert.deepEqual(accounts.map(({ id, label }) => [id, label]), [["default", "Personal"], ["account-2", "Work"], ["account-3", "Linked"], ["account-4", "Again"], ["account-5", "Hard"]]);
   assert.equal(accounts[1].error, null);
   assert.match(accounts[2].error!, /same login file as CODEX_ACCOUNT_2_AUTH_PATH/);
   assert.match(accounts[3].error!, /same login file as the default Codex login/);
+  assert.match(accounts[4].error!, /same login file as CODEX_ACCOUNT_2_AUTH_PATH/);
 });
 
-test("the default Codex login gets no row when it is not configured and only numbered accounts are", async (t) => {
-  const { home } = await codexHome(t);
-  const numbered = { CODEX_ACCOUNT_1_AUTH_PATH: "~/.codex-work/auth.json" };
-  assert.deepEqual((await resolveCodexAccounts(numbered, home)).map(({ id }) => id), ["account-1"]);
-  assert.deepEqual((await resolveCodexAccounts({ ...numbered, CODEX_AUTH_PATH: "/set/auth.json" }, home)).map(({ id }) => id), ["default", "account-1"]);
+test("a Codex login path is opened as written, so a symlink before .. leads where the system takes it", async (t) => {
+  const { home, login } = await codexHome(t);
+  await login("real/nested", "nested");
+  await login("real", "target");
+  await login(".", "folded");
+  await symlink(join(home, "real/nested"), join(home, "link"));
+  process.env.CODEX_AUTH_PATH = `${home}/link/../auth.json`;
+  const names: Array<string | null> = [];
+  mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+    names.push(bearer(init));
+    return String(input).endsWith("/usage") ? codexUsage(12) : Response.json({ credits: [] });
+  });
+  assert.equal((await fetchCodex()).status, "ok");
+  assert.deepEqual([...new Set(names)], ["Bearer target-access"]);
+});
+
+test("the default Codex account keeps its place without a login, so its fields never become another account's", async (t) => {
+  const { login } = await codexHome(t, { CODEX_ACCOUNT_1_AUTH_PATH: "~/.codex-work/auth.json" });
+  await login(".codex-work", "work");
+  mock.method(globalThis, "fetch", async (input: string | URL | Request) => String(input).endsWith("/usage") ? codexUsage(84) : Response.json({ credits: [] }));
+  const result = await fetchCodex();
+  assert.deepEqual([result.configured, result.status, result.windows.length], [true, "partial", 0]);
+  assert.deepEqual(result.codexAccounts?.map(({ id, configured, status }) => [id, configured, status]), [["default", false, "error"], ["account-1", true, "ok"]]);
+});
+
+test("Codex errors never quote the login file's path or token", async (t) => {
+  const { home, login } = await codexHome(t, { CODEX_ACCOUNT_1_AUTH_PATH: "~/.codex-work/auth.json" });
+  await login(".codex", "main");
+  await login(".codex-work", "work");
+  mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+    if (String(input) === "https://auth.openai.com/oauth/token") {
+      // The renewed login cannot be saved once its file is a directory.
+      const file = join(home, (init!.body as URLSearchParams).get("refresh_token") === "main-refresh" ? ".codex" : ".codex-work", "auth.json");
+      await rm(file);
+      await mkdir(file);
+      return Response.json({ access_token: "SECRET" });
+    }
+    return new Response(null, { status: 401 });
+  });
+  const unsaved = await fetchCodex();
+  for (const entry of unsaved.codexAccounts!) assert.match(entry.error!, /could not be saved/);
+  assert.equal(JSON.stringify(unsaved).includes(home), false);
+  mock.restoreAll();
+  await rm(join(home, ".codex"), { recursive: true });
+  await login(".codex", "SECRET\nTOKEN");
+  mock.method(globalThis, "fetch", async (_input: string | URL | Request, init?: RequestInit) => { new Headers(init?.headers); return new Response(null, { status: 500 }); });
+  const malformed = await fetchCodex();
+  assert.equal(malformed.error, "Codex quota request failed");
+  assert.doesNotMatch(JSON.stringify(malformed), /SECRET|TOKEN/);
 });
 
 test("Codex is configured when any account has a login", async (t) => {
@@ -246,7 +277,7 @@ test("several Codex accounts are fetched with their own logins and renewed into 
   assert.doesNotMatch(JSON.stringify(result), /-fresh|-rotated|auth\.json/);
 });
 
-test("a failing Codex account does not hide the others or lend its place to them", async (t) => {
+test("a failing Codex account does not hide the others or lend it their measurements", async (t) => {
   const { login } = await codexHome(t, { CODEX_ACCOUNT_1_LABEL: "Work", CODEX_ACCOUNT_1_AUTH_PATH: "~/.codex-work/auth.json" });
   await login(".codex", "main");
   await login(".codex-work", "work");
