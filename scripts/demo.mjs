@@ -30,7 +30,7 @@ const window = (name, usedPercent, hours, elapsed) => ({ name, usedPercent, rese
 // Two Codex accounts. The provider's own fields repeat the first one, as the server sends them.
 const codexAccounts = [
   { id: 'default', label: 'Personal', configured: true, status: 'ok', error: null, fetchedAt: now(), windows: [window('5-hour', 67, 1, 4), window('weekly', 31, 102, 66)], planType: 'Plus', resetCredits: [{ id: 'demo-reset', title: 'Full reset', expiresAt: at(30) }, { id: 'demo-reset-later', title: 'Full reset', expiresAt: at(400) }] },
-  { id: 'account-1', label: 'Work', configured: true, status: 'ok', error: null, fetchedAt: now(), windows: [window('5-hour', 12, 3, 2), window('weekly', 88, 41, 127)], planType: 'Pro', resetCredits: [] },
+  { id: 'account-1', label: 'Work', inUseByOpenCode: true, configured: true, status: 'ok', error: null, fetchedAt: now(), windows: [window('5-hour', 12, 3, 2), window('weekly', 88, 41, 127)], planType: 'Pro', resetCredits: [] },
 ];
 const quotas = {
   claude: { windows: [window('5-hour', 24, 3, 2), window('weekly', 42, 70, 98), window('Fable (Weekly)', 18, 70, 98)], planType: 'Max' },

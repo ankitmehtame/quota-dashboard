@@ -5,7 +5,7 @@ import { fetchClaude, resolveClaudeCredentials } from "./claude.js";
 import { fetchGrok, resolveGrokCredentials } from "./grok.js";
 import { fetchAntigravity, isAgyInstalled } from "./antigravity.js";
 import { fetchOpenRouter, resolveOpenRouterKeys, selectOpenRouterKeys, filterInactiveOpenRouterKeys } from "./openrouter.js";
-import { fetchOpenCodeGo, resolveOpenCodeGoCredentials } from "./opencode-go.js";
+import { fetchOpenCodeGo, readOpenCodeChatGptAccountId, resolveOpenCodeGoCredentials } from "./opencode-go.js";
 export { fetchClaude, resolveClaudeCredentials, parseClaudeQuota, parseClaudeResetCredits, parseRetryAfter } from "./claude.js";
 export { fetchGrok, resolveGrokCredentials, parseGrokQuota } from "./grok.js";
 export { fetchOpenCodeGo, resolveOpenCodeGoCredentials, parseOpenCodeGoConsoleStatus, parseOpenCodeGoUsage } from "./opencode-go.js";
@@ -238,6 +238,20 @@ async function renewCodexLogin(path: string, auth: unknown, tokens: JsonObject, 
   return { accessToken, accountId };
 }
 
+/** Which listed account OpenCode is using, if that is certain. The IDs compared here never leave the server. */
+async function findOpenCodeAccount(accounts: CodexAccount[]): Promise<{ index: number; unlisted: boolean }> {
+  const unknown = { index: -1, unlisted: false };
+  const active = await readOpenCodeChatGptAccountId();
+  if (!active) return unknown;
+  const ids = await Promise.all(accounts.map(async (account) => account.error ? null
+    : nonEmptyString(objectValue(objectValue(await readJson(account.path)).tokens).account_id)?.trim() ?? null));
+  const matches = ids.flatMap((id, index) => id === active ? [index] : []);
+  // People in one workspace may share an ID, so two matches do not say which account it is.
+  if (matches.length) return matches.length === 1 ? { index: matches[0], unlisted: false } : unknown;
+  // A row without a readable login could be the account OpenCode uses, so only a full set of IDs rules every row out.
+  return { index: -1, unlisted: ids.every((id) => id !== null) };
+}
+
 /** One account's result is the provider's own. Several are listed in codexAccounts. The provider then keeps the default
  * account's measurements even when it fails, so an API client never reads another account's quota as its own. Its
  * configured and status cover every account, and its error is the default account's own message or, when only others
@@ -247,13 +261,16 @@ export async function fetchCodex(): Promise<ProviderResult> {
   const results = await Promise.all(accounts.map((account) => account.error ? result(false, [], account.error) : fetchCodexAccount(account.path)));
   const [first] = results;
   if (results.length === 1) return first;
+  const openCode = await findOpenCodeAccount(accounts);
   const working = results.filter((entry) => entry.status === "ok").length;
   return {
     ...first,
     configured: results.some((entry) => entry.configured),
     status: working === results.length ? "ok" : working ? "partial" : "error",
     error: first.error ?? (working < results.length ? "One or more Codex accounts need attention" : null),
-    codexAccounts: results.map((entry, index) => ({ ...entry, id: accounts[index].id, label: accounts[index].label })),
+    codexAccounts: results.map((entry, index) => ({ ...entry, id: accounts[index].id, label: accounts[index].label,
+      ...(index === openCode.index ? { inUseByOpenCode: true as const } : {}) })),
+    ...(openCode.unlisted ? { openCodeAccountUnlisted: true as const } : {}),
   };
 }
 

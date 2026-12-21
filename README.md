@@ -263,6 +263,17 @@ several accounts. The provider-level windows, plan, renewal date and reset credi
 default account's, even when it fails. `configured` and `status` cover all accounts: `status`
 is `partial` when only some could be read. `error` is the default account's message if it
 failed, or a general one if only others did.
+
+A small OpenCode icon marks the account OpenCode is using; hover over it or tap it for
+details. The dashboard compares the account ID of the OpenAI login selected in OpenCode v2's
+database with the ID in each Codex login file. It opens the database read-only and never uses
+or renews the login there. A switch in OpenCode shows at the next quota read. If OpenCode is
+using an account that is not listed, a note under the Codex rows says so. There is no icon or
+note if the database cannot be read, or if several listed accounts have the same ID. The icon
+is not about Codex CLI, which has its own login. In the API, the account has
+`inUseByOpenCode: true`, or the Codex quota has `openCodeAccountUnlisted: true`. Account IDs
+are never sent.
+
 Usage charts do not separate accounts, because `ccusage` does not report which one was used.
 
 ### OpenRouter per-key usage
