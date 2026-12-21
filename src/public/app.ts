@@ -2102,22 +2102,32 @@ function usageBucketLabel(bucket: UsageBucket, representation: ConcreteRepresent
   return representation === "day" ? formatCalendarDay(bucket.date) : compactUsageDateRange(bucket.from, bucket.to);
 }
 
-function todaySpend(usage: Usage, hosts: UsageHost[], usableHosts: UsageHost[], selectedHostIds: Set<string>): PricingStatus & { amount: number; known: boolean; partial: boolean } {
+function todaySpend(
+  usage: Usage,
+  hosts: UsageHost[],
+  usableHosts: UsageHost[],
+  selectedHostIds: Set<string>,
+  coverage?: { complete: boolean; usesSnapshotCoverage: boolean },
+): PricingStatus & { amount: number; known: boolean; partial: boolean } {
   if (usage.providers?.length === 0) return { amount: 0, known: true, partial: false };
+  const noHostsSelected = usableHosts.length > 0 && selectedHostIds.size === 0;
+  const resolvedCoverage = coverage ?? (typeof usageRangeCoverage === "function" ? usageRangeCoverage(usage, hosts, selectedHostIds, noHostsSelected) : null);
+  const nonSnapshotComplete = Boolean(resolvedCoverage && !resolvedCoverage.usesSnapshotCoverage && resolvedCoverage.complete);
   // An explicit empty selection is a valid zero. No usable hosts means there
-  // is no trustworthy source from which to infer a zero.
-  if (!usableHosts.length) return { amount: 0, known: false, partial: false };
-  if (!selectedHostIds.size) return { amount: 0, known: true, partial: false };
+  // is no trustworthy source from which to infer a zero, unless the selected
+  // non-snapshot sources are complete on their own.
+  if (!usableHosts.length && !nonSnapshotComplete) return { amount: 0, known: false, partial: false };
+  if (noHostsSelected) return { amount: 0, known: true, partial: false };
   if (!usage.records || !usage.to) return { amount: 0, known: false, partial: false };
   const selectedHosts = hosts.filter((host) => selectedHostIds.has(host.hostId));
   const records = recordsForHosts(usage, selectedHostIds);
   const currentRecords = records.filter((record) => record.date === usage.to);
-  const hasTrustworthyAmount = selectedHosts.some(hostHealthy) || currentRecords.length > 0;
+  const hasTrustworthyAmount = nonSnapshotComplete || selectedHosts.some(hostHealthy) || currentRecords.length > 0;
   return {
     amount: currentRecords.reduce((total, record) => total + record.costUsd, 0),
     missingPricing: currentRecords.some((record) => record.missingPricing),
     known: hasTrustworthyAmount,
-    partial: hasTrustworthyAmount && selectedHosts.some((host) => !hostHealthy(host)),
+    partial: hasTrustworthyAmount && !nonSnapshotComplete && selectedHosts.some((host) => !hostHealthy(host)),
   };
 }
 
@@ -2140,7 +2150,7 @@ function renderSpendMetrics(usage: Usage, hosts: UsageHost[], usableHosts: Usage
   const todayMetric = $("#today-metric") as HTMLElement;
   todayMetric.hidden = state.range === "today";
   if (todayMetric.hidden) return;
-  const today = todaySpend(usage, hosts, usableHosts, selectedHostIds);
+  const today = todaySpend(usage, hosts, usableHosts, selectedHostIds, coverage);
   $("#today-total").textContent = spend(today.known ? today.amount : Number.NaN, today.missingPricing);
   $("#today-caption").textContent = `Today so far${today.partial ? " · partial" : ""}`;
 }

@@ -293,3 +293,42 @@ test("concurrent refreshes of one day share a single upstream query", async () =
     assert.equal(f.queried.length, 2);
   } finally { await f.cleanup(); }
 });
+
+test("hot refresh failure on a settled date remains eligible for cold retry after midnight rollover", async () => {
+  let now = Date.parse("2026-11-11T12:00:00Z");
+  const f = await fixture({
+    OPENROUTER_KEY_1: "home-key", OPENROUTER_KEY_1_LABEL: "Home",
+    OPENROUTER_KEY_2: "work-key", OPENROUTER_KEY_2_LABEL: "Work",
+  }, { now: () => now });
+  try {
+    await f.collector.refresh("2026-11-10", "UTC");
+    await f.collector.refresh("2026-11-11", "UTC");
+    now = Date.parse("2026-11-11T23:55:00Z");
+    f.behaviour.fail.add("id-of-work-key");
+    assert.equal((await f.collector.refresh("2026-11-10", "UTC")).failed, 1);
+    assert.equal((await f.collector.refresh("2026-11-11", "UTC")).failed, 1);
+
+    now = Date.parse("2026-11-12T00:05:00Z");
+    f.behaviour.fail.clear();
+    assert.equal((await f.collector.refresh("2026-11-11", "UTC")).failed, 0);
+    assert.equal((await f.collector.refresh("2026-11-12", "UTC")).failed, 0);
+
+    const rolled = await f.collector.read(["2026-11-10", "2026-11-11", "2026-11-12"], "UTC");
+    assert.equal(rolled.entries.find((entry) => entry.label === "Home")?.complete, true);
+    assert.equal(rolled.entries.find((entry) => entry.label === "Work")?.complete, false);
+    assert.equal(await f.collector.needsRefresh("2026-11-10", "UTC"), true);
+    assert.deepEqual(f.collector.failedRefreshDates("UTC"), ["2026-11-10"]);
+
+    assert.equal((await f.collector.refresh("2026-11-10", "UTC")).failed, 0);
+    assert.equal(await f.collector.needsRefresh("2026-11-10", "UTC"), false);
+    assert.deepEqual(f.collector.failedRefreshDates("UTC"), []);
+    const recovered = await f.collector.read(["2026-11-10", "2026-11-11", "2026-11-12"], "UTC");
+    assert.equal(recovered.entries.find((entry) => entry.label === "Work")?.complete, true);
+
+    // Deactivating the failed key suppresses cold retry on the settled date.
+    f.behaviour.fail.add("id-of-work-key");
+    assert.equal((await f.collector.refresh("2026-11-10", "UTC")).failed, 1);
+    f.env.OPENROUTER_INACTIVE_KEYS = "2";
+    assert.equal(await f.collector.needsRefresh("2026-11-10", "UTC"), false);
+  } finally { await f.cleanup(); }
+});

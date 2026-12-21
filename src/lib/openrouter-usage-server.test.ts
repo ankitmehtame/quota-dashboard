@@ -420,6 +420,37 @@ test("a successful hot refresh clears a cold failure for the same hot date", { t
   } finally { await h.cleanup(); }
 });
 
+test("cold scheduler retries a failed refresh on an already settled cold date and restores label completeness", { timeout: 25_000 }, async () => {
+  const workKey = keyIdOf("WORK_KEY");
+  const settled = localDate(2, "UTC");
+  const h = await harness({
+    USAGE_TIMEZONE: "UTC", CCUSAGE_DAYS: "3", CCUSAGE_COLD_INTERVAL_MS: "200",
+    OPENROUTER_KEY_1: "HOME_KEY", OPENROUTER_KEY_1_LABEL: "Home",
+    OPENROUTER_KEY_2: "WORK_KEY", OPENROUTER_KEY_2_LABEL: "Work",
+  }, ["codex"]);
+  const idOf = (body: UsageBody, label: string) => Object.entries(body.usage.sourceLabels).find(([, value]) => value === label)![0];
+  const completeOf = (body: UsageBody, label: string) => body.usage.sources?.find((source) => source.provider === idOf(body, label))?.complete;
+  try {
+    await h.start;
+    await h.waitFor(async () => (await h.queries()).filter((call) => call.body.time_range.start.slice(0, 10) === settled).length >= 2, "initial settled cold queries");
+    await h.setRows({ [`${workKey}:${settled}`]: { status: 500 } });
+    await h.api("usage/cold", "POST", { from: settled, to: settled });
+    await h.waitFor(async () => {
+      const body = await h.api("usage?days=3") as UsageBody;
+      return /OpenRouter usage keys could not be refreshed/.test(body.usage.error ?? "")
+        && completeOf(body, "Home") === true && completeOf(body, "Work") === false;
+    }, "partial settled cold failure");
+    const count = (await h.queries()).filter((call) => call.body.time_range.start.slice(0, 10) === settled).length;
+    await h.setRows({});
+    await h.waitFor(async () => (await h.queries()).filter((call) => call.body.time_range.start.slice(0, 10) === settled).length > count, "automatic settled cold retry");
+    await h.waitFor(async () => {
+      const body = await h.api("usage?days=3") as UsageBody;
+      return !/OpenRouter/.test(body.usage.error ?? "")
+        && completeOf(body, "Home") === true && completeOf(body, "Work") === true;
+    }, "settled cold recovery");
+  } finally { await h.cleanup(); }
+});
+
 test("disabled analytics does not invalidate a cached dashboard during usage polls", { timeout: 25_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), "quota-healthy-ccusage-"));
   const binary = join(root, "ccusage");

@@ -329,6 +329,8 @@ test("OpenRouter-only ranges keep daily average and chart line when ccusage snap
   assert.equal(openRouterOnly("#usage-total").textContent, "$42.00");
   assert.equal(openRouterOnly("#usage-average").hidden, false);
   assert.equal(openRouterOnly("#usage-average-value").textContent, "$6.00");
+  assert.equal(openRouterOnly("#today-total").textContent, "$6.00");
+  assert.equal(openRouterOnly("#today-caption").textContent, "Today so far");
   assert.match(openRouterOnly("#usage-chart").innerHTML, /chart-average-line/);
 
   const mixedUsage = {
@@ -417,7 +419,23 @@ test("OpenRouter-only ranges keep daily average and chart line when ccusage snap
   assert.equal(coveredZero("#usage-total").textContent, "$0.00");
   assert.equal(coveredZero("#usage-average").hidden, false);
   assert.equal(coveredZero("#usage-average-value").textContent, "$0.00");
+  assert.equal(coveredZero("#today-total").textContent, "$0.00");
+  assert.equal(coveredZero("#today-caption").textContent, "Today so far");
   assert.doesNotMatch(coveredZero("#usage-chart").innerHTML, /chart-average-line/);
+
+  const coveredZeroNoUsableHost = render({
+    records: [],
+    from: "2026-10-03", to: "2026-10-09",
+    providers: [openRouterId],
+    sources: [{ provider: openRouterId, complete: true, snapshotCoverage: false }],
+    sourceLabels: { [openRouterId]: "Home" },
+    hosts: [{ hostId: "local", status: "error", usable: false, complete: false }],
+  });
+  assert.equal(coveredZeroNoUsableHost("#usage-total").textContent, "$0.00");
+  assert.equal(coveredZeroNoUsableHost("#usage-average").hidden, false);
+  assert.equal(coveredZeroNoUsableHost("#usage-average-value").textContent, "$0.00");
+  assert.equal(coveredZeroNoUsableHost("#today-total").textContent, "$0.00");
+  assert.equal(coveredZeroNoUsableHost("#today-caption").textContent, "Today so far");
 
   const uncoveredZero = render({
     records: [],
@@ -429,6 +447,7 @@ test("OpenRouter-only ranges keep daily average and chart line when ccusage snap
   });
   assert.equal(uncoveredZero("#usage-total").textContent, "—");
   assert.equal(uncoveredZero("#usage-average").hidden, true);
+  assert.equal(uncoveredZero("#today-total").textContent, "—");
   assert.doesNotMatch(uncoveredZero("#usage-chart").innerHTML, /chart-average-line/);
 });
 
