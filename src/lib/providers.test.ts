@@ -250,6 +250,37 @@ test("a Codex login that changed during its renewal is read from the same file, 
   assert.equal((await saved(".codex-work")).refresh_token, "newer-refresh");
 });
 
+test("a Codex login file replaced by a link to another account during its renewal does not renew that account's login too", async (t) => {
+  const { home, login } = await codexHome(t, { CODEX_ACCOUNT_1_AUTH_PATH: "~/.codex-work/auth.json" });
+  await login(".codex", "main");
+  await login(".codex-work", "work");
+  const renewals: string[] = [];
+  // The default account's renewal stays open until the other account has tried the login it now leads to.
+  let triedMain = 0;
+  let readAgain = () => {};
+  const secondRead = new Promise<void>((resolve) => { readAgain = resolve; });
+  mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+    if (String(input) === "https://auth.openai.com/oauth/token") {
+      const token = (init?.body as URLSearchParams).get("refresh_token")!;
+      renewals.push(token);
+      if (token === "work-refresh") {
+        await rm(join(home, ".codex-work/auth.json"));
+        await symlink(join(home, ".codex/auth.json"), join(home, ".codex-work/auth.json"));
+        return new Response(null, { status: 401 });
+      }
+      await secondRead;
+      return Response.json({ access_token: "main-fresh", refresh_token: "main-rotated" });
+    }
+    if (bearer(init) === "Bearer main-access" && ++triedMain === 2) setTimeout(readAgain, 50);
+    if (bearer(init) !== "Bearer main-fresh") return new Response(null, { status: 401 });
+    return String(input).endsWith("/usage") ? codexUsage(12) : Response.json({ credits: [] });
+  });
+  const { codexAccounts } = await fetchCodex();
+  assert.deepEqual(renewals.sort(), ["main-refresh", "work-refresh"]);
+  assert.equal(codexAccounts![0].windows[0].usedPercent, 12);
+  assert.match(codexAccounts![1].error!, /changed while it was read/);
+});
+
 test("the default Codex account keeps its place without a login, so its fields never become another account's", async (t) => {
   const { login } = await codexHome(t, { CODEX_ACCOUNT_1_AUTH_PATH: "~/.codex-work/auth.json" });
   await login(".codex-work", "work");
@@ -314,16 +345,19 @@ test("a sign-in or logout during a Codex renewal is kept, and the quota shown is
   await login(".codex", "old");
   meanwhile = async () => {};
   assert.match((await fetchCodex()).error!, /run codex login again/);
+  // A renewal that kept the refresh token is newer too.
+  meanwhile = () => writeFile(file, JSON.stringify({ tokens: { access_token: "new-access", refresh_token: "old-refresh", account_id: "old" } }));
+  assert.equal((await fetchCodex()).windows[0].usedPercent, 12);
   refused = false;
-  // A file that changes at every attempt ends in an error rather than in endless retries.
+  // The login read again is not renewed as well, so a file that keeps changing ends in an error.
   await login(".codex", "old");
   let changes = 0;
   meanwhile = async () => {
     changes++;
     await writeFile(file, JSON.stringify({ tokens: { access_token: "old-access", refresh_token: `changed-${changes}`, account_id: "old" } }));
   };
-  assert.match((await fetchCodex()).error!, /keeps changing/);
-  assert.equal(changes, 2);
+  assert.match((await fetchCodex()).error!, /changed while it was read/);
+  assert.equal(changes, 1);
 });
 
 test("Codex is configured when any account has a login", async (t) => {
