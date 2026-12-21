@@ -115,11 +115,12 @@ for (const representation of ["day", "week", "month"]) {
     };
     runInNewContext(`${presentation}\n${formatting}\n${dates}\n${rendering}\nrenderUsage(usage);`, context);
     assert.equal(get("#usage-total").textContent, "$1.75");
+    assert.equal(get("#usage-average").hidden, true);
     assert.equal(get("#today-total").textContent, "$1.75");
     assert.equal(get("#pricing-status").hidden, true);
     assert.match(get("#models-list").innerHTML, /nemotron-3-nano-30b-a3b:free.*\$0\.00/);
     assert.doesNotMatch(get("#models-list").innerHTML, /Pricing unavailable/);
-    assert.doesNotMatch(get("#usage-chart").innerHTML, /Pricing unavailable|\$[\d.]+\+/);
+    assert.doesNotMatch(get("#usage-chart").innerHTML, /Pricing unavailable|\$[\d.]+\+|chart-average-line/);
     runInNewContext(`openUsageDetails(usageBuckets(summarizeSelectedRecords(usage.records), "${representation}")[0], "${representation}");`, context);
     assert.doesNotMatch(get("#day-details-content").innerHTML, /Pricing unavailable|\$[\d.]+\+/);
   });
@@ -140,6 +141,8 @@ for (const representation of ["day", "week", "month"]) {
     };
     runInNewContext(`${presentation}\n${formatting}\n${dates}\n${rendering}\nrenderUsage(usage);`, context);
     assert.equal(get("#usage-total").textContent, "$1.75+");
+    assert.equal(get("#usage-average").hidden, false);
+    assert.equal(get("#usage-average-value").textContent, "$0.88+");
     assert.equal(get("#today-total").textContent, "$0.00+");
     assert.equal(get("#pricing-status").hidden, false);
     assert.match(get("#pricing-status").textContent, /reported costs only/);
@@ -147,6 +150,8 @@ for (const representation of ["day", "week", "month"]) {
     assert.match(get("#models-list").innerHTML, /free.*\$0\.00/);
     assert.match(get("#usage-chart").innerHTML, /aria-label="[^"]*\+, Pricing unavailable/);
     assert.match(get("#usage-chart").innerHTML, representation === "day" ? /\$0\.00\+.*Pricing unavailable/ : /\$1\.75\+.*Pricing unavailable/);
+    if (representation === "day") assert.match(get("#usage-chart").innerHTML, /class="chart-average-line" style="--average-y:50%"/);
+    else assert.doesNotMatch(get("#usage-chart").innerHTML, /chart-average-line/);
     runInNewContext(`openUsageDetails(usageBuckets(filterUsageByHosts(usage, new Set(["priced", "unpriced"])), "${representation}").at(-1), "${representation}");`, context);
     assert.match(get("#day-details-summary").innerHTML, representation === "day" ? /\$0\.00\+/ : /\$1\.75\+/);
     assert.match(get("#day-details-content").innerHTML, /unknown-price.*Pricing unavailable/);
@@ -156,11 +161,14 @@ for (const representation of ["day", "week", "month"]) {
     runInNewContext("renderUsage(usage);", context);
     assert.equal(get("#pricing-status").hidden, true);
     assert.equal(get("#usage-total").textContent, "$1.75");
+    assert.equal(get("#usage-average-value").textContent, "$0.88");
     assert.equal(get("#today-total").textContent, "$0.00");
     assert.doesNotMatch(get("#models-list").innerHTML, /Pricing unavailable/);
     state.hostSelections.set("priced", false);
     runInNewContext("renderUsage(usage);", context);
     assert.equal(get("#usage-total").textContent, "$0.00");
+    assert.equal(get("#usage-average-value").textContent, "$0.00");
+    assert.doesNotMatch(get("#usage-chart").innerHTML, /chart-average-line/);
     assert.equal(get("#pricing-status").hidden, true);
   });
 }
@@ -186,4 +194,37 @@ test("usage details list providers by shown spend, highest first, with token cou
   // 0.1 + 0.2 sums just above 0.3, but both show $0.30, so tokens decide.
   // 0.145 shows as $0.15, so it sorts above $0.14 despite fewer tokens.
   assert.deepEqual(totals, ["$6.00 · 20 tokens", "$1.00 · 50 tokens", "$1.00 · 10 tokens", "$1.00 · 5 tokens", "$0.30 · 9 tokens", "$0.30 · 2 tokens", "$0.15 · 5 tokens", "$0.14 · 10 tokens"]);
+});
+
+test("daily average hides for single-day calendar presets and unknown multi-day totals", () => {
+  const render = (usage: unknown, range: string) => {
+    const elements = new Map<string, { textContent: string; innerHTML: string; hidden: boolean }>();
+    const get = (selector: string) => {
+      if (!elements.has(selector)) elements.set(selector, { textContent: "", innerHTML: "", hidden: false });
+      return elements.get(selector)!;
+    };
+    const context = {
+      usage, state: { range, modelsRange: "selected", representation: "day", days: 1, chartScrollLeft: 0, hostSelections: new Map(), sourceSelections: new Map() },
+      document: { querySelector: () => null, querySelectorAll: () => [] },
+      $: (selector: string) => Object.assign(get(selector), { querySelectorAll: () => [], setAttribute() {}, classList: { add() {} }, showModal() {} }),
+      escapeHtml: String, closeHostStatusPopover() {}, bindChartTooltips() {}, activeChartTooltip: null, activeQuotaTooltip: null, activeModelDetails: null,
+    };
+    runInNewContext(`${presentation}\n${formatting}\n${dates}\n${rendering}\nrenderUsage(usage);`, context);
+    return get;
+  };
+  const singleDay = render({
+    records: parseCcusage({ daily: [{ date: "2026-10-01", agent: "codex", modelBreakdowns: [{ modelName: "paid", cost: 4, inputTokens: 10 }] }] }).map((record) => ({ ...record, hostId: "local" })),
+    from: "2026-10-01", to: "2026-10-01", providers: ["codex"], hosts: [{ hostId: "local", status: "ok", usable: true }],
+  }, "calendar-month");
+  assert.equal(singleDay("#usage-total").textContent, "$4.00");
+  assert.equal(singleDay("#usage-total-caption").textContent, "This month");
+  assert.equal(singleDay("#usage-average").hidden, true);
+  assert.doesNotMatch(singleDay("#usage-chart").innerHTML, /chart-average-line/);
+
+  const unknown = render({
+    records: [], from: "2026-10-08", to: "2026-10-09", providers: ["codex"], hosts: [{ hostId: "offline", status: "error", usable: true }],
+  }, "relative-7");
+  assert.equal(unknown("#usage-total").textContent, "—");
+  assert.equal(unknown("#usage-average").hidden, true);
+  assert.doesNotMatch(unknown("#usage-chart").innerHTML, /chart-average-line/);
 });

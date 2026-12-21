@@ -158,3 +158,21 @@ test("today-only bars align to the bottom of reversed flex stacks", () => {
   const alignment = [...stackRules.matchAll(/justify-content:\s*([^;]+)/g)].at(-1)?.[1];
   assert.equal(alignment, "flex-start");
 });
+
+test("daily average line spans calendar days and stays hidden for single-day, grouped, and zero charts", () => {
+  const gapSpan = renderChart([
+    { date: "2026-10-01", costs: [10] },
+    { date: "2026-10-04", costs: [2] },
+  ]);
+  assert.match(gapSpan, /<div class="chart-average-line" style="--average-y:30%" aria-hidden="true"><\/div>/);
+  assert.doesNotMatch(renderChart([{ date: "2026-10-04", costs: [10] }]), /chart-average-line/);
+  assert.doesNotMatch(renderChart([{ date: "2026-10-01", costs: [10] }, { date: "2026-10-04", costs: [2] }], "week"), /chart-average-line/);
+  assert.doesNotMatch(renderChart([{ date: "2026-10-01", costs: [10] }, { date: "2026-10-04", costs: [2] }], "month"), /chart-average-line/);
+  assert.doesNotMatch(renderChart([{ date: "2026-10-04", costs: [0] }, { date: "2026-10-05", costs: [0] }]), /chart-average-line/);
+
+  const styles = readFileSync(new URL("../public/styles.css", import.meta.url), "utf8");
+  const rule = styles.match(/\.chart-average-line\s*\{([^}]+)\}/)?.[1] ?? "";
+  assert.match(rule, /bottom:\s*var\(--average-y\)/);
+  assert.match(rule, /pointer-events:\s*none/);
+  assert.match(rule, /z-index:\s*2/);
+});

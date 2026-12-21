@@ -511,6 +511,13 @@ function calendarDate(value: string | undefined): Date | null {
   return date.getUTCFullYear() === Number(match[1]) && date.getUTCMonth() === Number(match[2]) - 1 && date.getUTCDate() === Number(match[3]) ? date : null;
 }
 
+function usageRangeDayCount(from: string | undefined, to: string | undefined): number {
+  const start = calendarDate(from);
+  const end = calendarDate(to);
+  if (!start || !end || start > end) return 0;
+  return Math.round((end.getTime() - start.getTime()) / 86_400_000) + 1;
+}
+
 function compactUsageDateRange(from: string | undefined, to: string | undefined): string {
   const start = localApiDate(from);
   const end = localApiDate(to);
@@ -2072,8 +2079,12 @@ function renderSpendMetrics(usage: Usage, hosts: UsageHost[], usableHosts: Usage
   const selectedHosts = hosts.filter((host) => selectedHostIds.has(host.hostId));
   const periodKnown = usage.providers?.length === 0 || noHostsSelected || Boolean(selectedUsage.records?.length) || selectedHosts.some(hostHealthy);
   const periodAmount = selectedUsage.totalCostUsd;
+  const dayCount = usageRangeDayCount(usage.from, usage.to);
+  const showAverage = dayCount > 1 && periodKnown && Number.isFinite(periodAmount);
   $("#usage-total").textContent = spend(periodKnown ? periodAmount : Number.NaN, selectedUsage.missingPricing);
-  $("#usage-total-caption").textContent = `Estimated spend · ${usagePresetLabel(state.range)}`;
+  ($("#usage-average") as HTMLElement).hidden = !showAverage;
+  if (showAverage) $("#usage-average-value").textContent = spend(periodAmount / dayCount, selectedUsage.missingPricing);
+  $("#usage-total-caption").textContent = usagePresetLabel(state.range);
   $("#usage-total-date").textContent = dateRange;
 
   const todayMetric = $("#today-metric") as HTMLElement;
@@ -2289,6 +2300,14 @@ function renderUsage(usage: Usage, scrollMode: "newest" | "preserve" = "preserve
   };
   const renderSegment = (bucket: UsageBucket, segment: PricingStatus & { provider: string; costUsd: number; totalTokens: number }, segments: Array<PricingStatus & { provider: string; costUsd: number; totalTokens: number }>, height: number) => { return `<div class="chart-segment" data-tool="${escapeHtml(toolId(segment.provider))}" style="--tool-color:${toolColorValue(segment.provider)};flex:${height} 1 0%">${usageTooltip(bucket, segment.provider, segments)}</div>`; };
   const todayOnly = selectedUsage.from === selectedUsage.to;
+  const dayCount = usageRangeDayCount(selectedUsage.from, selectedUsage.to);
+  const dailyTotal = Number.isFinite(selectedUsage.totalCostUsd)
+    ? selectedUsage.totalCostUsd
+    : buckets.reduce((total, bucket) => total + bucket.costUsd, 0);
+  const showAverageLine = !todayOnly && representation === "day" && dayCount > 1 && max > 0 && Number.isFinite(dailyTotal) && buckets.length > 0;
+  const averageLine = showAverageLine
+    ? `<div class="chart-average-line" style="--average-y:${Math.min(100, Math.max(0, (dailyTotal / dayCount / max) * 100))}%" aria-hidden="true"></div>`
+    : "";
   const chartScroll = document.querySelector<HTMLElement>(".chart-scroll");
   chart.innerHTML = buckets.length ? buckets.map((bucket, bucketIndex) => {
     const segments = providers.map((provider) => ({ provider, costUsd: bucket.byProvider?.[provider]?.costUsd || 0, totalTokens: bucket.byProvider?.[provider]?.totalTokens || 0, missingPricing: bucket.byProvider?.[provider]?.missingPricing })).filter((segment) => segment.costUsd > 0 || segment.totalTokens > 0 || segment.missingPricing);
@@ -2311,7 +2330,7 @@ function renderUsage(usage: Usage, scrollMode: "newest" | "preserve" = "preserve
     const stackHeight = displayedTotal > 0 && max > 0 ? Math.max(2, (displayedTotal / max) * 100) : fallback.length ? 2 : 0;
     const currentClass = isCurrentBucket && fallback.length ? "current-day" : "";
     return `<button class="chart-column ${currentClass}" type="button" data-bucket-index="${bucketIndex}" aria-label="${escapeHtml(label)}: ${spend(displayedTotal, bucket.missingPricing)}${bucket.missingPricing ? ", Pricing unavailable" : ""}"><div class="chart-stack" style="height:${stackHeight}%">${markup}</div></button>`;
-  }).join("") : `<div class="chart-empty">${escapeHtml(noHostsSelected ? "No usage hosts selected" : usage.error || "No usage data in this range")}</div>`;
+  }).join("") + averageLine : `<div class="chart-empty">${escapeHtml(noHostsSelected ? "No usage hosts selected" : usage.error || "No usage data in this range")}</div>`;
   const chartColumnCount = chart.querySelectorAll(":scope > .chart-column").length;
   chartScroll?.style.setProperty("--chart-min-width", `${Math.max(1, chartColumnCount) * 15}px`);
   activeChartTooltip = null;
@@ -2684,7 +2703,8 @@ async function loadDashboard(refresh = false, signal?: AbortSignal): Promise<voi
   }
   setUsageLoading(true);
   $("#usage-total").textContent = "—";
-  $("#usage-total-caption").textContent = `Estimated spend · ${usagePresetLabel(state.range)}`;
+  ($("#usage-average") as HTMLElement).hidden = true;
+  $("#usage-total-caption").textContent = usagePresetLabel(state.range);
   $("#usage-total-date").textContent = "—";
   $("#today-total").textContent = "—";
   $("#today-caption").textContent = "Today so far";
