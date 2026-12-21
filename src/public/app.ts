@@ -549,21 +549,21 @@ function isOpenRouterUsageSource(provider: string, usage: Usage): boolean {
   return /^openrouter-[a-f0-9]{24}$/.test(provider) || Boolean(usage.sourceLabels && Object.hasOwn(usage.sourceLabels, provider));
 }
 
-function usageRangeComplete(usage: Usage, hosts: UsageHost[], selectedHostIds: Set<string>, noHostsSelected: boolean): boolean {
-  if (usage.providers?.length === 0 || noHostsSelected) return true;
+function usageRangeCoverage(usage: Usage, hosts: UsageHost[], selectedHostIds: Set<string>, noHostsSelected: boolean): { complete: boolean; usesSnapshotCoverage: boolean } {
+  if (usage.providers?.length === 0 || noHostsSelected) return { complete: true, usesSnapshotCoverage: false };
   const selectedProviders = usage.providers;
-  if (!selectedProviders) return !hosts.some((host) => selectedHostIds.has(host.hostId) && host.complete === false);
+  if (!selectedProviders) return { complete: !hosts.some((host) => selectedHostIds.has(host.hostId) && host.complete === false), usesSnapshotCoverage: true };
   const sourceById = new Map((usage.sources || []).map((source) => [source.provider, source]));
   let usesSnapshotCoverage = false;
   for (const provider of selectedProviders) {
     const source = sourceById.get(provider);
     const openRouter = isOpenRouterUsageSource(provider, usage);
-    if (openRouter ? source?.complete !== true : source?.complete === false) return false;
+    if (openRouter ? source?.complete !== true : source?.complete === false) return { complete: false, usesSnapshotCoverage };
     const needsSnapshots = source?.snapshotCoverage ?? (!openRouter && provider !== "cursor");
     if (needsSnapshots) usesSnapshotCoverage = true;
   }
-  if (!usesSnapshotCoverage) return true;
-  return !hosts.some((host) => selectedHostIds.has(host.hostId) && host.complete === false);
+  if (!usesSnapshotCoverage) return { complete: true, usesSnapshotCoverage: false };
+  return { complete: !hosts.some((host) => selectedHostIds.has(host.hostId) && host.complete === false), usesSnapshotCoverage: true };
 }
 
 function compactUsageDateRange(from: string | undefined, to: string | undefined): string {
@@ -2125,11 +2125,12 @@ function renderSpendMetrics(usage: Usage, hosts: UsageHost[], usableHosts: Usage
   const dateRange = compactUsageDateRange(usage.from, usage.to);
   const noHostsSelected = usableHosts.length > 0 && selectedHostIds.size === 0;
   const selectedHosts = hosts.filter((host) => selectedHostIds.has(host.hostId));
-  const periodKnown = usage.providers?.length === 0 || noHostsSelected || Boolean(selectedUsage.records?.length) || selectedHosts.some(hostHealthy);
+  const coverage = usageRangeCoverage(usage, hosts, selectedHostIds, noHostsSelected);
+  const nonSnapshotZeroKnown = Boolean(usage.records) && !coverage.usesSnapshotCoverage && coverage.complete;
+  const periodKnown = usage.providers?.length === 0 || noHostsSelected || nonSnapshotZeroKnown || Boolean(selectedUsage.records?.length) || selectedHosts.some(hostHealthy);
   const periodAmount = selectedUsage.totalCostUsd;
   const dayCount = usageRangeDayCount(usage.from, usage.to);
-  const rangeComplete = usageRangeComplete(usage, hosts, selectedHostIds, noHostsSelected);
-  const showAverage = dayCount > 1 && periodKnown && rangeComplete && Number.isFinite(periodAmount);
+  const showAverage = dayCount > 1 && periodKnown && coverage.complete && Number.isFinite(periodAmount);
   $("#usage-total").textContent = spend(periodKnown ? periodAmount : Number.NaN, selectedUsage.missingPricing);
   ($("#usage-average") as HTMLElement).hidden = !showAverage;
   if (showAverage) $("#usage-average-value").textContent = spend(periodAmount / dayCount, selectedUsage.missingPricing);
@@ -2350,7 +2351,7 @@ function renderUsage(usage: Usage, scrollMode: "newest" | "preserve" = "preserve
   const renderSegment = (bucket: UsageBucket, segment: PricingStatus & { provider: string; costUsd: number; totalTokens: number }, segments: Array<PricingStatus & { provider: string; costUsd: number; totalTokens: number }>, height: number) => { return `<div class="chart-segment" data-tool="${escapeHtml(toolId(segment.provider))}" style="--tool-color:${toolColorValue(segment.provider)};flex:${height} 1 0%">${usageTooltip(bucket, segment.provider, segments)}</div>`; };
   const todayOnly = selectedUsage.from === selectedUsage.to;
   const dayCount = usageRangeDayCount(selectedUsage.from, selectedUsage.to);
-  const rangeComplete = usageRangeComplete(sourceUsage, hosts, selectedHostIds, noHostsSelected);
+  const rangeComplete = usageRangeCoverage(sourceUsage, hosts, selectedHostIds, noHostsSelected).complete;
   const showAverageLine = representation === "day" && dayCount > 1 && rangeComplete && max > 0 && Number.isFinite(selectedUsage.totalCostUsd);
   const averageLine = showAverageLine
     ? `<div class="chart-average-line" style="--average-y:${Math.min(100, Math.max(0, (selectedUsage.totalCostUsd / dayCount / max) * 100))}%" aria-hidden="true"></div>`

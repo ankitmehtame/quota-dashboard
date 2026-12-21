@@ -34,10 +34,16 @@ export class OpenRouterUsageCollector {
   private pending = new Map<string, Promise<OpenRouterRefreshResult>>();
   // Cache the locally derived analytics identifier by storage hash.
   private keyIds = new Map<string, string>();
+  // Track refresh failures per `${timezone}:${date}`: Set of failed active key hashes, or null for a global failure.
+  private refreshFailures = new Map<string, Set<string> | null>();
 
   constructor(private readonly store: OpenRouterUsageStore, private readonly env: NodeJS.ProcessEnv = process.env,
     private readonly fetchDay = fetchOpenRouterDay, private readonly fetchKeyId = fetchOpenRouterKeyId,
     private readonly now: () => number = Date.now) {}
+
+  clearRefreshFailures(): void {
+    this.refreshFailures.clear();
+  }
 
   private async selection(): Promise<Selection> {
     const entries = await resolveOpenRouterKeys(this.env);
@@ -69,20 +75,31 @@ export class OpenRouterUsageCollector {
   }
 
   private async refreshDay(date: string, timezone: string): Promise<OpenRouterRefreshResult> {
+    const failureKey = `${timezone}:${date}`;
     let selection: Selection;
     try { selection = await this.selection(); }
-    catch { return { attempted: 0, succeeded: 0, failed: 1, error: "Invalid OpenRouter usage key configuration" }; }
+    catch { this.refreshFailures.set(failureKey, null); return { attempted: 0, succeeded: 0, failed: 1, error: "Invalid OpenRouter usage key configuration" }; }
     const skipped = selection.incomplete ? "One or more OpenRouter usage keys are incomplete" : null;
-    if (!selection.active.length) return { attempted: 0, succeeded: 0, failed: 0, error: skipped };
+    if (!selection.active.length) {
+      if (selection.incomplete) this.refreshFailures.set(failureKey, null);
+      else this.refreshFailures.delete(failureKey);
+      return { attempted: 0, succeeded: 0, failed: 0, error: skipped };
+    }
     const managementKey = this.env.OPENROUTER_MANAGEMENT_API_KEY?.trim();
-    if (!managementKey) return { attempted: 0, succeeded: 0, failed: selection.active.length, error: "OpenRouter management key is not configured" };
+    if (!managementKey) { this.refreshFailures.set(failureKey, null); return { attempted: 0, succeeded: 0, failed: selection.active.length, error: "OpenRouter management key is not configured" }; }
     const results = await Promise.allSettled(selection.active.map(async (entry) => {
       const hash = openRouterKeyHash(entry.key!);
       const records = await this.fetchDay(managementKey, await this.keyId(entry.key!, hash), date, timezone);
       await this.store.write(hash, date, timezone, records, new Date(this.now()).toISOString());
     }));
-    const succeeded = results.filter((result) => result.status === "fulfilled").length;
-    const failed = results.length - succeeded;
+    const failedHashes = new Set<string>();
+    results.forEach((result, index) => {
+      if (result.status === "rejected") failedHashes.add(openRouterKeyHash(selection.active[index].key!));
+    });
+    if (failedHashes.size > 0) this.refreshFailures.set(failureKey, failedHashes);
+    else this.refreshFailures.delete(failureKey);
+    const succeeded = results.length - failedHashes.size;
+    const failed = failedHashes.size;
     return { attempted: results.length, succeeded, failed,
       error: failed ? "One or more OpenRouter usage keys could not be refreshed" : skipped };
   }
@@ -109,6 +126,8 @@ export class OpenRouterUsageCollector {
       const records: UsageRecord[] = [];
       let complete = true;
       for (const date of dates) {
+        const failed = this.refreshFailures.get(`${timezone}:${date}`);
+        if (failed === null || (active && failed?.has(hash))) complete = false;
         try {
           const snapshot = await this.store.read(hash, date, timezone);
           if (snapshot) records.push(...snapshot.records);
@@ -126,7 +145,8 @@ export class OpenRouterUsageCollector {
     }));
     // Entry order is deterministic regardless of which reads finished first.
     const order = selection.visible.map((entry) => entry.label);
-    const entries = [...groups].sort((a, b) => order.indexOf(a[0]) - order.indexOf(b[0])).map(([label, group]) => ({ label, records: combine(group.records), complete: group.complete }));
+    const incompleteConfig = selection.incomplete > 0 && (selection.managed || groups.size > 0);
+    const entries = [...groups].sort((a, b) => order.indexOf(a[0]) - order.indexOf(b[0])).map(([label, group]) => ({ label, records: combine(group.records), complete: group.complete && !incompleteConfig }));
     if (!error && selection.incomplete && entries.length) error = "One or more OpenRouter usage keys are incomplete";
     return { entries, error };
   }
