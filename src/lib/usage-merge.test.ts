@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { aggregateByModel, costsEqual, diffDayUsage } from "./usage-merge.js";
+import { normalizeUsageToolId } from "./usage-source-id.js";
 import type { UsageRecord } from "./usage.js";
 
 const row = (overrides: Partial<UsageRecord> = {}): UsageRecord => ({
@@ -40,6 +41,17 @@ test("a combined row misses pricing when any of its rows does, in either order",
 test("matches tools by normalized ID and models by exact name", () => {
   assert.deepEqual(labels([row({ provider: "claude-code" })], [row({ provider: " Claude Code " })]), [["claude-code", "model-a", "identical"]]);
   assert.deepEqual(labels([row()], [row({ model: "Model-A" })]), [["claude", "Model-A", "model-added"], ["claude", "model-a", "model-missing"]]);
+});
+
+test("a tool ID cut at the length limit matches its stored form", () => {
+  for (const separator of ["-", ".", " "]) {
+    const provider = `${"x".repeat(127)}${separator}suffix`;
+    const stored = normalizeUsageToolId(provider);
+    assert.equal(stored, "x".repeat(127));
+    assert.equal(normalizeUsageToolId(stored), stored);
+    assert.deepEqual(labels([row({ provider: stored })], [row({ provider })]), [[stored, "model-a", "identical"]]);
+  }
+  assert.equal(normalizeUsageToolId("x".repeat(200)), "x".repeat(128));
 });
 
 test("drops fields that are not part of a usage record", () => {
@@ -138,5 +150,12 @@ test("rejects amounts that are not finite and non-negative", () => {
     for (const value of [Number.NaN, Number.POSITIVE_INFINITY, -1, undefined]) {
       assert.throws(() => aggregateByModel([row({ [field]: value })]), new RegExp(`Invalid ${field}`));
     }
+  }
+});
+
+test("rejects duplicate rows whose sum is too large to be finite", () => {
+  for (const field of [...tokenFields, "costUsd"] as const) {
+    const huge = row({ [field]: Number.MAX_VALUE });
+    assert.throws(() => aggregateByModel([huge, huge]), new RegExp(`Invalid ${field}`));
   }
 });
