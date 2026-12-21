@@ -5,10 +5,10 @@ import { fetchClaude, resolveClaudeCredentials } from "./claude.js";
 import { fetchGrok, resolveGrokCredentials } from "./grok.js";
 import { fetchAntigravity, isAgyInstalled } from "./antigravity.js";
 import { fetchOpenRouter, resolveOpenRouterKeys, selectOpenRouterKeys, filterInactiveOpenRouterKeys } from "./openrouter.js";
-import { fetchOpenCodeGo, isOpenCodeGoConfigured } from "./opencode-go.js";
+import { fetchOpenCodeGo, resolveOpenCodeGoCredentials } from "./opencode-go.js";
 export { fetchClaude, resolveClaudeCredentials, parseClaudeQuota, parseClaudeResetCredits, parseRetryAfter } from "./claude.js";
 export { fetchGrok, resolveGrokCredentials, parseGrokQuota } from "./grok.js";
-export { fetchOpenCodeGo, isOpenCodeGoConfigured, resolveOpenCodeGoCredentials, parseOpenCodeGoConsoleStatus, parseOpenCodeGoUsage } from "./opencode-go.js";
+export { fetchOpenCodeGo, resolveOpenCodeGoCredentials, parseOpenCodeGoConsoleStatus, parseOpenCodeGoUsage } from "./opencode-go.js";
 
 import { type ProviderId, formatMoney, numberOrNull, usageWindow, type ProviderResult, type QuotaWindow, type RateLimitResetCredit } from "./core.js";
 
@@ -249,7 +249,7 @@ export async function isProviderConfigured(id: ProviderId): Promise<boolean> {
       return selectOpenRouterKeys(all, process.env.OPENROUTER_QUOTA_KEYS, "all").some((entry) => active.has(entry.id) && !entry.error && Boolean(entry.key));
     } catch { return false; }
   }
-  if (id === "opencode-go") return isOpenCodeGoConfigured();
+  if (id === "opencode-go") return (await resolveOpenCodeGoCredentials()).configured;
   if (id === "ollama") return Boolean(process.env.OLLAMA_API_KEY?.trim());
   if (id === "codex") {
     const auth = await readJson(process.env.CODEX_AUTH_PATH || join(homedir(), ".codex", "auth.json"));

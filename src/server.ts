@@ -10,7 +10,7 @@ import { type AppConfig, type ProviderId, DEFAULT_CONFIG, PROVIDER_IDS, isToolCo
 import { isUsageSourceId } from "./lib/usage-source-id.js";
 import type { ProviderResult } from "./lib/core.js";
 import { processColdDays } from "./lib/cold-range.js";
-import { fetchClaude, resolveClaudeCredentials, fetchGrok, resolveGrokCredentials, isProviderConfigured, PROVIDER_FETCHERS } from "./lib/providers.js";
+import { fetchClaude, resolveClaudeCredentials, fetchGrok, resolveGrokCredentials, fetchOpenCodeGo, resolveOpenCodeGoCredentials, isProviderConfigured, PROVIDER_FETCHERS } from "./lib/providers.js";
 import { createRenewingGrokResolver, renewGrokLogin } from "./lib/grok.js";
 import { createQuotaCache } from "./lib/quota-cache.js";
 import { createIconCache, isIconId, isIconSlug } from "./lib/provider-icons.js";
@@ -175,10 +175,15 @@ const quotaCache = createQuotaCache({
       const credentials = await resolveGrokLogin();
       return { configured: credentials.configured, identity: credentials.identity, fetch: () => fetchGrok(credentials) };
     }
+    if (id === "opencode-go") {
+      const credentials = await resolveOpenCodeGoCredentials();
+      return { configured: credentials.configured, identity: credentials.identity, fetch: () => fetchOpenCodeGo(credentials) };
+    }
     return { configured: await isProviderConfigured(id), fetch: PROVIDER_FETCHERS[id] };
   },
   // Confirms credentials without renewing the Grok login.
-  identify: async (id) => id === "claude" ? (await resolveClaudeCredentials()).identity : id === "grok" ? (await resolveGrokCredentials()).identity : undefined,
+  identify: async (id) => id === "claude" ? (await resolveClaudeCredentials()).identity : id === "grok" ? (await resolveGrokCredentials()).identity
+    : id === "opencode-go" ? (await resolveOpenCodeGoCredentials()).identity : undefined,
   ttl: (id) => id === "claude" || id === "antigravity" ? 300_000 : Number.isFinite(configuredQuotaTtlMs) ? Math.max(0, configuredQuotaTtlMs) : 120_000,
   onChange: () => { quotaRevision++; dashboardCache.clear(); },
 });
@@ -360,6 +365,12 @@ async function getQuota(id: ProviderId, force = false): Promise<ProviderResult> 
 }
 
 async function configuredStatus(id: ProviderId, enabled: boolean): Promise<boolean> {
+  if (id === "opencode-go") {
+    const credentials = await resolveOpenCodeGoCredentials();
+    // A disabled provider has no snapshot to protect, and observing it would drop the built dashboard.
+    if (enabled) quotaCache.observe(id, credentials.identity);
+    return credentials.configured;
+  }
   if (id !== "claude" && id !== "grok") return isProviderConfigured(id);
   if (!enabled) return false;
   // Settings never renews the Grok login: only quota fetches run grok, so settings requests never wait for the CLI.
