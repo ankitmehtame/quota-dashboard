@@ -199,6 +199,25 @@ test("a Codex login path is opened as written, so a symlink before .. leads wher
   assert.deepEqual([...new Set(names)], ["Bearer target-access"]);
 });
 
+test("a renewed Codex login is saved to the file it was read from, even if its link moves meanwhile", async (t) => {
+  const { home, login, saved } = await codexHome(t, { CODEX_ACCOUNT_1_AUTH_PATH: "~/current.json" });
+  await login(".codex", "main");
+  await login(".codex-work", "work");
+  await symlink(join(home, ".codex-work/auth.json"), join(home, "current.json"));
+  mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+    if (String(input) === "https://auth.openai.com/oauth/token") {
+      await rm(join(home, "current.json"));
+      await symlink(join(home, ".codex/auth.json"), join(home, "current.json"));
+      return Response.json({ access_token: "work-fresh", refresh_token: "work-rotated" });
+    }
+    if (bearer(init) === "Bearer work-access") return new Response(null, { status: 401 });
+    return String(input).endsWith("/usage") ? codexUsage(12) : Response.json({ credits: [] });
+  });
+  assert.equal((await fetchCodex()).status, "ok");
+  assert.equal((await saved(".codex")).access_token, "main-access");
+  assert.deepEqual(await saved(".codex-work"), { access_token: "work-fresh", refresh_token: "work-rotated", account_id: "work" });
+});
+
 test("the default Codex account keeps its place without a login, so its fields never become another account's", async (t) => {
   const { login } = await codexHome(t, { CODEX_ACCOUNT_1_AUTH_PATH: "~/.codex-work/auth.json" });
   await login(".codex-work", "work");
