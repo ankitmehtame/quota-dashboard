@@ -208,8 +208,9 @@ test("the chart draws one gridline interval for each step of its scale", () => {
 
 const tooltips = app.slice(app.indexOf("const AVERAGE_LINE_HOVER_PX"), app.indexOf("function positionQuotaTooltip("));
 
-/** A chart 100px tall with one bar and an average line, and a mouse to point at it. */
-function hoverChart(bar: { top: number; bottom: number }, lineY: number) {
+/** A chart 100px tall with one bar and an average line, and a mouse to point at it. The bar is one segment, unless
+ * `part` gives the segment under the mouse its own bounds. */
+function hoverChart(bar: { top: number; bottom: number }, lineY: number, part = bar) {
   const box = (top: number, bottom: number) => ({ getBoundingClientRect: () => ({ top, bottom, height: bottom - top }) });
   const line = { y: lineY, getBoundingClientRect() { return { top: this.y - 1, bottom: this.y + 1, height: 2 }; } };
   const classes = new Set<string>();
@@ -219,6 +220,7 @@ function hoverChart(bar: { top: number; bottom: number }, lineY: number) {
   const segment = {
     querySelector: () => barTooltip,
     addEventListener: (type: string, listener: () => void) => { if (type === "pointerenter") enters.push(listener); },
+    ...box(part.top, part.bottom),
     closest: (selector: string) => selector === ".chart-stack" ? box(bar.top, bar.bottom) : segment,
   };
   const chart: Record<string, any> = {
@@ -238,6 +240,7 @@ function hoverChart(bar: { top: number; bottom: number }, lineY: number) {
   return {
     line,
     move: (x: number, y: number, pointerType = "mouse") => chart.onpointermove({ pointerType, clientX: x, clientY: y }),
+    enter: (x: number, y: number) => chart.onpointerenter({ pointerType: "mouse", clientX: x, clientY: y }),
     leave: () => chart.onpointerleave(),
     enterBar: () => enters.at(-1)!(),
     update: () => runInNewContext("updateAverageLineTooltip(chart)", context),
@@ -287,6 +290,26 @@ test("a short bar under the average line's hover area keeps its own tooltip", ()
   assert.equal(chart.average(), true);
 });
 
+test("a thin segment under the average line's hover area keeps its own tooltip beside the drawn line", () => {
+  const chart = hoverChart({ top: 20, bottom: 100 }, 60, { top: 58, bottom: 62 });
+  for (const [y, average] of [[58.5, false], [59, true], [60, true], [61, true], [61.5, false]] as Array<[number, boolean]>) {
+    chart.move(5, y);
+    assert.equal(chart.average(), average, String(y));
+  }
+  // A segment that reaches out of the hover area can show its tooltip there, so the whole area stays with the line.
+  const thicker = hoverChart({ top: 20, bottom: 100 }, 60, { top: 58, bottom: 67 });
+  thicker.move(5, 65);
+  assert.equal(thicker.average(), true);
+});
+
+test("the average line's tooltip opens when the chart arrives under a still mouse", () => {
+  const chart = hoverChart({ top: 20, bottom: 100 }, 60);
+  chart.enter(5, 60);
+  assert.deepEqual([chart.average(), chart.active()], [true, "average"]);
+  chart.enterBar();
+  assert.equal(chart.active(), "average");
+});
+
 test("the average line's tooltip follows the line when the page scrolls or the chart is redrawn under a still mouse", () => {
   const chart = hoverChart({ top: 20, bottom: 100 }, 60);
   chart.move(5, 60);
@@ -314,4 +337,20 @@ test("page scrolls, sideways chart scrolls and resizes all check the average lin
     listeners.get(event)!();
     assert.equal(checks, 1, event);
   }
+});
+
+test("closing the details places the open chart tooltip again once tooltips can be measured", () => {
+  const start = app.indexOf('$("#day-details-dialog").addEventListener("close"');
+  let close = () => {};
+  const steps: string[] = [];
+  runInNewContext(app.slice(start, app.indexOf("});", start) + 3), {
+    $: () => ({
+      addEventListener: (_type: string, listener: () => void) => { close = listener; },
+      classList: { remove: (name: string) => steps.push(`remove ${name}`) },
+    }),
+    repositionActiveChartTooltip: () => steps.push("place"),
+    activeDetailsTrigger: null, document: { activeElement: null },
+  });
+  close();
+  assert.deepEqual(steps, ["remove suppress-tooltips", "place"]);
 });

@@ -266,14 +266,22 @@ const AVERAGE_LINE_HOVER_PX = 6;
 let chartPointer: { x: number; y: number } | null = null;
 
 /** Whether the pointer, over `hit`, is on the average line. A bar that the line's hover area covers almost completely
- * comes first, or its own tooltip could never open. */
+ * comes first, or its own tooltip could never open. On a segment that the area covers completely, only the drawn line
+ * itself counts, so the rest of the segment can still name its source. */
 function pointsAtAverageLine(line: HTMLElement, hit: Element, pointerY: number): boolean {
   const rect = line.getBoundingClientRect();
   const lineY = rect.top + rect.height / 2;
-  if (Math.abs(pointerY - lineY) > AVERAGE_LINE_HOVER_PX) return false;
-  const bar = hit.closest(".chart-stack")?.getBoundingClientRect();
-  if (!bar) return true;
-  return Math.max(lineY - AVERAGE_LINE_HOVER_PX - bar.top, bar.bottom - lineY - AVERAGE_LINE_HOVER_PX) >= AVERAGE_LINE_HOVER_PX;
+  const distance = Math.abs(pointerY - lineY);
+  if (distance > AVERAGE_LINE_HOVER_PX) return false;
+  // How far an element reaches outside the hover area, above or below it.
+  const reach = (element: Element) => {
+    const box = element.getBoundingClientRect();
+    return Math.max(lineY - AVERAGE_LINE_HOVER_PX - box.top, box.bottom - lineY - AVERAGE_LINE_HOVER_PX);
+  };
+  const bar = hit.closest(".chart-stack");
+  if (bar && reach(bar) < AVERAGE_LINE_HOVER_PX) return false;
+  const segment = hit.closest(".chart-segment");
+  return !segment || reach(segment) > 0 || distance <= rect.height / 2;
 }
 
 /** Shows the average line's tooltip while the mouse is on the line, and otherwise hides it. The line itself takes no
@@ -302,10 +310,13 @@ function updateAverageLineTooltip(chart: HTMLElement): void {
 
 function bindChartTooltips(chart: HTMLElement): void {
   // The chart element outlives each redraw, so these replace the last redraw's handlers instead of adding to them.
-  chart.onpointermove = (event) => {
+  const followPointer = (event: PointerEvent) => {
     chartPointer = event.pointerType === "mouse" ? { x: event.clientX, y: event.clientY } : null;
     updateAverageLineTooltip(chart);
   };
+  // A scroll or a closing dialog can put the chart under a still mouse, which then enters it without moving.
+  chart.onpointerenter = followPointer;
+  chart.onpointermove = followPointer;
   chart.onpointerleave = () => {
     chartPointer = null;
     updateAverageLineTooltip(chart);
@@ -3501,7 +3512,8 @@ $("#usage-refresh-button").addEventListener("click", async () => {
 bindSettingsDialog();
 $("#close-day-details").addEventListener("click", () => $("#day-details-dialog").close());
 closeOnBackdropClick($("#day-details-dialog") as HTMLDialogElement);
-$("#day-details-dialog").addEventListener("close", () => { $("#usage-chart").classList.remove("suppress-tooltips"); const trigger = activeDetailsTrigger; activeDetailsTrigger = null; if (trigger?.isConnected) trigger.focus(); else (document.activeElement as HTMLElement | null)?.blur?.(); });
+// A tooltip that opened before this event had no size yet while tooltips were suppressed, so it is placed again.
+$("#day-details-dialog").addEventListener("close", () => { $("#usage-chart").classList.remove("suppress-tooltips"); repositionActiveChartTooltip(); const trigger = activeDetailsTrigger; activeDetailsTrigger = null; if (trigger?.isConnected) trigger.focus(); else (document.activeElement as HTMLElement | null)?.blur?.(); });
 bindModelDetailsDialog();
 function updateRangeControls(): void {
   const label = usagePresetLabel(state.range);
