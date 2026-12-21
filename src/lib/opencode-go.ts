@@ -1,6 +1,7 @@
-import { readFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { access as checkAccess, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 import { clampPercent, usageWindow, type ProviderResult, type QuotaWindow } from "./core.js";
 
@@ -12,30 +13,38 @@ export type OpenCodeConsoleCredential = {
   expires: number | null;
 };
 
-export type OpenCodeGoApiKey = {
-  key: string;
-  consoleKey: boolean;
-};
-
-export type ResolvedOpenCodeGoCredentials = {
-  envApiKey: OpenCodeGoApiKey | null;
+// These types stay server-side. Never spread them into a response or log them.
+export type OpenCodeGoCredentials = {
+  configured: boolean;
+  /** Changes when the account or key changes, but not when OpenCode renews the Console access token. */
+  identity: string;
+  envApiKey: string | null;
   consoleOAuth: OpenCodeConsoleCredential | null;
-  consoleApiKey: OpenCodeGoApiKey | null;
-  goApiKey: OpenCodeGoApiKey | null;
+  consoleApiKey: string | null;
+  goApiKey: string | null;
+  error: string | null;
 };
 
 const CONSOLE_STATUS_URL = "https://opencode.ai/console/api/go/status";
-const API_KEY_USAGE_URL = "https://opencode.ai/zen/go/v1/usage";
+const API_KEY_USAGE_URL = "https://opencode.ai/inference/go/v1/usage";
 const CONSOLE_SERVER = "https://opencode.ai/console";
 const ORGANIZATION_ID_PATTERN = /^(?:org|wrk)_[A-Za-z0-9]+$/;
 const CONSOLE_PRODUCTS = new Set(["go", "go-plus", "go-teams"]);
 const REQUEST_TIMEOUT_MS = 15_000;
 
-const NO_CONSOLE_SUBSCRIPTION = "No active OpenCode Go subscription on the selected OpenCode Console account";
-const CONSOLE_SIGN_IN_EXPIRED = "OpenCode Console sign-in expired; run opencode auth login again";
+// OpenCode v2 records this migration once it has moved auth.json into its database. From then on auth.json is stale.
+const CREDENTIAL_IMPORT_MIGRATION = "20260805200742_import_legacy_credentials";
+
+const NOT_CONFIGURED = "OpenCode Go credentials are not configured";
+const STORE_UNREADABLE = "OpenCode's credential database could not be read (requires Node.js 22.13 or newer); set OPENCODE_GO_API_KEY instead";
+const NO_SUBSCRIPTION = "No active OpenCode Go subscription for this OpenCode account or API key";
+const CONSOLE_SIGN_IN_EXPIRED = "OpenCode Console sign-in expired; open OpenCode to renew it, or run opencode auth login";
 const API_KEY_EXPIRED = "OpenCode Go API key expired; create a new key in OpenCode Console";
 const KEY_AUTH_FAILED = "OpenCode Go authentication failed";
-const KEY_REFUSALS = new Set([NO_CONSOLE_SUBSCRIPTION, API_KEY_EXPIRED, KEY_AUTH_FAILED]);
+const KEY_REFUSALS = new Set([NO_SUBSCRIPTION, API_KEY_EXPIRED, KEY_AUTH_FAILED]);
+
+// Only these messages reach the browser. Other exceptions can quote the request, including its Authorization header.
+class OpenCodeGoError extends Error {}
 
 const CONSOLE_WINDOW_METERS = [
   ["5h", "fiveHour", 18_000],
@@ -72,14 +81,15 @@ function parseTimestamp(value: unknown): string | null {
     return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null;
   }
   if (typeof value === "number" && Number.isFinite(value) && value > 0) {
-    const ms = value < 1e12 ? value * 1000 : value;
-    return new Date(ms).toISOString();
+    const date = new Date(value < 1e12 ? value * 1000 : value);
+    return Number.isFinite(date.getTime()) ? date.toISOString() : null;
   }
   return null;
 }
 
-function errorMessage(error: unknown, fallback: string): string {
-  return error && typeof error === "object" && "message" in error && typeof error.message === "string" ? error.message : fallback;
+function errorMessage(error: unknown): string {
+  if (error instanceof OpenCodeGoError) return error.message;
+  return error instanceof Error && error.name === "TimeoutError" ? "OpenCode Go request timed out" : "OpenCode Go request failed";
 }
 
 function result(configured: boolean, windows: QuotaWindow[] = [], error: string | null = null): ProviderResult {
@@ -92,51 +102,91 @@ function result(configured: boolean, windows: QuotaWindow[] = [], error: string 
   };
 }
 
-function unwrapAuthEntry(raw: unknown): JsonObject {
-  const entry = objectValue(raw);
-  if (typeof entry.type === "string" || typeof entry.key === "string" || typeof entry.token === "string" || typeof entry.access === "string") {
-    return entry;
+type StoredCredentials = Pick<OpenCodeGoCredentials, "consoleOAuth" | "consoleApiKey" | "goApiKey"> & { account: string | null };
+
+function parseStoredKey(value: JsonObject): string | null {
+  return value.type === "key" ? nonEmptyString(value.key) : null;
+}
+
+function parseConsoleOAuth(value: JsonObject): OpenCodeConsoleCredential | null {
+  if (value.type !== "oauth") return null;
+  const metadata = objectValue(value.metadata);
+  const access = nonEmptyString(value.access);
+  const orgID = nonEmptyString(metadata.orgID);
+  // A sign-in to another Console server must never be sent to opencode.ai. The retired host maps onto the default one.
+  const server = (nonEmptyString(metadata.server) ?? CONSOLE_SERVER).replace(/^https:\/\/console\.opencode\.ai(?=\/|$)/, CONSOLE_SERVER);
+  if (!access || !orgID || !ORGANIZATION_ID_PATTERN.test(orgID) || server.replace(/\/+$/, "") !== CONSOLE_SERVER) return null;
+  return { access, orgID, expires: strictNumber(value.expires) };
+}
+
+/** Reads the credentials OpenCode v2 keeps in its SQLite database. Null means auth.json is still in use. */
+async function readDatabaseCredentials(databasePath: string): Promise<StoredCredentials | null> {
+  try {
+    await checkAccess(databasePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
   }
-  return objectValue(entry.auth);
+  // Imported on demand: older Node.js 22 releases lack this module, and only this provider needs it.
+  const { DatabaseSync } = await import("node:sqlite");
+  const database = new DatabaseSync(databasePath, { readOnly: true });
+  try {
+    database.exec("PRAGMA busy_timeout = 1000");
+    const tables = database.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('credential', 'migration')").all();
+    if (tables.length < 2) return null;
+    if (!database.prepare("SELECT id FROM migration WHERE id = ?").get(CREDENTIAL_IMPORT_MIGRATION)) return null;
+    // Same choice as OpenCode: the active credential, or the newest when none is marked active.
+    const select = database.prepare("SELECT value FROM credential WHERE integration_id = ? ORDER BY active DESC, time_created DESC, id DESC LIMIT 1");
+    const read = (integration: string): JsonObject => {
+      const value = select.get(integration)?.value;
+      if (typeof value !== "string") return {};
+      try { return objectValue(JSON.parse(value)); } catch { return {}; }
+    };
+    const signIn = read("opencode");
+    return {
+      consoleOAuth: parseConsoleOAuth(signIn),
+      consoleApiKey: parseStoredKey(signIn),
+      goApiKey: parseStoredKey(read("opencode-go")),
+      account: nonEmptyString(objectValue(signIn.metadata).accountID),
+    };
+  } finally {
+    database.close();
+  }
 }
 
-function readApiKeyEntry(auth: JsonObject, id: "opencode" | "opencode-go"): OpenCodeGoApiKey | null {
-  const entry = unwrapAuthEntry(auth[id]);
-  if (!Object.keys(entry).length || entry.type === "oauth") return null;
-  const key = nonEmptyString(entry.key) ?? nonEmptyString(entry.token);
-  return key ? { key, consoleKey: id === "opencode" } : null;
-}
-
-function readConsoleOAuthEntry(auth: JsonObject): OpenCodeConsoleCredential | null {
-  const entry = unwrapAuthEntry(auth.opencode);
-  if (!Object.keys(entry).length || entry.type !== "oauth") return null;
-  const access = nonEmptyString(entry.access);
-  const orgID = nonEmptyString(entry.orgID);
-  if (!access || entry.server !== CONSOLE_SERVER || !orgID || !ORGANIZATION_ID_PATTERN.test(orgID)) return null;
-  return { access, orgID, expires: strictNumber(entry.expires) };
-}
-
-export async function resolveOpenCodeGoCredentials(env: NodeJS.ProcessEnv = process.env): Promise<ResolvedOpenCodeGoCredentials> {
-  const envKey = nonEmptyString(env.OPENCODE_GO_API_KEY);
-  const envApiKey = envKey ? { key: envKey, consoleKey: false } : null;
+/** Reads API keys saved by OpenCode v1. Its OAuth entries carry no workspace, so they cannot be used here. */
+async function readLegacyCredentials(authPath: string): Promise<StoredCredentials> {
   let auth: JsonObject = {};
   try {
-    const authPath = nonEmptyString(env.OPENCODE_AUTH_PATH) || join(homedir(), ".local", "share", "opencode", "auth.json");
     auth = objectValue(JSON.parse(await readFile(authPath, "utf8")));
   } catch {
-    auth = {};
+    // A missing or malformed file means there are no saved credentials.
   }
-  return {
-    envApiKey,
-    consoleOAuth: readConsoleOAuthEntry(auth),
-    consoleApiKey: readApiKeyEntry(auth, "opencode"),
-    goApiKey: readApiKeyEntry(auth, "opencode-go"),
+  const read = (id: string): string | null => {
+    const entry = objectValue(auth[id]);
+    return entry.type === "oauth" ? null : nonEmptyString(entry.key) ?? nonEmptyString(entry.token);
   };
+  return { consoleOAuth: null, consoleApiKey: read("opencode"), goApiKey: read("opencode-go"), account: null };
 }
 
-export async function isOpenCodeGoConfigured(env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
-  const creds = await resolveOpenCodeGoCredentials(env);
-  return Boolean(creds.envApiKey || creds.consoleOAuth || creds.consoleApiKey || creds.goApiKey);
+export async function resolveOpenCodeGoCredentials(env: NodeJS.ProcessEnv = process.env): Promise<OpenCodeGoCredentials> {
+  const envApiKey = nonEmptyString(env.OPENCODE_GO_API_KEY);
+  let stored: StoredCredentials = { consoleOAuth: null, consoleApiKey: null, goApiKey: null, account: null };
+  let error: string | null = null;
+  if (!envApiKey) {
+    const authPath = nonEmptyString(env.OPENCODE_AUTH_PATH) ?? join(homedir(), ".local", "share", "opencode", "auth.json");
+    const databasePath = resolve(dirname(authPath), nonEmptyString(env.OPENCODE_DB) ?? "opencode.db");
+    try {
+      stored = await readDatabaseCredentials(databasePath) ?? await readLegacyCredentials(authPath);
+    } catch {
+      // Falling back to auth.json here could silently report a previous account, so say what is wrong instead.
+      error = STORE_UNREADABLE;
+    }
+  }
+  const { consoleOAuth, consoleApiKey, goApiKey, account } = stored;
+  const identity = createHash("sha256")
+    .update(JSON.stringify([envApiKey, consoleOAuth?.orgID ?? null, account, consoleApiKey, goApiKey, error])).digest("hex");
+  return { configured: Boolean(envApiKey || consoleOAuth || consoleApiKey || goApiKey || error), identity, envApiKey, consoleOAuth, consoleApiKey, goApiKey, error };
 }
 
 export function parseOpenCodeGoConsoleStatus(payload: unknown): QuotaWindow[] {
@@ -203,7 +253,7 @@ async function fetchConsoleGoUsageWithKey(apiKey: string): Promise<QuotaWindow[]
   }
 }
 
-async function fetchOpenCodeGoUsageApi(apiKey: string, consoleKey: boolean): Promise<QuotaWindow[]> {
+async function fetchOpenCodeGoUsageApi(apiKey: string): Promise<QuotaWindow[]> {
   const response = await fetch(API_KEY_USAGE_URL, {
     headers: {
       Accept: "application/json",
@@ -214,21 +264,21 @@ async function fetchOpenCodeGoUsageApi(apiKey: string, consoleKey: boolean): Pro
     redirect: "manual",
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
-  if (response.status === 403 && consoleKey) throw new Error(NO_CONSOLE_SUBSCRIPTION);
-  if (response.status === 401 && await isExpiredKeyResponse(response)) throw new Error(API_KEY_EXPIRED);
-  if (response.status === 401 || response.status === 403) throw new Error(KEY_AUTH_FAILED);
-  if (!response.ok) throw new Error(`OpenCode Go usage API returned HTTP ${response.status}`);
+  // OpenCode documents 403 as a valid key that Go does not cover.
+  if (response.status === 403) throw new OpenCodeGoError(NO_SUBSCRIPTION);
+  if (response.status === 401) throw new OpenCodeGoError(await isExpiredKeyResponse(response) ? API_KEY_EXPIRED : KEY_AUTH_FAILED);
+  if (!response.ok) throw new OpenCodeGoError(`OpenCode Go usage API returned HTTP ${response.status}`);
   const windows = parseOpenCodeGoUsage(await response.json().catch(() => null));
-  if (!windows.length) throw new Error("OpenCode Go usage data could not be parsed");
+  if (!windows.length) throw new OpenCodeGoError("OpenCode Go usage data could not be parsed");
   return windows;
 }
 
-async function fetchKeyUsage({ key, consoleKey }: OpenCodeGoApiKey): Promise<QuotaWindow[]> {
-  return (await fetchConsoleGoUsageWithKey(key)) ?? await fetchOpenCodeGoUsageApi(key, consoleKey);
+async function fetchKeyUsage(key: string): Promise<QuotaWindow[]> {
+  return (await fetchConsoleGoUsageWithKey(key)) ?? await fetchOpenCodeGoUsageApi(key);
 }
 
 async function fetchConsoleGoUsage({ access, orgID, expires }: OpenCodeConsoleCredential): Promise<QuotaWindow[]> {
-  if (isConsoleSignInExpired(expires)) throw new Error(CONSOLE_SIGN_IN_EXPIRED);
+  if (isConsoleSignInExpired(expires)) throw new OpenCodeGoError(CONSOLE_SIGN_IN_EXPIRED);
   const response = await fetch(CONSOLE_STATUS_URL, {
     headers: {
       Accept: "application/json",
@@ -239,58 +289,45 @@ async function fetchConsoleGoUsage({ access, orgID, expires }: OpenCodeConsoleCr
     redirect: "manual",
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
-  if (response.status === 401 || response.status === 403) throw new Error(CONSOLE_SIGN_IN_EXPIRED);
-  if (!response.ok) throw new Error(`OpenCode Console Go status returned HTTP ${response.status}`);
+  if (response.status === 401 || response.status === 403) throw new OpenCodeGoError(CONSOLE_SIGN_IN_EXPIRED);
+  if (!response.ok) throw new OpenCodeGoError(`OpenCode Console Go status returned HTTP ${response.status}`);
   const raw = await response.json().catch(() => null);
   const payload = objectValue(raw);
-  if (!Object.keys(payload).length) throw new Error("OpenCode Console Go status returned an unreadable response");
+  if (!Object.keys(payload).length) throw new OpenCodeGoError("OpenCode Console Go status returned an unreadable response");
   if (typeof payload.product !== "string" || !CONSOLE_PRODUCTS.has(payload.product) || payload.access == null) {
-    throw new Error(NO_CONSOLE_SUBSCRIPTION);
+    throw new OpenCodeGoError(NO_SUBSCRIPTION);
   }
   if (!Object.keys(objectValue(payload.access)).length) {
-    throw new Error("OpenCode Console Go status returned an unreadable response");
+    throw new OpenCodeGoError("OpenCode Console Go status returned an unreadable response");
   }
   const windows = parseOpenCodeGoConsoleStatus(payload);
-  if (!windows.length) throw new Error("OpenCode Go usage data could not be parsed");
+  if (!windows.length) throw new OpenCodeGoError("OpenCode Go usage data could not be parsed");
   return windows;
 }
 
-export async function fetchOpenCodeGo(env: NodeJS.ProcessEnv = process.env): Promise<ProviderResult> {
-  const { envApiKey, consoleOAuth, consoleApiKey, goApiKey } = await resolveOpenCodeGoCredentials(env);
-  if (!envApiKey && !consoleOAuth && !consoleApiKey && !goApiKey) {
-    return result(false, [], "OpenCode Go credentials are not configured");
-  }
+export async function fetchOpenCodeGo(credentials?: OpenCodeGoCredentials): Promise<ProviderResult> {
+  const { configured, envApiKey, consoleOAuth, consoleApiKey, goApiKey, error: storeError } = credentials ?? await resolveOpenCodeGoCredentials();
+  if (storeError) return result(true, [], storeError);
+  if (!configured) return result(false, [], NOT_CONFIGURED);
   try {
-    if (envApiKey) {
-      return result(true, await fetchKeyUsage(envApiKey));
-    }
+    if (envApiKey) return result(true, await fetchKeyUsage(envApiKey));
     let consoleError: unknown = null;
-    if (consoleOAuth) {
-      try {
-        return result(true, await fetchConsoleGoUsage(consoleOAuth));
-      } catch (error) {
-        if (!goApiKey) throw error;
-        consoleError = error;
-      }
-    } else if (consoleApiKey) {
-      try {
-        return result(true, await fetchKeyUsage(consoleApiKey));
-      } catch (error) {
-        if (!goApiKey || !(error instanceof Error) || !KEY_REFUSALS.has(error.message)) throw error;
-      }
+    try {
+      if (consoleOAuth) return result(true, await fetchConsoleGoUsage(consoleOAuth));
+      if (consoleApiKey) return result(true, await fetchKeyUsage(consoleApiKey));
+    } catch (error) {
+      if (!goApiKey) throw error;
+      if (consoleOAuth) consoleError = error;
+      else if (!(error instanceof OpenCodeGoError) || !KEY_REFUSALS.has(error.message)) throw error;
     }
-    if (!goApiKey) {
-      return result(false, [], "OpenCode Go credentials are not configured");
-    }
+    if (!goApiKey) return result(false, [], NOT_CONFIGURED);
     try {
       return result(true, await fetchKeyUsage(goApiKey));
     } catch (keyError) {
-      if (consoleError && keyError instanceof Error && keyError.message === API_KEY_EXPIRED) {
-        throw consoleError;
-      }
-      throw keyError;
+      // A leftover expired key should not hide why the current sign-in failed.
+      throw consoleError && keyError instanceof OpenCodeGoError && keyError.message === API_KEY_EXPIRED ? consoleError : keyError;
     }
   } catch (error) {
-    return result(true, [], errorMessage(error, "OpenCode Go request failed"));
+    return result(true, [], errorMessage(error));
   }
 }
