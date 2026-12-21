@@ -1,6 +1,6 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock } from "node:test";
@@ -227,30 +227,49 @@ test("the default Codex account keeps its place without a login, so its fields n
   assert.deepEqual(result.codexAccounts?.map(({ id, configured, status }) => [id, configured, status]), [["default", false, "error"], ["account-1", true, "ok"]]);
 });
 
-test("Codex errors never quote the login file's path or token", async (t) => {
+test("a Codex login that cannot be saved after renewal says so without its path or token", { skip: process.getuid?.() === 0 && "root can write a read-only file" }, async (t) => {
   const { home, login } = await codexHome(t, { CODEX_ACCOUNT_1_AUTH_PATH: "~/.codex-work/auth.json" });
-  await login(".codex", "main");
-  await login(".codex-work", "work");
-  mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
-    if (String(input) === "https://auth.openai.com/oauth/token") {
-      // The renewed login cannot be saved once its file is a directory.
-      const file = join(home, (init!.body as URLSearchParams).get("refresh_token") === "main-refresh" ? ".codex" : ".codex-work", "auth.json");
-      await rm(file);
-      await mkdir(file);
-      return Response.json({ access_token: "SECRET" });
-    }
-    return new Response(null, { status: 401 });
-  });
-  const unsaved = await fetchCodex();
-  for (const entry of unsaved.codexAccounts!) assert.match(entry.error!, /could not be saved/);
-  assert.equal(JSON.stringify(unsaved).includes(home), false);
-  mock.restoreAll();
-  await rm(join(home, ".codex"), { recursive: true });
+  for (const [directory, name] of [[".codex", "main"], [".codex-work", "work"]]) {
+    await login(directory, name);
+    await chmod(join(home, directory, "auth.json"), 0o400);
+  }
+  mock.method(globalThis, "fetch", async (input: string | URL | Request) =>
+    String(input) === "https://auth.openai.com/oauth/token" ? Response.json({ access_token: "SECRET" }) : new Response(null, { status: 401 }));
+  const result = await fetchCodex();
+  for (const entry of result.codexAccounts!) assert.match(entry.error!, /could not be saved/);
+  assert.equal(JSON.stringify(result).includes(home), false);
+  assert.doesNotMatch(JSON.stringify(result), /SECRET/);
+});
+
+test("an unexpected Codex error is replaced by a general one, since it can quote the token", async (t) => {
+  const { login } = await codexHome(t);
   await login(".codex", "SECRET\nTOKEN");
   mock.method(globalThis, "fetch", async (_input: string | URL | Request, init?: RequestInit) => { new Headers(init?.headers); return new Response(null, { status: 500 }); });
-  const malformed = await fetchCodex();
-  assert.equal(malformed.error, "Codex quota request failed");
-  assert.doesNotMatch(JSON.stringify(malformed), /SECRET|TOKEN/);
+  const result = await fetchCodex();
+  assert.equal(result.error, "Codex quota request failed");
+  assert.doesNotMatch(JSON.stringify(result), /SECRET|TOKEN/);
+});
+
+test("a Codex renewal does not overwrite a sign-in or restore a login removed while it was pending", async (t) => {
+  const { home, login, saved } = await codexHome(t);
+  const file = join(home, ".codex/auth.json");
+  let meanwhile = async () => {};
+  mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+    if (String(input) === "https://auth.openai.com/oauth/token") {
+      await meanwhile();
+      return Response.json({ access_token: "old-fresh", refresh_token: "old-rotated" });
+    }
+    if (bearer(init) === "Bearer old-access") return new Response(null, { status: 401 });
+    return String(input).endsWith("/usage") ? codexUsage(12) : Response.json({ credits: [] });
+  });
+  await login(".codex", "old");
+  meanwhile = () => login(".codex", "new");
+  assert.equal((await fetchCodex()).status, "ok");
+  assert.deepEqual(await saved(".codex"), { access_token: "new-access", refresh_token: "new-refresh", account_id: "new" });
+  await login(".codex", "old");
+  meanwhile = () => rm(file);
+  assert.equal((await fetchCodex()).status, "ok");
+  await assert.rejects(readFile(file), { code: "ENOENT" });
 });
 
 test("Codex is configured when any account has a login", async (t) => {

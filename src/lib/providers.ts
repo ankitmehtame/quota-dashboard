@@ -193,6 +193,8 @@ async function refreshCodexCredentials(path: string, auth: unknown, tokens: Json
   const refreshed = objectValue(await response.json());
   const accessToken = nonEmptyString(refreshed.access_token);
   if (!accessToken) throw new CodexError("Codex OAuth refresh response did not include an access token; run codex login again");
+  // Another sign-in or renewal, or a logout, may have changed the file meanwhile. It is newer, so leave it.
+  if (objectValue(objectValue(await readJson(path)).tokens).refresh_token !== refreshToken) return { accessToken, accountId };
   const updatedTokens: JsonObject = { ...tokens, access_token: accessToken };
   const rotatedRefreshToken = nonEmptyString(refreshed.refresh_token);
   if (rotatedRefreshToken) updatedTokens.refresh_token = rotatedRefreshToken;
