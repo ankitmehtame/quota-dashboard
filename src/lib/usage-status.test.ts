@@ -64,11 +64,11 @@ test("dashboard summary counts partial OpenRouter failures and valid usage from 
   assert.match(elements.get("#account-summary")!.textContent, /1 of 1 accounts reporting quota/);
 });
 
-test("dashboard summary counts Codex as reporting when only a numbered account has a reading", () => {
+test("dashboard summary counts each Codex account, and those with a reading", () => {
   const elements = new Map<string, { textContent: string; setAttribute(): void }>();
   runInNewContext(`${statusRenderer}\nrenderStatus(data);`, {
     data: { providers: { codex: { id: "codex", enabled: true, status: "partial" } },
-      quotas: { codex: { windows: [], codexAccounts: [{ windows: [] }, { windows: [{ usedPercent: 0 }] }] } },
+      quotas: { codex: { windows: [], codexAccounts: [{ windows: [] }, { windows: [{ usedPercent: 0 }] }, { windows: [{ usedPercent: 5 }] }] } },
       usage: { hosts: [] }, version: "test" },
     hostHealthy: () => true, renderRefreshFreshness() {},
     $: (selector: string) => {
@@ -76,7 +76,7 @@ test("dashboard summary counts Codex as reporting when only a numbered account h
       return elements.get(selector);
     },
   });
-  assert.match(elements.get("#account-summary")!.textContent, /1 of 1 accounts reporting quota/);
+  assert.match(elements.get("#account-summary")!.textContent, /2 of 3 accounts reporting quota/);
 });
 
 test("analytics error is visible even when quotas and hosts are healthy", () => {

@@ -1,4 +1,4 @@
-import { readFile, stat, writeFile } from "node:fs/promises";
+import { readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fetchClaude, resolveClaudeCredentials } from "./claude.js";
@@ -226,7 +226,9 @@ export async function fetchCodex(): Promise<ProviderResult> {
   };
 }
 
-async function fetchCodexAccount(path: string): Promise<ProviderResult> {
+async function fetchCodexAccount(login: string): Promise<ProviderResult> {
+  // Follow symlinks once, so a login renewed below is saved to the file it was read from, even if a link moves meanwhile.
+  const path = await realpath(login).catch(() => login);
   const auth = await readJson(path);
   const tokens = objectValue(objectValue(auth).tokens);
   const accessToken = nonEmptyString(tokens.access_token);

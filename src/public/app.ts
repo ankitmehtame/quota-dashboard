@@ -2474,11 +2474,12 @@ function renderStatus(data: Dashboard): void {
     ? `${problems} source${problems === 1 ? "" : "s"} need attention · ${hosts.length} usage host${hosts.length === 1 ? "" : "s"}`
     : `${enabled.length} quota source${enabled.length === 1 ? "" : "s"} active · ${hosts.length} usage host${hosts.length === 1 ? "" : "s"} combined`;
   if (warnings) $("#status-copy").textContent += ` · ${warnings} usage warning${warnings === 1 ? "" : "s"}`;
-  const measured = enabled.filter((provider) => data.quotas[provider.id]?.windows?.some((window) => window.usedPercent != null || window.balanceLabel)
-    || data.quotas[provider.id]?.openrouterKeys?.some((entry) => entry.windows.some((window) => window.usedValue != null))
-    || data.quotas[provider.id]?.codexAccounts?.some((entry) => entry.windows.some((window) => window.usedPercent != null)));
+  // Each Codex account counts by itself. OpenRouter's keys count as one, since they can share an account.
+  const accounts: Quota[] = enabled.flatMap((provider): Quota[] => data.quotas[provider.id]?.codexAccounts ?? [data.quotas[provider.id]]);
+  const measured = accounts.filter((quota) => quota?.windows?.some((window) => window.usedPercent != null || window.balanceLabel)
+    || quota?.openrouterKeys?.some((entry) => entry.windows.some((window) => window.usedValue != null)));
   const stale = enabled.filter((provider) => data.quotas[provider.id]?.stale).length;
-  const accountSummary = `${measured.length} of ${enabled.length} accounts reporting quota${stale ? `, ${stale} with older measurements` : ""}. Usage across ${hosts.length} machine${hosts.length === 1 ? "" : "s"}.`;
+  const accountSummary = `${measured.length} of ${accounts.length} accounts reporting quota${stale ? `, ${stale} with older measurements` : ""}. Usage across ${hosts.length} machine${hosts.length === 1 ? "" : "s"}.`;
   $("#account-summary").textContent = accountSummary;
   // The top bar cuts the summary off with an ellipsis on narrow desktops; the full text stays on hover.
   $("#account-summary").title = accountSummary;

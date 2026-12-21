@@ -41,6 +41,8 @@ const quotas = {
   grok: { windows: [{ ...window('Weekly', 38, 102, 66), valueLabel: 'Cursor 26% · Grok Build 12%' }] },
   antigravity: { windows: [{ ...window('Gemini Models · Five Hour Limit', 41, 2, 3), group: 'Gemini Models' }, { ...window('Gemini Models · Weekly Limit', 23, 126, 42), group: 'Gemini Models' }, { name: 'Claude and GPT models · Five Hour Limit', group: 'Claude and GPT models', usedPercent: 0, windowSeconds: 18000 }, { name: 'Claude and GPT models · Weekly Limit', group: 'Claude and GPT models', usedPercent: 0, windowSeconds: 604800 }] },
 };
+// A quota as just read, including each Codex account's own reading time.
+const fresh = (quota) => ({ ...quota, fetchedAt: now(), ...(quota.codexAccounts ? { codexAccounts: quota.codexAccounts.map((account) => ({ ...account, fetchedAt: now() })) } : {}) });
 // [source, model, spend scale, used every N days]
 const models = [['codex', 'gpt-5.4'], ['opencode', 'claude-sonnet-4-6'], ['hermes', 'gemini-3.1-pro'], ['antigravity', 'gemini-4-neon', 1.4], ['antigravity', 'gemini-4-hydrogen-high', .6, 2], ['gemini', 'gemini-3.1-pro-preview', .15, 4], ['grok', 'grok-4.7-build-fast', 1.2, 3], ['grok', 'grok-4.7-build', .4, 3], ['cursor', 'gemini-4-neon-medium', .5, 2], ['cursor', 'grok-4.7-low', .3, 3]];
 
@@ -125,7 +127,7 @@ const server = createServer(async (request, response) => {
         if (!providers[id]) return json({ error: 'Unknown provider' }, 404);
         if (!providers[id].enabled || !quotas[id]) return json({ error: 'Provider is disabled' }, 409);
         await new Promise((resolve) => setTimeout(resolve, 600));
-        return json({ version: 'demo', apiVersion: 1, serverNow: now(), provider: providers[id], quota: { ...quotas[id], fetchedAt: now() } });
+        return json({ version: 'demo', apiVersion: 1, serverNow: now(), provider: providers[id], quota: fresh(quotas[id]) });
       }
       if (path === '/api/v1/usage/cold/revert') return json({ error: 'Demo only. No usage is reverted.' }, 409);
       if (path === '/api/v1/usage/cold') return json({ error: 'Demo only. No historical collection is started.' }, 409);
@@ -135,7 +137,7 @@ const server = createServer(async (request, response) => {
         return json({ accepted: true });
       }
       if (path === '/api/v1/usage') return json({ version: 'demo', apiVersion: 1, serverNow: now(), timezone: 'UTC', usage: usage(url) });
-      if (path === '/api/v1/dashboard') return json({ version: 'demo', providerOrder, providers, quotas: Object.fromEntries(Object.entries(quotas).map(([id, quota]) => [id, { ...quota, fetchedAt: now() }])), serverNow: now(), cache: { fetchedAt: now() }, usage: usage(url) });
+      if (path === '/api/v1/dashboard') return json({ version: 'demo', providerOrder, providers, quotas: Object.fromEntries(Object.entries(quotas).map(([id, quota]) => [id, fresh(quota)])), serverNow: now(), cache: { fetchedAt: now() }, usage: usage(url) });
       return json({ error: 'Unknown demo endpoint' }, 404);
     }
     // This worker never caches or intercepts requests. The demo has its own origin.
