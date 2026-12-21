@@ -241,6 +241,47 @@ test("a Codex login file replaced by a link to another account during its renewa
   assert.equal((await saved(".codex")).refresh_token, "main-refresh");
 });
 
+test("a Codex refresh token is never sent twice, whether two reads overlap or one falls behind", async (t) => {
+  const { login, saved } = await codexHome(t);
+  let renewals = 0;
+  let usageReads = 0;
+  let releaseRenewal = () => {};
+  let releaseUsage = () => {};
+  let renewal = Promise.resolve();
+  let secondUsage = Promise.resolve();
+  mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+    if (String(input) === "https://auth.openai.com/oauth/token") {
+      renewals++;
+      await renewal;
+      return Response.json({ access_token: "fresh", refresh_token: "rotated" });
+    }
+    if (bearer(init) === "Bearer main-access") {
+      if (++usageReads === 2) await secondUsage;
+      return new Response(null, { status: 401 });
+    }
+    return String(input).endsWith("/usage") ? codexUsage(12) : Response.json({ credits: [] });
+  });
+  // The second read finds the first one's renewal still running.
+  await login(".codex", "main");
+  renewal = new Promise((resolve) => { releaseRenewal = resolve; });
+  const reads = [fetchCodex(), fetchCodex()];
+  const busy = await Promise.race(reads);
+  releaseRenewal();
+  assert.match(busy.error!, /already being renewed/);
+  assert.deepEqual((await Promise.all(reads)).map((entry) => entry.status).sort(), ["error", "ok"]);
+  assert.equal(renewals, 1);
+  // The second read has the old login, but gets to renewing it only after the first one saved the new login.
+  await login(".codex", "main");
+  renewals = usageReads = 0;
+  secondUsage = new Promise((resolve) => { releaseUsage = resolve; });
+  const late = [fetchCodex(), fetchCodex()];
+  assert.equal((await Promise.race(late)).status, "ok");
+  releaseUsage();
+  assert.ok((await Promise.all(late)).some((entry) => /changed while it was read/.test(entry.error ?? "")));
+  assert.equal(renewals, 1);
+  assert.equal((await saved(".codex")).refresh_token, "rotated");
+});
+
 test("the default Codex account keeps its place without a login, so its fields never become another account's", async (t) => {
   const { login } = await codexHome(t, { CODEX_ACCOUNT_1_AUTH_PATH: "~/.codex-work/auth.json" });
   await login(".codex-work", "work");

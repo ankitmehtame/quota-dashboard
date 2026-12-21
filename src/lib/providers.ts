@@ -177,9 +177,27 @@ function codexHeaders({ accessToken, accountId }: CodexCredentials): Record<stri
   };
 }
 
+const CODEX_LOGIN_CHANGED = "The Codex login changed while it was read; try again";
+/** Refresh tokens being renewed. Each works once, so sending one twice can end the login. */
+const codexRenewals = new Set<string>();
+
+/** Links and overlapping reads can bring two reads to one login, so what counts here is the token, not the file. */
 async function refreshCodexCredentials(path: string, auth: unknown, tokens: JsonObject, accountId: string): Promise<CodexCredentials> {
   const refreshToken = nonEmptyString(tokens.refresh_token);
   if (!refreshToken) throw new CodexError("Codex access token expired and no refresh token is available; run codex login again");
+  if (codexRenewals.has(refreshToken)) throw new CodexError("The Codex login is already being renewed; try again");
+  codexRenewals.add(refreshToken);
+  try {
+    // A renewal that has just finished saved a new login, so the one read earlier may be used up.
+    const saved = objectValue(objectValue(await readJson(path)).tokens);
+    if (saved.refresh_token !== refreshToken || saved.access_token !== tokens.access_token) throw new CodexError(CODEX_LOGIN_CHANGED);
+    return await renewCodexLogin(path, auth, tokens, accountId, refreshToken);
+  } finally {
+    codexRenewals.delete(refreshToken);
+  }
+}
+
+async function renewCodexLogin(path: string, auth: unknown, tokens: JsonObject, accountId: string, refreshToken: string): Promise<CodexCredentials> {
   const response = await fetch(CODEX_OAUTH_TOKEN_ENDPOINT, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json", "User-Agent": "codex_cli_rs" },
@@ -195,7 +213,7 @@ async function refreshCodexCredentials(path: string, auth: unknown, tokens: Json
   const saved = objectValue(objectValue(await readJson(path)).tokens);
   const replaced = rotatedRefreshToken !== null && rotatedRefreshToken !== refreshToken;
   if (saved.refresh_token !== refreshToken || (saved.access_token !== tokens.access_token && !replaced)) {
-    throw new CodexError("The Codex login changed while it was read; try again");
+    throw new CodexError(CODEX_LOGIN_CHANGED);
   }
   if (!response.ok) {
     const suffix = response.status === 400 || response.status === 401 ? "; run codex login again" : "";
