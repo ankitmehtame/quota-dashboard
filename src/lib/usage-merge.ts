@@ -1,3 +1,4 @@
+import { normalizeUsageToolId } from "./usage-source-id.js";
 import type { UsageRecord } from "./usage.js";
 
 /** Costs this close are equal. Summing the same rows in another order can change the last digits. */
@@ -35,15 +36,24 @@ function compareText(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-/** The form `normalizeUsageToolId` returns. */
-const TOOL_ID = /^[a-z0-9_~][a-z0-9._~-]{0,127}$/;
+const MAX_TOOL_ID_LENGTH = 128;
+
+/** Whether `normalizeUsageToolId` can return this ID. Only an ID cut at the length limit can end in "-" or ".". */
+function isStoreToolId(value: string): boolean {
+  try {
+    const again = normalizeUsageToolId(value);
+    return again === value || (value.length === MAX_TOOL_ID_LENGTH && again === value.replace(/[.-]+$/, ""));
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Normalizing here instead would be wrong: a second pass can change an ID that was cut at the length limit, so it would
  * no longer be the name of the tool's file, and could become the ID of another tool.
  */
 function assertToolId(record: UsageRecord): void {
-  if (!TOOL_ID.test(record.provider)) throw new Error(`Usage record provider is not a normalized tool ID: ${record.provider}`);
+  if (!isStoreToolId(record.provider)) throw new Error(`Usage record provider is not a normalized tool ID: ${record.provider}`);
 }
 
 function recordKey(record: UsageRecord): string {
@@ -119,6 +129,9 @@ function changeLabel(stored: UsageRecord, incoming: UsageRecord) {
 /**
  * Label how each tool and model of one host's date changed, sorted by tool and model. This only describes the change;
  * the caller decides which side to keep. A tool with no rows counts as absent.
+ *
+ * Take the stored rows from the tool files. `readNormalized` and `readRecords` shorten an ID that was cut at the length
+ * limit, so that tool would come out as both missing and added.
  */
 export function diffDayUsage(stored: UsageRecord[], incoming: UsageRecord[]): UsageDiffEntry[] {
   assertOneHostAndDate([...stored, ...incoming]);

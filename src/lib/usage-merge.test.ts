@@ -54,7 +54,7 @@ test("keeps the store's tool ID, also when it was cut at the length limit", () =
 });
 
 test("rejects a tool name that is not normalized", () => {
-  for (const provider of ["Claude", "claude code", " claude", "-claude", "../claude", "", "x".repeat(129)]) {
+  for (const provider of ["Claude", "claude code", " claude", "-claude", "../claude", "", "x".repeat(129), "claude-", "claude.", "a..b", "raw", "raw.archive", "constructor", "prototype", "__proto__"]) {
     assert.throws(() => aggregateByModel([row({ provider })]), /not a normalized tool ID/, provider);
   }
   for (const name of ["Claude Code", "_my.tool~1", "x".repeat(300)]) {
