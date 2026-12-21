@@ -208,17 +208,23 @@ test("reports an unreadable OpenCode database instead of using a stale auth.json
   const requests = mockFetch(t, {});
   const fetched = await fetchOpenCodeGo(await resolveOpenCodeGoCredentials(env));
   assert.equal(fetched.configured, true);
-  assert.match(fetched.error ?? "", /database could not be read/);
+  assert.match(fetched.error ?? "", sqlite ? /database could not be read/ : /requires Node\.js 22\.13/);
   assert.equal(requests.length, 0);
 });
 
-test("never sends a sign-in for another Console server to opencode.ai", needsSqlite, async (t) => {
+test("never sends a credential for another Console server to opencode.ai", needsSqlite, async (t) => {
   const directory = await temporaryDirectory(t);
   const env = { OPENCODE_AUTH_PATH: join(directory, "auth.json") };
   for (const [server, accepted] of [["https://console.example.com", false], ["https://opencode.ai/console/", true], ["https://console.opencode.ai", true]] as const) {
-    writeDatabase(join(directory, "opencode.db"), [{ integration: "opencode", value: signIn({ server }), active: 1 }]);
-    assert.equal((await resolveOpenCodeGoCredentials(env)).configured, accepted, server);
+    const key = { type: "key", key: "scoped", metadata: { server } };
+    for (const [integration, value] of [["opencode", signIn({ server })], ["opencode", key], ["opencode-go", key]] as const) {
+      writeDatabase(join(directory, "opencode.db"), [{ integration, value, active: 1 }]);
+      assert.equal((await resolveOpenCodeGoCredentials(env)).configured, accepted, `${integration} ${value.type} ${server}`);
+    }
   }
+  const legacy = { type: "api", key: "scoped", metadata: { server: "https://console.example.com" } };
+  await writeFile(env.OPENCODE_AUTH_PATH, JSON.stringify({ opencode: legacy, "opencode-go": legacy }));
+  assert.equal((await resolveOpenCodeGoCredentials({ ...env, OPENCODE_DB: "absent.db" })).configured, false);
 });
 
 test("prefers OPENCODE_GO_API_KEY over stored credentials and reports when nothing is configured", needsSqlite, async (t) => {
@@ -286,25 +292,37 @@ test("explains why a Console sign-in could not be used", needsSqlite, async (t) 
   assert.match((await read({ body: { product: "go", access: { meters: {} } } })).error, /could not be parsed/);
 });
 
-test("falls back to the OpenCode Go key, and reports the sign-in when that key has expired", needsSqlite, async (t) => {
+test("uses the separate OpenCode Go key only when the selected account has no Go subscription", needsSqlite, async (t) => {
   const directory = await temporaryDirectory(t);
   const env = { OPENCODE_AUTH_PATH: join(directory, "auth.json") };
   const go = { integration: "opencode-go", value: { type: "key", key: "go-key" } };
-  const expiredKey = { status: 401, body: { error: { code: "api_key_expired" } } };
   const read = async (opencode: unknown, replies: Record<string, Reply>) => {
     writeDatabase(join(directory, "opencode.db"), [{ integration: "opencode", value: opencode, active: 1 }, go]);
     mock.restoreAll();
-    mockFetch(t, replies);
+    mockFetch(t, { [`${CONSOLE_URL} go-key`]: { body: consoleBody(500) }, ...replies });
     return fetchOpenCodeGo(await resolveOpenCodeGoCredentials(env));
   };
-  const goWorks = { [`${CONSOLE_URL} go-key`]: { body: consoleBody(500) } };
-  assert.equal((await read(signIn(), { [`${CONSOLE_URL} oauth-access`]: { status: 401 }, ...goWorks })).windows[0].usedPercent, 50);
-  assert.match((await read(signIn(), { [`${CONSOLE_URL} oauth-access`]: { status: 401 }, [`${USAGE_URL} go-key`]: expiredKey })).error ?? "", /sign-in expired/);
-  assert.match((await read(signIn(), { [`${CONSOLE_URL} oauth-access`]: { status: 401 }, [`${USAGE_URL} go-key`]: { status: 500 } })).error ?? "", /HTTP 500/);
-
   const consoleKey = { type: "key", key: "console-key" };
-  assert.equal((await read(consoleKey, { [`${USAGE_URL} console-key`]: { status: 403 }, ...goWorks })).status, "ok");
-  assert.match((await read(consoleKey, { [`${USAGE_URL} console-key`]: { status: 500 }, ...goWorks })).error ?? "", /HTTP 500/);
+  const uncovered = await read(signIn(), { [`${CONSOLE_URL} oauth-access`]: { body: { product: "free", access: null } } });
+  assert.equal(uncovered.windows[0].usedPercent, 50);
+  assert.equal((await read(consoleKey, { [`${USAGE_URL} console-key`]: { status: 403 } })).windows[0].usedPercent, 50);
+
+  // Any other failure is reported, because the Go key may show a different account's usage.
+  assert.match((await read(signIn({ expires: 1 }), {})).error ?? "", /sign-in expired/);
+  assert.match((await read(signIn(), { [`${CONSOLE_URL} oauth-access`]: { status: 401 } })).error ?? "", /sign-in expired/);
+  assert.match((await read(signIn(), { [`${CONSOLE_URL} oauth-access`]: { status: 502 } })).error ?? "", /HTTP 502/);
+  assert.match((await read(consoleKey, { [`${USAGE_URL} console-key`]: { status: 401 } })).error ?? "", /authentication failed/);
+  assert.match((await read(consoleKey, { [`${USAGE_URL} console-key`]: { status: 500 } })).error ?? "", /HTTP 500/);
+});
+
+test("reports a timeout while reading the response as a timeout", needsSqlite, async (t) => {
+  const directory = await temporaryDirectory(t);
+  const env = { OPENCODE_AUTH_PATH: join(directory, "auth.json") };
+  writeDatabase(join(directory, "opencode.db"), [{ integration: "opencode", value: signIn(), active: 1 }]);
+  mock.method(globalThis, "fetch", async () => new Response(new ReadableStream({ pull: () => { throw new DOMException("secret marker", "TimeoutError"); } })));
+  t.after(() => mock.restoreAll());
+  assert.equal((await fetchOpenCodeGo(await resolveOpenCodeGoCredentials(env))).error, "OpenCode Go request timed out");
+  assert.equal((await fetchOpenCodeGo(await resolveOpenCodeGoCredentials({ OPENCODE_GO_API_KEY: "slow" }))).error, "OpenCode Go request timed out");
 });
 
 test("credentials never appear in the reported error", async (t) => {
