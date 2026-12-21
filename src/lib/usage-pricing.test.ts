@@ -303,14 +303,14 @@ test("OpenRouter-only ranges keep daily average and chart line when ccusage snap
       modelBreakdowns: [{ modelName: "paid", cost: dailyCost, inputTokens: 10 }],
     })),
   }).map((record) => ({ ...record, hostId: "local" }));
-  const render = (usage: unknown, sourceSelections: Array<[string, boolean]> = []) => {
+  const render = (usage: unknown, sourceSelections: Array<[string, boolean]> = [], modelsRange = "selected") => {
     const elements = new Map<string, { textContent: string; innerHTML: string; hidden: boolean }>();
     const get = (selector: string) => {
       if (!elements.has(selector)) elements.set(selector, { textContent: "", innerHTML: "", hidden: false });
       return elements.get(selector)!;
     };
     const context = {
-      usage, state: { range: "relative-7", modelsRange: "selected", representation: "day", days: 7, chartScrollLeft: 0, hostSelections: new Map(), sourceSelections: new Map(sourceSelections) },
+      usage, state: { range: "relative-7", modelsRange, representation: "day", days: 7, chartScrollLeft: 0, hostSelections: new Map(), sourceSelections: new Map(sourceSelections) },
       document: { querySelector: () => null, querySelectorAll: () => [] },
       $: (selector: string) => Object.assign(get(selector), { querySelectorAll: () => [], setAttribute() {}, classList: { add() {} }, showModal() {} }),
       escapeHtml: String, closeHostStatusPopover() {}, bindChartTooltips() {}, activeChartTooltip: null, activeQuotaTooltip: null, activeModelDetails: null,
@@ -449,6 +449,34 @@ test("OpenRouter-only ranges keep daily average and chart line when ccusage snap
   assert.equal(uncoveredZero("#usage-average").hidden, true);
   assert.equal(uncoveredZero("#today-total").textContent, "—");
   assert.doesNotMatch(uncoveredZero("#usage-chart").innerHTML, /chart-average-line/);
+
+  // A healthy ccusage host cannot vouch for an OpenRouter source that is missing coverage.
+  const healthyHost = [{ hostId: "local", status: "ok", usable: true, complete: true }];
+  const incompleteOpenRouter = { provider: openRouterId, complete: false, snapshotCoverage: false };
+  const completeCodex = { provider: "codex", complete: true, snapshotCoverage: true };
+  const range = { from: "2026-10-03", to: "2026-10-09", sourceLabels: { [openRouterId]: "Home" }, hosts: healthyHost };
+  for (const [providers, sources] of [
+    [[openRouterId], [incompleteOpenRouter]],
+    [["codex", openRouterId], [completeCodex, incompleteOpenRouter]],
+    [[openRouterId, "codex"], [incompleteOpenRouter, completeCodex]],
+  ]) {
+    const empty = render({ ...range, records: [], providers, sources });
+    assert.equal(empty("#usage-total").textContent, "—");
+    assert.equal(empty("#today-total").textContent, "—");
+    assert.equal(empty("#today-caption").textContent, "Today so far");
+    const emptyToday = render({ ...range, records: sevenDayRecords(openRouterId, 6).slice(0, 6), providers, sources }, [], "today");
+    assert.equal(emptyToday("#usage-total").textContent, "$36.00");
+    assert.equal(emptyToday("#today-total").textContent, "—");
+    assert.match(emptyToday("#models-list").innerHTML, /Today's usage is unavailable/);
+  }
+  const mixedToday = render({ ...range, records: sevenDayRecords("codex", 1), providers: ["codex", openRouterId], sources: [completeCodex, incompleteOpenRouter] }, [], "today");
+  assert.equal(mixedToday("#today-total").textContent, "$1.00");
+  assert.equal(mixedToday("#today-caption").textContent, "Today so far · partial");
+  assert.equal(mixedToday("#models-status").hidden, false);
+  const healthyCodexZero = render({ ...range, records: [], providers: ["codex", openRouterId], sources: [completeCodex, incompleteOpenRouter] }, [[openRouterId, false]]);
+  assert.equal(healthyCodexZero("#usage-total").textContent, "$0.00");
+  assert.equal(healthyCodexZero("#today-total").textContent, "$0.00");
+  assert.equal(healthyCodexZero("#today-caption").textContent, "Today so far");
 });
 
 test("Cursor-only imports keep daily average after mergeUsageSources while Grok Build and Cursor errors honor coverage", () => {
@@ -524,4 +552,14 @@ test("Cursor-only imports keep daily average after mergeUsageSources while Grok 
   });
   assert.equal(cursorError("#usage-average").hidden, true);
   assert.doesNotMatch(cursorError("#usage-chart").innerHTML, /chart-average-line/);
+
+  const cursorErrorEmpty = renderMerged({
+    records: [],
+    from: "2026-10-03", to: "2026-10-09",
+    providers: ["cursor"],
+    sources: [{ provider: "cursor", complete: false, snapshotCoverage: false, error: "Cursor costs unavailable" }],
+    hosts: [{ hostId: "local", status: "ok", usable: true, complete: true }],
+  });
+  assert.equal(cursorErrorEmpty("#usage-total").textContent, "—");
+  assert.equal(cursorErrorEmpty("#today-total").textContent, "—");
 });
