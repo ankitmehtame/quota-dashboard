@@ -10,9 +10,9 @@ const coverage = app.slice(app.indexOf("function isOpenRouterUsageSource("), app
 const presentation = app.slice(app.indexOf("const usageSourceNames ="), app.indexOf("const HOT_USAGE_POLL_INTERVAL_MS"));
 const record = (date: string, provider: string, hostId: string, costUsd: number, inputTokens: number, missingPricing = false) => ({ date, provider, hostId, costUsd, inputTokens, cachedInputTokens: 10, cacheCreationTokens: 20, outputTokens: 30, reasoningTokens: 40, missingPricing });
 
-function render(overrides = {}, selected = ["one"], provider = "codex", range = "relative-7") {
+function render(overrides = {}, selected = ["one"], provider = "codex", range = "relative-7", state: unknown = { range, sourceSelections: new Map([["codex", false]]) }) {
   return runInNewContext(`${helpers}\n${presentation}\n${coverage}\n${tooltip}\nsourceUsageTooltip(usage, provider, selected);`, {
-    state: { range, sourceSelections: new Map([["codex", false]]) },
+    state,
     usage: { providers: ["codex", "opencode"], to: "2026-10-19", hosts: [{ hostId: "one", status: "ok" }], records: [record("2026-10-18", "codex", "one", 4, 100000), record("2026-10-19", "codex", "one", 1.37, 77010), record("2026-10-19", "codex", "two", 100, 100), record("2026-10-19", "opencode", "one", 100, 100)], ...overrides },
     provider, selected: new Set(selected), escapeHtml: (value: string) => value.replace(/</g, "&lt;"), usagePresetLabel: () => "Last 7 days",
     spend: (value: number, missing: boolean) => `$${value.toFixed(2)}${missing ? "+" : ""}`,
@@ -93,7 +93,7 @@ test("tooltips and zero underlines use each source's own coverage", () => {
 
 test("tooltips match the headline without usable machines and when the local machine is deselected", () => {
   const openRouterId = `openrouter-${"a".repeat(24)}`;
-  const isZero = (usage: unknown, provider: string, selected: string[]) => runInNewContext(`${helpers}\n${coverage}\n${tooltip}\nsourceUsageIsZero(usage, provider, selected);`, { usage, provider, selected: new Set(selected) });
+  const isZero = (usage: unknown, provider: string, selected: string[], state: unknown) => runInNewContext(`${helpers}\n${coverage}\n${tooltip}\nsourceUsageIsZero(usage, provider, selected);`, { usage, provider, selected: new Set(selected), state });
   const usageWith = (complete: boolean, localUsable: boolean) => ({ records: [], providers: ["codex", openRouterId],
     hosts: [{ hostId: "local", status: localUsable ? "ok" : "error", usable: localUsable, local: true }, { hostId: "remote", status: "ok", usable: localUsable, local: false }],
     sources: [{ provider: "codex", complete: true, snapshotCoverage: true }, { provider: openRouterId, complete, lastDateComplete: complete, snapshotCoverage: false }] });
@@ -106,7 +106,9 @@ test("tooltips match the headline without usable machines and when the local mac
     [false, true, ["local", "remote"], openRouterId, false],
   ] as Array<[boolean, boolean, string[], string, boolean]>) {
     const usage = usageWith(complete, localUsable);
-    assert.match(render(usage, selected, provider), zero ? /\$0\.00 · 0 tokens/ : /Usage unavailable/);
-    assert.equal(isZero(usage, provider, selected), zero);
+    // As in the page, a usable machine is unselected only by the viewer's choice.
+    const state = { range: "relative-7", hostSelections: new Map(localUsable ? usage.hosts.map((host) => [host.hostId, selected.includes(host.hostId)]) : []) };
+    assert.match(render(usage, selected, provider, "relative-7", state), zero ? /\$0\.00 · 0 tokens/ : /Usage unavailable/);
+    assert.equal(isZero(usage, provider, selected, state), zero);
   }
 });

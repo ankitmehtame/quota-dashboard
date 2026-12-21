@@ -558,8 +558,9 @@ function usageRangeCoverage(usage: Usage, hosts: UsageHost[], selectedHostIds: S
   if (!selectedProviders) return { complete: !hosts.some((host) => selectedHostIds.has(host.hostId) && host.complete === false), sourcesComplete: true, usesSnapshotCoverage: true };
   const sourceById = new Map((usage.sources || []).map((source) => [source.provider, source]));
   // OpenRouter usage always belongs to the local host, so deselecting that host
-  // leaves nothing to cover. An unusable local host was not the viewer's choice.
-  const localHostDeselected = hosts.some((host) => host.local && hostUsable(usage, host) && !selectedHostIds.has(host.hostId));
+  // leaves nothing to cover. Read the saved choice: selectedHostIds also omits
+  // unusable hosts, which the viewer may not have deselected.
+  const localHostDeselected = hosts.some((host) => host.local && state.hostSelections.get(host.hostId) === false);
   let usesSnapshotCoverage = false;
   for (const provider of selectedProviders) {
     const source = sourceById.get(provider);
