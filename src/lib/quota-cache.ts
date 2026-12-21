@@ -1,4 +1,4 @@
-import type { ProviderId, ProviderResult } from "./core.js";
+import { withLiveResetCredits, type ProviderId, type ProviderResult } from "./core.js";
 
 export type QuotaAttempt = { configured: boolean; identity?: string; fetch: () => Promise<ProviderResult> };
 type Entry = { cachedAt: number; value: ProviderResult };
@@ -20,12 +20,9 @@ export function createQuotaCache(options: {
   const states = new Map<ProviderId, State>();
   const inFlight = new Map<ProviderId, Promise<ProviderResult>>();
   const cachedCopies = new WeakMap<ProviderResult, ProviderResult>();
-  // Grants can expire while a cached or stale result is being served.
-  function liveCredits(credits: ProviderResult["resetCredits"]): ProviderResult["resetCredits"] {
-    return credits?.filter((credit) => !credit.expiresAt || !(Date.parse(credit.expiresAt) <= now()));
-  }
   function cachedCopy(value: ProviderResult): ProviderResult {
-    const copy = { ...value, cached: true, ...(value.resetCredits ? { resetCredits: liveCredits(value.resetCredits) } : {}) };
+    // Grants can expire while a cached or stale result is being served.
+    const copy = withLiveResetCredits({ ...value, cached: true }, now());
     cachedCopies.set(copy, value);
     return copy;
   }
@@ -61,7 +58,7 @@ export function createQuotaCache(options: {
     // Do not erase a server cooldown when toggling a provider or changing accounts.
     if (state.cached && state.cooldownUntil && state.cooldownUntil > now()) {
       state.cached = { cachedAt: now(), value: { ...state.cached.value, windows: [], creditBalance: undefined,
-        planType: undefined, subscriptionActiveUntil: undefined, resetCredits: undefined, stale: false,
+        planType: undefined, subscriptionActiveUntil: undefined, resetCredits: undefined, codexAccounts: undefined, stale: false,
         status: "error", errorKind: state.cached.value.errorKind ?? "response",
         error: state.cached.value.error ?? "Quota measurements cleared; refresh is paused until the current cooldown expires" } };
     } else state.cached = undefined;
@@ -155,9 +152,9 @@ export function createQuotaCache(options: {
       if (value.status === "ok") state.success = value;
       else if (["network", "server", "rate_limit"].includes(value.errorKind ?? "") && state.success) {
         // Copy only measurement fields. Never copy old status, errors, or credentials.
-        const success = state.success;
+        const success = withLiveResetCredits(state.success, now());
         value = { ...value, windows: success.windows, fetchedAt: success.fetchedAt, creditBalance: success.creditBalance,
-          planType: success.planType, subscriptionActiveUntil: success.subscriptionActiveUntil, resetCredits: liveCredits(success.resetCredits), stale: true };
+          planType: success.planType, subscriptionActiveUntil: success.subscriptionActiveUntil, resetCredits: success.resetCredits, stale: true };
       } else state.success = undefined;
       state.cached = { cachedAt: now(), value };
       options.onChange?.();

@@ -27,9 +27,14 @@ const toolColors = {};
 // gemini and cursor are stored as their own sources; the dashboard shows them as Antigravity and Grok Build.
 const usageSources = { codex: { enabled: true }, opencode: { enabled: true }, hermes: { enabled: true }, antigravity: { enabled: true }, gemini: { enabled: true }, grok: { enabled: true }, cursor: { enabled: true } };
 const window = (name, usedPercent, hours, elapsed) => ({ name, usedPercent, resetAt: at(hours), windowStart: at(-elapsed), windowEnd: at(hours), windowSeconds: (hours + elapsed) * 3600 });
+// Two Codex accounts. The provider's own fields repeat the first one, as the server sends them.
+const codexAccounts = [
+  { id: 'default', label: 'Personal', configured: true, status: 'ok', error: null, fetchedAt: now(), windows: [window('5-hour', 67, 1, 4), window('weekly', 31, 102, 66)], planType: 'Plus', resetCredits: [{ id: 'demo-reset', title: 'Full reset', expiresAt: at(30) }, { id: 'demo-reset-later', title: 'Full reset', expiresAt: at(400) }] },
+  { id: 'account-1', label: 'Work', configured: true, status: 'ok', error: null, fetchedAt: now(), windows: [window('5-hour', 12, 3, 2), window('weekly', 88, 41, 127)], planType: 'Pro', resetCredits: [] },
+];
 const quotas = {
   claude: { windows: [window('5-hour', 24, 3, 2), window('weekly', 42, 70, 98), window('Fable (Weekly)', 18, 70, 98)], planType: 'Max' },
-  codex: { windows: [window('5-hour', 67, 1, 4), window('weekly', 31, 102, 66)], planType: 'Plus', resetCredits: [{ id: 'demo-reset', title: 'Full reset', expiresAt: at(30) }, { id: 'demo-reset-later', title: 'Full reset', expiresAt: at(400) }] },
+  codex: { windows: codexAccounts[0].windows, planType: codexAccounts[0].planType, resetCredits: codexAccounts[0].resetCredits, codexAccounts },
   openrouter: { openrouterKeys: [{ id: 'default', label: 'Default', configured: true, status: 'ok', error: null, fetchedAt: now(), accountBalanceUsd: 15.16, windows: [{ name: 'total', usedPercent: null, usedValue: 9.84, limitValue: null, unit: 'USD', valueLabel: '$9.84 spent' }, { name: 'monthly (UTC)', usedPercent: null, usedValue: 2.1, limitValue: null, unit: 'USD', valueLabel: '$2.10 spent' }], byokWindows: [{ name: 'total', valueLabel: '$7.41 spent' }] }] },
   'opencode-go': { windows: [window('weekly', 83, 30, 138), window('monthly', 56, 240, 480)] },
   ollama: { windows: [{ ...window('monthly', 36, 240, 480), valueLabel: '$7.20 used', limitValue: 20, unit: 'USD' }], creditBalance: { includedUsd: 12.8, purchasedUsd: 5 } },

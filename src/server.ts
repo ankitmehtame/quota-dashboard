@@ -6,7 +6,7 @@ import { homedir, hostname } from "node:os";
 import { dirname, extname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { type AppConfig, type ProviderId, DEFAULT_CONFIG, PROVIDER_IDS, isToolColorKey, isToolColorValue, localDateRange, normalizeConfig, normalizeProviderOrder, providerStatus } from "./lib/core.js";
+import { type AppConfig, type ProviderId, DEFAULT_CONFIG, PROVIDER_IDS, isToolColorKey, isToolColorValue, localDateRange, normalizeConfig, normalizeProviderOrder, providerStatus, withLiveResetCredits } from "./lib/core.js";
 import { isUsageSourceId } from "./lib/usage-source-id.js";
 import type { ProviderResult } from "./lib/core.js";
 import { processColdDays } from "./lib/cold-range.js";
@@ -939,8 +939,7 @@ async function buildUsage(url: URL, config: AppConfig) {
 
 // Every place that serves a quota result filters with the server clock, since a cached or saved result can outlive a grant.
 function liveQuotaCredit(quota: ProviderResult): ProviderResult {
-  const now = Date.now();
-  return quota.resetCredits ? { ...quota, resetCredits: quota.resetCredits.filter((credit) => !credit.expiresAt || !(Date.parse(credit.expiresAt) <= now)) } : quota;
+  return withLiveResetCredits(quota, Date.now());
 }
 
 function liveQuotaCredits<T extends Record<string, ProviderResult>>(quotas: T): T {

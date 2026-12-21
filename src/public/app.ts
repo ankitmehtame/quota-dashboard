@@ -1,6 +1,7 @@
 type QuotaWindow = { name?: string; usedPercent?: number | null; usedValue?: number | null; limitValue?: number | null; requestCount?: number | null; windowStart?: string | null; windowEnd?: string | null; unit?: string | null; resetAt?: string | null; windowSeconds?: number | null; valueLabel?: string | null; balanceLabel?: string | null; spentLabel?: string | null; group?: string };
 type Provider = { id: string; name: string; shortName: string; accent: string; description: string; enabled: boolean; configured: boolean; status: string };
 type OpenRouterKeyResult = { id: string; label: string; configured: boolean; status: string; error: string | null; fetchedAt: string; windows: QuotaWindow[]; accountBalanceUsd?: number; creditAccount?: true; duplicateOf?: string; byokWindows?: QuotaWindow[]; effectiveBudget?: { scope: string; limitUsd: number; remainingUsd: number | null }; spendingLimit?: { limitUsd: number; remainingUsd: number | null; reset: "daily" | "weekly" | "monthly" | "unknown" | null; includesByok: boolean | null } };
+type CodexAccountResult = { id: string; label: string; configured: boolean; status: string; error: string | null; fetchedAt: string; windows: QuotaWindow[]; planType?: string; subscriptionActiveUntil?: string | null; resetCredits?: Array<{ id: string; title: string; description?: string | null; expiresAt?: string | null }> };
 type PricingStatus = { missingPricing?: boolean };
 type ModelUsageItem = PricingStatus & { model: string; costUsd: number; totalTokens?: number };
 type UsageModel = ModelUsageItem & { provider: string };
@@ -13,7 +14,7 @@ type UsageRecord = PricingStatus & { hostId?: string; date: string; provider: st
 type UsageHost = { hostId: string; generatedAt?: string | null; category?: string | null; status: string; severity?: "warning" | "error" | null; error?: string | null; warning?: string | null; stale?: boolean; local?: boolean; active?: boolean; included?: boolean; complete?: boolean; missingDates?: string[]; usable?: boolean; disabledReason?: string | null; unreachable?: boolean };
 type UsageSourceStatus = { provider: string; status?: string; severity?: string | null; error?: string | null; complete?: boolean; lastDateComplete?: boolean; snapshotCoverage?: boolean };
 type Usage = PricingStatus & { totalCostUsd: number; totalTokens?: number; from?: string; to?: string; providers?: string[]; sources?: UsageSourceStatus[]; sourceLabels?: Record<string, string>; analyticsRefreshing?: boolean; daily?: UsageDay[]; byModel?: UsageModel[]; byProvider?: Array<PricingStatus & { provider: string; costUsd: number; totalTokens: number }>; records?: UsageRecord[]; error?: string | null; hosts?: UsageHost[] };
-type Dashboard = { version: string; providerOrder: string[]; providers: Record<string, Provider>; quotas: Record<string, { windows?: QuotaWindow[]; openrouterKeys?: OpenRouterKeyResult[]; accountBalanceUsd?: number; sharedMonthlyUsd?: number; sharedKeys?: number; sharedFetchedAt?: string; byokWindows?: QuotaWindow[]; effectiveBudget?: OpenRouterKeyResult["effectiveBudget"]; spendingLimit?: OpenRouterKeyResult["spendingLimit"]; creditBalance?: { includedUsd: number; purchasedUsd: number | null }; planType?: string; subscriptionActiveUntil?: string | null; resetCredits?: Array<{ id: string; title: string; description?: string | null; expiresAt?: string | null }>; fetchedAt?: string; error?: string | null; status?: string; errorKind?: string; cooldownUntil?: number; stale?: boolean; cached?: boolean }>; usage: Usage; serverNow: string; cache?: { fetchedAt?: string } };
+type Dashboard = { version: string; providerOrder: string[]; providers: Record<string, Provider>; quotas: Record<string, { windows?: QuotaWindow[]; openrouterKeys?: OpenRouterKeyResult[]; codexAccounts?: CodexAccountResult[]; accountBalanceUsd?: number; sharedMonthlyUsd?: number; sharedKeys?: number; sharedFetchedAt?: string; byokWindows?: QuotaWindow[]; effectiveBudget?: OpenRouterKeyResult["effectiveBudget"]; spendingLimit?: OpenRouterKeyResult["spendingLimit"]; creditBalance?: { includedUsd: number; purchasedUsd: number | null }; planType?: string; subscriptionActiveUntil?: string | null; resetCredits?: Array<{ id: string; title: string; description?: string | null; expiresAt?: string | null }>; fetchedAt?: string; error?: string | null; status?: string; errorKind?: string; cooldownUntil?: number; stale?: boolean; cached?: boolean }>; usage: Usage; serverNow: string; cache?: { fetchedAt?: string } };
 type UsageResponse = { version: string; apiVersion: number; serverNow: string; timezone: string; from: string; to: string; usage: Usage };
 type ProvidersResponse = { providerOrder: string[]; providers: Record<string, Provider>; usageSources: Record<string, UsageSourceConfig>; usageSourceLabels?: Record<string, string>; remoteTriggerPort?: number };
 type AppState = { days: number; range: string; modelsRange: "today" | "selected"; representation: ChartRepresentation; dashboard: Dashboard | null; hostSelections: Map<string, boolean>; sourceSelections: Map<string, boolean>; chartScrollLeft: number; serverClock?: { time: number; monotonic: number; wall: number; resyncing?: boolean }; quotaRefreshing: Set<string>; quotaRefreshed: Set<string>; quotaGridRefreshing: boolean; quotaExpanded?: string | null };
@@ -1663,7 +1664,7 @@ function openRouterKeysRow(provider: Provider, quota: Quota, keys: Array<{ entry
   return `<article class="quota-row has-key-strip${expanded ? " is-expanded" : ""}" data-row-key="${key}" data-tool="${escapeHtml(toolId(key))}" style="--tool-color:${toolColorValue(key)}"><div class="quota-row-summary">${name}<div class="quota-key-strip">${items.join("")}</div>${actions}</div><div class="quota-row-details" id="${detailsId}"${expanded ? "" : " hidden"}>${sections}</div></article>`;
 }
 
-/** A provider's row; two or more OpenRouter keys share one row. */
+/** A provider's row; two or more OpenRouter keys share one row, and each Codex account has its own. */
 function quotaRows(id: string, provider: Provider, quota: Quota): string {
   if (id === "openrouter" && quota?.openrouterKeys?.length) {
     // Keys with an account balance share it, so the month's run-out projection uses their combined spend. A key repeated
@@ -1688,6 +1689,11 @@ function quotaRows(id: string, provider: Provider, quota: Quota): string {
     const [{ entry, quota: keyQuota }] = keys;
     return quotaRow(`openrouter:${entry.id}`, id, { ...provider, shortName: `OpenRouter · ${entry.label}`,
       description: `Key ${entry.label} · credit usage in USD`, configured: entry.configured, status: entry.status }, keyQuota, quota);
+  }
+  if (id === "codex" && quota?.codexAccounts?.length) {
+    // The default account keeps the provider's row key, so its row stays open or focused when others come and go.
+    return quota.codexAccounts.map((entry) => quotaRow(entry.id === "default" ? id : `${id}:${entry.id}`, id,
+      { ...provider, shortName: `${provider.shortName} · ${entry.label}`, configured: entry.configured, status: entry.status }, entry, quota)).join("");
   }
   return quotaRow(id, id, provider, quota);
 }
@@ -2469,7 +2475,8 @@ function renderStatus(data: Dashboard): void {
     : `${enabled.length} quota source${enabled.length === 1 ? "" : "s"} active · ${hosts.length} usage host${hosts.length === 1 ? "" : "s"} combined`;
   if (warnings) $("#status-copy").textContent += ` · ${warnings} usage warning${warnings === 1 ? "" : "s"}`;
   const measured = enabled.filter((provider) => data.quotas[provider.id]?.windows?.some((window) => window.usedPercent != null || window.balanceLabel)
-    || data.quotas[provider.id]?.openrouterKeys?.some((entry) => entry.windows.some((window) => window.usedValue != null)));
+    || data.quotas[provider.id]?.openrouterKeys?.some((entry) => entry.windows.some((window) => window.usedValue != null))
+    || data.quotas[provider.id]?.codexAccounts?.some((entry) => entry.windows.some((window) => window.usedPercent != null)));
   const stale = enabled.filter((provider) => data.quotas[provider.id]?.stale).length;
   const accountSummary = `${measured.length} of ${enabled.length} accounts reporting quota${stale ? `, ${stale} with older measurements` : ""}. Usage across ${hosts.length} machine${hosts.length === 1 ? "" : "s"}.`;
   $("#account-summary").textContent = accountSummary;

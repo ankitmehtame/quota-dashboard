@@ -1,6 +1,6 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, realpath, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fetchClaude, resolveClaudeCredentials } from "./claude.js";
 import { fetchGrok, resolveGrokCredentials } from "./grok.js";
 import { fetchAntigravity, isAgyInstalled } from "./antigravity.js";
@@ -107,6 +107,55 @@ export async function fetchOllama(): Promise<ProviderResult> {
   }
 }
 
+export type CodexAccount = { id: string; label: string; path: string; error: string | null };
+
+/** The file a path leads to, so two names for one login file compare equal. A missing file keeps its own path. */
+async function loginFile(path: string): Promise<string> {
+  try { return await realpath(path); } catch { return path; }
+}
+
+/** The default Codex login, then the numbered ones. Each account has its own login file: a file listed twice is read
+ * once, because two renewals at the same time would each replace the other's refresh token. */
+export async function resolveCodexAccounts(env: NodeJS.ProcessEnv = process.env, home = homedir()): Promise<CodexAccount[]> {
+  // The .env file is not read by a shell, so "~" is still literal here.
+  const expand = (path: string): string => resolve(path.startsWith("~/") ? join(home, path.slice(2)) : path);
+  const indices = [...new Set(Object.keys(env).flatMap((name) => /^CODEX_ACCOUNT_([0-9]+)_(?:LABEL|AUTH_PATH)$/.exec(name)?.[1] ?? []))]
+    .sort((a, b) => a.length - b.length || a.localeCompare(b));
+  const main: CodexAccount = { id: "default", label: "Default", path: expand(env.CODEX_AUTH_PATH || "~/.codex/auth.json"), error: null };
+  const mainFile = await loginFile(main.path);
+  const seen = new Map([[mainFile, "the default Codex login"]]);
+  const accounts = [main];
+  let mainNamed = false;
+  for (const index of indices) {
+    const pathName = `CODEX_ACCOUNT_${index}_AUTH_PATH`;
+    const label = (env[`CODEX_ACCOUNT_${index}_LABEL`] ?? "").replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, 200) || `Account ${index}`;
+    const configured = env[pathName]?.trim();
+    const account: CodexAccount = { id: `account-${index}`, label, path: configured ? expand(configured) : "", error: configured ? null : `${pathName} is missing or empty` };
+    if (configured) {
+      const file = await loginFile(account.path);
+      if (file === mainFile && !mainNamed) {
+        // Listing the default login only gives it a name.
+        main.label = label;
+        mainNamed = true;
+        continue;
+      }
+      const other = seen.get(file);
+      if (other) account.error = `${pathName} is the same login file as ${other}; sign in to each account in its own CODEX_HOME`;
+      else seen.set(file, pathName);
+    }
+    accounts.push(account);
+  }
+  // Without CODEX_AUTH_PATH the default is only a guess, so it gets no row when just numbered accounts are signed in.
+  if (accounts.length > 1 && !env.CODEX_AUTH_PATH && !mainNamed && !await hasCodexLogin(main)) accounts.shift();
+  return accounts;
+}
+
+async function hasCodexLogin(account: CodexAccount): Promise<boolean> {
+  if (account.error) return false;
+  const tokens = objectValue(objectValue(await readJson(account.path)).tokens);
+  return Boolean(nonEmptyString(tokens.access_token) && nonEmptyString(tokens.account_id));
+}
+
 type CodexCredentials = { accessToken: string; accountId: string };
 
 function nonEmptyString(value: unknown): string | null {
@@ -149,8 +198,24 @@ async function refreshCodexCredentials(path: string, auth: unknown, tokens: Json
   return { accessToken, accountId };
 }
 
+/** One account's result is the provider's own. Several are listed in codexAccounts, and the provider keeps the first
+ * account's fields even when it fails, so an API client never reads another account's quota as its own. */
 export async function fetchCodex(): Promise<ProviderResult> {
-  const path = process.env.CODEX_AUTH_PATH || join(homedir(), ".codex", "auth.json");
+  const accounts = await resolveCodexAccounts();
+  const results = await Promise.all(accounts.map((account) => account.error ? result(false, [], account.error) : fetchCodexAccount(account.path)));
+  const [first] = results;
+  if (results.length === 1) return first;
+  const working = results.filter((entry) => entry.status === "ok").length;
+  return {
+    ...first,
+    configured: results.some((entry) => entry.configured),
+    status: working === results.length ? "ok" : working ? "partial" : "error",
+    error: first.error ?? (working < results.length ? "One or more Codex accounts need attention" : null),
+    codexAccounts: results.map((entry, index) => ({ ...entry, id: accounts[index].id, label: accounts[index].label })),
+  };
+}
+
+async function fetchCodexAccount(path: string): Promise<ProviderResult> {
   const auth = await readJson(path);
   const tokens = objectValue(objectValue(auth).tokens);
   const accessToken = nonEmptyString(tokens.access_token);
@@ -252,9 +317,7 @@ export async function isProviderConfigured(id: ProviderId): Promise<boolean> {
   if (id === "opencode-go") return (await resolveOpenCodeGoCredentials()).configured;
   if (id === "ollama") return Boolean(process.env.OLLAMA_API_KEY?.trim());
   if (id === "codex") {
-    const auth = await readJson(process.env.CODEX_AUTH_PATH || join(homedir(), ".codex", "auth.json"));
-    const tokens = objectValue(objectValue(auth).tokens);
-    return Boolean(tokens.access_token && tokens.account_id);
+    for (const account of await resolveCodexAccounts()) if (await hasCodexLogin(account)) return true;
   }
   return false;
 }

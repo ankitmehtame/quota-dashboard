@@ -135,7 +135,8 @@ breakdowns such as Grok's per-product split. One row is open at a time, and the
 browser remembers which. The refresh button at the end of each row refreshes that
 provider. A line under the provider's name appears only when something needs attention
 (paused, stale, error, setup needed). Below 720px wide, each row stacks: name and buttons
-on one line, its windows in three columns underneath. Each OpenRouter key has its own row.
+on one line, its windows in three columns underneath. Each OpenRouter key has its own row,
+and so does each Codex account.
 
 A usage limit reset that expires within 72 hours turns the row's reset chip amber,
 with the time left until the soonest one, and marks the row's left edge. When the
@@ -204,6 +205,7 @@ No machine-specific absolute paths or identifiers are stored in the application.
 - `OPENCODE_DB` (OpenCode's database file, absolute or relative to that directory; defaults to `opencode.db`. Set it for OpenCode builds that use another file name, such as `opencode-local.db` for source builds)
 - `QUOTA_CACHE_TTL_SECONDS` (defaults to `120` for existing providers; Claude and Antigravity use `300`)
 - `CODEX_AUTH_PATH` (defaults to `~/.codex/auth.json`)
+- `CODEX_ACCOUNT_<number>_LABEL` and `CODEX_ACCOUNT_<number>_AUTH_PATH` (more Codex accounts; see below)
 - `CLAUDE_OAUTH_TOKEN` (Claude subscription OAuth access token, not an API key)
 - `CLAUDE_AUTH_PATH` (explicit Claude credential file)
 - `CLAUDE_CONFIG_DIR` (directory containing `.credentials.json`)
@@ -225,6 +227,40 @@ date. Elapsed time uses the API's actual billing-period dates. A balance summary
 below the quota windows shows total available credits with an included/purchased
 breakdown, including zero purchased credits. Purchased credits do not affect the monthly percentage.
 There is no fallback to `/api/usage` or its old limit response format.
+
+### Several Codex accounts
+
+To show the quota of more than one ChatGPT subscription, sign in to each extra account in
+a Codex home of its own, as the account running the dashboard:
+
+```sh
+mkdir -p ~/.codex-work
+CODEX_HOME=~/.codex-work codex login
+```
+
+Then list its login file in `~/.config/quota-dashboard/.env` and restart the service:
+
+```dotenv
+CODEX_ACCOUNT_1_LABEL=Work
+CODEX_ACCOUNT_1_AUTH_PATH=~/.codex-work/auth.json
+```
+
+The login in `CODEX_AUTH_PATH` stays the first account, labeled "Default". To name it, add
+a numbered entry with the same path. If `CODEX_AUTH_PATH` is unset and `~/.codex/auth.json`
+has no login, only the numbered accounts are shown. Numbers may have gaps, and an entry
+without a label is called "Account" and its number. With one account, the row is named
+"Codex" as before.
+
+Never copy an `auth.json` to add an account. The dashboard renews expired logins and saves
+them to the file, so two copies of one login end up signing each other out. An entry that
+repeats another entry's file shows an error. Codex must keep its login in a file: set
+`cli_auth_credentials_store = "file"` in that home's `config.toml` if it uses the system
+keyring.
+
+One account's error does not hide the others, and the refresh button on any Codex row
+refreshes them all. API clients should read `codexAccounts`, which is present only with
+several accounts. The provider-level fields are the first account's, even when it fails.
+Usage charts do not separate accounts, because `ccusage` does not report which one was used.
 
 ### OpenRouter per-key usage
 

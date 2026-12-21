@@ -493,3 +493,18 @@ test("a repaired login seen after a failure for the same credentials keeps the r
   assert.equal(cache.isCurrent("grok", result), true);
   assert.equal((await cache.get("grok")).status, "ok");
 });
+
+test("each Codex account's reset credits are dropped once they expire, without changing the cached result", async () => {
+  const h = harness();
+  const resetCredits = [{ id: "soon", title: "Soon", description: null, expiresAt: new Date(start + 60_000).toISOString() }, { id: "open", title: "Open", description: null, expiresAt: null }];
+  const { configured, status, error, fetchedAt, windows } = success();
+  const value = { ...success(), codexAccounts: [{ id: "default", label: "Default", configured, status, error, fetchedAt, windows, resetCredits }] };
+  h.setValue(value);
+  await h.cache.get("codex");
+  const ids = async () => (await h.cache.get("codex")).codexAccounts?.[0].resetCredits?.map((credit) => credit.id);
+  assert.deepEqual(await ids(), ["soon", "open"]);
+  h.setTime(start + 60_000);
+  assert.deepEqual(await ids(), ["open"]);
+  assert.equal(value.codexAccounts[0].resetCredits.length, 2);
+  assert.equal(h.calls(), 1);
+});
