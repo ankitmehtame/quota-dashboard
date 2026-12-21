@@ -5,12 +5,12 @@ import { runInNewContext } from "node:vm";
 
 const app = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
 const dates = app.slice(app.indexOf("function calendarDate("), app.indexOf("function formatTokens("));
-const axes = app.slice(app.indexOf("const axis = usageAxis("), app.indexOf("const usageTooltip ="));
+const axes = app.slice(app.indexOf("const todayOnly = selectedUsage.from"), app.indexOf("const usageTooltip ="));
 
 function renderAxes(buckets: Array<{ from: string; costUsd: number }>) {
   const elements = new Map<string, { innerHTML: string }>();
   runInNewContext(`${dates}\n${axes}`, {
-    buckets, escapeHtml: String, money: (value: number) => `$${value.toFixed(2)}`,
+    buckets, providers: [], selectedUsage: { from: buckets[0]?.from, to: buckets.at(-1)?.from }, escapeHtml: String, money: (value: number) => `$${value.toFixed(2)}`,
     $: (selector: string) => {
       if (!elements.has(selector)) elements.set(selector, { innerHTML: "" });
       return elements.get(selector);
@@ -45,6 +45,7 @@ test("chart dollar ticks are round and dates include an intermediate tick", () =
 test("the chart's scale uses round steps with four to six labels", () => {
   const axis = (highest: number) => runInNewContext(`${dates}\nusageAxis(highest)`, { highest }) as { max: number; intervals: number; labels: string[] };
   for (const [highest, labels] of [
+    [1e-12, "$0.01 $0.00"],
     [0.004, "$0.01 $0.00"],
     [0.08, "$0.08 $0.06 $0.04 $0.02 $0.00"],
     [0.9, "$1.00 $0.75 $0.50 $0.25 $0.00"],
@@ -67,7 +68,7 @@ test("the chart's scale uses round steps with four to six labels", () => {
     assert.ok(max >= highest * (1 - 1e-9), String(highest));
     assert.ok(intervals >= 3 && intervals <= 5 && labels.length === intervals + 1, String(highest));
   }
-  for (const none of [0, Number.NaN, Number.POSITIVE_INFINITY]) assert.equal(axis(none).labels.length, 0);
+  for (const none of [0, 1e15, 1e307, Number.NaN, Number.POSITIVE_INFINITY]) assert.equal(axis(none).labels.length, 0);
 });
 
 test("dashboard has one period control, no promotional hero, and settings sections", () => {
