@@ -476,6 +476,18 @@ test("an OpenCode account that no Codex row has is reported, unless a row's own 
   assert.equal("openCodeAccountUnlisted" in result, false);
 });
 
+test("the mark belongs to the account whose quota was read, even if the login file changes meanwhile", needsSqlite, async (t) => {
+  const { login, writeLogins } = await openCodeHome(t);
+  writeLogins([{ account: "other", active: 1 }]);
+  mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+    if (bearer(init) === "Bearer work-access") await login(".codex-work", "other");
+    return String(input).endsWith("/usage") ? codexUsage(12) : Response.json({ credits: [] });
+  });
+  const { codexAccounts } = await fetchCodex();
+  assert.equal(codexAccounts!.some((entry) => entry.inUseByOpenCode), false);
+  assert.equal((await fetchCodex()).codexAccounts![1].inUseByOpenCode, true);
+});
+
 test("no Codex row is marked when several have OpenCode's account ID", needsSqlite, async (t) => {
   const { login, writeLogins, read } = await openCodeHome(t, { CODEX_ACCOUNT_2_AUTH_PATH: "~/.codex-team/auth.json" });
   await login(".codex-team", "work");

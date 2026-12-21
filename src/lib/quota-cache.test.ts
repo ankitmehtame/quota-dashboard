@@ -494,6 +494,15 @@ test("a repaired login seen after a failure for the same credentials keeps the r
   assert.equal((await cache.get("grok")).status, "ok");
 });
 
+test("clearing a Codex snapshot during a cooldown also clears what it says about OpenCode's account", async () => {
+  const h = harness();
+  h.setValue({ ...failure("rate_limit", start + 600_000), codexAccounts: [], openCodeAccountUnlisted: true });
+  assert.equal((await h.cache.get("codex")).openCodeAccountUnlisted, true);
+  h.cache.invalidate("codex");
+  const cleared = await h.cache.get("codex");
+  assert.deepEqual([cleared.codexAccounts, cleared.openCodeAccountUnlisted], [undefined, undefined]);
+});
+
 test("each Codex account's reset credits are dropped once they expire, without changing the cached result", async () => {
   const h = harness();
   const resetCredits = [{ id: "soon", title: "Soon", description: null, expiresAt: new Date(start + 60_000).toISOString() }, { id: "open", title: "Open", description: null, expiresAt: null }];
