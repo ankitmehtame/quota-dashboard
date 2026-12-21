@@ -38,11 +38,13 @@ function compareText(a: string, b: string): number {
 
 const MAX_TOOL_ID_LENGTH = 128;
 
-/** Whether `normalizeUsageToolId` can return this ID. Only an ID cut at the length limit can end in "-" or ".". */
+/**
+ * Whether `normalizeUsageToolId` can return this ID. At the length limit the ID may have been cut from a longer name, and
+ * then it can end in "-" or ".", so check it as the start of one.
+ */
 function isStoreToolId(value: string): boolean {
   try {
-    const again = normalizeUsageToolId(value);
-    return again === value || (value.length === MAX_TOOL_ID_LENGTH && again === value.replace(/[.-]+$/, ""));
+    return normalizeUsageToolId(value.length === MAX_TOOL_ID_LENGTH ? `${value}x` : value) === value;
   } catch {
     return false;
   }

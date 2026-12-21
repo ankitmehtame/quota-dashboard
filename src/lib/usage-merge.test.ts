@@ -57,7 +57,9 @@ test("rejects a tool name that is not normalized", () => {
   for (const provider of ["Claude", "claude code", " claude", "-claude", "../claude", "", "x".repeat(129), "claude-", "claude.", "a..b", "raw", "raw.archive", "constructor", "prototype", "__proto__"]) {
     assert.throws(() => aggregateByModel([row({ provider })]), /not a normalized tool ID/, provider);
   }
-  for (const name of ["Claude Code", "_my.tool~1", "x".repeat(300)]) {
+  // The last names are cut to a reserved word and dashes, which the store accepts.
+  const reserved = ["raw", "constructor", "prototype", "__proto__"].map((word) => `${word}${"-".repeat(200)}x`);
+  for (const name of ["Claude Code", "_my.tool~1", "x".repeat(300), ...reserved]) {
     assert.equal(aggregateByModel([row({ provider: normalizeUsageToolId(name) })]).length, 1);
   }
 });
