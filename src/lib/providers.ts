@@ -189,8 +189,9 @@ async function refreshCodexCredentials(path: string, auth: unknown, tokens: Json
   });
   const refreshed = response.ok ? objectValue(await response.json()) : {};
   // Another sign-in or renewal, or a logout, may have changed the file meanwhile. It is newer, so leave it. A renewal by
-  // Codex itself can also be why this one was refused, so check before reporting that.
-  if (objectValue(objectValue(await readJson(path)).tokens).refresh_token !== refreshToken) return null;
+  // Codex itself can also be why this one was refused, so check before reporting that. It may keep the refresh token.
+  const saved = objectValue(objectValue(await readJson(path)).tokens);
+  if (saved.refresh_token !== refreshToken || (!response.ok && saved.access_token !== tokens.access_token)) return null;
   if (!response.ok) {
     const suffix = response.status === 400 || response.status === 401 ? "; run codex login again" : "";
     throw new CodexError(`Codex OAuth refresh returned HTTP ${response.status}${suffix}`);
@@ -230,7 +231,7 @@ export async function fetchCodex(): Promise<ProviderResult> {
   };
 }
 
-async function fetchCodexAccount(login: string, retry = true): Promise<ProviderResult> {
+async function fetchCodexAccount(login: string, mayRenew = true): Promise<ProviderResult> {
   // Follow symlinks once, so a login renewed below is saved to the file it was read from, even if a link moves meanwhile.
   const path = await realpath(login).catch(() => login);
   const auth = await readJson(path);
@@ -242,10 +243,11 @@ async function fetchCodexAccount(login: string, retry = true): Promise<ProviderR
     let credentials = { accessToken, accountId };
     let response = await fetch(CODEX_USAGE_ENDPOINT, { headers: codexHeaders(credentials), signal: AbortSignal.timeout(15_000) });
     if (response.status === 401) {
+      if (!mayRenew) return result(true, [], "The Codex login changed while it was read; try again");
       const renewed = await refreshCodexCredentials(path, auth, tokens, accountId);
-      // The file now holds another login, or none: report that one. Read the same file, not a link that moved meanwhile, which
-      // could lead to a login that another account is renewing.
-      if (!renewed) return retry ? await fetchCodexAccount(path, false) : result(true, [], "The Codex login keeps changing while it is read; try again");
+      // The file now holds another login, or none: report that one. Do not renew it here. The file may now lead to a login
+      // that another account is renewing; the next read checks for that first.
+      if (!renewed) return await fetchCodexAccount(path, false);
       credentials = renewed;
       response = await fetch(CODEX_USAGE_ENDPOINT, { headers: codexHeaders(credentials), signal: AbortSignal.timeout(15_000) });
     }
