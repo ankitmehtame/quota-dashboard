@@ -322,6 +322,7 @@ test("OpenRouter-only ranges keep daily average and chart line when ccusage snap
     records: sevenDayRecords(openRouterId, 6),
     from: "2026-10-03", to: "2026-10-09",
     providers: [openRouterId],
+    sources: [{ provider: openRouterId, complete: true, snapshotCoverage: false }],
     sourceLabels: { [openRouterId]: "Home" },
     hosts: [{ hostId: "local", status: "ok", usable: true, complete: false, missingDates: ["2026-10-03"] }],
   });
@@ -334,6 +335,10 @@ test("OpenRouter-only ranges keep daily average and chart line when ccusage snap
     records: [...sevenDayRecords("codex", 1), ...sevenDayRecords(openRouterId, 6)],
     from: "2026-10-03", to: "2026-10-09",
     providers: ["codex", openRouterId],
+    sources: [
+      { provider: "codex", complete: true, snapshotCoverage: true },
+      { provider: openRouterId, complete: true, snapshotCoverage: false },
+    ],
     sourceLabels: { [openRouterId]: "Home" },
     hosts: [{ hostId: "local", status: "ok", usable: true, complete: false, missingDates: ["2026-10-03"] }],
   };
@@ -345,4 +350,133 @@ test("OpenRouter-only ranges keep daily average and chart line when ccusage snap
   assert.equal(codexOff("#usage-average").hidden, false);
   assert.equal(codexOff("#usage-average-value").textContent, "$6.00");
   assert.match(codexOff("#usage-chart").innerHTML, /chart-average-line/);
+
+  // Partial OpenRouter coverage hides average and line even when ccusage host.complete is true.
+  const partialOpenRouterBase = {
+    records: sevenDayRecords(openRouterId, 21).slice(5),
+    from: "2026-10-03", to: "2026-10-09",
+    providers: [openRouterId],
+    sourceLabels: { [openRouterId]: "Home" },
+  };
+  for (const hostComplete of [false, true]) {
+    for (const sources of [[{ provider: openRouterId, complete: false, snapshotCoverage: false }], undefined]) {
+      const partial = render({
+        ...partialOpenRouterBase,
+        ...(sources ? { sources } : {}),
+        hosts: [{ hostId: "local", status: "ok", usable: true, complete: hostComplete }],
+      });
+      assert.equal(partial("#usage-total").textContent, "$42.00");
+      assert.equal(partial("#usage-average").hidden, true);
+      assert.doesNotMatch(partial("#usage-chart").innerHTML, /chart-average-line/);
+    }
+  }
+
+  // Mixed selection with healthy ccusage host still hides average when OpenRouter is partial, and toggling OpenRouter off restores Codex.
+  const mixedPartialOpenRouter = {
+    records: [...sevenDayRecords("codex", 1), ...sevenDayRecords(openRouterId, 21).slice(5)],
+    from: "2026-10-03", to: "2026-10-09",
+    providers: ["codex", openRouterId],
+    sources: [
+      { provider: "codex", complete: true, snapshotCoverage: true },
+      { provider: openRouterId, complete: false, snapshotCoverage: false },
+    ],
+    sourceLabels: { [openRouterId]: "Home" },
+    hosts: [{ hostId: "local", status: "ok", usable: true, complete: true }],
+  };
+  const mixedPartialOn = render(mixedPartialOpenRouter);
+  assert.equal(mixedPartialOn("#usage-average").hidden, true);
+  assert.doesNotMatch(mixedPartialOn("#usage-chart").innerHTML, /chart-average-line/);
+  const openRouterOff = render(mixedPartialOpenRouter, [[openRouterId, false]]);
+  assert.equal(openRouterOff("#usage-total").textContent, "$7.00");
+  assert.equal(openRouterOff("#usage-average").hidden, false);
+  assert.equal(openRouterOff("#usage-average-value").textContent, "$1.00");
+  assert.match(openRouterOff("#usage-chart").innerHTML, /chart-average-line/);
+
+  // OpenRouter refresh failure marks source incomplete and hides average and line.
+  const refreshFailed = render({
+    records: sevenDayRecords(openRouterId, 6),
+    from: "2026-10-03", to: "2026-10-09",
+    providers: [openRouterId],
+    sources: [{ provider: openRouterId, complete: false, snapshotCoverage: false, error: "One or more OpenRouter usage keys could not be refreshed" }],
+    sourceLabels: { [openRouterId]: "Home" },
+    error: "One or more OpenRouter usage keys could not be refreshed",
+    hosts: [{ hostId: "local", status: "ok", usable: true, complete: true }],
+  });
+  assert.equal(refreshFailed("#usage-average").hidden, true);
+  assert.doesNotMatch(refreshFailed("#usage-chart").innerHTML, /chart-average-line/);
+});
+
+test("Cursor-only imports keep daily average after mergeUsageSources while Grok Build and Cursor errors honor coverage", () => {
+  const sevenDayRecords = (provider: string, dailyCost: number) => parseCcusage({
+    daily: Array.from({ length: 7 }, (_, index) => ({
+      date: `2026-10-0${index + 3}`,
+      agent: provider,
+      modelBreakdowns: [{ modelName: "paid", cost: dailyCost, inputTokens: 10 }],
+    })),
+  }).map((record) => ({ ...record, hostId: "local" }));
+  const renderMerged = (rawUsage: unknown, sourceSelections: Array<[string, boolean]> = []) => {
+    const elements = new Map<string, { textContent: string; innerHTML: string; hidden: boolean }>();
+    const get = (selector: string) => {
+      if (!elements.has(selector)) elements.set(selector, { textContent: "", innerHTML: "", hidden: false });
+      return elements.get(selector)!;
+    };
+    const context = {
+      rawUsage, state: { range: "relative-7", modelsRange: "selected", representation: "day", days: 7, chartScrollLeft: 0, hostSelections: new Map(), sourceSelections: new Map(sourceSelections) },
+      document: { querySelector: () => null, querySelectorAll: () => [] },
+      $: (selector: string) => Object.assign(get(selector), { querySelectorAll: () => [], setAttribute() {}, classList: { add() {} }, showModal() {} }),
+      escapeHtml: String, closeHostStatusPopover() {}, bindChartTooltips() {}, activeChartTooltip: null, activeQuotaTooltip: null, activeModelDetails: null,
+    };
+    runInNewContext(`${presentation}\n${formatting}\n${dates}\n${rendering}\nrenderUsage(mergeUsageSources(rawUsage));`, context);
+    return get;
+  };
+
+  const cursorOnly = renderMerged({
+    records: sevenDayRecords("cursor", 6),
+    from: "2026-10-03", to: "2026-10-09",
+    providers: ["cursor"],
+    sources: [{ provider: "cursor", complete: true, snapshotCoverage: false }],
+    hosts: [{ hostId: "local", status: "ok", usable: true, complete: false, missingDates: ["2026-10-03"] }],
+  });
+  assert.equal(cursorOnly("#usage-total").textContent, "$42.00");
+  assert.equal(cursorOnly("#usage-average").hidden, false);
+  assert.equal(cursorOnly("#usage-average-value").textContent, "$6.00");
+  assert.match(cursorOnly("#usage-chart").innerHTML, /chart-average-line/);
+
+  const cursorWithCodexOff = renderMerged({
+    records: [...sevenDayRecords("codex", 1), ...sevenDayRecords("cursor", 6)],
+    from: "2026-10-03", to: "2026-10-09",
+    providers: ["codex", "cursor"],
+    sources: [
+      { provider: "codex", complete: true, snapshotCoverage: true },
+      { provider: "cursor", complete: true, snapshotCoverage: false },
+    ],
+    hosts: [{ hostId: "local", status: "ok", usable: true, complete: false, missingDates: ["2026-10-03"] }],
+  }, [["codex", false]]);
+  assert.equal(cursorWithCodexOff("#usage-total").textContent, "$42.00");
+  assert.equal(cursorWithCodexOff("#usage-average").hidden, false);
+  assert.equal(cursorWithCodexOff("#usage-average-value").textContent, "$6.00");
+  assert.match(cursorWithCodexOff("#usage-chart").innerHTML, /chart-average-line/);
+
+  const cursorAndGrok = renderMerged({
+    records: [...sevenDayRecords("cursor", 6), ...sevenDayRecords("grok", 2)],
+    from: "2026-10-03", to: "2026-10-09",
+    providers: ["cursor", "grok"],
+    sources: [
+      { provider: "cursor", complete: true, snapshotCoverage: false },
+      { provider: "grok", complete: true, snapshotCoverage: true },
+    ],
+    hosts: [{ hostId: "local", status: "ok", usable: true, complete: false, missingDates: ["2026-10-03"] }],
+  });
+  assert.equal(cursorAndGrok("#usage-average").hidden, true);
+  assert.doesNotMatch(cursorAndGrok("#usage-chart").innerHTML, /chart-average-line/);
+
+  const cursorError = renderMerged({
+    records: sevenDayRecords("cursor", 6),
+    from: "2026-10-03", to: "2026-10-09",
+    providers: ["cursor"],
+    sources: [{ provider: "cursor", complete: false, snapshotCoverage: false, error: "Cursor costs unavailable" }],
+    hosts: [{ hostId: "local", status: "ok", usable: true, complete: true }],
+  });
+  assert.equal(cursorError("#usage-average").hidden, true);
+  assert.doesNotMatch(cursorError("#usage-chart").innerHTML, /chart-average-line/);
 });

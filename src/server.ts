@@ -785,12 +785,14 @@ async function buildUsage(url: URL, config: AppConfig) {
   if (usageSources.length) queueOpenRouterHot(false);
   let openRouterRecords: import("./lib/usage.js").UsageRecord[] = [];
   let sourceLabels: Record<string, string> = {};
+  let openRouterCompleteBySource: Record<string, boolean> = {};
   let openRouterUsageError: string | null = openRouterRefreshErrors.hot ?? [...openRouterRefreshErrors.cold].find(([date]) => date >= range.from && date <= range.to)?.[1] ?? null;
   try {
     const { entries, error } = await openRouterUsageCollector.read(dateList(range.from, range.to), usageTimezone);
     sourceLabels = Object.fromEntries(entries.map((entry) => [openRouterSourceId(entry.label), entry.label]));
-    openRouterRecords = entries.flatMap((entry) => entry.records.map((record) => ({ ...record, provider: openRouterSourceId(entry.label), hostId: localHostId })));
     openRouterUsageError ??= error;
+    openRouterCompleteBySource = Object.fromEntries(entries.map((entry) => [openRouterSourceId(entry.label), Boolean(entry.complete) && !openRouterUsageError]));
+    openRouterRecords = entries.flatMap((entry) => entry.records.map((record) => ({ ...record, provider: openRouterSourceId(entry.label), hostId: localHostId })));
   } catch { openRouterUsageError = "Invalid OpenRouter usage key configuration"; }
   let cursorRecords: import("./lib/usage.js").UsageRecord[] = [];
   let cursorUsageError: string | null = null;
@@ -895,7 +897,18 @@ async function buildUsage(url: URL, config: AppConfig) {
     severity,
     error: [hosts.find((host) => Boolean(host.error))?.error, openRouterUsageError, cursorUsageError].filter(Boolean).join("; ") || null,
     source: "filesystem",
-    sources: usageSources.map((provider) => ({ provider, status: usageStatus, severity, error: (provider in sourceLabels ? openRouterUsageError : provider === CURSOR_SOURCE_ID ? cursorUsageError : null) ?? hosts.find((host) => Boolean(host.error))?.error ?? null })),
+    sources: usageSources.map((provider) => {
+      const isOpenRouter = provider in sourceLabels || /^openrouter-[a-f0-9]{24}$/.test(provider);
+      const isCursor = provider === CURSOR_SOURCE_ID;
+      return {
+        provider,
+        status: usageStatus,
+        severity,
+        error: (isOpenRouter ? openRouterUsageError : isCursor ? cursorUsageError : null) ?? hosts.find((host) => Boolean(host.error))?.error ?? null,
+        complete: isOpenRouter ? Boolean(openRouterCompleteBySource[provider]) && !openRouterUsageError : isCursor ? !cursorUsageError : true,
+        snapshotCoverage: !isOpenRouter && !isCursor,
+      };
+    }),
     hosts,
     records,
     ...summary,

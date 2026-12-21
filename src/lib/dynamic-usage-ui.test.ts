@@ -523,4 +523,25 @@ test("usage shows Gemini as Antigravity and Cursor as Grok Build without touchin
   assert.equal(runInNewContext(`${presentation}; usageSourceName("grok")`, { state: undefined }), "Grok Build");
   const untouched = { totalCostUsd: 1, providers: ["codex"], records: [record("codex", "gpt", 1)] };
   assert.equal(runInNewContext(`${presentation}; mergeUsageSources(usage) === usage`, { usage: untouched, state: undefined }), true);
+  const cursorOnly = {
+    totalCostUsd: 6,
+    providers: ["cursor"],
+    sources: [{ provider: "cursor", complete: true, snapshotCoverage: false }],
+    records: [record("cursor", "grok-4.7", 6)],
+  };
+  const mergedCursor = JSON.parse(JSON.stringify(runInNewContext(`${presentation}; mergeUsageSources(usage)`, { usage: cursorOnly, state: undefined })));
+  assert.deepEqual(mergedCursor.providers, ["grok"]);
+  assert.deepEqual(mergedCursor.sources, [{ provider: "grok", complete: true, snapshotCoverage: false }]);
+  const cursorAndGrok = {
+    totalCostUsd: 10,
+    providers: ["cursor", "grok"],
+    sources: [
+      { provider: "cursor", complete: true, snapshotCoverage: false },
+      { provider: "grok", complete: true, snapshotCoverage: true },
+    ],
+    records: [record("cursor", "grok-4.7", 6), record("grok", "grok-4.7-build", 4)],
+  };
+  const mergedBoth = JSON.parse(JSON.stringify(runInNewContext(`${presentation}; mergeUsageSources(usage)`, { usage: cursorAndGrok, state: undefined })));
+  assert.deepEqual(mergedBoth.providers, ["grok"]);
+  assert.deepEqual(mergedBoth.sources, [{ provider: "grok", complete: true, snapshotCoverage: true, error: null }]);
 });

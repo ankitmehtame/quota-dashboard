@@ -11,7 +11,8 @@ type ConcreteRepresentation = Exclude<ChartRepresentation, "auto">;
 type UsageBucket = UsageDay & { from: string; to: string; days: UsageDay[] };
 type UsageRecord = PricingStatus & { hostId?: string; date: string; provider: string; model: string; inputTokens: number; cachedInputTokens: number; cacheCreationTokens: number; outputTokens: number; reasoningTokens: number; costUsd: number };
 type UsageHost = { hostId: string; generatedAt?: string | null; category?: string | null; status: string; severity?: "warning" | "error" | null; error?: string | null; warning?: string | null; stale?: boolean; local?: boolean; active?: boolean; included?: boolean; complete?: boolean; missingDates?: string[]; usable?: boolean; disabledReason?: string | null; unreachable?: boolean };
-type Usage = PricingStatus & { totalCostUsd: number; totalTokens?: number; from?: string; to?: string; providers?: string[]; sourceLabels?: Record<string, string>; analyticsRefreshing?: boolean; daily?: UsageDay[]; byModel?: UsageModel[]; byProvider?: Array<PricingStatus & { provider: string; costUsd: number; totalTokens: number }>; records?: UsageRecord[]; error?: string | null; hosts?: UsageHost[] };
+type UsageSourceStatus = { provider: string; status?: string; severity?: string | null; error?: string | null; complete?: boolean; snapshotCoverage?: boolean };
+type Usage = PricingStatus & { totalCostUsd: number; totalTokens?: number; from?: string; to?: string; providers?: string[]; sources?: UsageSourceStatus[]; sourceLabels?: Record<string, string>; analyticsRefreshing?: boolean; daily?: UsageDay[]; byModel?: UsageModel[]; byProvider?: Array<PricingStatus & { provider: string; costUsd: number; totalTokens: number }>; records?: UsageRecord[]; error?: string | null; hosts?: UsageHost[] };
 type Dashboard = { version: string; providerOrder: string[]; providers: Record<string, Provider>; quotas: Record<string, { windows?: QuotaWindow[]; openrouterKeys?: OpenRouterKeyResult[]; accountBalanceUsd?: number; sharedMonthlyUsd?: number; sharedKeys?: number; sharedFetchedAt?: string; byokWindows?: QuotaWindow[]; effectiveBudget?: OpenRouterKeyResult["effectiveBudget"]; spendingLimit?: OpenRouterKeyResult["spendingLimit"]; creditBalance?: { includedUsd: number; purchasedUsd: number | null }; planType?: string; subscriptionActiveUntil?: string | null; resetCredits?: Array<{ id: string; title: string; description?: string | null; expiresAt?: string | null }>; fetchedAt?: string; error?: string | null; status?: string; errorKind?: string; cooldownUntil?: number; stale?: boolean; cached?: boolean }>; usage: Usage; serverNow: string; cache?: { fetchedAt?: string } };
 type UsageResponse = { version: string; apiVersion: number; serverNow: string; timezone: string; from: string; to: string; usage: Usage };
 type ProvidersResponse = { providerOrder: string[]; providers: Record<string, Provider>; usageSources: Record<string, UsageSourceConfig>; usageSourceLabels?: Record<string, string>; remoteTriggerPort?: number };
@@ -81,15 +82,41 @@ function mergeModelGroups(groups: UsageModelGroup[]): UsageModelGroup[] {
   }
   return [...merged].map(([provider, models]) => ({ provider, models: [...models.values()] }));
 }
+function mergeSourceStatuses(sources: UsageSourceStatus[] | undefined, providers: string[] | undefined, sourceLabels?: Record<string, string>): UsageSourceStatus[] | undefined {
+  const isOpenRouter = (id: string) => /^openrouter-[a-f0-9]{24}$/.test(id) || Boolean(sourceLabels && Object.hasOwn(sourceLabels, id));
+  const entries: UsageSourceStatus[] | undefined = sources ?? providers?.map((provider) => ({
+    provider,
+    snapshotCoverage: provider !== "cursor" && !isOpenRouter(provider),
+  }));
+  if (!entries) return undefined;
+  const merged = new Map<string, UsageSourceStatus>();
+  for (const entry of entries) {
+    const key = usageDisplaySource(entry.provider);
+    const snapshotCoverage = entry.snapshotCoverage ?? (entry.provider !== "cursor" && !isOpenRouter(entry.provider));
+    const current = merged.get(key);
+    if (!current) {
+      merged.set(key, { ...entry, provider: key, snapshotCoverage });
+    } else {
+      merged.set(key, {
+        ...current,
+        error: current.error ?? entry.error ?? null,
+        complete: current.complete === false || entry.complete === false ? false : (current.complete ?? entry.complete),
+        snapshotCoverage: Boolean(current.snapshotCoverage || snapshotCoverage),
+      });
+    }
+  }
+  return [...merged.values()];
+}
 /** Relabels merged sources in a usage response so every view (chart, legend, models, details) sees one tool. */
 function mergeUsageSources(usage: Usage): Usage {
   if (!usage) return usage;
   const merges = (id: string) => Object.hasOwn(mergedUsageSources, id);
-  const touched = usage.providers?.some(merges) || usage.records?.some((record) => merges(record.provider)) || usage.byProvider?.some((entry) => merges(entry.provider));
+  const touched = usage.providers?.some(merges) || usage.records?.some((record) => merges(record.provider)) || usage.byProvider?.some((entry) => merges(entry.provider)) || usage.sources?.some((entry) => merges(entry.provider));
   if (!touched) return usage;
   return {
     ...usage,
     providers: usage.providers && [...new Set(usage.providers.map(usageDisplaySource))],
+    sources: mergeSourceStatuses(usage.sources, usage.providers, usage.sourceLabels),
     records: usage.records?.map((record) => merges(record.provider) ? { ...record, provider: usageDisplaySource(record.provider) } : record),
     byProvider: usage.byProvider && [...mergeProviderTotals(usage.byProvider.map((entry) => [entry.provider, entry]))].map(([provider, entry]) => ({ ...entry, provider })),
     byModel: usage.byModel && mergeModelGroups(usage.byModel.map(({ provider, ...model }) => ({ provider, models: [model] }))).flatMap((group) => group.models.map((model) => ({ ...model, provider: group.provider }))).sort((a, b) => b.costUsd - a.costUsd),
@@ -524,7 +551,17 @@ function isOpenRouterUsageSource(provider: string, usage: Usage): boolean {
 
 function usageRangeComplete(usage: Usage, hosts: UsageHost[], selectedHostIds: Set<string>, noHostsSelected: boolean): boolean {
   if (usage.providers?.length === 0 || noHostsSelected) return true;
-  const usesSnapshotCoverage = !usage.providers || usage.providers.some((provider) => !isOpenRouterUsageSource(provider, usage));
+  const selectedProviders = usage.providers;
+  if (!selectedProviders) return !hosts.some((host) => selectedHostIds.has(host.hostId) && host.complete === false);
+  const sourceById = new Map((usage.sources || []).map((source) => [source.provider, source]));
+  let usesSnapshotCoverage = false;
+  for (const provider of selectedProviders) {
+    const source = sourceById.get(provider);
+    const openRouter = isOpenRouterUsageSource(provider, usage);
+    if (openRouter ? source?.complete !== true : source?.complete === false) return false;
+    const needsSnapshots = source?.snapshotCoverage ?? (!openRouter && provider !== "cursor");
+    if (needsSnapshots) usesSnapshotCoverage = true;
+  }
   if (!usesSnapshotCoverage) return true;
   return !hosts.some((host) => selectedHostIds.has(host.hostId) && host.complete === false);
 }
