@@ -181,7 +181,7 @@ test("reads API keys from auth.json until OpenCode has imported it, and follows 
   assert.equal((await resolveOpenCodeGoCredentials(env)).configured, false);
 
   await writeFile(env.OPENCODE_AUTH_PATH, JSON.stringify({
-    opencode: { type: "oauth", access: "no-workspace", refresh: "r", expires: 1 }, "opencode-go": { type: "api", key: "file-key" },
+    openrouter: { type: "api", key: "unrelated" }, "opencode-go": { type: "api", key: "file-key" },
   }));
   writeDatabase(join(directory, "opencode.db"), [{ integration: "opencode-go", value: { type: "key", key: "not-imported" } }], []);
   const legacy = await resolveOpenCodeGoCredentials(env);
@@ -219,12 +219,35 @@ test("never sends a credential for another Console server to opencode.ai", needs
     const key = { type: "key", key: "scoped", metadata: { server } };
     for (const [integration, value] of [["opencode", signIn({ server })], ["opencode", key], ["opencode-go", key]] as const) {
       writeDatabase(join(directory, "opencode.db"), [{ integration, value, active: 1 }]);
-      assert.equal((await resolveOpenCodeGoCredentials(env)).configured, accepted, `${integration} ${value.type} ${server}`);
+      const { consoleOAuth, consoleApiKey, goApiKey } = await resolveOpenCodeGoCredentials(env);
+      assert.equal(Boolean(consoleOAuth || consoleApiKey || goApiKey), accepted, `${integration} ${value.type} ${server}`);
     }
   }
   const legacy = { type: "api", key: "scoped", metadata: { server: "https://console.example.com" } };
   await writeFile(env.OPENCODE_AUTH_PATH, JSON.stringify({ opencode: legacy, "opencode-go": legacy }));
-  assert.equal((await resolveOpenCodeGoCredentials({ ...env, OPENCODE_DB: "absent.db" })).configured, false);
+  const { consoleApiKey, goApiKey } = await resolveOpenCodeGoCredentials({ ...env, OPENCODE_DB: "absent.db" });
+  assert.deepEqual([consoleApiKey, goApiKey], [null, null]);
+});
+
+test("does not replace a selected account it cannot use with the separate OpenCode Go key", needsSqlite, async (t) => {
+  const directory = await temporaryDirectory(t);
+  const env = { OPENCODE_AUTH_PATH: join(directory, "auth.json") };
+  const requests = mockFetch(t, { [`${CONSOLE_URL} go-key`]: { body: consoleBody(900) } });
+  const go = { integration: "opencode-go", value: { type: "key", key: "go-key" }, active: 1 };
+  const server = "https://console.example.com";
+  const unusable = [signIn({ server }), { type: "key", key: "scoped", metadata: { server } }, signIn({ orgID: "" }), signIn({ access: "" }), { type: "external" }];
+  for (const value of unusable) {
+    writeDatabase(join(directory, "opencode.db"), [{ integration: "opencode", value, active: 1 }, go]);
+    const fetched = await fetchOpenCodeGo(await resolveOpenCodeGoCredentials(env));
+    assert.equal(fetched.configured, true);
+    assert.match(fetched.error ?? "", /account selected in OpenCode cannot be used/, JSON.stringify(value));
+  }
+  await writeFile(env.OPENCODE_AUTH_PATH, JSON.stringify({ opencode: { type: "oauth", access: "no-workspace" }, "opencode-go": { type: "api", key: "go-key" } }));
+  assert.match((await fetchOpenCodeGo(await resolveOpenCodeGoCredentials({ ...env, OPENCODE_DB: "absent.db" }))).error ?? "", /cannot be used/);
+  assert.equal(requests.length, 0);
+
+  writeDatabase(join(directory, "opencode.db"), [go]);
+  assert.equal((await fetchOpenCodeGo(await resolveOpenCodeGoCredentials(env))).windows[0].usedPercent, 90, "a Go key on its own is used");
 });
 
 test("prefers OPENCODE_GO_API_KEY over stored credentials and reports when nothing is configured", needsSqlite, async (t) => {
