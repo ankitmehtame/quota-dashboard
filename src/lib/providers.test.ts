@@ -199,6 +199,15 @@ test("a Codex login path is opened as written, so a symlink before .. leads wher
   assert.deepEqual([...new Set(names)], ["Bearer target-access"]);
 });
 
+test("a Codex account keeps the login file that was checked for repeats, even if its link moves afterwards", async (t) => {
+  const { home, login } = await codexHome(t);
+  await login(".codex", "main");
+  await login(".codex-work", "work");
+  await symlink(join(home, ".codex-work/auth.json"), join(home, "current.json"));
+  const accounts = await resolveCodexAccounts({ CODEX_ACCOUNT_1_AUTH_PATH: "~/current.json" }, home);
+  assert.deepEqual(accounts.map(({ path, error }) => [path, error]), [[join(home, ".codex/auth.json"), null], [join(home, ".codex-work/auth.json"), null]]);
+});
+
 test("a renewed Codex login is saved to the file it was read from, even if its link moves meanwhile", async (t) => {
   const { home, login, saved } = await codexHome(t, { CODEX_ACCOUNT_1_AUTH_PATH: "~/current.json" });
   await login(".codex", "main");

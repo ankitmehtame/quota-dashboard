@@ -109,12 +109,14 @@ export async function fetchOllama(): Promise<ProviderResult> {
 
 export type CodexAccount = { id: string; label: string; path: string; error: string | null };
 
-/** Identifies the file a path leads to, so two names for one login file (a symlink or a hard link) compare equal. */
-async function loginFile(path: string): Promise<string> {
+/** The file a path leads to, and an identifier that is equal for two names of one file (a symlink or a hard link). */
+async function loginFile(login: string): Promise<{ path: string; file: string }> {
+  // Follow symlinks only here. The account then reads, and saves to, the file that was checked, even if a link moves.
+  const path = await realpath(login).catch(() => login);
   try {
     const { dev, ino } = await stat(path, { bigint: true });
-    return `${dev}:${ino}`;
-  } catch { return path; }
+    return { path, file: `${dev}:${ino}` };
+  } catch { return { path, file: path }; }
 }
 
 /** The default Codex login, then the numbered ones. Each account has its own login file: a file listed twice is read
@@ -126,7 +128,8 @@ export async function resolveCodexAccounts(env: NodeJS.ProcessEnv = process.env,
   const indices = [...new Set(Object.keys(env).flatMap((name) => /^CODEX_ACCOUNT_([0-9]+)_(?:LABEL|AUTH_PATH)$/.exec(name)?.[1] ?? []))]
     .sort((a, b) => a.length - b.length || a.localeCompare(b));
   const main: CodexAccount = { id: "default", label: "Default", path: expand(env.CODEX_AUTH_PATH || "~/.codex/auth.json"), error: null };
-  const mainFile = await loginFile(main.path);
+  const { path: mainPath, file: mainFile } = await loginFile(main.path);
+  main.path = mainPath;
   const seen = new Map([[mainFile, "the default Codex login"]]);
   const accounts = [main];
   let mainNamed = false;
@@ -136,7 +139,8 @@ export async function resolveCodexAccounts(env: NodeJS.ProcessEnv = process.env,
     const configured = env[pathName]?.trim();
     const account: CodexAccount = { id: `account-${index}`, label, path: configured ? expand(configured) : "", error: configured ? null : `${pathName} is missing or empty` };
     if (configured) {
-      const file = await loginFile(account.path);
+      const { path, file } = await loginFile(account.path);
+      account.path = path;
       if (file === mainFile && !mainNamed) {
         // Listing the default login only gives it a name.
         main.label = label;
@@ -253,9 +257,7 @@ export async function fetchCodex(): Promise<ProviderResult> {
   };
 }
 
-async function fetchCodexAccount(login: string): Promise<ProviderResult> {
-  // Follow symlinks once, so a login renewed below is saved to the file it was read from, even if a link moves meanwhile.
-  const path = await realpath(login).catch(() => login);
+async function fetchCodexAccount(path: string): Promise<ProviderResult> {
   const auth = await readJson(path);
   const tokens = objectValue(objectValue(auth).tokens);
   const accessToken = nonEmptyString(tokens.access_token);
