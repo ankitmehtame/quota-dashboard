@@ -11,7 +11,7 @@ const presentation = app.slice(app.indexOf("const usageSourceNames ="), app.inde
 const pricing = app.slice(app.indexOf("function spend("), app.indexOf("function modelSpend("));
 const sourceFilter = app.slice(app.indexOf("function filterUsageBySources("), app.indexOf("function summarizeSelectedRecords("));
 
-function renderChart(days: Array<{ date: string; costs: number[]; tokens?: number[]; missingPricing?: boolean[] }>, representation = "day", providers = ["codex", "opencode", "hermes", "antigravity"]): string {
+function renderChart(days: Array<{ date: string; costs: number[]; tokens?: number[]; missingPricing?: boolean[] }>, representation = "day", providers = ["codex", "opencode", "hermes", "antigravity"], hosts: Array<{ hostId: string; status?: string; usable?: boolean; complete?: boolean }> = []): string {
   const buckets = days.map(({ date, costs, tokens, missingPricing }) => ({
     date, from: date, to: date, days: [],
     missingPricing: missingPricing?.some(Boolean) || false,
@@ -21,7 +21,8 @@ function renderChart(days: Array<{ date: string; costs: number[]; tokens?: numbe
   }));
   const chart = { innerHTML: "", querySelectorAll: () => [] };
   const elements = new Map<string, { innerHTML?: string; textContent?: string }>();
-  const usage = { from: days[0].date, to: days.at(-1)!.date, daily: buckets, providers };
+  const usage = { from: days[0].date, to: days.at(-1)!.date, daily: buckets, providers, hosts, totalCostUsd: buckets.reduce((total, bucket) => total + bucket.costUsd, 0) };
+  const usableHosts = hosts.filter((host) => host.usable !== false);
   runInNewContext(`${dates}\n${presentation}\n${pricing}\n${sourceFilter}\n${renderer}\nrenderUsage(usage);`, {
     usage, state: { chartScrollLeft: 0, hostSelections: new Map(), sourceSelections: new Map() },
     document: { querySelector: () => null, querySelectorAll: () => [] },
@@ -31,8 +32,11 @@ function renderChart(days: Array<{ date: string; costs: number[]; tokens?: numbe
       return elements.get(selector);
     },
     closeHostStatusPopover() {}, renderSpendMetrics() {}, renderTopModels() {}, updateRepresentationControls() {}, bindChartTooltips() {}, bindSourceTooltips() {},
-    reconcileHostSelections: () => ({ hosts: [], usableHosts: [], selectedHostIds: new Set() }),
+    reconcileHostSelections: () => ({ hosts, usableHosts, selectedHostIds: new Set(usableHosts.map((host) => host.hostId)) }),
     filterUsageByHosts: () => usage,
+    hostHealthy: (host: { status?: string; complete?: boolean }) => ["ok", "online"].includes(host.status || "ok") && host.complete !== false,
+    hostUsable: (targetUsage: unknown, host: { usable?: boolean }) => host.usable !== false,
+    hostHasRecords: () => true,
     activeRepresentation: () => representation,
     usageBuckets: () => buckets,
     usageBucketLabel: (bucket: { date: string }) => bucket.date,
@@ -169,10 +173,13 @@ test("daily average line spans calendar days and stays hidden for single-day, gr
   assert.doesNotMatch(renderChart([{ date: "2026-10-01", costs: [10] }, { date: "2026-10-04", costs: [2] }], "week"), /chart-average-line/);
   assert.doesNotMatch(renderChart([{ date: "2026-10-01", costs: [10] }, { date: "2026-10-04", costs: [2] }], "month"), /chart-average-line/);
   assert.doesNotMatch(renderChart([{ date: "2026-10-04", costs: [0] }, { date: "2026-10-05", costs: [0] }]), /chart-average-line/);
+  assert.doesNotMatch(renderChart([{ date: "2026-10-01", costs: [10] }, { date: "2026-10-04", costs: [2] }], "day", ["codex"], [{ hostId: "local", status: "ok", usable: true, complete: false }]), /chart-average-line/);
 
   const styles = readFileSync(new URL("../public/styles.css", import.meta.url), "utf8");
   const rule = styles.match(/\.chart-average-line\s*\{([^}]+)\}/)?.[1] ?? "";
   assert.match(rule, /bottom:\s*var\(--average-y\)/);
   assert.match(rule, /pointer-events:\s*none/);
   assert.match(rule, /z-index:\s*2/);
+  assert.match(rule, /repeating-linear-gradient\(to right,\s*var\(--text\)[^,]*,\s*var\(--bg\)/);
+  assert.match(rule, /box-shadow:[^;]*var\(--bg\)/);
 });

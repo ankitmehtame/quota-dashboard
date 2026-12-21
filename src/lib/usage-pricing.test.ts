@@ -228,3 +228,68 @@ test("daily average hides for single-day calendar presets and unknown multi-day 
   assert.equal(unknown("#usage-average").hidden, true);
   assert.doesNotMatch(unknown("#usage-chart").innerHTML, /chart-average-line/);
 });
+
+test("daily average and reference line hide when any selected host has incomplete coverage", () => {
+  const render = (usage: unknown, hostSelections: Array<[string, boolean]> = []) => {
+    const elements = new Map<string, { textContent: string; innerHTML: string; hidden: boolean }>();
+    const get = (selector: string) => {
+      if (!elements.has(selector)) elements.set(selector, { textContent: "", innerHTML: "", hidden: false });
+      return elements.get(selector)!;
+    };
+    const context = {
+      usage, state: { range: "relative-7", modelsRange: "selected", representation: "day", days: 7, chartScrollLeft: 0, hostSelections: new Map(hostSelections), sourceSelections: new Map() },
+      document: { querySelector: () => null, querySelectorAll: () => [] },
+      $: (selector: string) => Object.assign(get(selector), { querySelectorAll: () => [], setAttribute() {}, classList: { add() {} }, showModal() {} }),
+      escapeHtml: String, closeHostStatusPopover() {}, bindChartTooltips() {}, activeChartTooltip: null, activeQuotaTooltip: null, activeModelDetails: null,
+    };
+    runInNewContext(`${presentation}\n${formatting}\n${dates}\n${rendering}\nrenderUsage(usage);`, context);
+    return get;
+  };
+  const twoDayRecords = (hostId: string) => parseCcusage({
+    daily: [
+      { date: "2026-10-08", agent: "codex", modelBreakdowns: [{ modelName: "paid", cost: 21, inputTokens: 10 }] },
+      { date: "2026-10-09", agent: "codex", modelBreakdowns: [{ modelName: "paid", cost: 21, inputTokens: 10 }] },
+    ],
+  }).map((record) => ({ ...record, hostId }));
+
+  const incomplete = render({
+    records: twoDayRecords("local"), from: "2026-10-03", to: "2026-10-09", providers: ["codex"],
+    hosts: [{ hostId: "local", status: "ok", usable: true, complete: false, missingDates: ["2026-10-03", "2026-10-04", "2026-10-05", "2026-10-06", "2026-10-07"] }],
+  });
+  assert.equal(incomplete("#usage-total").textContent, "$42.00");
+  assert.equal(incomplete("#usage-average").hidden, true);
+  assert.doesNotMatch(incomplete("#usage-chart").innerHTML, /chart-average-line/);
+
+  const covered = render({
+    records: twoDayRecords("local"), from: "2026-10-03", to: "2026-10-09", providers: ["codex"],
+    hosts: [{ hostId: "local", status: "ok", usable: true, complete: true, missingDates: [] }],
+  });
+  assert.equal(covered("#usage-total").textContent, "$42.00");
+  assert.equal(covered("#usage-average").hidden, false);
+  assert.equal(covered("#usage-average-value").textContent, "$6.00");
+  assert.match(covered("#usage-chart").innerHTML, /chart-average-line/);
+
+  const multiHost = {
+    records: [...twoDayRecords("complete-host"), ...twoDayRecords("partial-host")],
+    from: "2026-10-03", to: "2026-10-09", providers: ["codex"],
+    hosts: [
+      { hostId: "complete-host", status: "ok", usable: true, complete: true },
+      { hostId: "partial-host", status: "ok", usable: true, complete: false },
+    ],
+  };
+  const bothSelected = render(multiHost);
+  assert.equal(bothSelected("#usage-average").hidden, true);
+  assert.doesNotMatch(bothSelected("#usage-chart").innerHTML, /chart-average-line/);
+  const partialOff = render(multiHost, [["partial-host", false]]);
+  assert.equal(partialOff("#usage-average").hidden, false);
+  assert.equal(partialOff("#usage-average-value").textContent, "$6.00");
+  assert.match(partialOff("#usage-chart").innerHTML, /chart-average-line/);
+
+  const noProviders = render({
+    records: [], from: "2026-10-03", to: "2026-10-09", providers: [],
+    hosts: [{ hostId: "local", status: "ok", usable: true, complete: false }],
+  });
+  assert.equal(noProviders("#usage-total").textContent, "$0.00");
+  assert.equal(noProviders("#usage-average").hidden, false);
+  assert.equal(noProviders("#usage-average-value").textContent, "$0.00");
+});

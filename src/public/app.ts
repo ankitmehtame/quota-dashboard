@@ -518,6 +518,11 @@ function usageRangeDayCount(from: string | undefined, to: string | undefined): n
   return Math.round((end.getTime() - start.getTime()) / 86_400_000) + 1;
 }
 
+function usageRangeComplete(usage: Usage, hosts: UsageHost[], selectedHostIds: Set<string>, noHostsSelected: boolean): boolean {
+  if (usage.providers?.length === 0 || noHostsSelected) return true;
+  return !hosts.some((host) => selectedHostIds.has(host.hostId) && host.complete === false);
+}
+
 function compactUsageDateRange(from: string | undefined, to: string | undefined): string {
   const start = localApiDate(from);
   const end = localApiDate(to);
@@ -2080,7 +2085,8 @@ function renderSpendMetrics(usage: Usage, hosts: UsageHost[], usableHosts: Usage
   const periodKnown = usage.providers?.length === 0 || noHostsSelected || Boolean(selectedUsage.records?.length) || selectedHosts.some(hostHealthy);
   const periodAmount = selectedUsage.totalCostUsd;
   const dayCount = usageRangeDayCount(usage.from, usage.to);
-  const showAverage = dayCount > 1 && periodKnown && Number.isFinite(periodAmount);
+  const rangeComplete = usageRangeComplete(usage, hosts, selectedHostIds, noHostsSelected);
+  const showAverage = dayCount > 1 && periodKnown && rangeComplete && Number.isFinite(periodAmount);
   $("#usage-total").textContent = spend(periodKnown ? periodAmount : Number.NaN, selectedUsage.missingPricing);
   ($("#usage-average") as HTMLElement).hidden = !showAverage;
   if (showAverage) $("#usage-average-value").textContent = spend(periodAmount / dayCount, selectedUsage.missingPricing);
@@ -2301,12 +2307,10 @@ function renderUsage(usage: Usage, scrollMode: "newest" | "preserve" = "preserve
   const renderSegment = (bucket: UsageBucket, segment: PricingStatus & { provider: string; costUsd: number; totalTokens: number }, segments: Array<PricingStatus & { provider: string; costUsd: number; totalTokens: number }>, height: number) => { return `<div class="chart-segment" data-tool="${escapeHtml(toolId(segment.provider))}" style="--tool-color:${toolColorValue(segment.provider)};flex:${height} 1 0%">${usageTooltip(bucket, segment.provider, segments)}</div>`; };
   const todayOnly = selectedUsage.from === selectedUsage.to;
   const dayCount = usageRangeDayCount(selectedUsage.from, selectedUsage.to);
-  const dailyTotal = Number.isFinite(selectedUsage.totalCostUsd)
-    ? selectedUsage.totalCostUsd
-    : buckets.reduce((total, bucket) => total + bucket.costUsd, 0);
-  const showAverageLine = !todayOnly && representation === "day" && dayCount > 1 && max > 0 && Number.isFinite(dailyTotal) && buckets.length > 0;
+  const rangeComplete = usageRangeComplete(sourceUsage, hosts, selectedHostIds, noHostsSelected);
+  const showAverageLine = representation === "day" && dayCount > 1 && rangeComplete && max > 0 && Number.isFinite(selectedUsage.totalCostUsd);
   const averageLine = showAverageLine
-    ? `<div class="chart-average-line" style="--average-y:${Math.min(100, Math.max(0, (dailyTotal / dayCount / max) * 100))}%" aria-hidden="true"></div>`
+    ? `<div class="chart-average-line" style="--average-y:${Math.min(100, Math.max(0, (selectedUsage.totalCostUsd / dayCount / max) * 100))}%" aria-hidden="true"></div>`
     : "";
   const chartScroll = document.querySelector<HTMLElement>(".chart-scroll");
   chart.innerHTML = buckets.length ? buckets.map((bucket, bucketIndex) => {
