@@ -38,19 +38,27 @@ test("a combined row misses pricing when any of its rows does, in either order",
   }
 });
 
-test("matches tools by normalized ID and models by exact name", () => {
-  assert.deepEqual(labels([row({ provider: "claude-code" })], [row({ provider: " Claude Code " })]), [["claude-code", "model-a", "identical"]]);
+test("matches models by exact name", () => {
   assert.deepEqual(labels([row()], [row({ model: "Model-A" })]), [["claude", "Model-A", "model-added"], ["claude", "model-a", "model-missing"]]);
 });
 
-test("a tool ID cut at the length limit matches its stored form, as written and as read back", () => {
-  const stable = "x".repeat(127);
-  for (const separator of ["-", ".", " "]) {
-    const provider = `${stable}${separator}suffix`;
-    const written = normalizeUsageToolId(provider);
-    for (const stored of [written, normalizeUsageToolId(written)]) {
-      assert.deepEqual(labels([row({ provider: stored })], [row({ provider })]), [[stable, "model-a", "identical"]]);
-    }
+test("keeps the store's tool ID, also when it was cut at the length limit", () => {
+  const short = "x".repeat(127);
+  for (const separator of ["-", "."]) {
+    const cut = normalizeUsageToolId(`${short}${separator}suffix`);
+    assert.equal(cut, `${short}${separator}`);
+    assert.deepEqual(labels([row({ provider: cut })], [row({ provider: cut })]), [[cut, "model-a", "identical"]]);
+    // The store keeps these two tools in separate files.
+    assert.deepEqual(aggregateByModel([row({ provider: short }), row({ provider: cut })]).map((record) => record.provider), [short, cut]);
+  }
+});
+
+test("rejects a tool name that is not normalized", () => {
+  for (const provider of ["Claude", "claude code", " claude", "-claude", "../claude", "", "x".repeat(129)]) {
+    assert.throws(() => aggregateByModel([row({ provider })]), /not a normalized tool ID/, provider);
+  }
+  for (const name of ["Claude Code", "_my.tool~1", "x".repeat(300)]) {
+    assert.equal(aggregateByModel([row({ provider: normalizeUsageToolId(name) })]).length, 1);
   }
 });
 
