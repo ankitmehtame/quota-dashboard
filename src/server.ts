@@ -144,6 +144,8 @@ function cursorPrices(events: HostCursorEvent[], range: { from: string; to: stri
 }
 // A cold failure remains visible until all selected keys succeed for that same date.
 const openRouterRefreshErrors: { hot: string | null; cold: Map<string, string> } = { hot: null, cold: new Map() };
+let openRouterGlobalRefreshFailed = false;
+const openRouterGlobalColdFailedDates = new Set<string>();
 const OPENROUTER_STALE_MS = 10 * 60 * 1000;
 let openRouterHotPromise: Promise<void> | null = null;
 let openRouterHotStartedAt = 0;
@@ -556,18 +558,21 @@ function queueOpenRouterHot(force: boolean): void {
   let invalidate = false;
   openRouterHotPromise = (async () => {
     if (!await openRouterUsageCollector.enabled()) {
-      invalidate = openRouterRefreshErrors.hot !== null || openRouterRefreshErrors.cold.size > 0;
-      openRouterRefreshErrors.hot = null; openRouterRefreshErrors.cold.clear(); return;
+      invalidate = openRouterRefreshErrors.hot !== null || openRouterRefreshErrors.cold.size > 0 || openRouterGlobalRefreshFailed || openRouterGlobalColdFailedDates.size > 0;
+      openRouterRefreshErrors.hot = null; openRouterRefreshErrors.cold.clear();
+      openRouterGlobalRefreshFailed = false; openRouterGlobalColdFailedDates.clear();
+      openRouterUsageCollector.clearRefreshFailures(); return;
     }
     invalidate = true;
     const range = localDateRange(2, usageTimezone);
     const results = await Promise.all(dateList(range.from, range.to).map(async (date) => {
       const result = await openRouterUsageCollector.refresh(date, usageTimezone);
-      if (!result.failed) openRouterRefreshErrors.cold.delete(date);
+      if (!result.failed) { openRouterRefreshErrors.cold.delete(date); openRouterGlobalColdFailedDates.delete(date); }
       return result;
     }));
+    openRouterGlobalRefreshFailed = false;
     openRouterRefreshErrors.hot = results.find((result) => result.error)?.error ?? null;
-  })().catch(() => { invalidate = true; openRouterRefreshErrors.hot = "OpenRouter usage refresh failed"; })
+  })().catch(() => { invalidate = true; openRouterGlobalRefreshFailed = true; openRouterRefreshErrors.hot = "OpenRouter usage refresh failed"; })
     .finally(() => { openRouterHotPromise = null; if (invalidate) dashboardCache.clear(); });
 }
 
@@ -582,15 +587,15 @@ async function drainOpenRouterCold(): Promise<void> {
   if (openRouterColdRunning) return;
   openRouterColdRunning = true;
   try {
-    if (!await openRouterUsageCollector.enabled()) { openRouterColdQueue.length = 0; if (openRouterRefreshErrors.cold.size) { openRouterRefreshErrors.cold.clear(); dashboardCache.clear(); } return; }
+    if (!await openRouterUsageCollector.enabled()) { openRouterColdQueue.length = 0; if (openRouterRefreshErrors.cold.size || openRouterGlobalColdFailedDates.size) { openRouterRefreshErrors.cold.clear(); openRouterGlobalColdFailedDates.clear(); openRouterUsageCollector.clearRefreshFailures(); dashboardCache.clear(); } return; }
     for (let job = openRouterColdQueue[0]; job && !shuttingDown; job = openRouterColdQueue[0]) {
       for (const date of dateList(job.from, job.to).reverse()) {
         if (shuttingDown) break;
         try {
           const result = await openRouterUsageCollector.refresh(date, usageTimezone);
           if (result.failed) openRouterRefreshErrors.cold.set(date, result.error ?? "OpenRouter usage refresh failed");
-          else openRouterRefreshErrors.cold.delete(date);
-        } catch { openRouterRefreshErrors.cold.set(date, "OpenRouter usage refresh failed"); }
+          else { openRouterRefreshErrors.cold.delete(date); openRouterGlobalColdFailedDates.delete(date); }
+        } catch { openRouterGlobalColdFailedDates.add(date); openRouterRefreshErrors.cold.set(date, "OpenRouter usage refresh failed"); }
       }
       openRouterColdQueue.shift();
       dashboardCache.clear();
@@ -786,14 +791,17 @@ async function buildUsage(url: URL, config: AppConfig) {
   let openRouterRecords: import("./lib/usage.js").UsageRecord[] = [];
   let sourceLabels: Record<string, string> = {};
   let openRouterCompleteBySource: Record<string, boolean> = {};
+  let openRouterReadFailed = false;
   let openRouterUsageError: string | null = openRouterRefreshErrors.hot ?? [...openRouterRefreshErrors.cold].find(([date]) => date >= range.from && date <= range.to)?.[1] ?? null;
   try {
     const { entries, error } = await openRouterUsageCollector.read(dateList(range.from, range.to), usageTimezone);
     sourceLabels = Object.fromEntries(entries.map((entry) => [openRouterSourceId(entry.label), entry.label]));
     openRouterUsageError ??= error;
-    openRouterCompleteBySource = Object.fromEntries(entries.map((entry) => [openRouterSourceId(entry.label), Boolean(entry.complete) && !openRouterUsageError]));
+    const openRouterGlobalFailure = openRouterGlobalRefreshFailed || [...openRouterGlobalColdFailedDates].some((date) => date >= range.from && date <= range.to);
+    openRouterCompleteBySource = Object.fromEntries(entries.map((entry) => [openRouterSourceId(entry.label), Boolean(entry.complete) && !openRouterGlobalFailure]));
     openRouterRecords = entries.flatMap((entry) => entry.records.map((record) => ({ ...record, provider: openRouterSourceId(entry.label), hostId: localHostId })));
-  } catch { openRouterUsageError = "Invalid OpenRouter usage key configuration"; }
+  } catch { openRouterReadFailed = true; openRouterUsageError = "Invalid OpenRouter usage key configuration"; }
+  const openRouterGlobalFailure = openRouterReadFailed || openRouterGlobalRefreshFailed || [...openRouterGlobalColdFailedDates].some((date) => date >= range.from && date <= range.to);
   let cursorRecords: import("./lib/usage.js").UsageRecord[] = [];
   let cursorUsageError: string | null = null;
   let cursorHostIds = new Set<string>();
@@ -905,7 +913,7 @@ async function buildUsage(url: URL, config: AppConfig) {
         status: usageStatus,
         severity,
         error: (isOpenRouter ? openRouterUsageError : isCursor ? cursorUsageError : null) ?? hosts.find((host) => Boolean(host.error))?.error ?? null,
-        complete: isOpenRouter ? Boolean(openRouterCompleteBySource[provider]) && !openRouterUsageError : isCursor ? !cursorUsageError : true,
+        complete: isOpenRouter ? Boolean(openRouterCompleteBySource[provider]) && !openRouterGlobalFailure : isCursor ? !cursorUsageError : true,
         snapshotCoverage: !isOpenRouter && !isCursor,
       };
     }),

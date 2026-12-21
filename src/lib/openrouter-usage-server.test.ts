@@ -219,7 +219,7 @@ test("server collects hot and cold OpenRouter usage per key, groups by label and
     assert.equal(partial.usage.status, "partial");
     assert.match(partial.usage.error!, /One or more OpenRouter usage keys could not be refreshed$/);
     const partialThree = await h.api("usage?days=3") as UsageBody;
-    assert.equal(sourceOf(partialThree, idOf("Home"))?.complete, false);
+    assert.equal(sourceOf(partialThree, idOf("Home"))?.complete, true);
     assert.equal(sourceOf(partialThree, idOf("Work"))?.complete, false);
     const partialProvider = (label: string) => partial.usage.records.filter((record) => record.provider === idOf(label));
     assert.ok(newestTwo(partialProvider("Home")).every((record) => record.costUsd === 30));

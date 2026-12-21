@@ -239,6 +239,26 @@ test("OpenRouter entry completeness tracks fetched snapshots, empty zeros, corru
   } finally { await f.cleanup(); }
 });
 
+test("OpenRouter refresh failure marks only the affected label incomplete", async () => {
+  const f = await fixture({ OPENROUTER_KEY_1: "home-key", OPENROUTER_KEY_1_LABEL: "Home", OPENROUTER_KEY_2: "work-key", OPENROUTER_KEY_2_LABEL: "Work" });
+  try {
+    await f.collector.refresh(DATE, "UTC");
+    f.behaviour.fail.add("id-of-work-key");
+    const partialRefresh = await f.collector.refresh(DATE, "UTC");
+    assert.equal(partialRefresh.failed, 1);
+    const readPartial = await f.collector.read([DATE], "UTC");
+    assert.equal(readPartial.entries.find((entry) => entry.label === "Home")?.complete, true);
+    assert.equal(readPartial.entries.find((entry) => entry.label === "Work")?.complete, false);
+
+    f.behaviour.fail.clear();
+    const recoveredRefresh = await f.collector.refresh(DATE, "UTC");
+    assert.equal(recoveredRefresh.failed, 0);
+    const readRecovered = await f.collector.read([DATE], "UTC");
+    assert.equal(readRecovered.entries.find((entry) => entry.label === "Home")?.complete, true);
+    assert.equal(readRecovered.entries.find((entry) => entry.label === "Work")?.complete, true);
+  } finally { await f.cleanup(); }
+});
+
 test("cold backfill needs missing days and days last fetched before they settled, using the local day end", async () => {
   let now = Date.parse("2026-11-12T12:00:00Z");
   const f = await fixture({ OPENROUTER_KEY_1: "one", OPENROUTER_KEY_1_LABEL: "Home" }, { now: () => now });

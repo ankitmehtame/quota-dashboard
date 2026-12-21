@@ -404,6 +404,32 @@ test("OpenRouter-only ranges keep daily average and chart line when ccusage snap
   });
   assert.equal(refreshFailed("#usage-average").hidden, true);
   assert.doesNotMatch(refreshFailed("#usage-chart").innerHTML, /chart-average-line/);
+
+  // Covered OpenRouter-only zero-spend range (empty snapshots) is a known $0.00/day even when ccusage host.complete is false.
+  const coveredZero = render({
+    records: [],
+    from: "2026-10-03", to: "2026-10-09",
+    providers: [openRouterId],
+    sources: [{ provider: openRouterId, complete: true, snapshotCoverage: false }],
+    sourceLabels: { [openRouterId]: "Home" },
+    hosts: [{ hostId: "local", status: "ok", usable: true, complete: false, missingDates: ["2026-10-03"] }],
+  });
+  assert.equal(coveredZero("#usage-total").textContent, "$0.00");
+  assert.equal(coveredZero("#usage-average").hidden, false);
+  assert.equal(coveredZero("#usage-average-value").textContent, "$0.00");
+  assert.doesNotMatch(coveredZero("#usage-chart").innerHTML, /chart-average-line/);
+
+  const uncoveredZero = render({
+    records: [],
+    from: "2026-10-03", to: "2026-10-09",
+    providers: [openRouterId],
+    sources: [{ provider: openRouterId, complete: false, snapshotCoverage: false }],
+    sourceLabels: { [openRouterId]: "Home" },
+    hosts: [{ hostId: "local", status: "ok", usable: true, complete: false, missingDates: ["2026-10-03"] }],
+  });
+  assert.equal(uncoveredZero("#usage-total").textContent, "—");
+  assert.equal(uncoveredZero("#usage-average").hidden, true);
+  assert.doesNotMatch(uncoveredZero("#usage-chart").innerHTML, /chart-average-line/);
 });
 
 test("Cursor-only imports keep daily average after mergeUsageSources while Grok Build and Cursor errors honor coverage", () => {
