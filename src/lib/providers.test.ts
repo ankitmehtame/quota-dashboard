@@ -250,7 +250,7 @@ test("an unexpected Codex error is replaced by a general one, since it can quote
   assert.doesNotMatch(JSON.stringify(result), /SECRET|TOKEN/);
 });
 
-test("a Codex renewal does not overwrite a sign-in or restore a login removed while it was pending", async (t) => {
+test("a sign-in or logout during a Codex renewal is kept, and the quota shown is that login's", async (t) => {
   const { home, login, saved } = await codexHome(t);
   const file = join(home, ".codex/auth.json");
   let meanwhile = async () => {};
@@ -260,16 +260,26 @@ test("a Codex renewal does not overwrite a sign-in or restore a login removed wh
       return Response.json({ access_token: "old-fresh", refresh_token: "old-rotated" });
     }
     if (bearer(init) === "Bearer old-access") return new Response(null, { status: 401 });
-    return String(input).endsWith("/usage") ? codexUsage(12) : Response.json({ credits: [] });
+    return String(input).endsWith("/usage") ? codexUsage(bearer(init) === "Bearer new-access" ? 12 : 84) : Response.json({ credits: [] });
   });
   await login(".codex", "old");
   meanwhile = () => login(".codex", "new");
-  assert.equal((await fetchCodex()).status, "ok");
+  assert.equal((await fetchCodex()).windows[0].usedPercent, 12);
   assert.deepEqual(await saved(".codex"), { access_token: "new-access", refresh_token: "new-refresh", account_id: "new" });
   await login(".codex", "old");
   meanwhile = () => rm(file);
-  assert.equal((await fetchCodex()).status, "ok");
+  const removed = await fetchCodex();
+  assert.deepEqual([removed.configured, removed.windows.length], [false, 0]);
   await assert.rejects(readFile(file), { code: "ENOENT" });
+  // A file that changes at every attempt ends in an error rather than in endless retries.
+  await login(".codex", "old");
+  let changes = 0;
+  meanwhile = async () => {
+    changes++;
+    await writeFile(file, JSON.stringify({ tokens: { access_token: "old-access", refresh_token: `changed-${changes}`, account_id: "old" } }));
+  };
+  assert.match((await fetchCodex()).error!, /keeps changing/);
+  assert.equal(changes, 2);
 });
 
 test("Codex is configured when any account has a login", async (t) => {

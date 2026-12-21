@@ -177,7 +177,8 @@ function codexHeaders({ accessToken, accountId }: CodexCredentials): Record<stri
   };
 }
 
-async function refreshCodexCredentials(path: string, auth: unknown, tokens: JsonObject, accountId: string): Promise<CodexCredentials> {
+/** Null when the login file changed while the renewal was pending. */
+async function refreshCodexCredentials(path: string, auth: unknown, tokens: JsonObject, accountId: string): Promise<CodexCredentials | null> {
   const refreshToken = nonEmptyString(tokens.refresh_token);
   if (!refreshToken) throw new CodexError("Codex access token expired and no refresh token is available; run codex login again");
   const response = await fetch(CODEX_OAUTH_TOKEN_ENDPOINT, {
@@ -194,7 +195,7 @@ async function refreshCodexCredentials(path: string, auth: unknown, tokens: Json
   const accessToken = nonEmptyString(refreshed.access_token);
   if (!accessToken) throw new CodexError("Codex OAuth refresh response did not include an access token; run codex login again");
   // Another sign-in or renewal, or a logout, may have changed the file meanwhile. It is newer, so leave it.
-  if (objectValue(objectValue(await readJson(path)).tokens).refresh_token !== refreshToken) return { accessToken, accountId };
+  if (objectValue(objectValue(await readJson(path)).tokens).refresh_token !== refreshToken) return null;
   const updatedTokens: JsonObject = { ...tokens, access_token: accessToken };
   const rotatedRefreshToken = nonEmptyString(refreshed.refresh_token);
   if (rotatedRefreshToken) updatedTokens.refresh_token = rotatedRefreshToken;
@@ -228,7 +229,7 @@ export async function fetchCodex(): Promise<ProviderResult> {
   };
 }
 
-async function fetchCodexAccount(login: string): Promise<ProviderResult> {
+async function fetchCodexAccount(login: string, retry = true): Promise<ProviderResult> {
   // Follow symlinks once, so a login renewed below is saved to the file it was read from, even if a link moves meanwhile.
   const path = await realpath(login).catch(() => login);
   const auth = await readJson(path);
@@ -240,7 +241,10 @@ async function fetchCodexAccount(login: string): Promise<ProviderResult> {
     let credentials = { accessToken, accountId };
     let response = await fetch(CODEX_USAGE_ENDPOINT, { headers: codexHeaders(credentials), signal: AbortSignal.timeout(15_000) });
     if (response.status === 401) {
-      credentials = await refreshCodexCredentials(path, auth, tokens, accountId);
+      const renewed = await refreshCodexCredentials(path, auth, tokens, accountId);
+      // The file now holds another login, or none: report that one, not the one just renewed.
+      if (!renewed) return retry ? await fetchCodexAccount(login, false) : result(true, [], "The Codex login keeps changing while it is read; try again");
+      credentials = renewed;
       response = await fetch(CODEX_USAGE_ENDPOINT, { headers: codexHeaders(credentials), signal: AbortSignal.timeout(15_000) });
     }
     if (!response.ok) return result(true, [], `Codex quota returned HTTP ${response.status}`);
