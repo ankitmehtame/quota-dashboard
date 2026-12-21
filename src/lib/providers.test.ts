@@ -427,7 +427,7 @@ async function openCodeHome(t: TestContext, env: Record<string, string> = {}) {
   const directory = join(home, ".local", "share", "opencode");
   await mkdir(directory, { recursive: true });
   const databasePath = join(directory, "opencode.db");
-  const writeLogins = (logins: Array<{ account: string; active?: number; type?: string }>, migration = "20260805200742_import_legacy_credentials") => {
+  const writeLogins = (logins: Array<{ account?: string; active?: number; type?: string }>, migration = "20260805200742_import_legacy_credentials") => {
     const database = new sqlite!.DatabaseSync(databasePath);
     database.exec(`DROP TABLE IF EXISTS migration; DROP TABLE IF EXISTS credential;
       CREATE TABLE migration (id TEXT PRIMARY KEY);
@@ -476,6 +476,17 @@ test("an OpenCode account that no Codex row has is reported, unless a row's own 
   assert.equal("openCodeAccountUnlisted" in result, false);
 });
 
+test("a switch that is only in the database's write-ahead log is read, and the database file is left unchanged", needsSqlite, async (t) => {
+  const { databasePath, writeLogins, read } = await openCodeHome(t);
+  writeLogins([{ account: "main", active: 1 }, { account: "work", active: 0 }]);
+  const openCode = new sqlite!.DatabaseSync(databasePath);
+  t.after(() => openCode.close());
+  openCode.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; UPDATE credential SET active = 1 - active");
+  const before = await readFile(databasePath);
+  assert.deepEqual(await read(), [["account-1"], false]);
+  assert.deepEqual(await readFile(databasePath), before);
+});
+
 test("the mark belongs to the account whose quota was read, even if the login file changes meanwhile", needsSqlite, async (t) => {
   const { login, writeLogins } = await openCodeHome(t);
   writeLogins([{ account: "other", active: 1 }]);
@@ -507,6 +518,9 @@ test("a missing, unreadable, changed or unused OpenCode database leaves the Code
   writeLogins([{ account: "work", active: 1 }], "another_migration");
   assert.deepEqual(await read(), none);
   writeLogins([{ account: "work", active: 1, type: "key" }]);
+  assert.deepEqual(await read(), none);
+  // OpenCode's "Sign in with ChatGPT" saves no account ID.
+  writeLogins([{ account: "work", active: 0 }, { active: 1 }]);
   assert.deepEqual(await read(), none);
   writeLogins([]);
   assert.deepEqual(await read(), none);

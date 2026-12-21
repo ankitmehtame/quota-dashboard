@@ -267,11 +267,14 @@ failed, or a general one if only others did.
 A small OpenCode icon marks the account OpenCode is using; hover over it or tap it for
 details. The dashboard compares the account ID of the OpenAI login selected in OpenCode v2's
 database with the ID in each Codex login file. It opens the database read-only and never uses
-or renews the login there. A switch in OpenCode shows at the next quota read. If OpenCode is
+or renews the login there. SQLite may still create its usual `-wal` and `-shm` files beside
+the database, as it does when OpenCode opens it. A switch in OpenCode shows at the next quota read. If OpenCode is
 using an account that is not listed, a note under the Codex rows says so. The note is left out
 if a row's own account ID cannot be read, because that row could be the account. There is no
 icon or note if the database cannot be read, or if several rows have the ID OpenCode is
-using. The icon is not about Codex CLI, which has its own login. In the API, the account has
+using. OpenCode's "Codex browser (legacy)" and "Codex device code (legacy)" sign-ins save an
+account ID, but its newer "Sign in with ChatGPT" does not, so that sign-in shows no icon or
+note either. The icon is not about Codex CLI, which has its own login. In the API, the account has
 `inUseByOpenCode: true`, or the Codex quota has `openCodeAccountUnlisted: true`. Account IDs
 are never sent.
 
