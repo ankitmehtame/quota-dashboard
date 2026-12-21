@@ -239,13 +239,11 @@ async function renewCodexLogin(path: string, auth: unknown, tokens: JsonObject, 
 }
 
 /** Which listed account OpenCode is using, if that is certain. The IDs compared here never leave the server. */
-async function findOpenCodeAccount(accounts: CodexAccount[]): Promise<{ index: number; unlisted: boolean }> {
+async function findOpenCodeAccount(ids: Array<string | null>): Promise<{ index: number; unlisted: boolean }> {
   const unknown = { index: -1, unlisted: false };
   const active = await readOpenCodeChatGptAccountId();
   if (!active) return unknown;
-  const ids = await Promise.all(accounts.map(async (account) => account.error ? null
-    : nonEmptyString(objectValue(objectValue(await readJson(account.path)).tokens).account_id)?.trim() ?? null));
-  const matches = ids.flatMap((id, index) => id === active ? [index] : []);
+  const matches = ids.flatMap((id, index) => id?.trim() === active ? [index] : []);
   // People in one workspace may share an ID, so two matches do not say which account it is.
   if (matches.length) return matches.length === 1 ? { index: matches[0], unlisted: false } : unknown;
   // A row without a readable login could be the account OpenCode uses, so only a full set of IDs rules every row out.
@@ -258,10 +256,12 @@ async function findOpenCodeAccount(accounts: CodexAccount[]): Promise<{ index: n
  * failed, a general one. */
 export async function fetchCodex(): Promise<ProviderResult> {
   const accounts = await resolveCodexAccounts();
-  const results = await Promise.all(accounts.map((account) => account.error ? result(false, [], account.error) : fetchCodexAccount(account.path)));
+  const readings = await Promise.all(accounts.map((account): CodexReading | Promise<CodexReading> =>
+    account.error ? { result: result(false, [], account.error), accountId: null } : readCodexAccount(account.path)));
+  const results = readings.map((reading) => reading.result);
   const [first] = results;
   if (results.length === 1) return first;
-  const openCode = await findOpenCodeAccount(accounts);
+  const openCode = await findOpenCodeAccount(readings.map((reading) => reading.accountId));
   const working = results.filter((entry) => entry.status === "ok").length;
   return {
     ...first,
@@ -274,17 +274,24 @@ export async function fetchCodex(): Promise<ProviderResult> {
   };
 }
 
-async function fetchCodexAccount(path: string): Promise<ProviderResult> {
+type CodexReading = { result: ProviderResult; accountId: string | null };
+
+/** The account's quota, with the ID of the account it was requested for. The ID stays server-side. */
+async function readCodexAccount(path: string): Promise<CodexReading> {
   const auth = await readJson(path);
   const tokens = objectValue(objectValue(auth).tokens);
   const accessToken = nonEmptyString(tokens.access_token);
   const accountId = nonEmptyString(tokens.account_id);
-  if (!accessToken || !accountId) return result(false, [], "Codex ChatGPT OAuth credentials are not configured");
+  if (!accessToken || !accountId) return { result: result(false, [], "Codex ChatGPT OAuth credentials are not configured"), accountId };
+  return { result: await fetchCodexAccount(path, auth, tokens, { accessToken, accountId }), accountId };
+}
+
+async function fetchCodexAccount(path: string, auth: unknown, tokens: JsonObject, login: CodexCredentials): Promise<ProviderResult> {
   try {
-    let credentials = { accessToken, accountId };
+    let credentials = login;
     let response = await fetch(CODEX_USAGE_ENDPOINT, { headers: codexHeaders(credentials), signal: AbortSignal.timeout(15_000) });
     if (response.status === 401) {
-      credentials = await refreshCodexCredentials(path, auth, tokens, accountId);
+      credentials = await refreshCodexCredentials(path, auth, tokens, login.accountId);
       response = await fetch(CODEX_USAGE_ENDPOINT, { headers: codexHeaders(credentials), signal: AbortSignal.timeout(15_000) });
     }
     if (!response.ok) return result(true, [], `Codex quota returned HTTP ${response.status}`);

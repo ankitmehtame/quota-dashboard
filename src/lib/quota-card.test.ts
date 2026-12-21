@@ -910,6 +910,7 @@ test("each bar shows its pace as a pill with ids of its own, before a cell's val
   assert.match(details, /id="quota-bar-pace-tip-codex_3a_detail_3a_5-hour_7e_short_7e_0-more"><span>Spending faster than the window elapses<\/span><span>63% used · 40% of window elapsed<\/span><span>Reaches the limit ~1h 50m before the reset/);
   // A bar's pill and tick go together at the reset, so either hands focus to its row's details toggle.
   const fallback = (key: string, row?: string) => runInNewContext(`${renderer}\nquotaFocusFallbackKey(key, row);`, { key, row });
+  assert.equal(fallback("in-use:codex:account-1", "codex:account-1"), "toggle:codex:account-1");
   assert.equal(fallback("bar-pace:codex:detail:5-hour~short~0", "codex"), "toggle:codex");
   // Drawn after the reset, the bar's pill and tick are gone and the toggle the fallback names is there.
   const reset = renderRow("codex", { windows: [{ name: "5-hour", usedPercent: 63, windowSeconds: 18_000, resetAt: "2026-12-03T15:00:00Z" }] }, {}, Date.parse("2026-12-03T15:00:30Z"));

@@ -58,7 +58,7 @@ export function createQuotaCache(options: {
     // Do not erase a server cooldown when toggling a provider or changing accounts.
     if (state.cached && state.cooldownUntil && state.cooldownUntil > now()) {
       state.cached = { cachedAt: now(), value: { ...state.cached.value, windows: [], creditBalance: undefined,
-        planType: undefined, subscriptionActiveUntil: undefined, resetCredits: undefined, codexAccounts: undefined, stale: false,
+        planType: undefined, subscriptionActiveUntil: undefined, resetCredits: undefined, codexAccounts: undefined, openCodeAccountUnlisted: undefined, stale: false,
         status: "error", errorKind: state.cached.value.errorKind ?? "response",
         error: state.cached.value.error ?? "Quota measurements cleared; refresh is paused until the current cooldown expires" } };
     } else state.cached = undefined;

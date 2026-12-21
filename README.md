@@ -201,7 +201,7 @@ No machine-specific absolute paths or identifiers are stored in the application.
 - `OPENROUTER_CREDIT_KEYS` (explicit association of quota rows with the management key's account balance; see below)
 - `OLLAMA_API_KEY` (reserved for Ollama Cloud API requests)
 - `OPENCODE_GO_API_KEY` (optional OpenCode Go API key; when unset, the dashboard uses OpenCode's own sign-in. It replaces `OPENCODE_GO_WORKSPACE_ID` and `OPENCODE_GO_AUTH_COOKIE`, which are no longer read)
-- `OPENCODE_AUTH_PATH` (defaults to `~/.local/share/opencode/auth.json`; OpenCode Go also looks for OpenCode's database in this file's directory, and when this is unset uses `$XDG_DATA_HOME/opencode` if `XDG_DATA_HOME` is set)
+- `OPENCODE_AUTH_PATH` (defaults to `~/.local/share/opencode/auth.json`; OpenCode Go and the mark on the Codex account OpenCode uses look for OpenCode's database in this file's directory, and when this is unset uses `$XDG_DATA_HOME/opencode` if `XDG_DATA_HOME` is set)
 - `OPENCODE_DB` (OpenCode's database file, absolute or relative to that directory; defaults to `opencode.db`. Set it for OpenCode builds that use another file name, such as `opencode-local.db` for source builds)
 - `QUOTA_CACHE_TTL_SECONDS` (defaults to `120` for existing providers; Claude and Antigravity use `300`)
 - `CODEX_AUTH_PATH` (defaults to `~/.codex/auth.json`)
@@ -268,9 +268,10 @@ A small OpenCode icon marks the account OpenCode is using; hover over it or tap 
 details. The dashboard compares the account ID of the OpenAI login selected in OpenCode v2's
 database with the ID in each Codex login file. It opens the database read-only and never uses
 or renews the login there. A switch in OpenCode shows at the next quota read. If OpenCode is
-using an account that is not listed, a note under the Codex rows says so. There is no icon or
-note if the database cannot be read, or if several listed accounts have the same ID. The icon
-is not about Codex CLI, which has its own login. In the API, the account has
+using an account that is not listed, a note under the Codex rows says so. The note is left out
+if a row's own account ID cannot be read, because that row could be the account. There is no
+icon or note if the database cannot be read, or if several rows have the ID OpenCode is
+using. The icon is not about Codex CLI, which has its own login. In the API, the account has
 `inUseByOpenCode: true`, or the Codex quota has `openCodeAccountUnlisted: true`. Account IDs
 are never sent.
 
