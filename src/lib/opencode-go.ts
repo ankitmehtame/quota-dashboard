@@ -333,11 +333,14 @@ async function fetchConsoleGoUsage({ access, orgID, expires }: OpenCodeConsoleCr
   if (response.status === 401 || response.status === 403) throw new OpenCodeGoError(CONSOLE_SIGN_IN_EXPIRED);
   if (!response.ok) throw new OpenCodeGoError(`OpenCode Console Go status returned HTTP ${response.status}`);
   const payload = objectValue(await readJson(response));
-  if (!Object.keys(payload).length) throw new OpenCodeGoError("OpenCode Console Go status returned an unreadable response");
-  if (typeof payload.product !== "string" || !CONSOLE_PRODUCTS.has(payload.product) || payload.access == null) {
+  const { product, access: goAccess } = payload;
+  const isGo = typeof product === "string" && CONSOLE_PRODUCTS.has(product);
+  // Only an explicit answer means there is no subscription, because that lets the separate Go key be used. An account
+  // without Go has another product or null, and a cancelled Go plan keeps its product with null access.
+  if (product === null || (typeof product === "string" && !isGo) || (isGo && goAccess === null)) {
     throw new OpenCodeGoError(NO_SUBSCRIPTION);
   }
-  if (!Object.keys(objectValue(payload.access)).length) {
+  if (!isGo || !Object.keys(objectValue(goAccess)).length) {
     throw new OpenCodeGoError("OpenCode Console Go status returned an unreadable response");
   }
   const windows = parseOpenCodeGoConsoleStatus(payload);
