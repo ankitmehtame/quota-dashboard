@@ -1,4 +1,3 @@
-import { normalizeUsageToolId } from "./usage-source-id.js";
 import type { UsageRecord } from "./usage.js";
 
 /** Costs this close are equal. Summing the same rows in another order can change the last digits. */
@@ -36,12 +35,15 @@ function compareText(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+/** The form `normalizeUsageToolId` returns. */
+const TOOL_ID = /^[a-z0-9_~][a-z0-9._~-]{0,127}$/;
+
 /**
- * An ID cut at the length limit can end in "-" or ".", which a second pass removes. The store reads such an ID back in
- * its second form, so both sides take that form here.
+ * Normalizing here instead would be wrong: a second pass can change an ID that was cut at the length limit, so it would
+ * no longer be the name of the tool's file, and could become the ID of another tool.
  */
-function stableToolId(provider: string): string {
-  return normalizeUsageToolId(normalizeUsageToolId(provider));
+function assertToolId(record: UsageRecord): void {
+  if (!TOOL_ID.test(record.provider)) throw new Error(`Usage record provider is not a normalized tool ID: ${record.provider}`);
 }
 
 function recordKey(record: UsageRecord): string {
@@ -63,18 +65,20 @@ function assertAmounts(record: UsageRecord): void {
 }
 
 /**
- * Combine one date's rows into one per tool and model, sorted by both. `provider` becomes the normalized tool ID.
+ * Combine one date's rows into one per tool and model, sorted by both. `provider` must already be the store's
+ * tool ID, as it is in a stored usage file and after `toolRecords`.
  * The rows are new objects with only `UsageRecord` fields; any other field on the input is dropped.
  */
 export function aggregateByModel(records: UsageRecord[]): UsageRecord[] {
   assertOneHostAndDate(records);
   const combined = new Map<string, UsageRecord>();
   for (const record of records) {
+    assertToolId(record);
     assertAmounts(record);
     const row: UsageRecord = {
       ...(record.hostId === undefined ? {} : { hostId: record.hostId }),
       date: record.date,
-      provider: stableToolId(record.provider),
+      provider: record.provider,
       model: record.model,
       inputTokens: record.inputTokens,
       cachedInputTokens: record.cachedInputTokens,
