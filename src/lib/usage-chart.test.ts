@@ -169,7 +169,11 @@ test("daily average line spans calendar days and stays hidden for single-day, gr
     { date: "2026-10-04", costs: [2] },
   ]);
   assert.match(gapSpan, /<div class="chart-average-line" style="--average-y:30%" aria-hidden="true"><\/div>/);
-  assert.doesNotMatch(renderChart([{ date: "2026-10-04", costs: [10] }]), /chart-average-line/);
+  // Its tooltip gives the amount: $12 over four calendar days.
+  assert.match(gapSpan, /chart-average-tooltip" aria-hidden="true"><strong>\$3\.00\/day<\/strong><span>Daily average<\/span>/);
+  // The latest bar is drawn like the others.
+  assert.equal([...gapSpan.matchAll(/class="chart-column"/g)].length, 2);
+  assert.doesNotMatch(renderChart([{ date: "2026-10-04", costs: [10] }]), /chart-average-/);
   assert.doesNotMatch(renderChart([{ date: "2026-10-01", costs: [10] }, { date: "2026-10-04", costs: [2] }], "week"), /chart-average-line/);
   assert.doesNotMatch(renderChart([{ date: "2026-10-01", costs: [10] }, { date: "2026-10-04", costs: [2] }], "month"), /chart-average-line/);
   assert.doesNotMatch(renderChart([{ date: "2026-10-04", costs: [0] }, { date: "2026-10-05", costs: [0] }]), /chart-average-line/);
