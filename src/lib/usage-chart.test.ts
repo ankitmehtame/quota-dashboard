@@ -296,7 +296,13 @@ test("a thin segment under the average line's hover area keeps its own tooltip b
     chart.move(5, y);
     assert.equal(chart.average(), average, String(y));
   }
-  // A segment that reaches out of the hover area can show its tooltip there, so the whole area stays with the line.
+  // A sliver of less than a pixel outside the hover area is too thin to point at.
+  const sliver = hoverChart({ top: 20, bottom: 100 }, 60, { top: 53.7, bottom: 66.3 });
+  sliver.move(5, 65);
+  assert.equal(sliver.average(), false);
+  sliver.move(5, 60);
+  assert.equal(sliver.average(), true);
+  // A segment that reaches further out of the hover area can show its tooltip there, so the whole area stays with the line.
   const thicker = hoverChart({ top: 20, bottom: 100 }, 60, { top: 58, bottom: 67 });
   thicker.move(5, 65);
   assert.equal(thicker.average(), true);

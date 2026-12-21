@@ -266,8 +266,8 @@ const AVERAGE_LINE_HOVER_PX = 6;
 let chartPointer: { x: number; y: number } | null = null;
 
 /** Whether the pointer, over `hit`, is on the average line. A bar that the line's hover area covers almost completely
- * comes first, or its own tooltip could never open. On a segment that the area covers completely, only the drawn line
- * itself counts, so the rest of the segment can still name its source. */
+ * comes first, or its own tooltip could never open. On a segment that reaches less than a pixel out of the area, where
+ * a mouse may never land, only the drawn line itself counts, so the rest of the segment can still name its source. */
 function pointsAtAverageLine(line: HTMLElement, hit: Element, pointerY: number): boolean {
   const rect = line.getBoundingClientRect();
   const lineY = rect.top + rect.height / 2;
@@ -281,7 +281,7 @@ function pointsAtAverageLine(line: HTMLElement, hit: Element, pointerY: number):
   const bar = hit.closest(".chart-stack");
   if (bar && reach(bar) < AVERAGE_LINE_HOVER_PX) return false;
   const segment = hit.closest(".chart-segment");
-  return !segment || reach(segment) > 0 || distance <= rect.height / 2;
+  return !segment || reach(segment) >= 1 || distance <= rect.height / 2;
 }
 
 /** Shows the average line's tooltip while the mouse is on the line, and otherwise hides it. The line itself takes no
