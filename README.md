@@ -246,10 +246,10 @@ CODEX_ACCOUNT_1_AUTH_PATH=~/.codex-work/auth.json
 ```
 
 The login in `CODEX_AUTH_PATH` stays the first account, labeled "Default". To name it, add
-a numbered entry with the same path. If `CODEX_AUTH_PATH` is unset and `~/.codex/auth.json`
-has no login, only the numbered accounts are shown. Numbers may have gaps, and an entry
-without a label is called "Account" and its number. With one account, the row is named
-"Codex" as before.
+a numbered entry with the same path. It keeps its row even without a login, so set
+`CODEX_AUTH_PATH` to an account you use. Numbers may have gaps, and an entry without a
+label is called "Account" and its number. With one account, the row is named "Codex" as
+before.
 
 Never copy an `auth.json` to add an account. The dashboard renews expired logins and saves
 them to the file, so two copies of one login end up signing each other out. An entry that
@@ -259,7 +259,9 @@ keyring.
 
 One account's error does not hide the others, and the refresh button on any Codex row
 refreshes them all. API clients should read `codexAccounts`, which is present only with
-several accounts. The provider-level fields are the first account's, even when it fails.
+several accounts. The provider-level windows, plan, renewal date and reset credits are the
+default account's, even when it fails. `configured`, `status` and `error` cover all accounts,
+as for OpenRouter keys: `status` is `partial` when only some accounts could be read.
 Usage charts do not separate accounts, because `ccusage` does not report which one was used.
 
 ### OpenRouter per-key usage

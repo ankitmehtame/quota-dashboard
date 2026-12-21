@@ -1,6 +1,6 @@
-import { readFile, realpath, writeFile } from "node:fs/promises";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { fetchClaude, resolveClaudeCredentials } from "./claude.js";
 import { fetchGrok, resolveGrokCredentials } from "./grok.js";
 import { fetchAntigravity, isAgyInstalled } from "./antigravity.js";
@@ -109,16 +109,20 @@ export async function fetchOllama(): Promise<ProviderResult> {
 
 export type CodexAccount = { id: string; label: string; path: string; error: string | null };
 
-/** The file a path leads to, so two names for one login file compare equal. A missing file keeps its own path. */
+/** Identifies the file a path leads to, so two names for one login file (a symlink or a hard link) compare equal. */
 async function loginFile(path: string): Promise<string> {
-  try { return await realpath(path); } catch { return path; }
+  try {
+    const { dev, ino } = await stat(path, { bigint: true });
+    return `${dev}:${ino}`;
+  } catch { return path; }
 }
 
 /** The default Codex login, then the numbered ones. Each account has its own login file: a file listed twice is read
  * once, because two renewals at the same time would each replace the other's refresh token. */
 export async function resolveCodexAccounts(env: NodeJS.ProcessEnv = process.env, home = homedir()): Promise<CodexAccount[]> {
-  // The .env file is not read by a shell, so "~" is still literal here.
-  const expand = (path: string): string => resolve(path.startsWith("~/") ? join(home, path.slice(2)) : path);
+  // The .env file is not read by a shell, so "~" is still literal here. The rest of the path is left as it is: folding
+  // ".." before the system follows a symlink could lead to another file.
+  const expand = (path: string): string => path.startsWith("~/") ? `${home}${path.slice(1)}` : path;
   const indices = [...new Set(Object.keys(env).flatMap((name) => /^CODEX_ACCOUNT_([0-9]+)_(?:LABEL|AUTH_PATH)$/.exec(name)?.[1] ?? []))]
     .sort((a, b) => a.length - b.length || a.localeCompare(b));
   const main: CodexAccount = { id: "default", label: "Default", path: expand(env.CODEX_AUTH_PATH || "~/.codex/auth.json"), error: null };
@@ -145,8 +149,6 @@ export async function resolveCodexAccounts(env: NodeJS.ProcessEnv = process.env,
     }
     accounts.push(account);
   }
-  // Without CODEX_AUTH_PATH the default is only a guess, so it gets no row when just numbered accounts are signed in.
-  if (accounts.length > 1 && !env.CODEX_AUTH_PATH && !mainNamed && !await hasCodexLogin(main)) accounts.shift();
   return accounts;
 }
 
@@ -155,6 +157,9 @@ async function hasCodexLogin(account: CodexAccount): Promise<boolean> {
   const tokens = objectValue(objectValue(await readJson(account.path)).tokens);
   return Boolean(nonEmptyString(tokens.access_token) && nonEmptyString(tokens.account_id));
 }
+
+// Only these messages reach the browser. Other exceptions can quote the login file's path or the request's token.
+class CodexError extends Error {}
 
 type CodexCredentials = { accessToken: string; accountId: string };
 
@@ -174,7 +179,7 @@ function codexHeaders({ accessToken, accountId }: CodexCredentials): Record<stri
 
 async function refreshCodexCredentials(path: string, auth: unknown, tokens: JsonObject, accountId: string): Promise<CodexCredentials> {
   const refreshToken = nonEmptyString(tokens.refresh_token);
-  if (!refreshToken) throw new Error("Codex access token expired and no refresh token is available; run codex login again");
+  if (!refreshToken) throw new CodexError("Codex access token expired and no refresh token is available; run codex login again");
   const response = await fetch(CODEX_OAUTH_TOKEN_ENDPOINT, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json", "User-Agent": "codex_cli_rs" },
@@ -183,23 +188,28 @@ async function refreshCodexCredentials(path: string, auth: unknown, tokens: Json
   });
   if (!response.ok) {
     const suffix = response.status === 400 || response.status === 401 ? "; run codex login again" : "";
-    throw new Error(`Codex OAuth refresh returned HTTP ${response.status}${suffix}`);
+    throw new CodexError(`Codex OAuth refresh returned HTTP ${response.status}${suffix}`);
   }
   const refreshed = objectValue(await response.json());
   const accessToken = nonEmptyString(refreshed.access_token);
-  if (!accessToken) throw new Error("Codex OAuth refresh response did not include an access token; run codex login again");
+  if (!accessToken) throw new CodexError("Codex OAuth refresh response did not include an access token; run codex login again");
   const updatedTokens: JsonObject = { ...tokens, access_token: accessToken };
   const rotatedRefreshToken = nonEmptyString(refreshed.refresh_token);
   if (rotatedRefreshToken) updatedTokens.refresh_token = rotatedRefreshToken;
   const idToken = nonEmptyString(refreshed.id_token);
   if (idToken) updatedTokens.id_token = idToken;
   const updatedAuth = { ...objectValue(auth), tokens: updatedTokens, last_refresh: new Date().toISOString() };
-  await writeFile(path, `${JSON.stringify(updatedAuth, null, 2)}\n`, { mode: 0o600 });
+  try {
+    await writeFile(path, `${JSON.stringify(updatedAuth, null, 2)}\n`, { mode: 0o600 });
+  } catch {
+    throw new CodexError("The renewed Codex login could not be saved to its login file; make the file writable and run codex login again");
+  }
   return { accessToken, accountId };
 }
 
-/** One account's result is the provider's own. Several are listed in codexAccounts, and the provider keeps the first
- * account's fields even when it fails, so an API client never reads another account's quota as its own. */
+/** One account's result is the provider's own. Several are listed in codexAccounts. The provider then keeps the default
+ * account's measurements even when it fails, so an API client never reads another account's quota as its own, while its
+ * configured, status and error cover every account, as OpenRouter's do for its keys. */
 export async function fetchCodex(): Promise<ProviderResult> {
   const accounts = await resolveCodexAccounts();
   const results = await Promise.all(accounts.map((account) => account.error ? result(false, [], account.error) : fetchCodexAccount(account.path)));
@@ -246,7 +256,8 @@ async function fetchCodexAccount(path: string): Promise<ProviderResult> {
       resetCredits,
     };
   } catch (error) {
-    return result(true, [], errorMessage(error, "Codex quota request failed"));
+    return result(true, [], error instanceof CodexError ? error.message
+      : error instanceof Error && error.name === "TimeoutError" ? "Codex quota request timed out" : "Codex quota request failed");
   }
 }
 

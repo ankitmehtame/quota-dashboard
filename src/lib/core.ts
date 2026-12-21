@@ -38,7 +38,8 @@ export type ProviderResult = {
   fetchedAt: string;
   windows: QuotaWindow[];
   openrouterKeys?: OpenRouterKeyResult[];
-  /** Every Codex account, set only when more than one is configured. The fields above stay those of the first one. */
+  /** Every Codex account, set only when there is more than one. The windows, plan, renewal and reset credits of the result itself are
+   * the default account's; its configured, status and error cover them all. */
   codexAccounts?: CodexAccountResult[];
   creditBalance?: { includedUsd: number; purchasedUsd: number | null };
   planType?: string | null;
