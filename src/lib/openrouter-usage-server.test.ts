@@ -430,10 +430,12 @@ test("cold scheduler retries a failed refresh on an already settled cold date an
   }, ["codex"]);
   const idOf = (body: UsageBody, label: string) => Object.entries(body.usage.sourceLabels).find(([, value]) => value === label)![0];
   const completeOf = (body: UsageBody, label: string) => body.usage.sources?.find((source) => source.provider === idOf(body, label))?.complete;
+  // Settled snapshots from an earlier run, so no startup cold job can absorb the manual refresh below.
+  const store = new OpenRouterUsageStore(join(h.root, "openrouter-usage"));
+  for (const secret of ["HOME_KEY", "WORK_KEY"]) await store.write(openRouterKeyHash(secret), settled, "UTC", []);
+  await h.setRows({ [`${workKey}:${settled}`]: { status: 500 } });
   try {
     await h.start;
-    await h.waitFor(async () => (await h.queries()).filter((call) => call.body.time_range.start.slice(0, 10) === settled).length >= 2, "initial settled cold queries");
-    await h.setRows({ [`${workKey}:${settled}`]: { status: 500 } });
     await h.api("usage/cold", "POST", { from: settled, to: settled });
     await h.waitFor(async () => {
       const body = await h.api("usage?days=3") as UsageBody;

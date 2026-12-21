@@ -549,21 +549,21 @@ function isOpenRouterUsageSource(provider: string, usage: Usage): boolean {
   return /^openrouter-[a-f0-9]{24}$/.test(provider) || Boolean(usage.sourceLabels && Object.hasOwn(usage.sourceLabels, provider));
 }
 
-function usageRangeCoverage(usage: Usage, hosts: UsageHost[], selectedHostIds: Set<string>, noHostsSelected: boolean): { complete: boolean; usesSnapshotCoverage: boolean } {
-  if (usage.providers?.length === 0 || noHostsSelected) return { complete: true, usesSnapshotCoverage: false };
+function usageRangeCoverage(usage: Usage, hosts: UsageHost[], selectedHostIds: Set<string>, noHostsSelected: boolean): { complete: boolean; sourcesComplete: boolean; usesSnapshotCoverage: boolean } {
+  if (usage.providers?.length === 0 || noHostsSelected) return { complete: true, sourcesComplete: true, usesSnapshotCoverage: false };
   const selectedProviders = usage.providers;
-  if (!selectedProviders) return { complete: !hosts.some((host) => selectedHostIds.has(host.hostId) && host.complete === false), usesSnapshotCoverage: true };
+  if (!selectedProviders) return { complete: !hosts.some((host) => selectedHostIds.has(host.hostId) && host.complete === false), sourcesComplete: true, usesSnapshotCoverage: true };
   const sourceById = new Map((usage.sources || []).map((source) => [source.provider, source]));
   let usesSnapshotCoverage = false;
   for (const provider of selectedProviders) {
     const source = sourceById.get(provider);
     const openRouter = isOpenRouterUsageSource(provider, usage);
-    if (openRouter ? source?.complete !== true : source?.complete === false) return { complete: false, usesSnapshotCoverage };
+    if (openRouter ? source?.complete !== true : source?.complete === false) return { complete: false, sourcesComplete: false, usesSnapshotCoverage };
     const needsSnapshots = source?.snapshotCoverage ?? (!openRouter && provider !== "cursor");
     if (needsSnapshots) usesSnapshotCoverage = true;
   }
-  if (!usesSnapshotCoverage) return { complete: true, usesSnapshotCoverage: false };
-  return { complete: !hosts.some((host) => selectedHostIds.has(host.hostId) && host.complete === false), usesSnapshotCoverage: true };
+  if (!usesSnapshotCoverage) return { complete: true, sourcesComplete: true, usesSnapshotCoverage: false };
+  return { complete: !hosts.some((host) => selectedHostIds.has(host.hostId) && host.complete === false), sourcesComplete: true, usesSnapshotCoverage: true };
 }
 
 function compactUsageDateRange(from: string | undefined, to: string | undefined): string {
@@ -2107,12 +2107,11 @@ function todaySpend(
   hosts: UsageHost[],
   usableHosts: UsageHost[],
   selectedHostIds: Set<string>,
-  coverage?: { complete: boolean; usesSnapshotCoverage: boolean },
 ): PricingStatus & { amount: number; known: boolean; partial: boolean } {
   if (usage.providers?.length === 0) return { amount: 0, known: true, partial: false };
   const noHostsSelected = usableHosts.length > 0 && selectedHostIds.size === 0;
-  const resolvedCoverage = coverage ?? (typeof usageRangeCoverage === "function" ? usageRangeCoverage(usage, hosts, selectedHostIds, noHostsSelected) : null);
-  const nonSnapshotComplete = Boolean(resolvedCoverage && !resolvedCoverage.usesSnapshotCoverage && resolvedCoverage.complete);
+  const coverage = usageRangeCoverage(usage, hosts, selectedHostIds, noHostsSelected);
+  const nonSnapshotComplete = !coverage.usesSnapshotCoverage && coverage.complete;
   // An explicit empty selection is a valid zero. No usable hosts means there
   // is no trustworthy source from which to infer a zero, unless the selected
   // non-snapshot sources are complete on their own.
@@ -2122,12 +2121,14 @@ function todaySpend(
   const selectedHosts = hosts.filter((host) => selectedHostIds.has(host.hostId));
   const records = recordsForHosts(usage, selectedHostIds);
   const currentRecords = records.filter((record) => record.date === usage.to);
-  const hasTrustworthyAmount = nonSnapshotComplete || selectedHosts.some(hostHealthy) || currentRecords.length > 0;
+  // A healthy host vouches only for the ccusage snapshots it publishes, not for
+  // an incomplete OpenRouter or Cursor source.
+  const hasTrustworthyAmount = nonSnapshotComplete || (coverage.sourcesComplete && selectedHosts.some(hostHealthy)) || currentRecords.length > 0;
   return {
     amount: currentRecords.reduce((total, record) => total + record.costUsd, 0),
     missingPricing: currentRecords.some((record) => record.missingPricing),
     known: hasTrustworthyAmount,
-    partial: hasTrustworthyAmount && !nonSnapshotComplete && selectedHosts.some((host) => !hostHealthy(host)),
+    partial: hasTrustworthyAmount && !nonSnapshotComplete && (!coverage.sourcesComplete || selectedHosts.some((host) => !hostHealthy(host))),
   };
 }
 
@@ -2137,7 +2138,7 @@ function renderSpendMetrics(usage: Usage, hosts: UsageHost[], usableHosts: Usage
   const selectedHosts = hosts.filter((host) => selectedHostIds.has(host.hostId));
   const coverage = usageRangeCoverage(usage, hosts, selectedHostIds, noHostsSelected);
   const nonSnapshotZeroKnown = Boolean(usage.records) && !coverage.usesSnapshotCoverage && coverage.complete;
-  const periodKnown = usage.providers?.length === 0 || noHostsSelected || nonSnapshotZeroKnown || Boolean(selectedUsage.records?.length) || selectedHosts.some(hostHealthy);
+  const periodKnown = usage.providers?.length === 0 || noHostsSelected || nonSnapshotZeroKnown || Boolean(selectedUsage.records?.length) || (coverage.sourcesComplete && selectedHosts.some(hostHealthy));
   const periodAmount = selectedUsage.totalCostUsd;
   const dayCount = usageRangeDayCount(usage.from, usage.to);
   const showAverage = dayCount > 1 && periodKnown && coverage.complete && Number.isFinite(periodAmount);
@@ -2150,7 +2151,7 @@ function renderSpendMetrics(usage: Usage, hosts: UsageHost[], usableHosts: Usage
   const todayMetric = $("#today-metric") as HTMLElement;
   todayMetric.hidden = state.range === "today";
   if (todayMetric.hidden) return;
-  const today = todaySpend(usage, hosts, usableHosts, selectedHostIds, coverage);
+  const today = todaySpend(usage, hosts, usableHosts, selectedHostIds);
   $("#today-total").textContent = spend(today.known ? today.amount : Number.NaN, today.missingPricing);
   $("#today-caption").textContent = `Today so far${today.partial ? " · partial" : ""}`;
 }

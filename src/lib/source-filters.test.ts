@@ -6,12 +6,13 @@ import { runInNewContext } from "node:vm";
 const app = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
 const helpers = app.slice(app.indexOf("function recordTokens("), app.indexOf("function emptyUsageDay("));
 const today = app.slice(app.indexOf("function todaySpend("), app.indexOf("function renderSpendMetrics("));
+const coverage = app.slice(app.indexOf("function isOpenRouterUsageSource("), app.indexOf("function compactUsageDateRange("));
 const record = (provider: string, hostId: string, costUsd: number) => ({ provider, hostId, costUsd, model: provider, date: "2026-10-19", inputTokens: 10, cachedInputTokens: 0, cacheCreationTokens: 0, outputTokens: 0, reasoningTokens: 0 });
 
 test("source filters default on and combine with machine filters across all aggregates", () => {
   const state = { sourceSelections: new Map<string, boolean>() };
   const usage = { providers: ["codex", "opencode"], to: "2026-10-19", records: [record("codex", "one", 2), record("opencode", "one", 3), record("codex", "two", 10)] };
-  const render = () => runInNewContext(`${helpers}\n${today}\nconst filtered = filterUsageBySources(usage, new Set(usage.providers)); const selected = filterUsageByHosts(filtered, new Set(['one'])); const hosts = [{hostId: 'one', status: 'ok'}]; ({selected, today: todaySpend(filtered, hosts, hosts, new Set(['one']))});`, { state, usage });
+  const render = () => runInNewContext(`${helpers}\n${coverage}\n${today}\nconst filtered = filterUsageBySources(usage, new Set(usage.providers)); const selected = filterUsageByHosts(filtered, new Set(['one'])); const hosts = [{hostId: 'one', status: 'ok'}]; ({selected, today: todaySpend(filtered, hosts, hosts, new Set(['one']))});`, { state, usage });
   assert.equal(render().selected.totalCostUsd, 5);
   state.sourceSelections.set("codex", false);
   for (let refresh = 0; refresh < 2; refresh++) {
