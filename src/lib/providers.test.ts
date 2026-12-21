@@ -218,6 +218,38 @@ test("a renewed Codex login is saved to the file it was read from, even if its l
   assert.deepEqual(await saved(".codex-work"), { access_token: "work-fresh", refresh_token: "work-rotated", account_id: "work" });
 });
 
+test("a Codex login that changed during its renewal is read from the same file, not through a link that moved to another account", async (t) => {
+  const { home, login, saved } = await codexHome(t, { CODEX_ACCOUNT_1_AUTH_PATH: "~/current.json" });
+  await login(".codex", "main");
+  await login(".codex-work", "work");
+  await symlink(join(home, ".codex-work/auth.json"), join(home, "current.json"));
+  const renewals: string[] = [];
+  // The default account's renewal stays open until the other account has read its login again.
+  let readAgain = () => {};
+  const secondRead = new Promise<void>((resolve) => { readAgain = resolve; });
+  mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+    if (String(input) === "https://auth.openai.com/oauth/token") {
+      const token = (init?.body as URLSearchParams).get("refresh_token")!;
+      if (renewals.includes(token)) readAgain();
+      renewals.push(token);
+      if (token === "work-refresh") {
+        await rm(join(home, "current.json"));
+        await symlink(join(home, ".codex/auth.json"), join(home, "current.json"));
+        await login(".codex-work", "newer");
+      } else await secondRead;
+      return Response.json({ access_token: "fresh", refresh_token: "rotated" });
+    }
+    if (["Bearer main-access", "Bearer work-access"].includes(bearer(init)!)) return new Response(null, { status: 401 });
+    if (bearer(init) === "Bearer newer-access") readAgain();
+    return String(input).endsWith("/usage") ? codexUsage(bearer(init) === "Bearer newer-access" ? 34 : 12) : Response.json({ credits: [] });
+  });
+  const { codexAccounts } = await fetchCodex();
+  assert.deepEqual(renewals.sort(), ["main-refresh", "work-refresh"]);
+  assert.deepEqual(codexAccounts!.map((account) => account.windows[0].usedPercent), [12, 34]);
+  assert.equal((await saved(".codex")).refresh_token, "rotated");
+  assert.equal((await saved(".codex-work")).refresh_token, "newer-refresh");
+});
+
 test("the default Codex account keeps its place without a login, so its fields never become another account's", async (t) => {
   const { login } = await codexHome(t, { CODEX_ACCOUNT_1_AUTH_PATH: "~/.codex-work/auth.json" });
   await login(".codex-work", "work");
@@ -254,9 +286,11 @@ test("a sign-in or logout during a Codex renewal is kept, and the quota shown is
   const { home, login, saved } = await codexHome(t);
   const file = join(home, ".codex/auth.json");
   let meanwhile = async () => {};
+  let refused = false;
   mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
     if (String(input) === "https://auth.openai.com/oauth/token") {
       await meanwhile();
+      if (refused) return new Response(null, { status: 401 });
       return Response.json({ access_token: "old-fresh", refresh_token: "old-rotated" });
     }
     if (bearer(init) === "Bearer old-access") return new Response(null, { status: 401 });
@@ -271,6 +305,16 @@ test("a sign-in or logout during a Codex renewal is kept, and the quota shown is
   const removed = await fetchCodex();
   assert.deepEqual([removed.configured, removed.windows.length], [false, 0]);
   await assert.rejects(readFile(file), { code: "ENOENT" });
+  // Codex renewing the login first makes this renewal fail; its new login is used instead of asking for a sign-in.
+  await login(".codex", "old");
+  refused = true;
+  meanwhile = () => login(".codex", "new");
+  assert.equal((await fetchCodex()).windows[0].usedPercent, 12);
+  // With no newer login in the file, the refusal is reported.
+  await login(".codex", "old");
+  meanwhile = async () => {};
+  assert.match((await fetchCodex()).error!, /run codex login again/);
+  refused = false;
   // A file that changes at every attempt ends in an error rather than in endless retries.
   await login(".codex", "old");
   let changes = 0;
