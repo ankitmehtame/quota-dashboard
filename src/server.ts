@@ -794,6 +794,7 @@ async function buildUsage(url: URL, config: AppConfig) {
   let openRouterRecords: import("./lib/usage.js").UsageRecord[] = [];
   let sourceLabels: Record<string, string> = {};
   let openRouterCompleteBySource: Record<string, boolean> = {};
+  let openRouterLastDateCompleteBySource: Record<string, boolean> = {};
   let openRouterReadFailed = false;
   let openRouterUsageError: string | null = openRouterRefreshErrors.hot ?? [...openRouterRefreshErrors.cold].find(([date]) => date >= range.from && date <= range.to)?.[1] ?? null;
   try {
@@ -802,6 +803,7 @@ async function buildUsage(url: URL, config: AppConfig) {
     openRouterUsageError ??= error;
     const openRouterGlobalFailure = openRouterGlobalRefreshFailed || [...openRouterGlobalColdFailedDates].some((date) => date >= range.from && date <= range.to);
     openRouterCompleteBySource = Object.fromEntries(entries.map((entry) => [openRouterSourceId(entry.label), Boolean(entry.complete) && !openRouterGlobalFailure]));
+    openRouterLastDateCompleteBySource = Object.fromEntries(entries.map((entry) => [openRouterSourceId(entry.label), entry.lastDateComplete && !openRouterGlobalRefreshFailed && !openRouterGlobalColdFailedDates.has(range.to)]));
     openRouterRecords = entries.flatMap((entry) => entry.records.map((record) => ({ ...record, provider: openRouterSourceId(entry.label), hostId: localHostId })));
   } catch { openRouterReadFailed = true; openRouterUsageError = "Invalid OpenRouter usage key configuration"; }
   const openRouterGlobalFailure = openRouterReadFailed || openRouterGlobalRefreshFailed || [...openRouterGlobalColdFailedDates].some((date) => date >= range.from && date <= range.to);
@@ -917,6 +919,8 @@ async function buildUsage(url: URL, config: AppConfig) {
         severity,
         error: (isOpenRouter ? openRouterUsageError : isCursor ? cursorUsageError : null) ?? hosts.find((host) => Boolean(host.error))?.error ?? null,
         complete: isOpenRouter ? Boolean(openRouterCompleteBySource[provider]) && !openRouterGlobalFailure : isCursor ? !cursorUsageError : true,
+        // The range's last date alone, so a gap on an older date does not make today's usage look incomplete.
+        lastDateComplete: isOpenRouter ? Boolean(openRouterLastDateCompleteBySource[provider]) : isCursor ? !cursorUsageError : true,
         snapshotCoverage: !isOpenRouter && !isCursor,
       };
     }),

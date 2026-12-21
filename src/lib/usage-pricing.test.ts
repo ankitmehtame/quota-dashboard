@@ -477,6 +477,19 @@ test("OpenRouter-only ranges keep daily average and chart line when ccusage snap
   assert.equal(healthyCodexZero("#usage-total").textContent, "$0.00");
   assert.equal(healthyCodexZero("#today-total").textContent, "$0.00");
   assert.equal(healthyCodexZero("#today-caption").textContent, "Today so far");
+
+  // An older OpenRouter gap leaves a fully fetched today exact, while the range stays incomplete.
+  const olderGap = { provider: openRouterId, complete: false, lastDateComplete: true, snapshotCoverage: false };
+  const olderGapSpend = render({ ...range, records: sevenDayRecords("codex", 1), providers: ["codex", openRouterId], sources: [completeCodex, olderGap] }, [], "today");
+  assert.equal(olderGapSpend("#today-total").textContent, "$1.00");
+  assert.equal(olderGapSpend("#today-caption").textContent, "Today so far");
+  assert.equal(olderGapSpend("#models-status").hidden, true);
+  assert.equal(olderGapSpend("#usage-average").hidden, true);
+  const olderGapZero = render({ ...range, records: [], providers: [openRouterId], sources: [olderGap] }, [], "today");
+  assert.equal(olderGapZero("#usage-total").textContent, "—");
+  assert.equal(olderGapZero("#today-total").textContent, "$0.00");
+  assert.equal(olderGapZero("#today-caption").textContent, "Today so far");
+  assert.match(olderGapZero("#models-list").innerHTML, /No model usage today/);
 });
 
 test("Cursor-only imports keep daily average after mergeUsageSources while Grok Build and Cursor errors honor coverage", () => {

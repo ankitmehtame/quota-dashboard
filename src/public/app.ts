@@ -11,7 +11,7 @@ type ConcreteRepresentation = Exclude<ChartRepresentation, "auto">;
 type UsageBucket = UsageDay & { from: string; to: string; days: UsageDay[] };
 type UsageRecord = PricingStatus & { hostId?: string; date: string; provider: string; model: string; inputTokens: number; cachedInputTokens: number; cacheCreationTokens: number; outputTokens: number; reasoningTokens: number; costUsd: number };
 type UsageHost = { hostId: string; generatedAt?: string | null; category?: string | null; status: string; severity?: "warning" | "error" | null; error?: string | null; warning?: string | null; stale?: boolean; local?: boolean; active?: boolean; included?: boolean; complete?: boolean; missingDates?: string[]; usable?: boolean; disabledReason?: string | null; unreachable?: boolean };
-type UsageSourceStatus = { provider: string; status?: string; severity?: string | null; error?: string | null; complete?: boolean; snapshotCoverage?: boolean };
+type UsageSourceStatus = { provider: string; status?: string; severity?: string | null; error?: string | null; complete?: boolean; lastDateComplete?: boolean; snapshotCoverage?: boolean };
 type Usage = PricingStatus & { totalCostUsd: number; totalTokens?: number; from?: string; to?: string; providers?: string[]; sources?: UsageSourceStatus[]; sourceLabels?: Record<string, string>; analyticsRefreshing?: boolean; daily?: UsageDay[]; byModel?: UsageModel[]; byProvider?: Array<PricingStatus & { provider: string; costUsd: number; totalTokens: number }>; records?: UsageRecord[]; error?: string | null; hosts?: UsageHost[] };
 type Dashboard = { version: string; providerOrder: string[]; providers: Record<string, Provider>; quotas: Record<string, { windows?: QuotaWindow[]; openrouterKeys?: OpenRouterKeyResult[]; accountBalanceUsd?: number; sharedMonthlyUsd?: number; sharedKeys?: number; sharedFetchedAt?: string; byokWindows?: QuotaWindow[]; effectiveBudget?: OpenRouterKeyResult["effectiveBudget"]; spendingLimit?: OpenRouterKeyResult["spendingLimit"]; creditBalance?: { includedUsd: number; purchasedUsd: number | null }; planType?: string; subscriptionActiveUntil?: string | null; resetCredits?: Array<{ id: string; title: string; description?: string | null; expiresAt?: string | null }>; fetchedAt?: string; error?: string | null; status?: string; errorKind?: string; cooldownUntil?: number; stale?: boolean; cached?: boolean }>; usage: Usage; serverNow: string; cache?: { fetchedAt?: string } };
 type UsageResponse = { version: string; apiVersion: number; serverNow: string; timezone: string; from: string; to: string; usage: Usage };
@@ -94,6 +94,7 @@ function mergeSourceStatuses(sources: UsageSourceStatus[] | undefined, providers
     const key = usageDisplaySource(entry.provider);
     const snapshotCoverage = entry.snapshotCoverage ?? (entry.provider !== "cursor" && !isOpenRouter(entry.provider));
     const current = merged.get(key);
+    const lastDateComplete = entry.lastDateComplete ?? entry.complete;
     if (!current) {
       merged.set(key, { ...entry, provider: key, snapshotCoverage });
     } else {
@@ -101,6 +102,7 @@ function mergeSourceStatuses(sources: UsageSourceStatus[] | undefined, providers
         ...current,
         error: current.error ?? entry.error ?? null,
         complete: current.complete === false || entry.complete === false ? false : (current.complete ?? entry.complete),
+        lastDateComplete: [current.lastDateComplete ?? current.complete, lastDateComplete].includes(false) ? false : (current.lastDateComplete ?? lastDateComplete),
         snapshotCoverage: Boolean(current.snapshotCoverage || snapshotCoverage),
       });
     }
@@ -549,7 +551,8 @@ function isOpenRouterUsageSource(provider: string, usage: Usage): boolean {
   return /^openrouter-[a-f0-9]{24}$/.test(provider) || Boolean(usage.sourceLabels && Object.hasOwn(usage.sourceLabels, provider));
 }
 
-function usageRangeCoverage(usage: Usage, hosts: UsageHost[], selectedHostIds: Set<string>, noHostsSelected: boolean): { complete: boolean; sourcesComplete: boolean; usesSnapshotCoverage: boolean } {
+// With lastDateOnly, source completeness covers just usage.to rather than the whole range.
+function usageRangeCoverage(usage: Usage, hosts: UsageHost[], selectedHostIds: Set<string>, noHostsSelected: boolean, lastDateOnly = false): { complete: boolean; sourcesComplete: boolean; usesSnapshotCoverage: boolean } {
   if (usage.providers?.length === 0 || noHostsSelected) return { complete: true, sourcesComplete: true, usesSnapshotCoverage: false };
   const selectedProviders = usage.providers;
   if (!selectedProviders) return { complete: !hosts.some((host) => selectedHostIds.has(host.hostId) && host.complete === false), sourcesComplete: true, usesSnapshotCoverage: true };
@@ -558,12 +561,23 @@ function usageRangeCoverage(usage: Usage, hosts: UsageHost[], selectedHostIds: S
   for (const provider of selectedProviders) {
     const source = sourceById.get(provider);
     const openRouter = isOpenRouterUsageSource(provider, usage);
-    if (openRouter ? source?.complete !== true : source?.complete === false) return { complete: false, sourcesComplete: false, usesSnapshotCoverage };
+    const sourceComplete = lastDateOnly ? source?.lastDateComplete ?? source?.complete : source?.complete;
+    if (openRouter ? sourceComplete !== true : sourceComplete === false) return { complete: false, sourcesComplete: false, usesSnapshotCoverage };
     const needsSnapshots = source?.snapshotCoverage ?? (!openRouter && provider !== "cursor");
     if (needsSnapshots) usesSnapshotCoverage = true;
   }
   if (!usesSnapshotCoverage) return { complete: true, sourcesComplete: true, usesSnapshotCoverage: false };
   return { complete: !hosts.some((host) => selectedHostIds.has(host.hostId) && host.complete === false), sourcesComplete: true, usesSnapshotCoverage: true };
+}
+
+// Whether missing records establish zero usage. A healthy host vouches only for
+// the ccusage snapshots it publishes, not for an OpenRouter or Cursor source.
+function emptyUsageKnown(usage: Usage, hosts: UsageHost[], selectedHostIds: Set<string>, { lastDateOnly = false, everyHost = false } = {}): boolean {
+  const { sourcesComplete, usesSnapshotCoverage } = usageRangeCoverage(usage, hosts, selectedHostIds, false, lastDateOnly);
+  if (!sourcesComplete) return false;
+  if (!usesSnapshotCoverage) return true;
+  const selectedHosts = hosts.filter((host) => selectedHostIds.has(host.hostId));
+  return everyHost ? selectedHosts.every(hostHealthy) : selectedHosts.some(hostHealthy);
 }
 
 function compactUsageDateRange(from: string | undefined, to: string | undefined): string {
@@ -2110,7 +2124,7 @@ function todaySpend(
 ): PricingStatus & { amount: number; known: boolean; partial: boolean } {
   if (usage.providers?.length === 0) return { amount: 0, known: true, partial: false };
   const noHostsSelected = usableHosts.length > 0 && selectedHostIds.size === 0;
-  const coverage = usageRangeCoverage(usage, hosts, selectedHostIds, noHostsSelected);
+  const coverage = usageRangeCoverage(usage, hosts, selectedHostIds, noHostsSelected, true);
   const nonSnapshotComplete = !coverage.usesSnapshotCoverage && coverage.complete;
   // An explicit empty selection is a valid zero. No usable hosts means there
   // is no trustworthy source from which to infer a zero, unless the selected
@@ -2121,9 +2135,7 @@ function todaySpend(
   const selectedHosts = hosts.filter((host) => selectedHostIds.has(host.hostId));
   const records = recordsForHosts(usage, selectedHostIds);
   const currentRecords = records.filter((record) => record.date === usage.to);
-  // A healthy host vouches only for the ccusage snapshots it publishes, not for
-  // an incomplete OpenRouter or Cursor source.
-  const hasTrustworthyAmount = nonSnapshotComplete || (coverage.sourcesComplete && selectedHosts.some(hostHealthy)) || currentRecords.length > 0;
+  const hasTrustworthyAmount = emptyUsageKnown(usage, hosts, selectedHostIds, { lastDateOnly: true }) || currentRecords.length > 0;
   return {
     amount: currentRecords.reduce((total, record) => total + record.costUsd, 0),
     missingPricing: currentRecords.some((record) => record.missingPricing),
@@ -2180,13 +2192,14 @@ function renderTopModels(usage: Usage, hosts: UsageHost[], usableHosts: UsageHos
   else if (noHostsSelected) emptyMessage = "No hosts selected.";
   else if (today) emptyMessage = !today.known ? "Today's usage is unavailable." : today.partial ? "No model breakdown available for today's incomplete usage." : "No model usage today.";
   // Missing model records establish zero only when the selected data is trustworthy.
-  const emptyDetailsKnown = usage.providers?.length === 0 || noHostsSelected || (selectedHostIds.size > 0 && hosts.filter((host) => selectedHostIds.has(host.hostId)).every(hostHealthy));
+  const emptyDetailsKnown = (provider: string): boolean => usage.providers?.length === 0 || noHostsSelected
+    || (selectedHostIds.size > 0 && emptyUsageKnown({ ...usage, providers: [provider] }, hosts, selectedHostIds, { lastDateOnly: todayOnly, everyHost: true }));
   $("#models-list").innerHTML = models?.length ? models.map((model, index) => `<button class="model-row" type="button" aria-haspopup="dialog" aria-controls="model-details-dialog" data-model="${escapeHtml(model.model)}" data-provider="${escapeHtml(model.provider)}" data-model-index="${index}"><span class="model-rank">${String(index + 1).padStart(2, "0")}</span><span class="model-name"><span class="model-name-text" title="${escapeHtml(model.model)}">${escapeHtml(model.model)}</span>${model.provider ? `<small class="model-provider">${sourceIcon(model.provider)}<span class="model-provider-name" title="${escapeHtml(sourceNames(model.provider))}">${escapeHtml(sourceNames(model.provider))}</span></small>` : ""}</span><span class="model-value">${modelSpend(model)}</span></button>`).join("") : `<div class="quota-empty">${escapeHtml(emptyMessage)}</div>`;
   document.querySelectorAll<HTMLButtonElement>("#models-list .model-row").forEach((button) => button.addEventListener("click", () => {
     const model = models?.[Number(button.dataset.modelIndex)];
-    if (model) openModelDetails(model, selectedUsage, emptyDetailsKnown);
+    if (model) openModelDetails(model, selectedUsage, emptyDetailsKnown(model.provider));
   }));
-  if (activeModelDetails && $("#model-details-dialog").open) renderModelDetails(selectedUsage, emptyDetailsKnown);
+  if (activeModelDetails && $("#model-details-dialog").open) renderModelDetails(selectedUsage, emptyDetailsKnown(activeModelDetails.provider));
 }
 
 function modelUsageDetails(usage: Usage, identity: { model: string; provider: string }, todayOnly: boolean, emptyKnown = true): ReturnType<typeof summarizeSelectedRecords> | null {
@@ -2252,14 +2265,14 @@ function sourceUsageTooltip(usage: Usage, provider: string, selectedHostIds: Set
   const records = recordsForHosts(usage, selectedHostIds).filter((record) => record.provider === provider);
   const currentRecords = records.filter((record) => record.date === usage.to);
   const emptySelection = selectedHostIds.size === 0;
-  const healthy = hosts.some(hostHealthy);
+  const sourceUsage = { ...usage, providers: [provider] };
   const row = (label: string, items: UsageRecord[], known: boolean): string => {
     const total = summarizeSelectedRecords(items);
     const value = known ? `${spend(total.totalCostUsd, total.missingPricing)} · ${total.totalTokens?.toLocaleString("en-US")} tokens` : "Usage unavailable";
     return `<span class="agent-tooltip-row"><span class="agent-tooltip-label">${escapeHtml(label)}</span><span class="agent-tooltip-value">${value}</span></span>`;
   };
-  const periodKnown = emptySelection || Boolean(usage.records && (records.length || healthy));
-  const todayKnown = emptySelection || Boolean(usage.records && usage.to && (currentRecords.length || healthy));
+  const periodKnown = emptySelection || Boolean(usage.records && (records.length || emptyUsageKnown(sourceUsage, hosts, selectedHostIds)));
+  const todayKnown = emptySelection || Boolean(usage.records && usage.to && (currentRecords.length || emptyUsageKnown(sourceUsage, hosts, selectedHostIds, { lastDateOnly: true })));
   const partial = hosts.some((host) => !hostHealthy(host));
   return `<span class="agent-tooltip-heading">${hasSourceIcon(provider) ? sourceIcon(provider) : ""}<strong>${escapeHtml(usageSourceName(provider))}</strong></span>${state.range === "today" ? "" : row(usagePresetLabel(state.range), records, periodKnown)}${row("Today so far", currentRecords, todayKnown)}${partial ? '<span class="agent-tooltip-note">Selected machines have incomplete usage.</span>' : ""}${records.some((record) => record.missingPricing) ? '<span class="agent-tooltip-note">+ Pricing unavailable for some usage.</span>' : ""}`;
 }
@@ -2270,7 +2283,7 @@ function sourceUsageIsZero(usage: Usage, provider: string, selectedHostIds: Set<
   const records = recordsForHosts(usage, selectedHostIds).filter((record) => record.provider === provider);
   if (records.some((record) => record.costUsd !== 0 || recordTokens(record) !== 0 || record.missingPricing)) return false;
   // Incomplete data cannot establish that an agent has no usage.
-  return (usage.hosts || []).filter((host) => selectedHostIds.has(host.hostId)).every(hostHealthy);
+  return emptyUsageKnown({ ...usage, providers: [provider] }, usage.hosts || [], selectedHostIds, { everyHost: true });
 }
 
 function bindSourceTooltips(usage: Usage, selectedHostIds: Set<string>): void {
