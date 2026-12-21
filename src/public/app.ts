@@ -210,7 +210,7 @@ const HOT_USAGE_RETRY_GRACE_PERIOD_MS = 15_000;
 const HOT_USAGE_POLL_TIMEOUT_MS = 4 * 60 * 1000;
 /** A usage request of a refresh that gets no answer in this time is abandoned, so a hung request cannot stall it. */
 const USAGE_REQUEST_TIMEOUT_MS = 20_000;
-let activeChartTooltip: { anchor: HTMLElement; tooltip: HTMLElement } | null = null;
+let activeChartTooltip: { anchor: HTMLElement; tooltip: HTMLElement; centerX?: number } | null = null;
 let activeQuotaTooltip: { anchor: HTMLElement; tooltip: HTMLElement } | null = null;
 // Set while a redraw puts focus back, so a tooltip the user had dismissed does not reopen by itself.
 let suppressQuotaTooltipFocus = false;
@@ -236,7 +236,8 @@ const REFRESH_LONG_PRESS_MS = 500;
 /** How long after a long press's touch ends its context menu still belongs to it (Windows sends it on release). */
 const REFRESH_LONG_PRESS_MENU_GRACE_MS = 1_000;
 
-function positionChartTooltip(anchor: HTMLElement, tooltip: HTMLElement): void {
+/** Places a chart tooltip above its anchor, centered on `centerX` when the anchor is wider than the spot pointed at. */
+function positionChartTooltip(anchor: HTMLElement, tooltip: HTMLElement, centerX?: number): void {
   const margin = 8;
   const gap = 10;
   tooltip.style.position = "fixed";
@@ -245,7 +246,7 @@ function positionChartTooltip(anchor: HTMLElement, tooltip: HTMLElement): void {
   const anchorRect = anchor.getBoundingClientRect();
   const tooltipRect = tooltip.getBoundingClientRect();
   const maxLeft = Math.max(margin, window.innerWidth - tooltipRect.width - margin);
-  const centeredLeft = anchorRect.left + (anchorRect.width - tooltipRect.width) / 2;
+  const centeredLeft = (centerX ?? anchorRect.left + anchorRect.width / 2) - tooltipRect.width / 2;
   const left = Math.min(Math.max(centeredLeft, margin), maxLeft);
   const aboveTop = anchorRect.top - tooltipRect.height - gap;
   const belowTop = anchorRect.bottom + gap;
@@ -259,7 +260,42 @@ function positionChartTooltip(anchor: HTMLElement, tooltip: HTMLElement): void {
   tooltip.style.visibility = "visible";
 }
 
+/** How far above or below the average line, in pixels, the pointer still counts as being on it. */
+const AVERAGE_LINE_HOVER_PX = 6;
+
+/** Shows the average line's tooltip while the pointer is on the line. The line itself takes no pointer events, so the
+ * bars under it stay clickable; the chart compares the pointer's height with the line's instead. */
+function updateAverageLineTooltip(chart: HTMLElement, event: PointerEvent): void {
+  const line = chart.querySelector<HTMLElement>(".chart-average-line");
+  const tooltip = chart.querySelector<HTMLElement>(".chart-average-tooltip");
+  if (!line || !tooltip) return;
+  const rect = line.getBoundingClientRect();
+  if (Math.abs(event.clientY - (rect.top + rect.height / 2)) <= AVERAGE_LINE_HOVER_PX) {
+    chart.classList.add("average-hover");
+    activeChartTooltip = { anchor: line, tooltip, centerX: event.clientX };
+    positionChartTooltip(line, tooltip, event.clientX);
+    return;
+  }
+  if (!chart.classList.contains("average-hover")) return;
+  hideAverageLineTooltip(chart);
+  // The bar's own tooltip was hidden, so it could not be measured when the pointer entered the bar.
+  const segment = chart.querySelector<HTMLElement>(".chart-segment:hover");
+  const segmentTooltip = segment?.querySelector<HTMLElement>(".chart-tooltip");
+  if (!segment || !segmentTooltip) return;
+  activeChartTooltip = { anchor: segment, tooltip: segmentTooltip };
+  positionChartTooltip(segment, segmentTooltip);
+}
+
+function hideAverageLineTooltip(chart: HTMLElement): void {
+  chart.classList.remove("average-hover");
+  if (activeChartTooltip?.tooltip.classList.contains("chart-average-tooltip")) activeChartTooltip = null;
+}
+
 function bindChartTooltips(chart: HTMLElement): void {
+  // The chart element outlives each redraw, so these replace the last redraw's handlers instead of adding to them.
+  hideAverageLineTooltip(chart);
+  chart.onpointermove = (event) => updateAverageLineTooltip(chart, event);
+  chart.onpointerleave = () => hideAverageLineTooltip(chart);
   chart.querySelectorAll<HTMLElement>(".chart-segment").forEach((segment) => {
     const tooltip = segment.querySelector<HTMLElement>(".chart-tooltip");
     if (!tooltip) return;
@@ -2402,7 +2438,7 @@ function renderUsage(usage: Usage, scrollMode: "newest" | "preserve" = "preserve
   const rangeComplete = usageRangeCoverage(sourceUsage, hosts, selectedHostIds, noHostsSelected).complete;
   const showAverageLine = representation === "day" && dayCount > 1 && rangeComplete && max > 0 && Number.isFinite(selectedUsage.totalCostUsd);
   const averageLine = showAverageLine
-    ? `<div class="chart-average-line" style="--average-y:${Math.min(100, Math.max(0, (selectedUsage.totalCostUsd / dayCount / max) * 100))}%" aria-hidden="true"></div>`
+    ? `<div class="chart-average-line" style="--average-y:${Math.min(100, Math.max(0, (selectedUsage.totalCostUsd / dayCount / max) * 100))}%" aria-hidden="true"></div><span class="chart-tooltip chart-average-tooltip" aria-hidden="true"><strong>${spend(selectedUsage.totalCostUsd / dayCount, selectedUsage.missingPricing)}/day</strong><span>Daily average</span></span>`
     : "";
   const chartScroll = document.querySelector<HTMLElement>(".chart-scroll");
   chart.innerHTML = buckets.length ? buckets.map((bucket, bucketIndex) => {
@@ -2413,7 +2449,6 @@ function renderUsage(usage: Usage, scrollMode: "newest" | "preserve" = "preserve
     if (todayOnly) {
       return (fallback.length ? fallback : [{ provider: "other", costUsd: 0, totalTokens: 0, missingPricing: false }]).map((segment) => `<button class="chart-column today-harness" type="button" data-bucket-index="${bucketIndex}" aria-label="${escapeHtml(label)} ${escapeHtml(sourceNames(segment.provider))}: ${spend(segment.costUsd, segment.missingPricing)}${segment.missingPricing ? ", Pricing unavailable" : ""}"><div class="chart-stack">${segment.costUsd > 0 || segment.totalTokens > 0 || segment.missingPricing ? `<div class="chart-segment" data-tool="${escapeHtml(toolId(segment.provider))}" style="--tool-color:${toolColorValue(segment.provider)};height:${max ? Math.max(2, (segment.costUsd / max) * 100) : 2}%;bottom:0">${usageTooltip(bucket, segment.provider, fallback)}</div>` : ""}</div></button>`).join("");
     }
-    const isCurrentBucket = bucket.to === selectedUsage.to;
     // Size every stack by total spend. Keep small or token-only sources visible
     // inside that height so minimum segment sizes cannot inflate older bars.
     // Flex weights share pixel rounding instead of positioning each boundary independently.
@@ -2424,8 +2459,7 @@ function renderUsage(usage: Usage, scrollMode: "newest" | "preserve" = "preserve
       return renderSegment(bucket, segment, fallback, height);
     }).join("");
     const stackHeight = displayedTotal > 0 && max > 0 ? Math.max(2, (displayedTotal / max) * 100) : fallback.length ? 2 : 0;
-    const currentClass = isCurrentBucket && fallback.length ? "current-day" : "";
-    return `<button class="chart-column ${currentClass}" type="button" data-bucket-index="${bucketIndex}" aria-label="${escapeHtml(label)}: ${spend(displayedTotal, bucket.missingPricing)}${bucket.missingPricing ? ", Pricing unavailable" : ""}"><div class="chart-stack" style="height:${stackHeight}%">${markup}</div></button>`;
+    return `<button class="chart-column" type="button" data-bucket-index="${bucketIndex}" aria-label="${escapeHtml(label)}: ${spend(displayedTotal, bucket.missingPricing)}${bucket.missingPricing ? ", Pricing unavailable" : ""}"><div class="chart-stack" style="height:${stackHeight}%">${markup}</div></button>`;
   }).join("") + averageLine : `<div class="chart-empty">${escapeHtml(noHostsSelected ? "No usage hosts selected" : usage.error || "No usage data in this range")}</div>`;
   const chartColumnCount = chart.querySelectorAll(":scope > .chart-column").length;
   chartScroll?.style.setProperty("--chart-min-width", `${Math.max(1, chartColumnCount) * 15}px`);
@@ -3562,7 +3596,7 @@ loadDashboard().catch((error) => { const message = error instanceof Error ? erro
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
 
 function repositionActiveChartTooltip(): void {
-  if (activeChartTooltip) positionChartTooltip(activeChartTooltip.anchor, activeChartTooltip.tooltip);
+  if (activeChartTooltip) positionChartTooltip(activeChartTooltip.anchor, activeChartTooltip.tooltip, activeChartTooltip.centerX);
   if (activeQuotaTooltip) positionQuotaTooltip(activeQuotaTooltip.anchor, activeQuotaTooltip.tooltip);
   if (activeHostStatusPopover) positionHostStatusPopover(activeHostStatusPopover.anchor, activeHostStatusPopover.popover);
 }

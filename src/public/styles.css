@@ -150,6 +150,9 @@ dialog::backdrop { background: color-mix(in srgb, var(--bg) 72%, transparent); b
 .suppress-tooltips .chart-tooltip { display: none !important; }
 .chart-column:focus .chart-tooltip { display: none !important; }
 .chart-column:focus .chart-segment:hover .chart-tooltip { display: block !important; }
+/* On the average line, its tooltip replaces the one of the bar underneath. */
+#usage-chart.average-hover .chart-segment .chart-tooltip { display: none !important; }
+.average-hover .chart-average-tooltip { display: block; }
 .dropdown-chevron { display: inline-block; width: 6px; height: 6px; margin-left: 9px; border-right: 1px solid currentColor; border-bottom: 1px solid currentColor; transform: translateY(-2px) rotate(45deg); transition: transform .16s ease; }.range-menu-button[aria-expanded="true"] .dropdown-chevron { transform: translateY(1px) rotate(225deg); }
 .range-menu-button.active, .range-menu-items button.active { border-color: var(--action); color: var(--action); background: color-mix(in srgb, var(--action) 10%, transparent); }
 .range-picker.loading::after { content: ''; width: 12px; height: 12px; border: 1px solid var(--line); border-top-color: var(--action); border-radius: 50%; animation: range-spin .7s linear infinite; margin-left: 3px; }.range-picker.loading button { cursor: wait; opacity: .65; }@keyframes range-spin { to { transform: rotate(360deg); } }
@@ -183,8 +186,6 @@ dialog::backdrop { background: color-mix(in srgb, var(--bg) 72%, transparent); b
 .today-harness { outline: none; }
 .today-harness { flex: 0 0 22px; width: 22px; }
 .today-bar { box-shadow: 0 0 0 1px var(--action); }
-.current-day .chart-stack { border-radius: 2px; }
-.current-day .chart-stack::after { content: ""; position: absolute; inset: 0; border: 1px solid var(--action); border-radius: inherit; pointer-events: none; z-index: 1; }
 .chart-legend .chart-legend-item { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; margin-top: 0; }
 .chart-legend button.chart-legend-item { appearance: none; position: relative; min-height: 44px; padding: 10px 2px; border: 0; border-radius: 0; background: transparent; color: var(--muted); font: inherit; cursor: pointer; }
 .chart-legend button.chart-legend-item::after { content: ''; position: absolute; left: 0; right: 0; bottom: 3px; height: 2px; background: transparent; }
