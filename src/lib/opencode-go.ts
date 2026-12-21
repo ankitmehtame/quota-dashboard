@@ -174,7 +174,8 @@ export async function resolveOpenCodeGoCredentials(env: NodeJS.ProcessEnv = proc
   let stored: StoredCredentials = { consoleOAuth: null, consoleApiKey: null, goApiKey: null, account: null };
   let error: string | null = null;
   if (!envApiKey) {
-    const authPath = nonEmptyString(env.OPENCODE_AUTH_PATH) ?? join(homedir(), ".local", "share", "opencode", "auth.json");
+    const dataHome = nonEmptyString(env.XDG_DATA_HOME) ?? join(homedir(), ".local", "share");
+    const authPath = nonEmptyString(env.OPENCODE_AUTH_PATH) ?? join(dataHome, "opencode", "auth.json");
     const databasePath = resolve(dirname(authPath), nonEmptyString(env.OPENCODE_DB) ?? "opencode.db");
     try {
       stored = await readDatabaseCredentials(databasePath) ?? await readLegacyCredentials(authPath);

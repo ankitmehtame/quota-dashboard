@@ -200,7 +200,7 @@ No machine-specific absolute paths or identifiers are stored in the application.
 - `OPENROUTER_CREDIT_KEYS` (explicit association of quota rows with the management key's account balance; see below)
 - `OLLAMA_API_KEY` (reserved for Ollama Cloud API requests)
 - `OPENCODE_GO_API_KEY` (optional OpenCode Go API key; when unset, the dashboard uses OpenCode's own sign-in. It replaces `OPENCODE_GO_WORKSPACE_ID` and `OPENCODE_GO_AUTH_COOKIE`, which are no longer read)
-- `OPENCODE_AUTH_PATH` (defaults to `~/.local/share/opencode/auth.json`; OpenCode Go also looks for OpenCode's database in this file's directory)
+- `OPENCODE_AUTH_PATH` (defaults to `~/.local/share/opencode/auth.json`; OpenCode Go also looks for OpenCode's database in this file's directory, and when this is unset uses `$XDG_DATA_HOME/opencode` if `XDG_DATA_HOME` is set)
 - `OPENCODE_DB` (OpenCode's database file, absolute or relative to that directory; defaults to `opencode.db`)
 - `QUOTA_CACHE_TTL_SECONDS` (defaults to `120` for existing providers; Claude and Antigravity use `300`)
 - `CODEX_AUTH_PATH` (defaults to `~/.codex/auth.json`)

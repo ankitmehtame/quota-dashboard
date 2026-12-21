@@ -1,9 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { mock, type TestContext } from "node:test";
 
 import {
@@ -19,6 +18,10 @@ const USAGE_URL = "https://opencode.ai/inference/go/v1/usage";
 const IMPORT_MIGRATION = "20260805200742_import_legacy_credentials";
 const RESET_AT = "2026-12-21T05:00:00Z";
 
+// Node.js releases before 22.13 cannot load node:sqlite, so tests that need a database are skipped there.
+const sqlite = await import("node:sqlite").catch(() => null);
+const needsSqlite = { skip: sqlite ? false : "requires node:sqlite" };
+
 type Row = { integration: string; value: unknown; active?: number | null; created?: number };
 type Reply = { status?: number; body?: unknown } | Error;
 
@@ -30,7 +33,8 @@ async function temporaryDirectory(t: TestContext): Promise<string> {
 
 /** Writes the parts of OpenCode v2's database that the provider reads. */
 function writeDatabase(path: string, rows: Row[], migrations = [IMPORT_MIGRATION]): void {
-  const database = new DatabaseSync(path);
+  assert.ok(sqlite);
+  const database = new sqlite.DatabaseSync(path);
   database.exec(`
     DROP TABLE IF EXISTS migration; DROP TABLE IF EXISTS credential;
     CREATE TABLE migration (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL);
@@ -132,7 +136,7 @@ test("one out-of-range reset time does not discard the other windows", () => {
   assert.deepEqual(status.map((window) => window.name), ["weekly"]);
 });
 
-test("reads the active Console sign-in from OpenCode's database instead of a stale auth.json", async (t) => {
+test("reads the active Console sign-in from OpenCode's database instead of a stale auth.json", needsSqlite, async (t) => {
   const directory = await temporaryDirectory(t);
   const env = { OPENCODE_AUTH_PATH: join(directory, "auth.json") };
   await writeFile(env.OPENCODE_AUTH_PATH, JSON.stringify({ "opencode-go": { type: "api", key: "stale-key" } }));
@@ -153,7 +157,7 @@ test("reads the active Console sign-in from OpenCode's database instead of a sta
   assert.equal(requests[0].headers.get("x-org-id"), "wrk_01XYZ");
 });
 
-test("uses the newest imported credential when OpenCode has not marked one active", async (t) => {
+test("uses the newest imported credential when OpenCode has not marked one active", needsSqlite, async (t) => {
   const directory = await temporaryDirectory(t);
   writeDatabase(join(directory, "opencode.db"), [
     { integration: "opencode-go", value: { type: "key", key: "newest" }, created: 2 },
@@ -163,7 +167,7 @@ test("uses the newest imported credential when OpenCode has not marked one activ
   assert.equal(credentials.goApiKey, "newest");
 });
 
-test("does not use auth.json again after the credentials are removed from OpenCode's database", async (t) => {
+test("does not use auth.json again after the credentials are removed from OpenCode's database", needsSqlite, async (t) => {
   const directory = await temporaryDirectory(t);
   const env = { OPENCODE_AUTH_PATH: join(directory, "auth.json") };
   await writeFile(env.OPENCODE_AUTH_PATH, JSON.stringify({ "opencode-go": { type: "api", key: "stale-key" } }));
@@ -171,7 +175,7 @@ test("does not use auth.json again after the credentials are removed from OpenCo
   assert.equal((await resolveOpenCodeGoCredentials(env)).configured, false);
 });
 
-test("reads API keys from auth.json until OpenCode has imported it, and follows OPENCODE_DB", async (t) => {
+test("reads API keys from auth.json until OpenCode has imported it, and follows OPENCODE_DB", needsSqlite, async (t) => {
   const directory = await temporaryDirectory(t);
   const env = { OPENCODE_AUTH_PATH: join(directory, "auth.json") };
   assert.equal((await resolveOpenCodeGoCredentials(env)).configured, false);
@@ -188,6 +192,14 @@ test("reads API keys from auth.json until OpenCode has imported it, and follows 
   assert.equal((await resolveOpenCodeGoCredentials({ ...env, OPENCODE_DB: "other.db" })).goApiKey, "other-key");
 });
 
+test("looks in XDG_DATA_HOME unless OPENCODE_AUTH_PATH is set", async (t) => {
+  const directory = await temporaryDirectory(t);
+  await mkdir(join(directory, "opencode"));
+  await writeFile(join(directory, "opencode", "auth.json"), JSON.stringify({ "opencode-go": { type: "api", key: "xdg-key" } }));
+  assert.equal((await resolveOpenCodeGoCredentials({ XDG_DATA_HOME: directory })).goApiKey, "xdg-key");
+  assert.equal((await resolveOpenCodeGoCredentials({ XDG_DATA_HOME: directory, OPENCODE_AUTH_PATH: join(directory, "auth.json") })).configured, false);
+});
+
 test("reports an unreadable OpenCode database instead of using a stale auth.json", async (t) => {
   const directory = await temporaryDirectory(t);
   const env = { OPENCODE_AUTH_PATH: join(directory, "auth.json") };
@@ -200,7 +212,7 @@ test("reports an unreadable OpenCode database instead of using a stale auth.json
   assert.equal(requests.length, 0);
 });
 
-test("never sends a sign-in for another Console server to opencode.ai", async (t) => {
+test("never sends a sign-in for another Console server to opencode.ai", needsSqlite, async (t) => {
   const directory = await temporaryDirectory(t);
   const env = { OPENCODE_AUTH_PATH: join(directory, "auth.json") };
   for (const [server, accepted] of [["https://console.example.com", false], ["https://opencode.ai/console/", true], ["https://console.opencode.ai", true]] as const) {
@@ -209,7 +221,7 @@ test("never sends a sign-in for another Console server to opencode.ai", async (t
   }
 });
 
-test("prefers OPENCODE_GO_API_KEY over stored credentials and reports when nothing is configured", async (t) => {
+test("prefers OPENCODE_GO_API_KEY over stored credentials and reports when nothing is configured", needsSqlite, async (t) => {
   const directory = await temporaryDirectory(t);
   const env = { OPENCODE_AUTH_PATH: join(directory, "auth.json") };
   writeDatabase(join(directory, "opencode.db"), [{ integration: "opencode", value: signIn(), active: 1 }]);
@@ -251,7 +263,7 @@ test("explains why an API key was refused", async (t) => {
   assert.match(await read("broken"), /HTTP 500/);
 });
 
-test("explains why a Console sign-in could not be used", async (t) => {
+test("explains why a Console sign-in could not be used", needsSqlite, async (t) => {
   const directory = await temporaryDirectory(t);
   const env = { OPENCODE_AUTH_PATH: join(directory, "auth.json") };
   const read = async (reply: Reply, expires?: number) => {
@@ -274,7 +286,7 @@ test("explains why a Console sign-in could not be used", async (t) => {
   assert.match((await read({ body: { product: "go", access: { meters: {} } } })).error, /could not be parsed/);
 });
 
-test("falls back to the OpenCode Go key, and reports the sign-in when that key has expired", async (t) => {
+test("falls back to the OpenCode Go key, and reports the sign-in when that key has expired", needsSqlite, async (t) => {
   const directory = await temporaryDirectory(t);
   const env = { OPENCODE_AUTH_PATH: join(directory, "auth.json") };
   const go = { integration: "opencode-go", value: { type: "key", key: "go-key" } };
@@ -304,7 +316,7 @@ test("credentials never appear in the reported error", async (t) => {
   assert.equal((await fetchOpenCodeGo(await resolveOpenCodeGoCredentials({ OPENCODE_GO_API_KEY: "slow" }))).error, "OpenCode Go request timed out");
 });
 
-test("identity follows the account, so a switched sign-in drops the previous account's cached quota", async (t) => {
+test("identity follows the account, so a switched sign-in drops the previous account's cached quota", needsSqlite, async (t) => {
   const directory = await temporaryDirectory(t);
   const env = { OPENCODE_AUTH_PATH: join(directory, "auth.json") };
   const store = (value: unknown) => writeDatabase(join(directory, "opencode.db"), [{ integration: "opencode", value, active: 1 }]);
