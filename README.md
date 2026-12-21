@@ -260,8 +260,9 @@ keyring.
 One account's error does not hide the others, and the refresh button on any Codex row
 refreshes them all. API clients should read `codexAccounts`, which is present only with
 several accounts. The provider-level windows, plan, renewal date and reset credits are the
-default account's, even when it fails. `configured`, `status` and `error` cover all accounts,
-as for OpenRouter keys: `status` is `partial` when only some accounts could be read.
+default account's, even when it fails. `configured` and `status` cover all accounts: `status`
+is `partial` when only some could be read. `error` is the default account's message if it
+failed, or a general one if only others did.
 Usage charts do not separate accounts, because `ccusage` does not report which one was used.
 
 ### OpenRouter per-key usage

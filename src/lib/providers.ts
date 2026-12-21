@@ -208,8 +208,9 @@ async function refreshCodexCredentials(path: string, auth: unknown, tokens: Json
 }
 
 /** One account's result is the provider's own. Several are listed in codexAccounts. The provider then keeps the default
- * account's measurements even when it fails, so an API client never reads another account's quota as its own, while its
- * configured, status and error cover every account, as OpenRouter's do for its keys. */
+ * account's measurements even when it fails, so an API client never reads another account's quota as its own. Its
+ * configured and status cover every account, and its error is the default account's own message or, when only others
+ * failed, a general one. */
 export async function fetchCodex(): Promise<ProviderResult> {
   const accounts = await resolveCodexAccounts();
   const results = await Promise.all(accounts.map((account) => account.error ? result(false, [], account.error) : fetchCodexAccount(account.path)));
