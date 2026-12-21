@@ -150,7 +150,7 @@ for (const representation of ["day", "week", "month"]) {
     assert.match(get("#models-list").innerHTML, /free.*\$0\.00/);
     assert.match(get("#usage-chart").innerHTML, /aria-label="[^"]*\+, Pricing unavailable/);
     assert.match(get("#usage-chart").innerHTML, representation === "day" ? /\$0\.00\+.*Pricing unavailable/ : /\$1\.75\+.*Pricing unavailable/);
-    if (representation === "day") assert.match(get("#usage-chart").innerHTML, /class="chart-average-line" style="--average-y:50%"/);
+    if (representation === "day") assert.match(get("#usage-chart").innerHTML, /class="chart-average-line" style="--average-y:43\.75%"/);
     else assert.doesNotMatch(get("#usage-chart").innerHTML, /chart-average-line/);
     runInNewContext(`openUsageDetails(usageBuckets(filterUsageByHosts(usage, new Set(["priced", "unpriced"])), "${representation}").at(-1), "${representation}");`, context);
     assert.match(get("#day-details-summary").innerHTML, representation === "day" ? /\$0\.00\+/ : /\$1\.75\+/);

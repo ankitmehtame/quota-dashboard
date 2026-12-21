@@ -5,7 +5,7 @@ import { runInNewContext } from "node:vm";
 
 const app = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
 const dates = app.slice(app.indexOf("function calendarDate("), app.indexOf("function formatTokens("));
-const axes = app.slice(app.indexOf("const max = Math.max(...buckets.map"), app.indexOf("const usageTooltip ="));
+const axes = app.slice(app.indexOf("const axis = usageAxis("), app.indexOf("const usageTooltip ="));
 
 function renderAxes(buckets: Array<{ from: string; costUsd: number }>) {
   const elements = new Map<string, { innerHTML: string }>();
@@ -25,7 +25,7 @@ test("chart axes clear safely when no hosts or records are selected", () => {
   assert.equal(elements.get("#chart-dates")!.innerHTML, "");
 });
 
-test("chart dollar ticks share the bars' maximum and dates include an intermediate tick", () => {
+test("chart dollar ticks are round and dates include an intermediate tick", () => {
   // Dates in this year carry no year; the test must not depend on the year it runs in.
   const year = new Date().getFullYear();
   const elements = renderAxes([
@@ -33,13 +33,41 @@ test("chart dollar ticks share the bars' maximum and dates include an intermedia
     { from: `${year}-10-02`, costUsd: 20 },
     { from: `${year}-10-03`, costUsd: 8 },
   ]);
-  assert.equal(elements.get("#chart-scale")!.innerHTML, "<span>$20.00</span><span>$15.00</span><span>$10.00</span><span>$5.00</span><span>$0.00</span>");
+  assert.equal(elements.get("#chart-scale")!.innerHTML, "<span>$20</span><span>$15</span><span>$10</span><span>$5</span><span>$0</span>");
   assert.equal((elements.get("#chart-dates")!.innerHTML.match(/<span>/g) || []).length, 3);
   assert.match(elements.get("#chart-dates")!.innerHTML, />2 Oct</);
   // A date in another year names it.
   const single = renderAxes([{ from: `${year - 1}-10-01`, costUsd: 0 }]);
   assert.equal(single.get("#chart-dates")!.innerHTML, `<span>1 Oct ${year - 1}</span>`);
   assert.equal(single.get("#chart-scale")!.innerHTML, "");
+});
+
+test("the chart's scale uses round steps with four to six labels", () => {
+  const axis = (highest: number) => runInNewContext(`${dates}\nusageAxis(highest)`, { highest }) as { max: number; intervals: number; labels: string[] };
+  for (const [highest, labels] of [
+    [0.004, "$0.01 $0.00"],
+    [0.08, "$0.08 $0.06 $0.04 $0.02 $0.00"],
+    [0.9, "$1.00 $0.75 $0.50 $0.25 $0.00"],
+    [4.2, "$5 $4 $3 $2 $1 $0"],
+    [8, "$10.00 $7.50 $5.00 $2.50 $0.00"],
+    [10.01, "$15 $10 $5 $0"],
+    [18, "$20 $15 $10 $5 $0"],
+    [20, "$20 $15 $10 $5 $0"],
+    [42, "$50 $40 $30 $20 $10 $0"],
+    [95, "$100 $75 $50 $25 $0"],
+    [110, "$150 $100 $50 $0"],
+    [180, "$200 $150 $100 $50 $0"],
+    [387.42, "$400 $300 $200 $100 $0"],
+    [950, "$1,000 $750 $500 $250 $0"],
+    [4138.4, "$5,000 $4,000 $3,000 $2,000 $1,000 $0"],
+  ] as Array<[number, string]>) assert.equal(axis(highest).labels.join(" "), labels, String(highest));
+  // The top is never below the tallest bar, and from a few cents up there are always four to six labels.
+  for (let highest = 0.03; highest < 100_000; highest *= 1.01) {
+    const { max, intervals, labels } = axis(highest);
+    assert.ok(max >= highest * (1 - 1e-9), String(highest));
+    assert.ok(intervals >= 3 && intervals <= 5 && labels.length === intervals + 1, String(highest));
+  }
+  for (const none of [0, Number.NaN, Number.POSITIVE_INFINITY]) assert.equal(axis(none).labels.length, 0);
 });
 
 test("dashboard has one period control, no promotional hero, and settings sections", () => {
