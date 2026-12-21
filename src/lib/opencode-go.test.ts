@@ -145,6 +145,36 @@ test("a monthly window starts one calendar month before its reset", () => {
   }
 });
 
+test("a Console monthly window starts when its access period does, if that period ends at the reset", () => {
+  const resetsAt = "2027-02-28T15:18:07.000Z";
+  const month = { usedMicroCents: 9, limitMicroCents: 100, resetsAt };
+  const parse = (period: Record<string, unknown>) => parseOpenCodeGoConsoleStatus({ access: { ...period, meters: { month } } })[0];
+  const reported = parse({ startsAt: "2027-01-31T15:18:07.000Z", endsAt: resetsAt });
+  assert.equal(reported.windowStart, "2027-01-31T15:18:07.000Z");
+  assert.equal(reported.windowSeconds, 28 * 86_400);
+  for (const period of [
+    { startsAt: "2027-01-31T15:18:07.000Z" },
+    { startsAt: "2026-11-30T15:18:07.000Z", endsAt: "2027-11-30T15:18:07.000Z" },
+    { startsAt: "2026-02-28T15:18:07.000Z", endsAt: resetsAt },
+    { startsAt: resetsAt, endsAt: resetsAt },
+    { startsAt: "invalid", endsAt: resetsAt },
+  ]) {
+    assert.equal(parse(period).windowStart, "2027-01-28T15:18:07.000Z");
+  }
+});
+
+test("a monthly reset too early to have a start does not discard the other windows", () => {
+  const resetsAt = "-271821-04-20T00:00:00.000Z";
+  const usage = parseOpenCodeGoUsage({ usage: { weekly: { percent: 2, resetsAt: RESET_AT }, monthly: { percent: 1, resetsAt } } });
+  const status = parseOpenCodeGoConsoleStatus({ access: { meters: {
+    week: { usedMicroCents: 1, limitMicroCents: 2, resetsAt: RESET_AT }, month: { usedMicroCents: 1, limitMicroCents: 2, resetsAt } } } });
+  for (const windows of [usage, status]) {
+    assert.deepEqual(windows.map((window) => window.name), ["weekly", "monthly"]);
+    assert.equal(windows[1].windowStart, null);
+    assert.equal(windows[1].windowSeconds, null);
+  }
+});
+
 test("one out-of-range reset time does not discard the other windows", () => {
   const usage = parseOpenCodeGoUsage({ usage: { rolling: { percent: 1, resetsAt: 1e300 }, weekly: { percent: 2, resetsAt: RESET_AT } } });
   assert.deepEqual(usage.map((window) => window.name), ["weekly"]);

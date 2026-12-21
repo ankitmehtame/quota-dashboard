@@ -258,15 +258,22 @@ export async function resolveOpenCodeGoCredentials(env: NodeJS.ProcessEnv = proc
   return { configured: Boolean(envApiKey || consoleOAuth || consoleApiKey || goApiKey || error), identity, envApiKey, consoleOAuth, consoleApiKey, goApiKey, error };
 }
 
-/** The length of a window, and the start of a monthly one. OpenCode Go reports only the reset, so a monthly window is
- * taken to start one UTC calendar month earlier, or on that month's last day when it has no such date. */
-function windowPeriod(resetAt: string, seconds: number | null): Pick<QuotaWindow, "windowSeconds"> & Partial<Pick<QuotaWindow, "windowStart">> {
+/** The length of a window, and the start of a monthly one: the reported start when it is at most 31 days before the
+ * reset. Otherwise a monthly window is taken to start one UTC calendar month before its reset, or on that month's last
+ * day when it has no such date. */
+function windowPeriod(resetAt: string, seconds: number | null, reportedStart: string | null = null): Partial<Pick<QuotaWindow, "windowStart" | "windowSeconds">> {
   if (seconds !== null) return { windowSeconds: seconds };
   const end = new Date(resetAt);
-  const start = new Date(end);
-  // Day 0 of the reset's month is the last day of the month before.
-  start.setUTCDate(0);
-  start.setUTCDate(Math.min(start.getUTCDate(), end.getUTCDate()));
+  let start = new Date(reportedStart ?? NaN);
+  const reportedSeconds = (end.getTime() - start.getTime()) / 1000;
+  if (!(reportedSeconds > 0 && reportedSeconds <= 31 * 86_400)) {
+    start = new Date(end);
+    // Day 0 of the reset's month is the last day of the month before.
+    start.setUTCDate(0);
+    start.setUTCDate(Math.min(start.getUTCDate(), end.getUTCDate()));
+  }
+  // The month before the earliest date JavaScript can hold is not a date. That window gets no start or length.
+  if (!Number.isFinite(start.getTime())) return {};
   return { windowStart: start.toISOString(), windowSeconds: (end.getTime() - start.getTime()) / 1000 };
 }
 
@@ -275,6 +282,9 @@ export function parseOpenCodeGoConsoleStatus(payload: unknown): QuotaWindow[] {
   const access = objectValue(root.access);
   const meters = objectValue(access.meters);
   if (!Object.keys(meters).length) return [];
+  // The month meter has no start of its own. The access period can give it when it ends at the meter's reset.
+  const accessStart = parseTimestamp(access.startsAt);
+  const accessEnd = parseTimestamp(access.endsAt);
   const windows: QuotaWindow[] = [];
   for (const [name, field, windowSeconds] of CONSOLE_WINDOW_METERS) {
     const meter = objectValue(meters[field]);
@@ -284,7 +294,7 @@ export function parseOpenCodeGoConsoleStatus(payload: unknown): QuotaWindow[] {
     const resetAt = parseTimestamp(meter.resetsAt);
     if (limit === null || limit <= 0 || used === null || used < 0 || resetAt === null) continue;
     const usedPercent = clampPercent(Math.round((used / limit) * 10_000) / 100);
-    windows.push(usageWindow({ name, usedPercent, resetAt, ...windowPeriod(resetAt, windowSeconds) }));
+    windows.push(usageWindow({ name, usedPercent, resetAt, ...windowPeriod(resetAt, windowSeconds, accessEnd === resetAt ? accessStart : null) }));
   }
   return windows;
 }
