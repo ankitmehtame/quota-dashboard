@@ -360,12 +360,13 @@ test("a stopped run's upload and a scheduled upload of a held date are skipped w
   try {
     const day = (date: string) => ({ date, data: { daily: [{ date, agent: "codex", modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: 1, cost: 1 }] }] } });
     const run = (runId: string, date: string) => ({ category: "cold", runId, generatedAt: new Date().toISOString(), days: [day(date)] });
-    const log = async () => (await readdir(join(root, "logs"))).filter((name) => name.startsWith("server-info-")).map((name) => readFile(join(root, "logs", name), "utf8"));
 
     assert.equal((await post(base, ingestBody({ sequence: 1, run: run(`scheduled-${held}`, held) }))).status, 200, output());
     assert.equal((await post(base, ingestBody({ sequence: 2, run: run("stopped-run", "2026-04-03") }))).status, 200, output());
     for (const date of [held, "2026-04-03"]) assert.equal(await readdir(dayDir(date)).then(() => true, () => false), false, date);
-    const text = (await Promise.all(await log())).join("\n");
+    await logged(root, `runId=scheduled-${held} reason=refill-hold`);
+    await logged(root, "runId=stopped-run reason=run-stopped");
+    const text = await readLogs(root);
     assert.match(text, new RegExp(`remote ingest skipped .*date=${held} runId=scheduled-${held} reason=refill-hold`));
     assert.match(text, /remote ingest skipped .*date=2026-04-03 runId=stopped-run reason=run-stopped/);
 
