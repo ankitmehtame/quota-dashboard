@@ -3207,7 +3207,7 @@ async function loadSettings(): Promise<void> {
   const answerExportDate = askCursorExportDate();
   const response = await fetch("/api/v1/providers");
   const data = await response.json() as ProvidersResponse;
-  answerExportDate(data.cursorLastEventTime);
+  if (response.ok) answerExportDate(data.cursorLastEventTime);
   await fetchLabelIcons();
   settingsUsageSourceLabels = data.usageSourceLabels || {};
   remoteTriggerPort = data.remoteTriggerPort ?? null;
