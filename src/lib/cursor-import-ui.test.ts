@@ -169,6 +169,8 @@ test("Cursor import defaults to the local machine, posts the CSV to the chosen m
   // Nor do the Back and Forward buttons.
   now += 60_000;
   for (const button of [2, 3, 4]) exportLink.dispatchEvent(new FakeMouse("auxclick", { button }));
+  // WebKitGTK sends Back and Forward as button 0 and would open the link itself.
+  exportLink.dispatchEvent(new FakeMouse("auxclick", { button: 0 }));
   await settle();
   assert.deepEqual(opened, []);
   // A server that does not answer, or fails, does not hold the link back.
