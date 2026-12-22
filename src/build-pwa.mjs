@@ -36,7 +36,8 @@ export async function buildPwa(source, output, version) {
 
   // Development versions contain "+", which a query string reads as a space.
   const release = version.replace(/[^A-Za-z0-9._-]/g, ".");
-  // The version changes the addresses in each release. The hash tells apart local builds that share a version.
+  // The version changes the addresses in each release. The hash tells apart local builds that share a version, and sw.ts
+  // checks each file against it.
   const revision = async (file) => `${release}-${digest(await readFile(join(output, file)))}`;
   const assets = { __STYLES_REVISION__: await revision("styles.css"), __APP_REVISION__: await revision("app.js") };
 

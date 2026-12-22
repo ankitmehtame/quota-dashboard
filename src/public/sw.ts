@@ -4,20 +4,35 @@ const ICON_CACHE = "quota-dashboard-icons-v1";
 const ICON_NAMES = ["claude", "openai", "openrouter", "ollama", "hermes", "antigravity", "gemini", "opencode", "grok", "cursor"];
 const PAGES = ["/", "/index.html"];
 const ASSETS = ["/styles.css?v=__STYLES_REVISION__", "/app.js?v=__APP_REVISION__"];
-const SHELL = [...ASSETS, "/manifest.webmanifest", "/icon.svg", "__PWA_ICON_PATHS__", ...ICON_NAMES.map((id) => `/icons/${id}.svg`)];
+const SHELL = ["/manifest.webmanifest", "/icon.svg", "__PWA_ICON_PATHS__", ...ICON_NAMES.map((id) => `/icons/${id}.svg`)];
 const worker = self as unknown as ServiceWorkerGlobalScope;
+/** Whether a script or style file has the content hash that build-pwa.mjs put at the end of its address. */
+async function hasContentOf(address: string, content: ArrayBuffer): Promise<boolean> {
+  const hash = [...new Uint8Array(await crypto.subtle.digest("SHA-256", content))].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  return address.endsWith(`-${hash.slice(0, 16)}`);
+}
+
+/**
+ * Stores the page, script and styles only if they all belong to this release. The server may be moving to another release
+ * while they load, and it answers with whatever files it has. If one does not match, the install fails, and the old worker
+ * and its offline copy stay until the next try.
+ */
+async function storeRelease(cache: Cache): Promise<void> {
+  const files = await Promise.all([...ASSETS, ...PAGES].map(async (path) => {
+    const response = await fetch(path);
+    const content = await response.clone().arrayBuffer();
+    const text = new TextDecoder().decode(content);
+    const matches = ASSETS.includes(path) ? await hasContentOf(path, content) : ASSETS.every((address) => text.includes(address));
+    if (!response.ok || !matches) throw new Error(`${path} is from another release`);
+    return { path, response };
+  }));
+  await Promise.all(files.map(({ path, response }) => cache.put(path, response)));
+}
+
 worker.addEventListener("install", (event: ExtendableEvent) => event.waitUntil((async () => {
   const cache = await caches.open(CACHE);
   await cache.addAll(SHELL);
-  // Fetch the page last. If it still has this release's addresses, the server had not moved to another release while the
-  // files above were loading. Otherwise the install fails, and the old worker and its offline copy stay until the next try.
-  const pages = await Promise.all(PAGES.map(async (path) => {
-    const response = await fetch(path);
-    const text = await response.clone().text();
-    if (!response.ok || !ASSETS.every((address) => text.includes(address))) throw new Error("The page is from another release");
-    return { path, response };
-  }));
-  await Promise.all(pages.map(({ path, response }) => cache.put(path, response)));
+  await storeRelease(cache);
   // Replace the old worker now. Otherwise it keeps serving the old offline copy until every tab is closed.
   await worker.skipWaiting();
 })()));

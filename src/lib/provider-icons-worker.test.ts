@@ -4,6 +4,14 @@ import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 
 const page = readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
+const files: Record<string, string> = {
+  "/": page,
+  "/index.html": page,
+  "/app.js": readFileSync(new URL("../public/app.js", import.meta.url), "utf8"),
+  "/styles.css": readFileSync(new URL("../public/styles.css", import.meta.url), "utf8"),
+};
+const pathOf = (request: Request | string) => new URL(typeof request === "string" ? request : request.url, "https://dashboard.test").pathname;
+const currentRelease = async (request: Request | string) => new Response(files[pathOf(request)]);
 
 function loadWorker() {
   const source = readFileSync(new URL("../public/sw.js", import.meta.url), "utf8");
@@ -25,11 +33,11 @@ function loadWorker() {
     async match(request: Request) { for (const store of stores.values()) { const response = store.get(key(request)); if (response) return response.clone(); } },
   };
   // Tests replace this to change what the server returns.
-  const server: { respond: (request: Request | string) => Promise<Response> } = { respond: async () => new Response(page) };
+  const server: { respond: (request: Request | string) => Promise<Response> } = { respond: currentRelease };
   // An older release's offline copy.
   stores.set("quota-dashboard-shell-v1", new Map([[key("/"), new Response("old page")]]));
   const status = { skippedWaiting: false };
-  runInNewContext(source, { Request, Response, URL, caches, fetch: (request: Request | string) => server.respond(request), self: {
+  runInNewContext(source, { Request, Response, URL, TextDecoder, crypto, caches, fetch: (request: Request | string) => server.respond(request), self: {
     location: { origin: "https://dashboard.test" }, clients: { claim: async () => {} }, skipWaiting: async () => { status.skippedWaiting = true; },
     addEventListener: (type: string, listener: (event: unknown) => void) => listeners.set(type, listener),
   } });
@@ -71,7 +79,7 @@ test("service worker precaches icons, stores refreshed responses, and uses them 
   const assets = [...page.matchAll(/(?:href|src)="(\/(?:styles\.css|app\.js)[^"]*)"/g)].map((match) => match[1]);
   assert.equal(assets.length, 2);
   for (const path of ["/", "/index.html"]) assert.equal(await (await request(path))!.text(), page);
-  for (const path of assets) assert.equal(await (await request(path))!.text(), `bundled ${path}`);
+  for (const path of assets) assert.equal(await (await request(path))!.text(), files[pathOf(path)]);
   assert.equal((await request("/app.js?v=older"))!.status, 503);
   server.respond = async () => new Response("Not an SVG", { status: 500 });
   assert.equal(await (await request("/icons/openai.svg"))!.text(), "updated");
@@ -80,14 +88,21 @@ test("service worker precaches icons, stores refreshed responses, and uses them 
 
 test("service worker keeps the old offline copy when the server moves to another release during the install", async () => {
   const { stores, server, status, lifecycle } = loadWorker();
-  for (const response of [new Response(page.replace(/\?v=[^"]+/g, "?v=newer")), new Response(page, { status: 503 })]) {
-    server.respond = async () => response.clone();
-    await assert.rejects(lifecycle("install"), /another release/);
+  const others: [string, () => Response][] = [
+    ["/", () => new Response(page.replace(/\?v=[^"]+/g, "?v=newer"))],
+    ["/index.html", () => new Response(page, { status: 503 })],
+    ["/app.js", () => new Response("old script")],
+    // The server answers with the page when a file is missing.
+    ["/styles.css", () => new Response(page)],
+  ];
+  for (const [path, respond] of others) {
+    server.respond = async (request) => pathOf(request) === path ? respond() : currentRelease(request);
+    await assert.rejects(lifecycle("install"), new RegExp(` ${path.replace(".", "\\.")}(\\?\\S+)? is from another release`));
   }
   assert.equal(status.skippedWaiting, false);
   assert.equal(await stores.get("quota-dashboard-shell-v1")!.get("https://dashboard.test/")!.clone().text(), "old page");
   for (const [name, store] of stores) if (name !== "quota-dashboard-shell-v1") assert.equal(store.has("https://dashboard.test/"), false);
-  server.respond = async () => new Response(page);
+  server.respond = currentRelease;
   await lifecycle("install");
   assert.equal(status.skippedWaiting, true);
 });
