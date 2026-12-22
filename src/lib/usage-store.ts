@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { DEFAULT_ROLLING_DAYS, rollingDateRange } from "../remote/ccusage.js";
 import { sanitizeHostId } from "../remote/protocol.js";
 import { parseCcusage, type UsageRecord } from "./usage.js";
+import { aggregateByModel, mergeDayUsage, type MergedUsageRow, type UsageMergeDecision } from "./usage-merge.js";
 import { isUsageSourceId, normalizeUsageToolId } from "./usage-source-id.js";
 export { normalizeUsageToolId } from "./usage-source-id.js";
 
@@ -46,6 +47,21 @@ export type NormalizedToolUsage = {
   rawFile: string;
   records: UsageRecord[];
 };
+
+/**
+ * Where a row kept by a merge came from, when that is not the run its file names: the run, and the raw file it was read
+ * from (`raw.json` while that is still the run's, else the archive of it). Only in the files: `readNormalized` drops
+ * these fields, so they never reach the API.
+ */
+export type RowProvenance = { runId?: string; generatedAt?: string; pricingMode?: string; rawFile?: string };
+
+const PROVENANCE_FIELDS = ["runId", "generatedAt", "pricingMode", "rawFile"] as const;
+
+function withoutProvenance(record: UsageRecord): UsageRecord {
+  const copy: Record<string, unknown> = { ...record };
+  for (const field of PROVENANCE_FIELDS) delete copy[field];
+  return copy as UsageRecord;
+}
 
 /** Metadata of a persisted run, without its usage data. */
 export type StoredRunSnapshot = {
@@ -179,21 +195,30 @@ export type IngestOptions = {
    * snapshot of a date that held no usage before it, so routine backfills do not fill `.snapshots`.
    */
   scheduled?: boolean;
+  /**
+   * Replace the date's whole tool set with the run's, deleting the tool files it does not have, instead of merging.
+   * For a decrease that is right (a timezone or double-count fix, a duplicated tool). The cold snapshot is still taken.
+   */
+  forceReplace?: boolean;
+  /** Let a cold run replace the cost of a row whose tokens did not change (`price-only`). */
+  repriceHistorical?: boolean;
 };
 
 export type IngestResult = {
   written: boolean;
   /**
    * Why nothing was written: newer usage is stored (`skipIfStoredAfter`), the run was stopped by a revert, or the date
-   * is held against a scheduled refill after a revert.
+   * is held against a scheduled refill after a revert, or a cold run would change nothing that is stored (`unchanged`).
    */
-  skipped?: "newer-usage-stored" | "run-stopped" | "refill-hold";
+  skipped?: "newer-usage-stored" | "run-stopped" | "refill-hold" | "unchanged";
   hostId?: string;
   date?: string;
   toolIds?: string[];
   archivedRawFile?: string;
   /** True when this ingest completed a hot run and recorded it as the host's newest. */
   hotRunRecorded?: boolean;
+  /** What the merge did with each tool and model, for a write and for a cold run skipped as `unchanged`. */
+  decisions?: UsageMergeDecision[];
 };
 
 /**
@@ -452,8 +477,70 @@ function isNormalizedFileName(name: string): boolean {
   return name.endsWith(".json") && name !== "raw.json" && !name.startsWith("raw.");
 }
 
+/** A date's tool file as an ingest read it. `records` name the file's tool, which is the store's tool ID. */
+type StoredToolFile = { value: Record<string, unknown>; records: UsageRecord[]; deletable: boolean };
+
 /**
- * Keep every raw archive that a usage file names as its rawFile, plus the newest MAX_RAW_ARCHIVES of the rest.
+ * Read the date's tool files for a merge, keyed by tool ID (the file name, never normalized again: an ID cut at the
+ * length limit could change). A file that cannot be read, or holds invalid rows, fails the ingest when its tool is in
+ * `required`; any other is left out, logged, and never deleted. Only regular files are read. `deletable` marks a tool
+ * file of this host and date, which `forceReplace` may delete.
+ */
+async function readStoredToolFiles(directory: string, hostId: string, date: string, required: ReadonlySet<string>, log: (message: string) => void): Promise<Map<string, StoredToolFile>> {
+  const files = new Map<string, StoredToolFile>();
+  let names: string[];
+  try {
+    names = await readdir(directory);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return files;
+    throw error;
+  }
+  for (const name of names.filter(isNormalizedFileName).sort()) {
+    const toolId = name.slice(0, -".json".length);
+    const path = join(directory, name);
+    try {
+      // The store writes only regular files. A link is left alone: read through, it would be another tool's file.
+      if (!(await lstat(path)).isFile()) {
+        log(`Leaving out ${path} from the merge: not a regular file`);
+        continue;
+      }
+      const value = await readJson(path);
+      if (!isObject(value) || !Array.isArray(value.records) || !value.records.every(isObject)) throw new Error(`Invalid normalized usage file: ${name}`);
+      const records = value.records.map((record) => ({ ...record, provider: toolId })) as UsageRecord[];
+      if (records.some((record) => record.date !== date)) throw new Error(`Invalid normalized usage file: ${name}: a record is not for ${date}`);
+      // Checks the amounts and the tool ID, so the merge cannot fail on this file later.
+      aggregateByModel(records);
+      const ours = value.hostId === hostId && value.date === date;
+      if (!ours && !required.has(toolId)) throw new Error(`Invalid normalized usage file: ${name} is not for ${hostId} on ${date}`);
+      files.set(toolId, { value, records, deletable: ours });
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") continue;
+      if (required.has(toolId)) throw error;
+      log(`Leaving out the normalized usage file ${path} from the merge: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  return files;
+}
+
+/** What an ingest does with one tool's file. */
+type ToolPlan =
+  | { toolId: string; kind: "write"; rows: MergedUsageRow[] }
+  | { toolId: string; kind: "retarget"; file: StoredToolFile }
+  | { toolId: string; kind: "delete" };
+
+/** The provenance a stored row resolves to: its own fields, else its file's. */
+function rowProvenance(record: UsageRecord, file: Record<string, unknown>): RowProvenance {
+  const row = record as UsageRecord & RowProvenance;
+  const pick = (field: typeof PROVENANCE_FIELDS[number]) => {
+    const value = row[field] ?? file[field];
+    return typeof value === "string" ? { [field]: value } : {};
+  };
+  return Object.assign({}, ...PROVENANCE_FIELDS.map(pick)) as RowProvenance;
+}
+
+/**
+ * Keep every raw archive that a usage file, or a row in one, names as its rawFile, plus the newest MAX_RAW_ARCHIVES of
+ * the rest.
  * Run it after the usage files are renamed into place, so it sees the references this ingest wrote. Every ingest runs
  * it, because a run that brings a dropped tool back leaves that tool's archive unreferenced without making a new one.
  * If a usage file cannot be read, its reference is unknown, so nothing is pruned.
@@ -475,7 +562,12 @@ async function pruneRawArchives(directory: string, log: (message: string) => voi
         log(`Raw archive pruning skipped in ${directory}: cannot read ${name}: ${error instanceof Error ? error.message : String(error)}`);
         return;
       }
-      if (isObject(value) && typeof value.rawFile === "string") referenced.add(value.rawFile);
+      if (!isObject(value)) continue;
+      if (typeof value.rawFile === "string") referenced.add(value.rawFile);
+      // A row kept by a merge can name an older archive than its file does.
+      if (Array.isArray(value.records)) {
+        for (const record of value.records) if (isObject(record) && typeof record.rawFile === "string") referenced.add(record.rawFile);
+      }
     }
     const unreferenced = names.filter((name) => RAW_ARCHIVE_NAME.test(name) && !referenced.has(name))
       .sort((a, b) => Number(b === keep) - Number(a === keep) || b.localeCompare(a));
@@ -1264,7 +1356,8 @@ export class FilesystemUsageStore {
     currentSnapshotCaptured: boolean,
     pending: PendingFile,
     scheduled: boolean,
-  ): Promise<{ skipped: "run-stopped" | "refill-hold" | null; snapshotCaptured: boolean }> {
+    unchanged = false,
+  ): Promise<{ skipped: "run-stopped" | "refill-hold" | "unchanged" | null; snapshotCaptured: boolean }> {
     const runDir = join(this.dataRoot, SNAPSHOTS_DIR, snapshotRunFolder(container.runId));
     const hostDir = join(runDir, "hosts", container.hostId);
     const dateDir = join(hostDir, container.date);
@@ -1277,6 +1370,8 @@ export class FilesystemUsageStore {
     return this.withSnapshotLock(async () => {
       if (await fileExists(join(hostDir, "reverted.json"))) return { skipped: "run-stopped", snapshotCaptured: false };
       if (scheduled && (await readHoldFile(this.holdPath(container.hostId))).includes(container.date)) return { skipped: "refill-hold", snapshotCaptured: false };
+      // A write that changes nothing takes no snapshot. Decided here, under the lock, after the checks above.
+      if (unchanged) return { skipped: "unchanged", snapshotCaptured: false };
       const host = await readSnapshotHost(hostPath);
       // A date listed as pruned has no entry to rely on: pruning may have stopped partway through deleting it, or a
       // capture may have stopped before taking the date off the list. Either way it is captured afresh.
@@ -2619,6 +2714,54 @@ export class FilesystemUsageStore {
     const rawPath = join(directory, "raw.json");
     const previousRaw = await fileExists(rawPath) ? await readJson(rawPath) : null;
     const previousToolIds = previousRaw === null ? new Set<string>() : rawToolIds(previousRaw);
+
+    // Merge with what is stored, per tool and model. A cold run fails on any unreadable file of a tool it merges; a hot
+    // run replaces the tools it reports, so only the files it keeps must be readable, as before.
+    const cold = container.category === "cold";
+    const forceReplace = options.forceReplace === true;
+    const reported = new Set(toolIds);
+    const required = forceReplace
+      ? new Set<string>()
+      : new Set([...previousToolIds, ...toolIds].filter((toolId) => cold || !reported.has(toolId)));
+    const storedFiles = await readStoredToolFiles(directory, hostId, container.date, required, this.log);
+    const merge = mergeDayUsage([...storedFiles.values()].flatMap((file) => file.records), [...grouped.values()].flat(), {
+      category: container.category,
+      forceReplace,
+      repriceHistorical: options.repriceHistorical === true,
+      reportedTools: reported,
+    });
+    // A reference to raw.json from another run means the raw.json this write replaces; it moves to the archive. One
+    // from this run (a retry after an interrupted write) means the raw.json this write puts in place.
+    const namesPreviousRaw = (provenance: RowProvenance) => previousRaw !== null && provenance.rawFile === "raw.json"
+      && !(provenance.runId === container.runId && provenance.generatedAt === container.generatedAt);
+    const plans: ToolPlan[] = [];
+    for (const toolId of [...new Set([...storedFiles.keys(), ...toolIds])].sort()) {
+      const merged = merge.tools.get(toolId);
+      const stored = storedFiles.get(toolId);
+      const isReported = reported.has(toolId);
+      // A cold run writes only the tools its merge changed: a tool it reports with no rows and none stored gets no
+      // empty file. A hot run writes every tool it reports, as before.
+      if (forceReplace ? isReported : merged?.changed || (!cold && isReported)) plans.push({ toolId, kind: "write", rows: merged?.rows ?? [] });
+      else if (forceReplace) {
+        if (stored?.deletable) plans.push({ toolId, kind: "delete" });
+      } else if (stored && [{} as UsageRecord, ...stored.records].some((record) => namesPreviousRaw(rowProvenance(record, stored.value)))) {
+        plans.push({ toolId, kind: "retarget", file: stored });
+      }
+    }
+    // The run's own files are renamed first: until a file naming the new archive is in place, a failed ingest can still
+    // remove that archive.
+    plans.sort((a, b) => Number(a.kind === "retarget") - Number(b.kind === "retarget"));
+    const keptRowNamesPreviousRaw = (toolId: string, row: MergedUsageRow) => {
+      if (row.source === "incoming") return false;
+      const file = storedFiles.get(toolId)!;
+      return namesPreviousRaw(rowProvenance(row.source === "kept-cost" ? row.costFrom : row.record, file.value));
+    };
+    // Archive the replaced raw.json while anything kept still names it, and whenever a tool it lists is gone from the
+    // run: the archive is then the only copy of that tool's raw usage, even if its file is gone too.
+    const needsArchive = [...previousToolIds].some((toolId) => !reported.has(toolId)) || plans.some((plan) => plan.kind === "retarget" || (plan.kind === "write" && plan.rows.some((row) => keptRowNamesPreviousRaw(plan.toolId, row))));
+    // A cold run that keeps everything writes nothing. Not on a date without raw.json (an idle date must still count as
+    // stored), and not over an interrupted write, which this one must finish.
+    const unchanged = cold && !forceReplace && previousRaw !== null && previousPending.bytes === null && plans.every((plan) => plan.kind === "retarget");
     // Before the first change, and after everything that can reject the write without touching the folder. A skipped
     // write leaves the folder as it found it, so the folder is created only after this.
     let snapshotCaptured = false;
@@ -2631,15 +2774,22 @@ export class FilesystemUsageStore {
         isObject(previousRaw) && previousRaw.snapshotCaptured === true,
         previousPending,
         options.scheduled === true,
+        unchanged,
       );
+      if (outcome.skipped === "unchanged") {
+        // Nothing to write, so no snapshot, archive or raw.json change: the run that wrote the date stays the newest,
+        // and can still be reverted. A manual run still ends the date's refill hold.
+        if (options.scheduled !== true) {
+          await this.releaseHold(hostId, container.date).catch((holdError) => this.log(`Could not end the refill hold of ${hostId} on ${container.date}: ${holdError instanceof Error ? holdError.message : String(holdError)}`));
+        }
+        return { written: false, hostId, date: container.date, skipped: "unchanged", decisions: merge.decisions };
+      }
       if (outcome.skipped) return { written: false, hostId, date: container.date, skipped: outcome.skipped };
       snapshotCaptured = outcome.snapshotCaptured;
     }
     await this.ensureDateDirectory(hostId, container.date);
 
     if (previousPending.unreadable) this.log(`Replacing an unreadable write marker ${pendingPath}`);
-    const missingToolIds = [...previousToolIds].filter((toolId) => !grouped.has(toolId));
-    const shouldArchive = missingToolIds.length > 0;
     const rawObject = snapshotCaptured
       ? { ...container, snapshotCaptured: true }
       : "snapshotCaptured" in container
@@ -2647,7 +2797,6 @@ export class FilesystemUsageStore {
         : container;
     const rawContents = JSON.stringify(rawObject);
     const tempFiles: Array<{ temp: string; target: string; namesArchive?: boolean }> = [];
-    const retained: Array<{ target: string; value: Record<string, unknown> }> = [];
     let archivedRawFile: string | undefined;
     // The new archive is kept once a retained file that names it, or the new raw.json, is in place.
     let keepArchive = false;
@@ -2662,28 +2811,41 @@ export class FilesystemUsageStore {
       ...(snapshotCaptured ? { snapshotCaptured: true as const } : {}),
     };
     try {
-      for (const toolId of toolIds) {
-        const normalized = containerForFile(container, toolId, grouped.get(toolId) || []);
-        tempFiles.push({ temp: await writeTempFile(directory, `${JSON.stringify(normalized)}\n`), target: join(directory, `${toolId}.json`) });
-      }
-
-      if (shouldArchive) {
-        // Read the retained files before archiving, so a bad one fails the ingest without leaving an archive behind.
-        for (const toolId of missingToolIds) {
-          const target = join(directory, `${toolId}.json`);
-          if (!(await fileExists(target))) continue;
-          const value = await readJson(target);
-          if (!isObject(value) || !Array.isArray(value.records)) throw new Error(`Invalid normalized usage file: ${toolId}.json`);
-          retained.push({ target, value });
-        }
+      if (needsArchive) {
         // The marker goes in before the first change to the folder, and the new archive is one. The flag is set first:
         // the marker's rename can land and its chmod still fail, and putting the old marker back is safe either way.
         markerWritten = true;
         await writeMarkerFile(directory, pendingPath, `${JSON.stringify(marker)}\n`);
         archivedRawFile = await archiveRaw(rawPath, directory, this.now(), (name) => { archivedRawFile = name; });
-        for (const file of retained) {
-          tempFiles.push({ temp: await writeTempFile(directory, `${JSON.stringify({ ...file.value, rawFile: archivedRawFile })}\n`), target: file.target, namesArchive: true });
+      }
+      const retarget = (provenance: RowProvenance) => namesPreviousRaw(provenance) ? { ...provenance, rawFile: archivedRawFile! } : provenance;
+      for (const plan of plans) {
+        if (plan.kind === "delete") continue;
+        let value: unknown;
+        let namesArchive = false;
+        if (plan.kind === "write") {
+          const stored = storedFiles.get(plan.toolId);
+          const records = plan.rows.map((row) => {
+            if (row.source === "incoming") return row.record;
+            // A kept row says where it came from, since its file now names this run.
+            namesArchive ||= keptRowNamesPreviousRaw(plan.toolId, row);
+            const provenance = retarget(rowProvenance(row.source === "kept-cost" ? row.costFrom : row.record, stored!.value));
+            return { ...withoutProvenance(row.record), ...provenance };
+          });
+          value = containerForFile(container, plan.toolId, records);
+        } else {
+          // Kept whole: only its references to the replaced raw.json move to the archive.
+          const file = plan.file.value;
+          namesArchive = true;
+          value = {
+            ...file,
+            ...(typeof file.rawFile === "string" ? { rawFile: retarget({ ...rowProvenance({} as UsageRecord, file), rawFile: file.rawFile }).rawFile } : {}),
+            records: (file.records as Array<Record<string, unknown>>).map((record) => typeof record.rawFile === "string"
+              ? { ...record, rawFile: retarget(rowProvenance(record as unknown as UsageRecord, file)).rawFile }
+              : record),
+          };
         }
+        tempFiles.push({ temp: await writeTempFile(directory, `${JSON.stringify(value)}\n`), target: join(directory, `${plan.toolId}.json`), ...(namesArchive ? { namesArchive } : {}) });
       }
       // raw.json and the hot marker go last, marker after raw.json. Freshness is read from those two files, so once a
       // reader sees the new run, this date's usage files are already in place.
@@ -2697,6 +2859,14 @@ export class FilesystemUsageStore {
         await writeMarkerFile(directory, pendingPath, `${JSON.stringify(marker)}\n`);
       }
       for (const file of tempFiles) {
+        if (file.target === rawPath) {
+          // After the tool files it keeps, before raw.json: a forced replace drops the tools its run does not have.
+          for (const plan of plans) {
+            if (plan.kind !== "delete") continue;
+            changed = true;
+            await rm(join(directory, `${plan.toolId}.json`), { force: true });
+          }
+        }
         // Not renameTempFile: the flag must be set as soon as the rename lands, even if the chmod after it fails.
         await rename(file.temp, file.target);
         changed = true;
@@ -2716,7 +2886,7 @@ export class FilesystemUsageStore {
         await this.releaseHold(hostId, container.date).catch((holdError) => this.log(`Could not end the refill hold of ${hostId} on ${container.date}: ${holdError instanceof Error ? holdError.message : String(holdError)}`));
       }
       const hotRunRecorded = container.category === "hot" && options.recordHotRun !== false && await this.commitHotRun(container);
-      return { written: true, hostId, date: container.date, toolIds, ...(archivedRawFile ? { archivedRawFile } : {}), ...(hotRunRecorded ? { hotRunRecorded } : {}) };
+      return { written: true, hostId, date: container.date, toolIds, ...(archivedRawFile ? { archivedRawFile } : {}), ...(hotRunRecorded ? { hotRunRecorded } : {}), decisions: merge.decisions };
     } catch (error) {
       // Until a retained file that names it, or the new raw.json, is in place, nothing needs the new archive. After that
       // it stays, and pruning keeps the count bounded. Without this, an ingest that keeps failing would add an archive
@@ -3668,7 +3838,7 @@ export class FilesystemUsageStore {
           if (!isObject(value) || !Array.isArray(value.records)) throw new Error(`Invalid normalized usage file: ${name}`);
           const toolId = normalizeUsageToolId(value.toolId);
           const file = value as unknown as NormalizedToolUsage;
-          result.push({ ...file, toolId, records: file.records.map((record) => ({ ...record, provider: toolId })) });
+          result.push({ ...file, toolId, records: file.records.map((record) => ({ ...withoutProvenance(record), provider: toolId })) });
         } catch (error) {
           this.log(`Skipping unreadable normalized usage file ${join(directory, name)}: ${error instanceof Error ? error.message : String(error)}`);
         }

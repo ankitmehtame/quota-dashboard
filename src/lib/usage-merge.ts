@@ -193,7 +193,7 @@ export type MergedUsageRow =
   | { record: UsageRecord; source: "kept-cost"; costFrom: UsageRecord };
 
 export type MergedToolUsage = {
-  /** The tool's rows after the merge, in tool and model order. Empty when every stored row was dropped. */
+  /** The tool's rows after the merge, in the run's order. Empty when every stored row was dropped. */
   rows: MergedUsageRow[];
   /** False when every row is a stored row kept as it was. */
   changed: boolean;
@@ -308,5 +308,9 @@ export function mergeDayUsage(stored: UsageRecord[], incoming: UsageRecord[], op
     tools.set(toolId, tool);
     decisions.push({ toolId, model, label, action: rule.action, ...("flag" in rule && rule.flag ? { flag: rule.flag } : {}) });
   }
+  // Each tool's rows in the order the run gave them, then the stored ones it does not have, as a run's file had them.
+  const order = new Map<string, number>();
+  for (const key of [...incomingByKey.keys(), ...storedByKey.keys()]) if (!order.has(key)) order.set(key, order.size);
+  for (const tool of tools.values()) tool.rows.sort((a, b) => order.get(recordKey(a.record))! - order.get(recordKey(b.record))!);
   return { tools, decisions, changed: [...tools.values()].some((tool) => tool.changed) };
 }

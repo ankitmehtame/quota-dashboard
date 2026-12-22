@@ -21,8 +21,13 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const HOST = "my-laptop";
 const DATE = "2026-09-10";
 
+/**
+ * Each row has more output tokens than the one before, so a cold run always replaces what an earlier fixture stored:
+ * these tests are about snapshots, not the merge, which keeps a stored row when only its cost changes.
+ */
+let outputTokens = 2;
 function row(agent: string, cost: number, date = DATE) {
-  return { date, agent, modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: 2, cost }] };
+  return { date, agent, modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: outputTokens++, cost }] };
 }
 
 function cold(runId: string, agents: Array<[string, number]>, overrides: Partial<RawUsageContainer> = {}): RawUsageContainer {
