@@ -51,8 +51,11 @@ test("Cursor import defaults to the local machine, posts the CSV to the chosen m
     "#usage-import-settings": settings, "#import-host-button": trigger, "#import-file": fileInput,
     "#import-file-name": fileName, "#import-file-meta": fileMeta, "#cursor-import-form": form, "#import-result": result,
   };
-  const exportEvents: Record<string, Array<() => void>> = {};
-  const exportLink = { href: "", addEventListener(name: string, callback: () => void) { (exportEvents[name] ??= []).push(callback); } };
+  const exportEvents: Record<string, Array<(event?: unknown) => unknown>> = {};
+  let onTimeout!: () => void;
+  const opened: string[] = [];
+  // Like a browser: the link opens unless a click handler prevents it.
+  const exportLink = { href: "", click() { let prevented = false; for (const callback of exportEvents.click) callback({ preventDefault() { prevented = true; } }); if (!prevented) opened.push(exportLink.href); }, addEventListener(name: string, callback: (event?: unknown) => unknown) { (exportEvents[name] ??= []).push(callback); } };
   const exportRange = { textContent: "" };
   Object.assign(elements, { "#cursor-export-link": exportLink, "#cursor-export-range": exportRange });
   const dialog = { open: true };
@@ -69,7 +72,7 @@ test("Cursor import defaults to the local machine, posts the CSV to the chosen m
   const toasts: string[] = [];
   const response = { hostId, rows: 3, cursorRows: 2, added: 2, updated: 0, moved: 1, skipped: 1, skippedByProduct: { "grok-build": 1 }, invalid: 0, from: "2026-11-27", to: "2026-11-27", unpricedModels: [{ model: "<model>", rows: 1 }] };
   runInNewContext(`${escape}\n${dates}\n${renderer}\nrenderCursorImportSettings(usage, "2026-12-19T23:30:00.000Z");`, {
-    Date: FakeDate, URLSearchParams, document,
+    Date: FakeDate, URLSearchParams, document, setTimeout: (callback: () => void) => { onTimeout = callback; },
     usage: { hosts: [{ hostId: "controller", local: true }, { hostId }] },
     bindRangeMenus() {}, closeRangeMenus() {}, showToast(message: string) { toasts.push(message); }, loadDashboard: async () => { reloaded++; if (dashboardFails) throw new Error("Dashboard request failed"); }, loadSettings: async () => { settingsReloaded++; result.innerHTML = ""; result.hidden = true; },
     fetch: async (url: string, options: { body: unknown; headers: Record<string, string> }) => {
@@ -87,7 +90,7 @@ test("Cursor import defaults to the local machine, posts the CSV to the chosen m
   assert.match(exportRange.textContent, /19.*21.*\(UTC\)$/);
   // Settings left open past midnight: the link is brought up to date before it is followed.
   now += 120_000;
-  for (const name of ["pointerdown", "focus", "contextmenu", "click"]) {
+  for (const name of ["pointerdown", "focus", "contextmenu"]) {
     exportLink.href = "";
     for (const callback of exportEvents[name]) callback();
     assert.equal(exportLink.href, exportUrl("2026-12-19", "2026-12-23"));
@@ -131,6 +134,36 @@ test("Cursor import defaults to the local machine, posts the CSV to the chosen m
   exportEvents.pointerenter[0]();
   await settle();
   assert.equal(exportLink.href, exportUrl("2026-12-21", "2026-12-23"));
+  // A reply that arrives while a later request is still pending counts.
+  providers = async () => ({ cursorLastEventTime: "2026-12-20T08:00:00.000Z" });
+  exportEvents.pointerenter[0]();
+  providers = () => new Promise(() => {});
+  exportEvents.pointerenter[0]();
+  await settle();
+  assert.equal(exportLink.href, exportUrl("2026-12-20", "2026-12-23"));
+  // With a recent answer the click goes straight through.
+  exportLink.click();
+  assert.deepEqual(opened.splice(0), [exportUrl("2026-12-20", "2026-12-23")]);
+  // Enter on a link that kept its focus: the click waits for the current date, then opens the link once.
+  now += 60_000;
+  providers = async () => ({ cursorLastEventTime: "2026-12-22T00:00:30.000Z" });
+  exportLink.click();
+  assert.deepEqual(opened, []);
+  await settle();
+  assert.deepEqual(opened.splice(0), [exportUrl("2026-12-22", "2026-12-23")]);
+  // A server that does not answer, or fails, does not hold the link back.
+  now += 60_000;
+  providers = () => new Promise(() => {});
+  exportLink.click();
+  await settle();
+  assert.deepEqual(opened, []);
+  onTimeout();
+  await settle();
+  assert.equal(opened.splice(0).length, 1);
+  providers = async () => { throw new Error("offline"); };
+  exportLink.click();
+  await settle();
+  assert.deepEqual(opened, [exportUrl("2026-12-22", "2026-12-23")]);
   onChange();
   assert.equal(fileName.textContent, "usage.csv");
   assert.equal(fileMeta.textContent, "2.0 KB");

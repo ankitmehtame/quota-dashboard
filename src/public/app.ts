@@ -3047,22 +3047,39 @@ function renderCursorImportSettings(usage: Usage | undefined, lastEventTime?: st
   updateExport();
   // Settings can stay open past midnight, so bring the dates up to date before the link is followed or copied.
   // The keyboard can open the context menu of an already focused link, so that counts too.
-  for (const name of ["pointerdown", "focus", "contextmenu", "click"]) exportLink.addEventListener(name, updateExport);
-  // Another tab or the API can import rows while Settings is open. A click cannot wait for a request, so ask as soon
-  // as the link is approached, and when the page is shown again.
-  let latestRefresh = 0;
+  for (const name of ["pointerdown", "focus", "contextmenu"]) exportLink.addEventListener(name, updateExport);
+  // Another tab or the API can import rows while Settings is open, so ask again as the link is approached and when the
+  // page is shown again.
+  let sent = 0;
+  let applied = 0;
+  let askedAt = -Infinity;
   refreshCursorExport = async () => {
-    const refresh = ++latestRefresh;
+    const refresh = ++sent;
+    const startedAt = Date.now();
     try {
       const response = await fetch("/api/v1/providers", { cache: "no-store" });
       if (!response.ok) return;
       const data = await response.json() as ProvidersResponse;
-      if (refresh !== latestRefresh) return;
+      // Replies can arrive out of order: only one older than what is already shown is dropped.
+      if (refresh < applied) return;
+      applied = refresh;
+      askedAt = startedAt;
       lastImported = data.cursorLastEventTime;
       updateExport();
     } catch { /* Offline: keep the dates already shown. */ }
   };
   for (const name of ["pointerenter", "pointerdown", "focus"]) exportLink.addEventListener(name, () => void refreshCursorExport?.());
+  // Enter on an already focused link, or a quick tap, gets here without a recent answer: wait briefly for one, then
+  // follow the link. The wait is short because browsers only allow a new tab soon after the click.
+  let following = false;
+  exportLink.addEventListener("click", async (event) => {
+    updateExport();
+    if (following || Date.now() - askedAt < 5_000) return;
+    event.preventDefault();
+    await Promise.race([refreshCursorExport?.(), new Promise((resolve) => setTimeout(resolve, 1_000))]);
+    following = true;
+    try { exportLink.click(); } finally { following = false; }
+  });
   bindRangeMenus(settings);
   settings.querySelectorAll<HTMLButtonElement>("[data-import-host]").forEach((item) => item.addEventListener("click", () => {
     importHost = item.dataset.importHost || "";
