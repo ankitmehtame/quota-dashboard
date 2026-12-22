@@ -4,6 +4,7 @@ import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, syml
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import fs from "node:fs/promises";
+import { execFileSync } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 
 import { DateBusyError, FilesystemUsageStore, normalizeUsageToolId, type RawUsageContainer } from "./usage-store.js";
@@ -1735,6 +1736,50 @@ test("a linked tool file is merged like the readers show it, and an unreadable o
   });
 });
 
+test("a tool path that leads to a named pipe fails a cold run instead of blocking it", async () => {
+  await withStore(async (store, root) => {
+    const path = join(root, "my-laptop", "2026", "09", "18", "codex.json");
+    await store.ingest(coldRun("full", usage({ cost: 10 })));
+    const pipe = join(root, "pipe");
+    execFileSync("mkfifo", [pipe]);
+    await rm(path);
+    await symlink(pipe, path);
+    const blocked = Symbol("blocked");
+    let timer: NodeJS.Timeout | undefined;
+    const outcome = await Promise.race([
+      store.ingest(coldRun("next", usage({ output: 20, cost: 11 }))).catch((error: Error) => error.message),
+      new Promise((resolve) => { timer = setTimeout(() => resolve(blocked), 5_000); }),
+    ]);
+    clearTimeout(timer);
+    // Free a read that did block, so a failure here does not hang the suite.
+    if (outcome === blocked) await writeFile(pipe, "{}");
+    assert.match(String(outcome), /codex\.json is not a regular file/);
+  });
+});
+
+test("a tool file that holds another tool's usage is not merged as its own", async () => {
+  await withStore(async (store, root) => {
+    const directory = join(root, "my-laptop", "2026", "09", "18");
+    await store.ingest(coldRun("full", usage({ cost: 10 }, { tool: "claude", model: "opus", cost: 5 })));
+    await rm(join(directory, "codex.json"));
+    await symlink("claude.json", join(directory, "codex.json"));
+    await assert.rejects(store.ingest(coldRun("next", usage({ output: 20, cost: 11 }))), /codex\.json holds the tool "claude"/);
+    assert.equal((await lstat(join(directory, "codex.json"))).isSymbolicLink(), true, "the link is left alone");
+  });
+});
+
+test("a same-identity replay without a tool points that tool's file at the archive too", async () => {
+  await withTickingStore(async (store, directory) => {
+    await store.ingest(coldRun("run", usage({ cost: 5 }, { tool: "claude", cost: 2 })));
+    await store.ingest(coldRun("run", usage({ tool: "claude", output: 20, cost: 3 })));
+    const [archive] = await rawArchives(directory);
+    assert.ok(archive);
+    const file = await codexFile(directory);
+    assert.deepEqual([file.runId, file.rawFile, file.records[0].rawFile ?? file.rawFile], ["run", archive, archive]);
+    assert.match(await readFile(join(directory, archive), "utf8"), /codex/);
+  });
+});
+
 test("a kept cost that leaves the row as it was is no change, so the earlier run stays revertible", async () => {
   await withStore(async (store) => {
     await store.ingest(coldRun("run", usage({ cost: 10, missing: true })));
@@ -1766,10 +1811,13 @@ test("forceReplace deletes absent tools whose files the merge cannot read, liste
       delete file.records[0].reasoningTokens;
       await writeFile(join(directory, `${tool}.json`), JSON.stringify(file));
     }
+    // Not listed either, with a valid row and one that is no row at all.
+    const hermes = JSON.parse(await readFile(join(directory, "hermes.json"), "utf8"));
+    await writeFile(join(directory, "amp.json"), JSON.stringify({ ...hermes, toolId: "amp", records: [{ ...hermes.records[0], reasoningTokens: 0 }, null] }));
     await store.ingest(coldRun("fix", usage({ cost: 3 })), { forceReplace: true });
     assert.deepEqual(await stored(store), [["codex", "model-a", 100, 10, 3, false]]);
     assert.equal((await store.revert("fix", { hostIds: ["my-laptop"] })).refused, false);
-    assert.equal((await stored(store)).length, 3);
+    assert.deepEqual((await readdir(directory)).filter((name) => !name.startsWith("raw") && name.endsWith(".json")).sort(), ["amp.json", "claude.json", "codex.json", "hermes.json"]);
   });
 });
 
