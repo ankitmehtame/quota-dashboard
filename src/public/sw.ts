@@ -2,10 +2,22 @@
 const CACHE = "quota-dashboard-shell-v3-__SHELL_REVISION__";
 const ICON_CACHE = "quota-dashboard-icons-v1";
 const ICON_NAMES = ["claude", "openai", "openrouter", "ollama", "hermes", "antigravity", "gemini", "opencode", "grok", "cursor"];
-const SHELL = ["/", "/index.html", "/styles.css?v=__STYLES_REVISION__", "/app.js?v=__APP_REVISION__", "/manifest.webmanifest", "/icon.svg", "__PWA_ICON_PATHS__", ...ICON_NAMES.map((id) => `/icons/${id}.svg`)];
+const PAGES = ["/", "/index.html"];
+const ASSETS = ["/styles.css?v=__STYLES_REVISION__", "/app.js?v=__APP_REVISION__"];
+const SHELL = [...ASSETS, "/manifest.webmanifest", "/icon.svg", "__PWA_ICON_PATHS__", ...ICON_NAMES.map((id) => `/icons/${id}.svg`)];
 const worker = self as unknown as ServiceWorkerGlobalScope;
 worker.addEventListener("install", (event: ExtendableEvent) => event.waitUntil((async () => {
-  await (await caches.open(CACHE)).addAll(SHELL);
+  const cache = await caches.open(CACHE);
+  await cache.addAll(SHELL);
+  // Fetch the page last. If it still has this release's addresses, the server had not moved to another release while the
+  // files above were loading. Otherwise the install fails, and the old worker and its offline copy stay until the next try.
+  const pages = await Promise.all(PAGES.map(async (path) => {
+    const response = await fetch(path);
+    const text = await response.clone().text();
+    if (!response.ok || !ASSETS.every((address) => text.includes(address))) throw new Error("The page is from another release");
+    return { path, response };
+  }));
+  await Promise.all(pages.map(({ path, response }) => cache.put(path, response)));
   // Replace the old worker now. Otherwise it keeps serving the old offline copy until every tab is closed.
   await worker.skipWaiting();
 })()));
