@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { DEFAULT_ROLLING_DAYS, rollingDateRange } from "../remote/ccusage.js";
 import { sanitizeHostId } from "../remote/protocol.js";
 import { parseCcusage, type UsageRecord } from "./usage.js";
-import { aggregateByModel, mergeDayUsage, sameTokens, sameUsage, type MergedUsageRow, type UsageMergeDecision } from "./usage-merge.js";
+import { aggregateByModel, costsEqual, mergeDayUsage, sameTokens, type MergedUsageRow, type UsageMergeDecision } from "./usage-merge.js";
 import { isUsageSourceId, normalizeUsageToolId } from "./usage-source-id.js";
 export { normalizeUsageToolId } from "./usage-source-id.js";
 
@@ -51,8 +51,8 @@ export type NormalizedToolUsage = {
 /**
  * Where a row kept by a merge came from, when that is not the run its file names: the run, and the raw file it was read
  * from (`raw.json` while that is still the run's, else the archive of it, or none when an interrupted write never stored
- * it). Only in the files: `readNormalized` drops
- * these fields, so they never reach the API.
+ * it). A row whose cost was kept while its tokens are newer names the source of its cost here, and that of its tokens in
+ * `tokenSource`. Only in the files: `readNormalized` drops these fields, so they never reach the API.
  */
 export type RowProvenance = { runId?: string; generatedAt?: string; pricingMode?: string; rawFile?: string };
 
@@ -60,7 +60,7 @@ const PROVENANCE_FIELDS = ["runId", "generatedAt", "pricingMode", "rawFile"] as 
 
 function withoutProvenance(record: UsageRecord): UsageRecord {
   const copy: Record<string, unknown> = { ...record };
-  for (const field of PROVENANCE_FIELDS) delete copy[field];
+  for (const field of [...PROVENANCE_FIELDS, "tokenSource"]) delete copy[field];
   return copy as UsageRecord;
 }
 
@@ -576,6 +576,12 @@ function rowProvenance(record: UsageRecord, file: Record<string, unknown>): RowP
   return Object.keys(own).length ? own : ownProvenance(file);
 }
 
+/** Where a stored row's tokens came from, if its own provenance is only that of its cost. */
+function tokenSource(record: UsageRecord): RowProvenance | null {
+  const source = (record as { tokenSource?: unknown }).tokenSource;
+  return isObject(source) ? ownProvenance(source) : null;
+}
+
 /**
  * Keep every raw archive that a usage file, or a row in one, names as its rawFile, plus the newest MAX_RAW_ARCHIVES of
  * the rest.
@@ -602,9 +608,11 @@ async function pruneRawArchives(directory: string, log: (message: string) => voi
       }
       if (!isObject(value)) continue;
       if (typeof value.rawFile === "string") referenced.add(value.rawFile);
-      // A row kept by a merge can name an older archive than its file does.
+      // A row kept by a merge can name an older archive than its file does, and another one for its tokens.
       if (Array.isArray(value.records)) {
-        for (const record of value.records) if (isObject(record) && typeof record.rawFile === "string") referenced.add(record.rawFile);
+        for (const record of value.records.filter(isObject)) {
+          for (const source of [record, record.tokenSource]) if (isObject(source) && typeof source.rawFile === "string") referenced.add(source.rawFile);
+        }
       }
     }
     const unreferenced = names.filter((name) => RAW_ARCHIVE_NAME.test(name) && !referenced.has(name))
@@ -2776,11 +2784,14 @@ export class FilesystemUsageStore {
     const { files: storedFiles, owned } = await readStoredToolFiles(directory, hostId, container.date, {
       required, named: new Set([...previousToolIds, ...toolIds]), listed: previousToolIds, forceReplace, log: this.log,
     });
+    // The same date in another timezone is other hours, so its rows cannot be compared with this run's.
+    const otherTimezone = new Set([...storedFiles].filter(([toolId, { value }]) => reported.has(toolId) && typeof value.timezone === "string" && value.timezone !== container.timezone).map(([toolId]) => toolId));
     const merge = mergeDayUsage([...storedFiles.values()].flatMap((file) => file.records), [...grouped.values()].flat(), {
       category: container.category,
       forceReplace,
       repriceHistorical: options.repriceHistorical === true,
       reportedTools: reported,
+      replaceTools: otherTimezone,
     });
     // What a kept reference to raw.json becomes, now that this write replaces that file. It stays when it means this
     // run and this run has the same row (`inRun`), as in a retry. It moves to the archive when the raw.json on disk is
@@ -2791,11 +2802,15 @@ export class FilesystemUsageStore {
     const byKey = (rows: UsageRecord[]) => new Map(aggregateByModel(rows).map((record) => [rowKey(record), record]));
     const storedRows = byKey([...storedFiles.values()].flatMap((file) => file.records));
     const incomingRows = byKey([...grouped.values()].flat());
-    // The raw.json on disk can have a file's identity without its rows: a retry under the same identity that brought
-    // other data failed before it replaced raw.json. Null when raw.json cannot be parsed, and then its identity decides.
+    // The raw.json on disk can have a file's identity without its rows or with other amounts: a retry under the same
+    // identity that brought other data failed before it replaced raw.json. Null when raw.json cannot be parsed, and then
+    // its identity decides.
     let previousRows: Map<string, UsageRecord> | null | undefined;
-    const interrupted = previousPending.marker?.kind === "ingest" && sameIdentity({ runId: previousPending.marker.runId, generatedAt: previousPending.marker.generatedAt }, previousIdentity);
-    const inPreviousRaw = (record: UsageRecord, same: typeof sameUsage): boolean => {
+    // Set when a row does not match the raw.json with its identity. An older version may have parsed that file
+    // differently, so it is archived even though nothing names it.
+    let unmatchedRaw = false;
+    const sameAmounts = (a: UsageRecord, b: UsageRecord) => sameTokens(a, b) && costsEqual(a.costUsd, b.costUsd);
+    const inPreviousRaw = (record: UsageRecord, same: typeof sameTokens): boolean => {
       if (previousRows === undefined) {
         try {
           previousRows = byKey([...toolRecords(parseCcusage((previousRaw as RawUsageContainer).data)).values()].flat());
@@ -2805,9 +2820,9 @@ export class FilesystemUsageStore {
       }
       if (previousRows === null) return true;
       const source = previousRows.get(rowKey(record));
-      // The amounts are compared only when a retry is known to have failed: a raw.json parsed by an older version can
-      // give other amounts now.
-      return source !== undefined && (!interrupted || same(source, storedRows.get(rowKey(record))!));
+      const matches = source !== undefined && same(source, storedRows.get(rowKey(record))!);
+      unmatchedRaw ||= !matches;
+      return matches;
     };
     const rawReference = (provenance: RowProvenance, inRun: boolean, inPrevious: () => boolean): "keep" | "archive" | "drop" => {
       if (provenance.rawFile !== "raw.json") return "keep";
@@ -2820,15 +2835,20 @@ export class FilesystemUsageStore {
     };
     const identicalRows = new Set(merge.decisions.filter((decision) => decision.label === "identical").map((decision) => JSON.stringify([decision.toolId, decision.model])));
     const rowReference = (record: UsageRecord, file: StoredToolFile, costOnly = false) =>
-      rawReference(rowProvenance(record, file.value), !costOnly && identicalRows.has(rowKey(record)), () => inPreviousRaw(record, sameUsage));
+      rawReference(rowProvenance(record, file.value), !costOnly && identicalRows.has(rowKey(record)), () => inPreviousRaw(record, sameAmounts));
+    const tokensInRun = (record: UsageRecord): boolean => {
+      const incoming = incomingRows.get(rowKey(record));
+      return incoming !== undefined && sameTokens(incoming, storedRows.get(rowKey(record))!);
+    };
+    const tokenReference = (record: UsageRecord) => {
+      const source = tokenSource(record);
+      return source ? rawReference(source, tokensInRun(record), () => inPreviousRaw(record, sameTokens)) : "keep";
+    };
     // A kept file's own source is a run that reports the tool with the tokens of at least one of the file's rows, if it
     // has any. Only the tokens count: a row's cost can come from an earlier run, and then the row says so itself.
     const fileReference = (toolId: string, file: StoredToolFile) => rawReference(
       ownProvenance(file.value),
-      reported.has(toolId) && (file.records.length === 0 || file.records.some((record) => {
-        const incoming = incomingRows.get(rowKey(record));
-        return incoming !== undefined && sameTokens(incoming, storedRows.get(rowKey(record))!);
-      })),
+      reported.has(toolId) && (file.records.length === 0 || file.records.some(tokensInRun)),
       () => file.records.length === 0 || file.records.some((record) => inPreviousRaw(record, sameTokens)),
     );
     const keptRowReference = (toolId: string, row: MergedUsageRow) => row.source === "incoming"
@@ -2841,12 +2861,12 @@ export class FilesystemUsageStore {
       const isReported = reported.has(toolId);
       // A cold run writes only the tools its merge changed: a tool it reports with no rows and none stored gets no
       // empty file. A hot run writes every tool it reports, as before.
-      // A file in another timezone is rewritten even if its rows stay: the dashboard shows only files in its own.
+      // A file in another timezone is rewritten even if its usage is the same: the dashboard shows only files in its own.
       const moved = isReported && stored !== undefined && stored.value.timezone !== container.timezone;
       if (forceReplace ? isReported : merged?.changed || moved || (!cold && isReported)) plans.push({ toolId, kind: "write", rows: merged?.rows ?? [] });
       else if (forceReplace) {
         if (owned.has(toolId)) plans.push({ toolId, kind: "delete" });
-      } else if (stored && (fileReference(toolId, stored) !== "keep" || stored.records.some((record) => rowReference(record, stored) !== "keep"))) {
+      } else if (stored && (fileReference(toolId, stored) !== "keep" || stored.records.some((record) => rowReference(record, stored) !== "keep" || tokenReference(record) !== "keep"))) {
         plans.push({ toolId, kind: "retarget", file: stored });
       }
     }
@@ -2854,11 +2874,11 @@ export class FilesystemUsageStore {
     // remove that archive.
     plans.sort((a, b) => Number(a.kind === "retarget") - Number(b.kind === "retarget"));
     const planNamesArchive = (plan: ToolPlan) => plan.kind === "write"
-      ? plan.rows.some((row) => keptRowReference(plan.toolId, row) === "archive")
-      : plan.kind === "retarget" && (fileReference(plan.toolId, plan.file) === "archive" || plan.file.records.some((record) => rowReference(record, plan.file) === "archive"));
+      ? plan.rows.some((row) => keptRowReference(plan.toolId, row) === "archive" || (row.source === "stored" && tokenReference(row.record) === "archive"))
+      : plan.kind === "retarget" && (fileReference(plan.toolId, plan.file) === "archive" || plan.file.records.some((record) => rowReference(record, plan.file) === "archive" || tokenReference(record) === "archive"));
     // Archive the replaced raw.json while anything kept still names it, and whenever a tool it lists is gone from the
     // run: the archive is then the only copy of that tool's raw usage, even if its file is gone too.
-    const needsArchive = [...previousToolIds].some((toolId) => !reported.has(toolId)) || plans.some(planNamesArchive);
+    const needsArchive = plans.filter(planNamesArchive).length > 0 || unmatchedRaw || [...previousToolIds].some((toolId) => !reported.has(toolId));
     // A cold run that keeps everything writes nothing. Not on a date without raw.json (an idle date must still count as
     // stored), and not over an interrupted write, which this one must finish.
     const unchanged = cold && !forceReplace && previousRaw !== null && previousPending.bytes === null && plans.every((plan) => plan.kind === "retarget");
@@ -2920,6 +2940,10 @@ export class FilesystemUsageStore {
       }
       const resolved = ({ rawFile, ...run }: RowProvenance, reference: ReturnType<typeof rawReference>): RowProvenance =>
         reference === "archive" ? { ...run, rawFile: archivedRawFile! } : reference === "drop" || rawFile === undefined ? run : { ...run, rawFile };
+      const keptTokenSource = (record: UsageRecord) => {
+        const source = tokenSource(record);
+        return source ? { tokenSource: resolved(source, tokenReference(record)) } : {};
+      };
       for (const plan of plans) {
         if (plan.kind === "delete") continue;
         let value: unknown;
@@ -2930,7 +2954,12 @@ export class FilesystemUsageStore {
             if (row.source === "incoming") return row.record;
             // A kept row says where it came from, since its file now names this run.
             const provenance = resolved(rowProvenance(row.source === "kept-cost" ? row.costFrom : row.record, stored!.value), keptRowReference(plan.toolId, row));
-            return { ...withoutProvenance(row.record), ...provenance };
+            // A row with its cost from an earlier run and its tokens from this one names both, so that a later write of
+            // this file cannot lose where the tokens came from.
+            const tokens = row.source === "kept-cost"
+              ? { tokenSource: { runId: container.runId, generatedAt: container.generatedAt, rawFile: "raw.json" } }
+              : keptTokenSource(row.record);
+            return { ...withoutProvenance(row.record), ...provenance, ...tokens };
           });
           value = containerForFile(container, plan.toolId, records);
         } else {
@@ -2944,7 +2973,9 @@ export class FilesystemUsageStore {
             records: (file.records as UsageRecord[]).map((record, index) => {
               const reference = rowReference(rows[index], plan.file);
               const inherits = Object.keys(ownProvenance(record)).length === 0;
-              return reference === (inherits ? ofFile : "keep") ? record : { ...withoutProvenance(record), ...resolved(rowProvenance(record, file), reference) };
+              const sameSource = reference === (inherits ? ofFile : "keep");
+              if (sameSource && tokenReference(rows[index]) === "keep") return record;
+              return { ...withoutProvenance(record), ...(sameSource ? ownProvenance(record) : resolved(rowProvenance(record, file), reference)), ...keptTokenSource(rows[index]) };
             }),
           };
         }
