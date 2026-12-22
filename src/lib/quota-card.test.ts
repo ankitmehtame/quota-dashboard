@@ -917,6 +917,8 @@ test("each bar shows its pace as a pill with ids of its own, before a cell's val
   assert.doesNotMatch(reset, /data-focus-key="(?:bar-pace|tick):codex:detail:5-hour~short~0"/);
   assert.match(reset, /data-focus-key="toggle:codex"/);
   assert.equal(fallback("tick:openrouter:a:month", "openrouter"), "toggle:openrouter");
+  // A ring that became text, as a month's spend does when the month ends, does the same.
+  assert.equal(fallback("ring:codex:api-spend", "codex"), "toggle:codex");
   assert.equal(fallback("bar-pace:codex:detail:5-hour~short~0"), null);
   // A grouped row's bar cells carry the pill just before the value, the two kept together for a narrow screen's
   // reversed reading.
@@ -1462,6 +1464,11 @@ test("a Codex row shows API spend as a third ring against its budget, with the p
   assert.match(html, /quota-cell-sub-text">\$12\.30</);
   assert.match(html, /\$148\.20 spent in the past year/);
   assert.match(render({ monthUsd: 60 }), /has-ring is-warning/);
+  // The budget stops nothing, so the pace tooltips do not call it a limit.
+  const pace = (monthUsd: number, now: string) => renderRow("codex", { windows: [], apiSpend: { budgetUsd: 50, monthUsd, pastYearUsd: 148.2, fetchedAt: now, error: null } }, {}, Date.parse(now));
+  assert.equal(pace(60, "2026-12-16T00:00:00Z").match(/<span>Budget reached at the snapshot<\/span>/g)?.length, 2);
+  assert.equal(pace(40, "2026-12-16T00:00:00Z").match(/<span>Reaches the budget ~/g)?.length, 2);
+  assert.doesNotMatch(pace(60, "2026-12-16T00:00:00Z") + pace(40, "2026-12-16T00:00:00Z"), /the limit|Limit reached/);
   // Without a share to show, the cell is text and the plan's rings stay.
   const text = (html: string) => { assert.equal(html.match(/class="quota-ring"/g)?.length, 2); return html; };
   assert.match(text(render({ monthUsd: null, pastYearUsd: null, error: "OpenAI costs returned HTTP 500" })), /quota-error">OpenAI costs returned HTTP 500</);

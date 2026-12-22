@@ -127,7 +127,8 @@ export async function resolveCodexAccounts(env: NodeJS.ProcessEnv = environmentW
   // The .env file is not read by a shell, so "~" is still literal here. The rest of the path is left as it is: folding
   // ".." before the system follows a symlink could lead to another file.
   const expand = (path: string): string => path.startsWith("~/") ? `${home}${path.slice(1)}` : path;
-  const indices = [...new Set(Object.keys(env).flatMap((name) => /^CODEX_ACCOUNT_([0-9]+)_(?:LABEL|AUTH_PATH|API_ADMIN_KEY|API_MONTHLY_BUDGET_USD)$/.exec(name)?.[1] ?? []))]
+  // A budget alone does not list an account: without a login or an admin key there is nothing for it to apply to.
+  const indices = [...new Set(Object.keys(env).flatMap((name) => /^CODEX_ACCOUNT_([0-9]+)_(?:LABEL|AUTH_PATH|API_ADMIN_KEY)$/.exec(name)?.[1] ?? []))]
     .sort((a, b) => a.length - b.length || a.localeCompare(b));
   const main: CodexAccount = { id: "default", label: "Default", path: expand(env.CODEX_AUTH_PATH || "~/.codex/auth.json"), error: null, apiSpend: resolveApiSpend(env, "CODEX_") };
   const { path: mainPath, file: mainFile } = await loginFile(main.path);

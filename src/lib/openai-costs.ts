@@ -69,6 +69,12 @@ export function parseCostsPage(payload: unknown): { days: Array<{ start: number;
   return typeof page.next_page === "string" && page.next_page ? { days, nextPage: page.next_page } : null;
 }
 
+/** A sum to a billionth of a dollar. Adding daily costs can give 49.99999999999999 for exactly $50, which would read as
+ * under a $50 budget. */
+function withoutFloatError(usd: number): number {
+  return Number(usd.toFixed(9));
+}
+
 /** What the key's whole organization spent this UTC month and in the past 365 days. OpenAI reports no more than a year. */
 export async function fetchApiSpend(config: ApiSpendConfig, now = Date.now()): Promise<ApiSpend> {
   const base = { budgetUsd: config.budgetUsd, monthUsd: null, pastYearUsd: null, fetchedAt: new Date(now).toISOString() };
@@ -104,7 +110,7 @@ export async function fetchApiSpend(config: ApiSpendConfig, now = Date.now()): P
       page = parsed.nextPage;
       if (page) seen.add(page);
     } while (page);
-    return { ...base, monthUsd, pastYearUsd, error: config.budgetUsd === null ? `${config.budgetName} must be an amount above 0` : null };
+    return { ...base, monthUsd: withoutFloatError(monthUsd), pastYearUsd: withoutFloatError(pastYearUsd), error: config.budgetUsd === null ? `${config.budgetName} must be an amount above 0` : null };
   } catch (error) {
     return { ...base, error: error instanceof CostsError ? error.message : "OpenAI costs request failed or timed out" };
   }

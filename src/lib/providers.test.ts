@@ -669,4 +669,6 @@ test("a numbered entry that names the default Codex login can hold its API spend
   // Without a key of its own, its budget still applies to the shared key.
   assert.deepEqual(await resolve({ CODEX_ACCOUNT_1_API_MONTHLY_BUDGET_USD: "80" }), [["Me", "shared", 80]]);
   assert.deepEqual(await resolve({ CODEX_ACCOUNT_1_API_MONTHLY_BUDGET_USD: "oops" }), [["Me", "shared", null]]);
+  // A budget with no login or admin key of its own does not list an account.
+  assert.deepEqual(await resolve({ CODEX_ACCOUNT_7_API_MONTHLY_BUDGET_USD: "80" }), [["Me", "shared", 50]]);
 });
