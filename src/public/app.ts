@@ -3023,6 +3023,8 @@ function cursorExport(lastEventTime: string | null | undefined, now = Date.now()
 
 /** Re-reads the last imported row for the export link on screen. Set while the import form is rendered. */
 let refreshCursorExport: (() => Promise<void>) | undefined;
+/** Outlives the form, so a click that is still waiting when an import redraws it follows the new date. */
+const cursorExportDate = { last: undefined as string | null | undefined, sent: 0, applied: 0, askedAt: -Infinity };
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && ($("#settings-dialog") as HTMLDialogElement).open) void refreshCursorExport?.();
 });
@@ -3038,9 +3040,13 @@ function renderCursorImportSettings(usage: Usage | undefined, lastEventTime?: st
   let importHost = selected.id;
   const exportLink = $("#cursor-export-link") as HTMLAnchorElement;
   const exportRange = $("#cursor-export-range");
-  let lastImported = lastEventTime;
+  const date = cursorExportDate;
+  date.last = lastEventTime;
+  // Requests sent before this redraw may hold an older date, and the next click asks again.
+  date.applied = ++date.sent;
+  date.askedAt = -Infinity;
   const updateExport = () => {
-    const { href, from, to } = cursorExport(lastImported);
+    const { href, from, to } = cursorExport(date.last);
     exportLink.href = href;
     exportRange.textContent = `${from === to ? formatCalendarDay(from) : compactUsageDateRange(from, to)} (UTC)`;
   };
@@ -3050,21 +3056,18 @@ function renderCursorImportSettings(usage: Usage | undefined, lastEventTime?: st
   for (const name of ["pointerdown", "focus", "contextmenu"]) exportLink.addEventListener(name, updateExport);
   // Another tab or the API can import rows while Settings is open, so ask again as the link is approached and when the
   // page is shown again.
-  let sent = 0;
-  let applied = 0;
-  let askedAt = -Infinity;
   refreshCursorExport = async () => {
-    const refresh = ++sent;
+    const refresh = ++date.sent;
     const startedAt = Date.now();
     try {
       const response = await fetch("/api/v1/providers", { cache: "no-store" });
       if (!response.ok) return;
       const data = await response.json() as ProvidersResponse;
       // Replies can arrive out of order: only one older than what is already shown is dropped.
-      if (refresh < applied) return;
-      applied = refresh;
-      askedAt = startedAt;
-      lastImported = data.cursorLastEventTime;
+      if (refresh < date.applied) return;
+      date.applied = refresh;
+      date.askedAt = startedAt;
+      date.last = data.cursorLastEventTime;
       updateExport();
     } catch { /* Offline: keep the dates already shown. */ }
   };
@@ -3073,13 +3076,16 @@ function renderCursorImportSettings(usage: Usage | undefined, lastEventTime?: st
   // follow the link. The wait is short because browsers only allow a new tab soon after the click.
   let following = false;
   const follow = async (event: MouseEvent) => {
-    if (event.button === 2) return;
+    // auxclick also covers the right, Back and Forward buttons, which must not open the link.
+    if (event.button > 1) return;
     updateExport();
-    if (following || Date.now() - askedAt < 5_000) return;
+    if (following || Date.now() - date.askedAt < 5_000) return;
     event.preventDefault();
     await Promise.race([refreshCursorExport?.(), new Promise((resolve) => setTimeout(resolve, 1_000))]);
+    updateExport();
     following = true;
     // Keep what the keys asked for, such as Shift for a new window. A middle click opens like Ctrl or Cmd and a click.
+    // Chrome never opens a replayed click in the background, so after a wait those two show the new tab.
     const middle = event.button === 1;
     const replay = new MouseEvent("click", { bubbles: true, cancelable: true, view: window, shiftKey: event.shiftKey, altKey: event.altKey, ctrlKey: event.ctrlKey || middle, metaKey: event.metaKey || middle });
     try { exportLink.dispatchEvent(replay); } finally { following = false; }
