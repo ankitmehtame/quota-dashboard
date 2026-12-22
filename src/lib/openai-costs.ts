@@ -69,10 +69,11 @@ export function parseCostsPage(payload: unknown): { days: Array<{ start: number;
   return typeof page.next_page === "string" && page.next_page ? { days, nextPage: page.next_page } : null;
 }
 
-/** A sum to a millionth of a dollar. Adding daily costs can give 49.99999999999999 for exactly $50, which would read as
- * under a $50 budget. The error grows with the sum, and stays well under a millionth for a year's costs in the millions. */
+/** A sum to 12 significant digits. Adding daily costs can give 49.99999999999999 for exactly $50, which would read as
+ * under a $50 budget. The error grows with the sum, so a fixed number of decimals would be too fine for a large sum or
+ * lose a tiny one. */
 function withoutFloatError(usd: number): number {
-  return Number(usd.toFixed(6));
+  return Number(usd.toPrecision(12));
 }
 
 /** What the key's whole organization spent this UTC month and in the past 365 days. OpenAI reports no more than a year. */
