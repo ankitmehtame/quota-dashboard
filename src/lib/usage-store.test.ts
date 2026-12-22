@@ -373,8 +373,8 @@ test("a failed second rename removes the raw archive, and a failed ingest that k
     assert.deepEqual(await rawArchives(directory), []);
     await rm(join(directory, "opencode.json"), { recursive: true });
 
-    // A rename onto raw.json that keeps failing comes after claude.json names each new archive. Every attempt keeps
-    // its archive, and pruning keeps the total at the referenced one plus three.
+    // A rename onto raw.json that keeps failing comes after claude.json names the first attempt's archive. claude.json
+    // keeps that name on later attempts, so their archives are named by nothing and each failed attempt removes its own.
     const originalRename = fs.rename;
     const renames = t.mock.method(fs, "rename", async (...args: Parameters<typeof fs.rename>) => {
       if (String(args[1]).endsWith("/raw.json")) throw new Error("rename failed");
@@ -388,8 +388,7 @@ test("a failed second rename removes the raw archive, and a failed ingest that k
     renames.mock.restore();
     syncBuiltinESMExports();
     const archives = await rawArchives(directory);
-    assert.equal(archives.length, 4);
-    assert.ok(archives.includes(JSON.parse(await readFile(join(directory, "claude.json"), "utf8")).rawFile));
+    assert.deepEqual(archives, [JSON.parse(await readFile(join(directory, "claude.json"), "utf8")).rawFile]);
   });
 });
 
@@ -454,7 +453,7 @@ test("skips corrupted normalized files while reading the remaining records", asy
   });
 });
 
-test("a present zero-usage result replaces the old normalized record", async () => {
+test("a present zero-usage result replaces the old normalized record on a hot run", async () => {
   await withStore(async (store) => {
     await store.ingest(container({ daily: [row("codex", 4)] }));
     await store.ingest(container({ daily: [{ date: "2026-09-18", agent: "codex", totalCost: 0 }] }, { runId: "zero" }));
@@ -462,6 +461,16 @@ test("a present zero-usage result replaces the old normalized record", async () 
     assert.equal(records.length, 1);
     assert.equal(records[0].costUsd, 0);
     assert.equal(records[0].model, "unknown");
+  });
+});
+
+test("a present zero-usage result on a cold run keeps the stored record", async () => {
+  await withStore(async (store) => {
+    await store.ingest(container({ daily: [row("codex", 4)] }, { category: "cold" }));
+    await store.ingest(container({ daily: [{ date: "2026-09-18", agent: "codex", totalCost: 0 }] }, { category: "cold", runId: "zero" }));
+    // The stored model is missing from the run, so it is kept; the run's zero row is a model the date did not have.
+    const records = await store.readRecords("my-laptop", "2026-09-18", "2026-09-18");
+    assert.deepEqual(records.map((record) => [record.model, record.costUsd]), [["unknown", 0], ["model-a", 4]]);
   });
 });
 
@@ -563,7 +572,8 @@ test("readLatestSnapshot falls back past a snapshot with invalid metadata", asyn
 test("readSnapshot keeps a date's hot run when a later cold run replaces raw.json", async () => {
   await withStore(async (store, root) => {
     await store.ingest(container({ daily: [] }, { category: "hot", runId: "hot", generatedAt: "2026-09-18T11:00:00.000Z" }));
-    await store.ingest(container({ daily: [] }, { category: "cold", runId: "cold", generatedAt: "2026-09-18T11:30:00.000Z" }));
+    // With usage: a cold run that changes nothing writes nothing.
+    await store.ingest(container({ daily: [row("codex", 1)] }, { category: "cold", runId: "cold", generatedAt: "2026-09-18T11:30:00.000Z" }));
     const raw = JSON.parse(await readFile(join(root, "my-laptop", "2026", "09", "18", "raw.json"), "utf8"));
     assert.equal(raw.category, "cold");
     const snapshot = await store.readSnapshot("my-laptop", "2026-09-18");
@@ -1039,7 +1049,8 @@ test("newestStoredAt leaves out snapshots stamped ahead, so they cannot hide a c
     assert.equal(await store.newestStoredAt("my-laptop", "2026-09-18", Date.parse("2026-09-18T12:01:00.000Z")), null);
     // A hot run from a clock three minutes ahead, then a corrected cold run written after it.
     await store.ingest(container({ daily: [row("Codex", 1)] }, { category: "hot", runId: "ahead", generatedAt: "2026-09-18T12:03:00.000Z", range: { from: "2026-09-17", to: "2026-09-18" } }));
-    await store.ingest(container({ daily: [row("Codex", 2)] }, { category: "cold", runId: "corrected", generatedAt: "2026-09-18T11:59:30.000Z" }));
+    // More tokens, so the cold merge takes it.
+    await store.ingest(container({ daily: [{ date: "2026-09-18", agent: "Codex", modelBreakdowns: [{ modelName: "model-a", inputTokens: 2, outputTokens: 2, cost: 2 }] }] }, { category: "cold", runId: "corrected", generatedAt: "2026-09-18T11:59:30.000Z" }));
     assert.equal(await store.newestStoredAt("my-laptop", "2026-09-18", Date.parse("2026-09-18T12:01:00.000Z")), Date.parse("2026-09-18T11:59:30.000Z"));
     assert.equal(await store.newestStoredAt("my-laptop", "2026-09-18", Date.parse("2026-09-18T12:05:00.000Z")), Date.parse("2026-09-18T12:03:00.000Z"));
   });
@@ -1438,5 +1449,211 @@ test("a complete write whose marker cannot be removed still succeeds, and a skip
     const skipped = await store.ingest(container({ daily: [row("codex", 3)] }, { runId: "stale", generatedAt: "2026-09-18T10:00:00.000Z" }), { skipIfStoredAfter: Date.parse("2026-09-18T10:00:00.000Z") });
     assert.equal(skipped.skipped, "newer-usage-stored");
     assert.equal(chmods.mock.calls.length, 0);
+  });
+});
+
+type Usage = { tool?: string; model?: string; input?: number; output?: number; cost: number; missing?: boolean };
+
+/** One ccusage day row per entry. */
+function usage(...entries: Usage[]) {
+  return {
+    daily: entries.map(({ tool = "codex", model = "model-a", input = 100, output = 10, cost, missing }) => ({
+      date: "2026-09-18",
+      agent: tool,
+      modelBreakdowns: [{ modelName: model, inputTokens: input, outputTokens: output, cost, ...(missing ? { missingPricing: true } : {}) }],
+    })),
+  };
+}
+
+const coldRun = (runId: string, data: unknown, overrides: Partial<RawUsageContainer> = {}) =>
+  container(data, { category: "cold", runId, generatedAt: "2026-09-18T11:00:00.000Z", ...overrides });
+
+async function stored(store: FilesystemUsageStore) {
+  return (await store.readRecords("my-laptop", "2026-09-18", "2026-09-18"))
+    .map((record) => [record.provider, record.model, record.inputTokens, record.outputTokens, record.costUsd, record.missingPricing]);
+}
+
+const decisionsOf = (result: { decisions?: Array<{ toolId: string; model: string; label: string; action: string; flag?: string }> }) =>
+  (result.decisions ?? []).map((decision) => [decision.toolId, decision.model, decision.label, decision.action, decision.flag ?? null]);
+
+test("a cold run keeps what pruned logs lost: fewer tokens, a missing model or tool, and flags mixed tokens", async () => {
+  await withStore(async (store) => {
+    await store.ingest(coldRun("full", usage({ cost: 5 }, { model: "model-b", input: 50, output: 5, cost: 2 }, { tool: "claude", input: 10, output: 1, cost: 1 })));
+    const before = await stored(store);
+    const pruned = await store.ingest(coldRun("pruned", usage({ input: 20, output: 2, cost: 1 })));
+    assert.equal(pruned.skipped, "unchanged");
+    assert.deepEqual(decisionsOf(pruned), [
+      ["claude", "model-a", "tool-missing", "kept", null],
+      ["codex", "model-a", "tokens-decreased", "kept", null],
+      ["codex", "model-b", "model-missing", "kept", null],
+    ]);
+    assert.deepEqual(await stored(store), before);
+    const mixed = await store.ingest(coldRun("mixed", usage({ input: 90, output: 20, cost: 6 }, { model: "model-b", input: 50, output: 5, cost: 2 }, { tool: "claude", input: 10, output: 1, cost: 1 })));
+    assert.deepEqual(decisionsOf(mixed)[1], ["codex", "model-a", "tokens-mixed", "kept", "tokens-mixed"]);
+    assert.deepEqual(await stored(store), before);
+  });
+});
+
+test("a cold run adopts more tokens, new prices for unpriced rows, and new tools and models", async () => {
+  await withStore(async (store) => {
+    await store.ingest(coldRun("first", usage({ cost: 0, missing: true })));
+    await store.ingest(coldRun("priced", usage({ cost: 3 })));
+    assert.deepEqual(await stored(store), [["codex", "model-a", 100, 10, 3, false]]);
+    const more = await store.ingest(coldRun("more", usage({ output: 20, cost: 2 }, { model: "model-b", cost: 1 }, { tool: "claude", cost: 1 })));
+    assert.deepEqual(decisionsOf(more), [
+      ["claude", "model-a", "tool-added", "adopted", null],
+      ["codex", "model-a", "tokens-increased", "adopted", "cost-decreased"],
+      ["codex", "model-b", "model-added", "adopted", null],
+    ]);
+    assert.deepEqual(await stored(store), [["claude", "model-a", 100, 10, 1, false], ["codex", "model-a", 100, 20, 2, false], ["codex", "model-b", 100, 10, 1, false]]);
+  });
+});
+
+test("a cold run keeps a stored price unless re-pricing is asked for", async () => {
+  await withStore(async (store) => {
+    await store.ingest(coldRun("first", usage({ cost: 5 })));
+    assert.equal((await store.ingest(coldRun("cheaper", usage({ cost: 3 })))).skipped, "unchanged");
+    assert.deepEqual(await stored(store), [["codex", "model-a", 100, 10, 5, false]]);
+    const repriced = await store.ingest(coldRun("cheaper", usage({ cost: 3 })), { repriceHistorical: true });
+    assert.equal(repriced.written, true);
+    assert.deepEqual(await stored(store), [["codex", "model-a", 100, 10, 3, false]]);
+  });
+});
+
+test("priced to unpriced keeps the stored cost on hot and cold runs, and takes more tokens as unpriced", async () => {
+  for (const category of ["cold", "hot"]) {
+    await withStore(async (store) => {
+      await store.ingest(coldRun("priced", usage({ cost: 5 }), { category }));
+      await store.ingest(coldRun("offline", usage({ cost: 0, missing: true }), { category }));
+      assert.deepEqual(await stored(store), [["codex", "model-a", 100, 10, 5, false]], category);
+      const more = await store.ingest(coldRun("offline-more", usage({ output: 20, cost: 0, missing: true }), { category }));
+      assert.deepEqual(decisionsOf(more), [["codex", "model-a", "priced-to-unpriced", "kept-cost", "lost-pricing"]], category);
+      assert.deepEqual(await stored(store), [["codex", "model-a", 100, 20, 5, true]], category);
+      // Unpriced now, so a run that prices it takes its cost.
+      await store.ingest(coldRun("online", usage({ output: 20, cost: 8 }), { category }));
+      assert.deepEqual(await stored(store), [["codex", "model-a", 100, 20, 8, false]], category);
+    });
+  }
+});
+
+test("a lost price keeps the stored cost whatever the label", async () => {
+  await withStore(async (store) => {
+    // Hot, pricing lost and some tokens dropped: labelled tokens-decreased.
+    await store.ingest(container(usage({ cost: 5 }), { category: "hot" }));
+    const hot = await store.ingest(container(usage({ input: 90, cost: 0, missing: true }), { category: "hot", runId: "fallback" }));
+    assert.deepEqual(decisionsOf(hot), [["codex", "model-a", "tokens-decreased", "kept-cost", "lost-pricing"]]);
+    assert.deepEqual(await stored(store), [["codex", "model-a", 90, 10, 5, true]]);
+  });
+  await withStore(async (store) => {
+    // Partly priced at $1, then $0 with more tokens: labelled tokens-increased.
+    await store.ingest(coldRun("partly", usage({ cost: 1, missing: true })));
+    const lost = await store.ingest(coldRun("lost", usage({ output: 20, cost: 0, missing: true })));
+    assert.deepEqual(decisionsOf(lost), [["codex", "model-a", "tokens-increased", "kept-cost", "lost-pricing"]]);
+    assert.deepEqual(await stored(store), [["codex", "model-a", 100, 20, 1, true]]);
+  });
+});
+
+test("an old $0 row without missingPricing takes a new price; one with missingPricing false keeps $0", async () => {
+  for (const legacy of [true, false]) {
+    await withStore(async (store, root) => {
+      await store.ingest(coldRun("old", usage({ cost: 0 })));
+      const path = join(root, "my-laptop", "2026", "09", "18", "codex.json");
+      const file = JSON.parse(await readFile(path, "utf8"));
+      assert.equal(file.records[0].missingPricing, false);
+      if (legacy) {
+        delete file.records[0].missingPricing;
+        await writeFile(path, JSON.stringify(file));
+      }
+      const result = await store.ingest(coldRun("priced", usage({ cost: 3 })));
+      assert.deepEqual(decisionsOf(result), [["codex", "model-a", legacy ? "unpriced-to-priced" : "price-only", legacy ? "adopted" : "kept", null]]);
+      assert.equal((await stored(store))[0][4], legacy ? 3 : 0);
+    });
+  }
+});
+
+test("a cold run that changes nothing writes nothing, the earlier run stays revertible, and a manual one ends the hold", async () => {
+  await withStore(async (store, root) => {
+    const directory = join(root, "my-laptop", "2026", "09", "18");
+    await store.ingest(coldRun("old", usage({ cost: 1 }), { generatedAt: "2026-09-18T10:00:00.000Z" }));
+    await store.ingest(coldRun("run", usage({ output: 20, cost: 2 })));
+    const files = async () => Object.fromEntries(await Promise.all((await readdir(directory)).sort().map(async (name) => [name, await readFile(join(directory, name), "utf8")])));
+    const before = await files();
+    const snapshots = await readdir(join(root, ".snapshots"));
+    const result = await store.ingest(coldRun("noop", usage({ output: 5, cost: 1 })));
+    assert.deepEqual({ ...result, decisions: undefined }, { written: false, hostId: "my-laptop", date: "2026-09-18", skipped: "unchanged", decisions: undefined });
+    assert.deepEqual(await files(), before, "no file changed");
+    assert.deepEqual(await readdir(join(root, ".snapshots")), snapshots, "no snapshot taken");
+    const reverted = await store.revert("run", { hostIds: ["my-laptop"] });
+    assert.deepEqual([reverted.refused, reverted.restored.length], [false, 1]);
+    assert.deepEqual([...await store.readRefillHold("my-laptop")], ["2026-09-18"]);
+    // A manual run that changes nothing still ends the hold; a scheduled one is held off.
+    assert.equal((await store.ingest(coldRun("scheduled-2026-09-18", usage({ cost: 1 })), { scheduled: true })).skipped, "refill-hold");
+    assert.equal((await store.ingest(coldRun("manual", usage({ cost: 1 })))).skipped, "unchanged");
+    assert.deepEqual([...await store.readRefillHold("my-laptop")], []);
+  });
+});
+
+test("a cold run with nothing new still writes an empty date and finishes an interrupted write", async () => {
+  await withStore(async (store, root) => {
+    assert.equal((await store.ingest(coldRun("idle", { daily: [] }))).written, true, "an idle date is stored");
+    assert.equal((await store.ingest(coldRun("idle-again", { daily: [] }))).skipped, "unchanged");
+    await store.ingest(coldRun("run", usage({ cost: 1 })));
+    const pending = join(root, "my-laptop", "2026", "09", "18", ".pending");
+    await writeFile(pending, JSON.stringify({ kind: "ingest", runId: "run", generatedAt: "2026-09-18T11:00:00.000Z", category: "cold" }));
+    assert.equal((await store.ingest(coldRun("run", usage({ cost: 1 })))).written, true);
+    await assert.rejects(readFile(pending), /ENOENT/);
+  });
+});
+
+test("a cold run adds no empty file for a tool it reports with no rows", async () => {
+  await withStore(async (store, root) => {
+    await store.ingest(coldRun("run", { daily: [{ date: "2026-09-18", agent: "codex", modelBreakdowns: [] }] }));
+    assert.deepEqual((await readdir(join(root, "my-laptop", "2026", "09", "18"))).filter((name) => name === "codex.json"), []);
+  });
+});
+
+test("forceReplace replaces the whole tool set, leaves other files alone, and can be reverted", async () => {
+  await withStore(async (store, root) => {
+    const directory = join(root, "my-laptop", "2026", "09", "18");
+    await store.ingest(coldRun("old", usage({ cost: 5 }, { tool: "claude", cost: 2 }), { generatedAt: "2026-09-18T10:00:00.000Z" }));
+    await writeFile(join(directory, "notes.json"), "{}");
+    const usageBefore = await stored(store);
+    const result = await store.ingest(coldRun("fix", usage({ input: 50, cost: 2 })), { forceReplace: true });
+    assert.deepEqual(decisionsOf(result), [["claude", "model-a", "tool-missing", "dropped", null], ["codex", "model-a", "tokens-decreased", "adopted", null]]);
+    assert.deepEqual(await stored(store), [["codex", "model-a", 50, 10, 2, false]]);
+    assert.deepEqual((await readdir(directory)).filter((name) => !name.startsWith("raw")).sort(), ["codex.json", "notes.json"]);
+    const reverted = await store.revert("fix", { hostIds: ["my-laptop"] });
+    assert.deepEqual([reverted.refused, reverted.restored.length], [false, 1]);
+    assert.deepEqual(await stored(store), usageBefore);
+  });
+});
+
+test("a kept row names its raw file, keeps an older archive name across merges, and keeps it from pruning", async () => {
+  await withTickingStore(async (store, directory) => {
+    await store.ingest(coldRun("first", usage({ cost: 5 }, { model: "model-b", cost: 2 })));
+    await store.ingest(coldRun("second", usage({ output: 20, cost: 6 })));
+    let file = JSON.parse(await readFile(join(directory, "codex.json"), "utf8"));
+    const [archive] = await rawArchives(directory);
+    assert.ok(archive, "first's raw.json is archived for its kept row");
+    assert.equal(file.runId, "second");
+    assert.equal(file.rawFile, "raw.json");
+    assert.deepEqual(file.records.map((record: Record<string, unknown>) => [record.model, record.runId, record.rawFile]), [
+      ["model-a", undefined, undefined],
+      ["model-b", "first", archive],
+    ]);
+    // Older unreferenced archives, more than pruning keeps.
+    for (let day = 1; day <= 5; day += 1) await writeFile(join(directory, `raw.2020-01-0${day}T00-00-00-000Z.json`), "{}");
+    await store.ingest(coldRun("third", usage({ output: 30, cost: 7 })));
+    file = JSON.parse(await readFile(join(directory, "codex.json"), "utf8"));
+    assert.deepEqual(file.records[1].rawFile, archive, "the row keeps its archive name");
+    assert.ok((await rawArchives(directory)).includes(archive), "a row's archive survives pruning");
+    assert.equal((await rawArchives(directory)).length, 4);
+    // The API never sees the provenance fields.
+    for (const record of await store.readRecords("my-laptop", "2026-09-18", "2026-09-18")) {
+      for (const field of ["runId", "generatedAt", "pricingMode", "rawFile"]) assert.equal(field in record, false, field);
+    }
+    for (const normalized of await store.readNormalizedAll("2026-09-18", "2026-09-18")) {
+      for (const record of normalized.records) assert.equal("rawFile" in record, false);
+    }
   });
 });

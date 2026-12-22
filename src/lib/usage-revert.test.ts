@@ -25,8 +25,13 @@ async function withStore(run: (store: FilesystemUsageStore, root: string, logs: 
   }
 }
 
+/**
+ * Each row has more output tokens than the one before, so a cold run always replaces what an earlier fixture stored:
+ * these tests are about snapshots, not the merge, which keeps a stored row when only its cost changes.
+ */
+let outputTokens = 2;
 function row(agent: string, cost: number, date = DATE) {
-  return { date, agent, modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: 2, cost }] };
+  return { date, agent, modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: outputTokens++, cost }] };
 }
 
 function cold(runId: string, agents: Array<[string, number]>, overrides: Partial<RawUsageContainer> = {}): RawUsageContainer {
@@ -274,8 +279,9 @@ test("the captured identity in raw.json is not enough when another write replace
     await store.ingest(a);
     await store.ingest(cold("b", [["codex", 2]], { generatedAt: "2026-09-17T01:00:00.000Z" }));
     await store.ingest(cold("c", [["codex", 3], ["claude", 4]], { generatedAt: "2026-09-17T02:00:00.000Z" }));
-    // A redelivery of run a puts a's identity back in raw.json, which is what b captured, beside files b never saw.
-    await store.ingest(a);
+    // A redelivery of run a puts a's identity back in raw.json, which is what b captured, beside files b never saw. It
+    // has more tokens, so the merge writes it.
+    await store.ingest(cold("a", [["codex", 1]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
     assert.equal((await readJsonFile(join(dayDir(root), "raw.json"))).runId, "a");
     const state = await folder(dayDir(root));
     const result = await store.revert("b", { hostIds: [HOST] });
@@ -2747,8 +2753,9 @@ for (const kind of ["ingest", "abandoned"] as const) {
   test(`an abandon before the captured ${kind} marker is back leaves a marker, so another run's revert finds the mix`, async (t) => {
     await withStore(async (store, root) => {
       await store.ingest(cold("old", [["codex", 1], ["claude", 2]], { generatedAt: "2026-09-17T00:00:00.000Z" }));
-      // Something stopped partway: one tool file is not old's, raw.json is, and only the marker says so.
-      await writeFile(join(dayDir(root), "codex.json"), "{}\n");
+      // Something stopped partway: one tool file is not old's, raw.json is, and only the marker says so. It is a valid
+      // tool file, since the run's cold merge reads it.
+      await writeFile(join(dayDir(root), "codex.json"), `${JSON.stringify({ hostId: HOST, date: DATE, toolId: "codex", records: [] })}\n`);
       await writeFile(join(dayDir(root), ".pending"), JSON.stringify(kind === "ingest" ? { kind, runId: "crashed", generatedAt: "2026-09-17T05:00:00.000Z", category: "cold" } : { kind, runId: "other" }));
       const captured = await folder(dayDir(root));
       await store.ingest(cold("run", [["codex", 5], ["claude", 6]]));

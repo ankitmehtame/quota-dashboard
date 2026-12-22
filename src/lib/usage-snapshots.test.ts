@@ -22,8 +22,13 @@ async function withStore(run: (store: FilesystemUsageStore, root: string, logs: 
   }
 }
 
+/**
+ * Each row has more output tokens than the one before, so a cold run always replaces what an earlier fixture stored:
+ * these tests are about snapshots, not the merge, which keeps a stored row when only its cost changes.
+ */
+let outputTokens = 2;
 function row(agent: string, cost: number, date = DATE) {
-  return { date, agent, modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: 2, cost }] };
+  return { date, agent, modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: outputTokens++, cost }] };
 }
 
 function cold(runId: string, agents: Array<[string, number]>, overrides: Partial<RawUsageContainer> = {}): RawUsageContainer {
@@ -260,8 +265,9 @@ test("the run that wrote the captured state writing it again since counts as ano
     const y = cold("y", [["codex", 1], ["opencode", 1]]);
     await store.ingest(y);
     await store.ingest(cold("x", [["codex", 2], ["opencode", 2], ["claude", 2]], { generatedAt: "2026-09-18T10:30:00.000Z" }));
-    // y is redelivered with the same identity: raw.json is the captured one again, but claude.json now names an archive.
-    await store.ingest(y);
+    // y is redelivered with the same identity (and more tokens, so the merge writes it): raw.json is the captured one
+    // again, but claude.json now names an archive.
+    await store.ingest(cold("y", [["codex", 1], ["opencode", 1]]));
     assert.deepEqual((await readJsonFile(join(dayDir(root), "raw.json"))).runId, "y");
     const archive = (await readdir(dayDir(root))).find((name) => /^raw\.\d{4}-/.test(name));
     assert.ok(archive, "y's redelivery archived x's raw.json");
@@ -349,7 +355,8 @@ test("a scheduled retry over another run's raw.json captures, even under its own
     assert.deepEqual((await readJsonFile(join(snapDir(root, "scheduled-2026-09-12", "2026-09-12"), "entry.json"))).files, ["opencode.json"]);
     // A hot marker with the same name is not the scheduled run's.
     await mkdir(dayDir(root, "2026-09-13"), { recursive: true });
-    await writeFile(join(dayDir(root, "2026-09-13"), "codex.json"), "{}");
+    // A tool file the cold run merges must be readable.
+    await writeFile(join(dayDir(root, "2026-09-13"), "codex.json"), JSON.stringify({ hostId: "my-laptop", date: "2026-09-13", toolId: "codex", records: [] }));
     await writeFile(join(dayDir(root, "2026-09-13"), ".pending"), JSON.stringify({ kind: "ingest", runId: "scheduled-2026-09-13", generatedAt: "2026-09-18T09:00:00.000Z", category: "hot" }));
     await store.ingest(cold("scheduled-2026-09-13", [["codex", 2]], { date: "2026-09-13" }), { scheduled: true });
     assert.deepEqual((await readJsonFile(join(snapDir(root, "scheduled-2026-09-13", "2026-09-13"), "entry.json"))).files, ["codex.json"]);
