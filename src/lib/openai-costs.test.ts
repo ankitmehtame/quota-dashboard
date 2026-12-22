@@ -42,6 +42,14 @@ test("API spend covers 365 days, also around a leap day", async (t) => {
   }
 });
 
+test("API spend of exactly the budget is not a float error below it", async (t) => {
+  t.after(() => mock.restoreAll());
+  assert.notEqual(12.11 + 19.99 + 17.9, 50);
+  mock.method(globalThis, "fetch", async () => Response.json({ data: [day("2026-12-01", 12.11), day("2026-12-02", 19.99), day("2026-12-03", 17.9)], has_more: false }));
+  const spend = await fetchApiSpend(config, now);
+  assert.deepEqual([spend.monthUsd, spend.pastYearUsd], [50, 50]);
+});
+
 test("API spend read across the end of a month leaves out the next month", async (t) => {
   t.after(() => mock.restoreAll());
   mock.method(globalThis, "fetch", async () => Response.json({ data: [day("2026-12-31", 5), day("2027-01-01", 7)], has_more: false }));

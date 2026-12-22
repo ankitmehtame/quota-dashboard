@@ -26,7 +26,8 @@ test("quota rerenders close active card tooltips without closing the header tool
   // Tooltips are bound before focus returns, so a focused reset chip shows its list again after the redraw.
   const body = render.slice(0, render.indexOf("function toggleQuotaRow("));
   assert.ok(body.indexOf("bindQuotaTooltips()") < body.indexOf(".focus({ preventScroll: true })"));
-  assert.match(body, /const fallback = same \? null : fallbackKey \?[^;]*;\s*const target = same \?\? fallback;/);
+  // Fallbacks are followed until one is on the page: a pill's ring may have gone with it, leaving the row's toggle.
+  assert.match(body, /for \(let key = same \? null : quotaFocusFallbackKey\(focusKey, focusRowKey\); key && !fallback; key = quotaFocusFallbackKey\(key, focusRowKey\)\) \{\s*fallback = [^;]*;\s*\}\s*const target = same \?\? fallback;/);
   // A focused control, the same one or a fallback, is scrolled wholly into the list's view when the redraw leaves it out.
   assert.match(body, /if \(target && document\.activeElement === target && quotaFocusHidden\(target, grid\)\)\s*target\.scrollIntoView\(\{ block: "nearest" \}\);/);
   // The view is below the list's sticky titles and above its fade (its scroll paddings) and below the page's top bar; a
