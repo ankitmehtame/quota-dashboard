@@ -155,3 +155,158 @@ export function diffDayUsage(stored: UsageRecord[], incoming: UsageRecord[]): Us
   }
   return entries.sort((a, b) => compareText(a.toolId, b.toolId) || compareText(a.model, b.model));
 }
+
+/**
+ * What a merge did with one tool and model: `kept` the stored rows, `adopted` the incoming ones, took the incoming
+ * tokens and the stored cost (`kept-cost`), or `dropped` the stored rows with nothing in their place.
+ */
+export type UsageMergeAction = "kept" | "adopted" | "kept-cost" | "dropped";
+
+/**
+ * Why a decision needs a second look: token kinds moved both ways (`tokens-mixed`), the adopted cost is lower although
+ * tokens went up (`cost-decreased`), or a cost was kept because the incoming row lost its pricing (`lost-pricing`).
+ */
+export type UsageMergeFlag = "tokens-mixed" | "cost-decreased" | "lost-pricing";
+
+export type UsageMergeDecision = UsageDiffKey & { label: UsageDiffLabel; action: UsageMergeAction; flag?: UsageMergeFlag };
+
+export type UsageMergeOptions = {
+  /** Only "cold" merges; any other category (hot, and the legacy "daily") takes the incoming rows as before. */
+  category: string;
+  /** Take the incoming rows as they are and drop stored tools and models the run does not have. */
+  forceReplace?: boolean;
+  /** Adopt a new cost for unchanged tokens (`price-only`). */
+  repriceHistorical?: boolean;
+  /**
+   * Tools the run reports, also with no rows (an explicit empty breakdown). A hot run replaces these; a tool with rows
+   * counts whether or not it is listed.
+   */
+  reportedTools?: ReadonlySet<string>;
+};
+
+/**
+ * A row to write: a stored row kept as it was (with any fields beyond `UsageRecord`), an incoming row, or a `kept-cost`
+ * row built from both, whose cost comes from `costFrom`, the first stored row of its tool and model.
+ */
+export type MergedUsageRow =
+  | { record: UsageRecord; source: "stored" | "incoming" }
+  | { record: UsageRecord; source: "kept-cost"; costFrom: UsageRecord };
+
+export type MergedToolUsage = {
+  /** The tool's rows after the merge, in tool and model order. Empty when every stored row was dropped. */
+  rows: MergedUsageRow[];
+  /** False when every row is a stored row kept as it was. */
+  changed: boolean;
+};
+
+export type UsageMergeResult = {
+  tools: Map<string, MergedToolUsage>;
+  decisions: UsageMergeDecision[];
+  /** False when the merge keeps everything stored: writing it would change nothing. */
+  changed: boolean;
+};
+
+/**
+ * A stored row written before `missingPricing` existed, at $0 with tokens, was most likely unpriced: ccusage had no
+ * price for it. Read as priced, a new price for it would count as `price-only` and be refused.
+ */
+function isLegacyUnpriced(record: UsageRecord): boolean {
+  return !Object.hasOwn(record, "missingPricing") && record.costUsd === 0 && TOKEN_FIELDS.some((field) => record[field] > 0);
+}
+
+function groupByKey(records: UsageRecord[]): Map<string, UsageRecord[]> {
+  const groups = new Map<string, UsageRecord[]>();
+  for (const record of records) {
+    const key = recordKey(record);
+    groups.set(key, [...(groups.get(key) ?? []), record]);
+  }
+  return groups;
+}
+
+type MergeRule = { action: Exclude<UsageMergeAction, "dropped">; flag?: UsageMergeFlag } | { action: "dropped" };
+
+function tokensIncreased(stored: UsageRecord, incoming: UsageRecord): boolean {
+  return TOKEN_FIELDS.some((field) => incoming[field] > stored[field]);
+}
+
+function coldRule(entry: UsageDiffEntry, options: UsageMergeOptions): MergeRule {
+  switch (entry.label) {
+    case "identical":
+    case "tokens-decreased":
+    case "model-missing":
+    case "tool-missing":
+      return { action: "kept" };
+    case "tokens-mixed":
+      return { action: "kept", flag: "tokens-mixed" };
+    case "priced-to-unpriced":
+      return tokensIncreased(entry.stored, entry.incoming) ? { action: "kept-cost", flag: "lost-pricing" } : { action: "kept" };
+    case "unpriced-to-priced":
+    case "model-added":
+    case "tool-added":
+      return { action: "adopted" };
+    case "price-only":
+      return options.repriceHistorical ? { action: "adopted" } : { action: "kept" };
+    case "tokens-increased":
+      return entry.incoming.costUsd < entry.stored.costUsd && !costsEqual(entry.incoming.costUsd, entry.stored.costUsd)
+        ? { action: "adopted", flag: "cost-decreased" }
+        : { action: "adopted" };
+  }
+}
+
+/** A hot run replaces each tool it reports, as before, and leaves the tools it does not report alone. */
+function hotRule(entry: UsageDiffEntry, options: UsageMergeOptions): MergeRule {
+  switch (entry.label) {
+    case "tool-missing":
+      return options.reportedTools?.has(entry.toolId) ? { action: "dropped" } : { action: "kept" };
+    case "model-missing":
+      return { action: "dropped" };
+    case "priced-to-unpriced":
+      return tokensIncreased(entry.stored, entry.incoming) ? { action: "kept-cost", flag: "lost-pricing" } : { action: "kept" };
+    default:
+      return { action: "adopted" };
+  }
+}
+
+/**
+ * Merge one host's date: the stored rows (from the tool files, as written, so fields beyond `UsageRecord` and an absent
+ * `missingPricing` survive a kept row) with an incoming run's rows. Cold runs keep stored data that the run would make
+ * worse; see #138 for the rules. Any run keeps a stored cost that the incoming row loses with its pricing.
+ */
+export function mergeDayUsage(stored: UsageRecord[], incoming: UsageRecord[], options: UsageMergeOptions): UsageMergeResult {
+  const storedByKey = groupByKey(stored);
+  const incomingByKey = groupByKey(incoming);
+  // Only the classifier sees the legacy $0 rows as unpriced. A kept row is written back as it was.
+  const classified = stored.map((record) => isLegacyUnpriced(record) ? { ...record, missingPricing: true } : record);
+  const tools = new Map<string, MergedToolUsage>();
+  const decisions: UsageMergeDecision[] = [];
+  for (const entry of diffDayUsage(classified, incoming)) {
+    const { toolId, model, label } = entry;
+    let rule: MergeRule = options.forceReplace
+      ? (entry.incoming ? { action: "adopted" } : { action: "dropped" })
+      : options.category === "cold" ? coldRule(entry, options) : hotRule(entry, options);
+    // The label alone misses some lost prices: token decreases are labelled first, and a partly priced row can drop
+    // to $0 while its tokens rise. A forced replace takes the run as it is.
+    if (!options.forceReplace && entry.stored && entry.incoming && rule.action === "adopted" && entry.incoming.missingPricing
+      && entry.incoming.costUsd < entry.stored.costUsd && !costsEqual(entry.incoming.costUsd, entry.stored.costUsd)) {
+      rule = { action: "kept-cost", flag: "lost-pricing" };
+    }
+    const key = JSON.stringify([toolId, model]);
+    let rows: MergedUsageRow[];
+    if (rule.action === "kept") rows = storedByKey.get(key)!.map((record) => ({ record, source: "stored" }));
+    else if (rule.action === "adopted") rows = incomingByKey.get(key)!.map((record) => ({ record, source: "incoming" }));
+    else if (rule.action === "dropped") rows = [];
+    else {
+      // The incoming tokens with the higher of the two costs. It is a lower bound: the incoming row misses pricing, so
+      // the row does too, and a later run that prices it can still replace the cost (`unpriced-to-priced`).
+      const { stored: before, incoming: after } = entry as Extract<UsageDiffEntry, { stored: UsageRecord; incoming: UsageRecord }>;
+      const record = { ...after, costUsd: Math.max(before.costUsd, after.costUsd), missingPricing: true };
+      rows = [{ record, source: "kept-cost", costFrom: storedByKey.get(key)![0] }];
+    }
+    const tool = tools.get(toolId) ?? { rows: [], changed: false };
+    tool.rows.push(...rows);
+    tool.changed ||= rule.action !== "kept";
+    tools.set(toolId, tool);
+    decisions.push({ toolId, model, label, action: rule.action, ...("flag" in rule && rule.flag ? { flag: rule.flag } : {}) });
+  }
+  return { tools, decisions, changed: [...tools.values()].some((tool) => tool.changed) };
+}

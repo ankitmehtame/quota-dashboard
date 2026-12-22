@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { aggregateByModel, costsEqual, diffDayUsage } from "./usage-merge.js";
+import { aggregateByModel, costsEqual, diffDayUsage, mergeDayUsage, type UsageMergeOptions } from "./usage-merge.js";
 import { normalizeUsageToolId } from "./usage-source-id.js";
 import type { UsageRecord } from "./usage.js";
 
@@ -168,4 +168,133 @@ test("rejects duplicate rows whose sum is too large to be finite", () => {
     const huge = row({ [field]: Number.MAX_VALUE });
     assert.throws(() => aggregateByModel([huge, huge]), new RegExp(`Invalid ${field}`));
   }
+});
+
+const cold: UsageMergeOptions = { category: "cold" };
+const hot: UsageMergeOptions = { category: "hot" };
+const merged = (stored: UsageRecord[], incoming: UsageRecord[], options: UsageMergeOptions) => {
+  const result = mergeDayUsage(stored, incoming, options);
+  return {
+    changed: result.changed,
+    decisions: result.decisions.map((decision) => [decision.toolId, decision.model, decision.label, decision.action, decision.flag ?? null]),
+    rows: [...result.tools].flatMap(([, tool]) => tool.rows.map((item) => ({ ...item.record, source: item.source }))) as Array<UsageRecord & { source: string }>,
+  };
+};
+const decide = (stored: Partial<UsageRecord>, incoming: Partial<UsageRecord>, options: UsageMergeOptions = cold) => {
+  const { decisions, rows } = merged([row(stored)], [row(incoming)], options);
+  assert.equal(decisions.length, 1);
+  return { action: decisions[0][3], flag: decisions[0][4], rows };
+};
+
+test("cold merge keeps stored rows the run would make worse", () => {
+  assert.deepEqual(decide({}, {}), { action: "kept", flag: null, rows: [{ ...row(), source: "stored" }] });
+  assert.equal(decide({}, { inputTokens: 1 }).action, "kept", "tokens-decreased");
+  assert.deepEqual(decide({}, { inputTokens: 90, cachedInputTokens: 60 }).flag, "tokens-mixed");
+  assert.equal(decide({}, { inputTokens: 90, cachedInputTokens: 60 }).action, "kept");
+  assert.deepEqual(merged([row(), row({ model: "model-b" })], [row()], cold).decisions[1], ["claude", "model-b", "model-missing", "kept", null]);
+  assert.deepEqual(merged([row()], [], cold), { changed: false, decisions: [["claude", "model-a", "tool-missing", "kept", null]], rows: [{ ...row(), source: "stored" }] });
+});
+
+test("cold merge keeps a stored price unless re-pricing is asked for", () => {
+  assert.equal(decide({}, { costUsd: 0.5 }).action, "kept");
+  assert.equal(decide({}, { costUsd: 2 }).action, "kept");
+  assert.deepEqual(decide({}, { costUsd: 0.5 }, { ...cold, repriceHistorical: true }), { action: "adopted", flag: null, rows: [{ ...row({ costUsd: 0.5 }), source: "incoming" }] });
+});
+
+test("cold merge adopts new prices, more tokens and new tools and models", () => {
+  assert.equal(decide({ missingPricing: true, costUsd: 0 }, {}).action, "adopted");
+  assert.deepEqual(decide({}, { outputTokens: 20, costUsd: 2 }), { action: "adopted", flag: null, rows: [{ ...row({ outputTokens: 20, costUsd: 2 }), source: "incoming" }] });
+  assert.deepEqual(decide({}, { outputTokens: 20, costUsd: 0.5 }).flag, "cost-decreased");
+  assert.deepEqual(merged([row()], [row(), row({ model: "model-b" }), row({ provider: "opencode" })], cold).decisions, [
+    ["claude", "model-a", "identical", "kept", null],
+    ["claude", "model-b", "model-added", "adopted", null],
+    ["opencode", "model-a", "tool-added", "adopted", null],
+  ]);
+});
+
+test("priced to unpriced keeps the stored cost, hot or cold, and takes more tokens", () => {
+  for (const options of [cold, hot]) {
+    assert.deepEqual(decide({}, { missingPricing: true, costUsd: 0 }, options), { action: "kept", flag: null, rows: [{ ...row(), source: "stored" }] });
+    const more = decide({}, { missingPricing: true, costUsd: 0, outputTokens: 20 }, options);
+    assert.equal(more.action, "kept-cost");
+    assert.equal(more.flag, "lost-pricing");
+    // Unpriced, so a run that prices the extra tokens later adopts its cost.
+    assert.deepEqual(more.rows, [{ ...row({ outputTokens: 20, costUsd: 1, missingPricing: true }), source: "kept-cost" }]);
+    // A partly priced incoming row that costs more than the stored one keeps its own cost.
+    assert.equal(decide({}, { missingPricing: true, costUsd: 3, outputTokens: 20 }, options).rows[0].costUsd, 3);
+  }
+  const stored = { ...row(), runId: "old" } as UsageRecord;
+  const [kept] = mergeDayUsage([stored], [row({ missingPricing: true, costUsd: 0, outputTokens: 20 })], cold).tools.get("claude")!.rows;
+  assert.equal(kept.source === "kept-cost" && kept.costFrom, stored, "the cost's stored row comes along for its provenance");
+});
+
+test("a lost price keeps the stored cost whatever the label", () => {
+  // Hot: pricing lost and some tokens dropped, labelled tokens-decreased.
+  const dropped = decide({}, { missingPricing: true, costUsd: 0, inputTokens: 90 }, hot);
+  assert.deepEqual([dropped.action, dropped.flag], ["kept-cost", "lost-pricing"]);
+  assert.deepEqual(dropped.rows, [{ ...row({ inputTokens: 90, costUsd: 1, missingPricing: true }), source: "kept-cost" }]);
+  // A partly priced row that drops from $1 to $0 while its tokens rise, labelled tokens-increased.
+  for (const options of [cold, hot]) {
+    const partly = decide({ missingPricing: true }, { missingPricing: true, costUsd: 0, outputTokens: 20 }, options);
+    assert.deepEqual([partly.action, partly.flag], ["kept-cost", "lost-pricing"]);
+    assert.equal(partly.rows[0].costUsd, 1);
+  }
+  // A cheaper row that is still priced is the run's to set on a hot ingest.
+  assert.equal(decide({}, { costUsd: 0.5, inputTokens: 90 }, hot).action, "adopted");
+});
+
+test("an old $0 row without missingPricing takes a new price; an explicit false does not", () => {
+  const { missingPricing: _missingPricing, ...legacy } = row({ costUsd: 0 });
+  const result = merged([legacy as UsageRecord], [row()], cold);
+  assert.deepEqual(result.decisions, [["claude", "model-a", "unpriced-to-priced", "adopted", null]]);
+  assert.deepEqual(decide({ costUsd: 0, missingPricing: false }, {}).action, "kept");
+  // Kept as it is, field still absent.
+  const kept = mergeDayUsage([legacy as UsageRecord], [{ ...row(), missingPricing: true, costUsd: 0 }], cold);
+  assert.equal(kept.changed, false);
+  assert.equal(Object.hasOwn(kept.tools.get("claude")!.rows[0].record, "missingPricing"), false);
+  // No tokens: nothing to price.
+  const { missingPricing: _flag, ...empty } = row({ costUsd: 0, inputTokens: 0, cachedInputTokens: 0, cacheCreationTokens: 0, outputTokens: 0, reasoningTokens: 0 });
+  assert.equal(merged([empty as UsageRecord], [row({ costUsd: 0, inputTokens: 0, cachedInputTokens: 0, cacheCreationTokens: 0, outputTokens: 0, reasoningTokens: 0 })], cold).decisions[0][2], "identical");
+});
+
+test("hot merge takes the run for every tool it reports and keeps the others", () => {
+  const result = merged([row(), row({ model: "model-b" }), row({ provider: "opencode" })], [row({ inputTokens: 1, costUsd: 0.1 })], hot);
+  assert.deepEqual(result.decisions, [
+    ["claude", "model-a", "tokens-decreased", "adopted", null],
+    ["claude", "model-b", "model-missing", "dropped", null],
+    ["opencode", "model-a", "tool-missing", "kept", null],
+  ]);
+  assert.equal(result.changed, true);
+  // A tool reported with an empty breakdown is replaced on a hot run and kept on a cold one.
+  const reportedTools = new Set(["claude"]);
+  assert.deepEqual(merged([row()], [], { ...hot, reportedTools }).decisions, [["claude", "model-a", "tool-missing", "dropped", null]]);
+  assert.deepEqual(merged([row()], [], { ...cold, reportedTools }).decisions, [["claude", "model-a", "tool-missing", "kept", null]]);
+});
+
+test("forceReplace takes the run as it is and drops what it does not have", () => {
+  const result = merged([row(), row({ provider: "opencode" })], [row({ missingPricing: true, costUsd: 0, inputTokens: 1 })], { ...cold, forceReplace: true });
+  assert.deepEqual(result.decisions, [
+    ["claude", "model-a", "tokens-decreased", "adopted", null],
+    ["opencode", "model-a", "tool-missing", "dropped", null],
+  ]);
+  assert.deepEqual(result.rows, [{ ...row({ missingPricing: true, costUsd: 0, inputTokens: 1 }), source: "incoming" }]);
+  assert.deepEqual(mergeDayUsage([row({ provider: "opencode" })], [], { ...cold, forceReplace: true }).tools.get("opencode"), { rows: [], changed: true });
+});
+
+test("kept and adopted rows are written as they came, duplicates and extra fields included", () => {
+  const withProvenance = { ...row({ costUsd: 0.5, inputTokens: 50 }), rawFile: "raw.2026-01-01T00-00-00-000Z.json", runId: "old" } as UsageRecord;
+  const result = mergeDayUsage([withProvenance, withProvenance], [row({ inputTokens: 1 })], cold);
+  assert.equal(result.changed, false);
+  assert.deepEqual(result.tools.get("claude")!.rows.map((item) => item.record), [withProvenance, withProvenance]);
+  const half = row({ inputTokens: 101 });
+  assert.deepEqual(mergeDayUsage([row()], [half, half], cold).tools.get("claude")!.rows.map((item) => item.record), [half, half]);
+});
+
+test("a merge that keeps everything is unchanged", () => {
+  assert.equal(mergeDayUsage([], [], cold).changed, false);
+  assert.equal(mergeDayUsage([row()], [row({ costUsd: 0.5 })], cold).changed, false);
+  assert.equal(mergeDayUsage([row()], [row({ costUsd: 0.5 })], { ...cold, repriceHistorical: true }).changed, true);
+  const tools = mergeDayUsage([row(), row({ provider: "opencode" })], [row(), row({ provider: "opencode", outputTokens: 11 })], cold).tools;
+  assert.equal(tools.get("claude")!.changed, false);
+  assert.equal(tools.get("opencode")!.changed, true);
 });
