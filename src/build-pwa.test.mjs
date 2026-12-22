@@ -18,14 +18,14 @@ test("PWA builds produce valid, stable PNG URLs and change them when the SVG cha
   const template = await readFile(new URL("./public/manifest.webmanifest", import.meta.url), "utf8");
   await writeFile(join(source, "manifest.webmanifest"), template);
 
-  async function build(name, { svg = original, version = "1.2.0", app = "app", styles = "styles", page = PAGE } = {}) {
+  async function build(name, { svg = original, version = "1.2.0", app = "app", styles = "styles", page = PAGE, code = "" } = {}) {
     const output = join(root, name);
     await mkdir(output);
     await writeFile(join(source, "icon.svg"), svg);
     await writeFile(join(output, "app.js"), app);
     await writeFile(join(output, "styles.css"), styles);
     await writeFile(join(output, "index.html"), page);
-    await writeFile(join(output, "sw.js"), 'const CACHE = "quota-dashboard-shell-v3-__SHELL_REVISION__"; const SHELL = ["/styles.css?v=__STYLES_REVISION__", "/app.js?v=__APP_REVISION__", "__PWA_ICON_PATHS__"];');
+    await writeFile(join(output, "sw.js"), 'const CACHE = "quota-dashboard-shell-v3-__SHELL_REVISION__"; const SHELL = ["/styles.css?v=__STYLES_REVISION__", "/app.js?v=__APP_REVISION__", "__PWA_ICON_PATHS__"];' + code);
     await buildPwa(source, output, version);
     const manifest = JSON.parse(await readFile(join(output, "manifest.webmanifest"), "utf8"));
     const worker = await readFile(join(output, "sw.js"), "utf8");
@@ -72,6 +72,8 @@ test("PWA builds produce valid, stable PNG URLs and change them when the SVG cha
   assert.equal(edited.addresses.styles, first.addresses.styles);
   assert.notEqual(edited.cache, first.cache);
   assert.notEqual((await build("page", { page: `${PAGE}<p>` })).cache, first.cache);
+
+  assert.notEqual((await build("worker", { code: "// edited" })).cache, first.cache);
 
   const development = await build("development", { version: "1.2.0-dev.3+gba87213" });
   assert.match(development.addresses.app, /^\/app\.js\?v=1\.2\.0-dev\.3\.gba87213-[a-f0-9]{16}$/);

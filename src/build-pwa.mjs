@@ -45,9 +45,11 @@ export async function buildPwa(source, output, version) {
   await writeFile(pagePath, page);
 
   // The page holds the script and style addresses, and the manifest holds the PNG ones, so this covers those files too.
-  const shell = `${release}-${digest(page, JSON.stringify(manifest), svg)}`;
+  // The worker is included so that a changed worker never writes to the cache the current one is using.
   const workerPath = join(output, "sw.js");
-  await writeFile(workerPath, fill("sw.js", await readFile(workerPath, "utf8"), {
+  const worker = await readFile(workerPath, "utf8");
+  const shell = `${release}-${digest(page, JSON.stringify(manifest), svg, worker)}`;
+  await writeFile(workerPath, fill("sw.js", worker, {
     ...assets,
     __SHELL_REVISION__: shell,
     '"__PWA_ICON_PATHS__"': icons.map(({ src }) => JSON.stringify(src)).join(", "),
