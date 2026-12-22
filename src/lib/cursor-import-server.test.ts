@@ -104,6 +104,8 @@ test("imports Cursor rows from an xAI usage CSV, prices them with ccusage and me
   };
   try {
     const server = await launch("controller");
+    const lastEventTime = async (base: string) => (await (await fetch(`${base}/providers`)).json() as any).cursorLastEventTime;
+    assert.equal(await lastEventTime(server.base), null);
     const today = new Intl.DateTimeFormat("en-CA", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
     const time = new Date(`${today}T04:00:00.000Z`).toISOString();
     const later = new Date(`${today}T05:00:00.000Z`).toISOString();
@@ -164,6 +166,8 @@ test("imports Cursor rows from an xAI usage CSV, prices them with ccusage and me
     // Disabling the source hides imported rows.
     await fetch(`${server.base}/usage-sources/cursor/enabled`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ enabled: false }) });
     assert.equal((await server.usage()).status, "disabled");
+    // The export link still knows the last imported row.
+    assert.equal(await lastEventTime(server.base), later);
     await fetch(`${server.base}/usage-sources/cursor/enabled`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ enabled: true }) });
     await stop(server.child);
 
@@ -189,6 +193,12 @@ test("imports Cursor rows from an xAI usage CSV, prices them with ccusage and me
     const today2 = await other.usage();
     assert.ok(!today2.records.some((record: { hostId: string }) => record.hostId === "controller"));
     assert.ok(today2.hosts.some((host: { hostId: string; severity: unknown }) => host.hostId === "controller" && host.severity === null), JSON.stringify(today2.hosts));
+
+    // An unreadable file leaves Settings working without a last imported date.
+    await stop(other.child);
+    await writeFile(join(root, "data", "cursor-usage", `${later.slice(0, 7)}.json`), "{broken");
+    const damaged = await launch("controller");
+    assert.equal(await lastEventTime(damaged.base), null);
   } finally {
     await Promise.all(children.map(stop));
     await rm(root, { recursive: true, force: true });

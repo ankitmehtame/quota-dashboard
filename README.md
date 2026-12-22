@@ -619,13 +619,19 @@ reach the browser.
 
 ccusage does not read Cursor, so Cursor usage comes from the CSV that the xAI
 dashboard exports (`personal-unified-usage-<date>.csv`). Upload it in
-Settings → Usage → Import Cursor usage, or post it directly:
+Settings → Usage → Import Grok usage, or post it directly:
 
 ```sh
 curl -X POST -H 'Content-Type: text/csv' --data-binary @personal-unified-usage.csv \
   'http://127.0.0.1:4173/api/v1/usage/import?hostId=my-laptop'
 ```
 
+- **Export CSV from Grok**, before the Import usage button, opens Grok's export in a new
+  tab. It uses your browser's own grok.com sign-in; the dashboard never sees it. The
+  range runs from the day of the last imported Cursor row on any machine through today,
+  in UTC days, and covers at most the latest 31 days: after a longer gap, export the
+  older days from the xAI dashboard. Before the first import it covers the last 30 days.
+  The export URL is undocumented and may change.
 - Only rows with `Product` = `cursor` are imported. `grok-build` rows are skipped
   because ccusage's Grok Build collector already counts them. Other products are
   skipped too, and the response counts every skipped row by product.

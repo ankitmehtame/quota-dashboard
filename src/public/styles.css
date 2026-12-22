@@ -410,8 +410,8 @@ body { font-size: 14px; font-variant-numeric: tabular-nums; }
 .brand { font-size: 18px; letter-spacing: -.025em; }
 .brand-slash { color: var(--muted); }
 .brand-mark span { background: var(--action); }
-.refresh-button, .settings-button { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 40px; padding: 8px 13px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: var(--text); font: 500 14px var(--sans); }
-.refresh-button:hover, .settings-button:hover { background: var(--surface); border-color: var(--action); color: var(--text); }
+.refresh-button, .settings-button, .import-submit { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 40px; padding: 8px 13px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: var(--text); font: 500 14px var(--sans); }
+.refresh-button:hover, .settings-button:hover, .import-submit:hover { background: var(--surface); border-color: var(--action); color: var(--text); }
 .visually-hidden { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 .topbar-summary { flex: 1 1 auto; min-width: 0; margin: 0; color: var(--muted); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .quota-panel { padding-top: 20px; }
@@ -630,6 +630,11 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
 .import-file-name { font: 13px var(--sans); overflow-wrap: anywhere; }
 .import-file-meta, .import-hint { color: var(--faint); font: 12px var(--sans); text-transform: none; letter-spacing: 0; }
 .cold-field .import-drop input[type="file"] { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; padding: 0; border: 0; }
+.import-actions { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px 24px; }
+.import-submit { margin-left: auto; }
+.import-export { display: grid; gap: 2px; }
+.import-export .text-button { min-height: 0; padding: 8px 0 0; text-decoration: none; }
+.import-export .text-button:hover { text-decoration: underline; }
 .import-result { margin-top: 8px; border: 1px solid color-mix(in srgb, var(--action) 35%, var(--line)); background: color-mix(in srgb, var(--action) 7%, var(--surface)); border-radius: 6px; padding: 12px 14px; }
 .import-result[hidden] { display: none; }
 .import-result-title { color: var(--action); font-size: 13px; font-weight: 500; margin-bottom: 8px; }

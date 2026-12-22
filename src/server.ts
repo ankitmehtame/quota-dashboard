@@ -1025,6 +1025,12 @@ async function rawBody(request: import("node:http").IncomingMessage, limit: numb
   return (await rawBytes(request, limit)).toString("utf8");
 }
 
+/** Newest imported Cursor row, for the export link in Settings. An unreadable file must not break Settings. */
+async function cursorLastEventTime(): Promise<string | null> {
+  try { return await cursorUsageStore.latestEventTime(); }
+  catch { dailyLogger.log("[import] [cursor] last imported date could not be read"); return null; }
+}
+
 async function knownHostIds(): Promise<Set<string>> {
   return new Set([localHostId, ...await usageStore.listHostIds(), ...remoteHosts.hostIds(), ...await cursorUsageStore.hostIds()]);
 }
@@ -1474,7 +1480,7 @@ async function handleApi(request: import("node:http").IncomingMessage, response:
   }
   if (request.method === "GET" && url.pathname === "/api/v1/providers") {
     const statuses = Object.fromEntries(await Promise.all(config.providerOrder.map(async (id) => [id, providerStatus({ id, config: config.providers[id], result: { configured: await configuredStatus(id, config.providers[id].enabled) } })])));
-    return json(response, 200, { version: buildInfo.version, apiVersion: 1, providerOrder: config.providerOrder, providers: statuses, usageSources: config.usageSources, usageSourceLabels: (await openRouterUsageLabels()).labels, remoteTriggerPort: remoteLocalTriggerPort });
+    return json(response, 200, { version: buildInfo.version, apiVersion: 1, providerOrder: config.providerOrder, providers: statuses, usageSources: config.usageSources, usageSourceLabels: (await openRouterUsageLabels()).labels, cursorLastEventTime: await cursorLastEventTime(), remoteTriggerPort: remoteLocalTriggerPort });
   }
   // Only the clock, for a page that slept: it must answer at once, unlike usage, which can wait on slow pricing.
   if (request.method === "GET" && url.pathname === "/api/v1/time") return json(response, 200, { version: buildInfo.version, apiVersion: 1, serverNow: new Date().toISOString() });

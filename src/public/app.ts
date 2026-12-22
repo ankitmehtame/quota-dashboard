@@ -17,7 +17,7 @@ type UsageSourceStatus = { provider: string; status?: string; severity?: string 
 type Usage = PricingStatus & { totalCostUsd: number; totalTokens?: number; from?: string; to?: string; providers?: string[]; sources?: UsageSourceStatus[]; sourceLabels?: Record<string, string>; analyticsRefreshing?: boolean; daily?: UsageDay[]; byModel?: UsageModel[]; byProvider?: Array<PricingStatus & { provider: string; costUsd: number; totalTokens: number }>; records?: UsageRecord[]; error?: string | null; hosts?: UsageHost[] };
 type Dashboard = { version: string; providerOrder: string[]; providers: Record<string, Provider>; quotas: Record<string, { windows?: QuotaWindow[]; openrouterKeys?: OpenRouterKeyResult[]; codexAccounts?: CodexAccountResult[]; openCodeAccountUnlisted?: boolean; accountBalanceUsd?: number; sharedMonthlyUsd?: number; sharedKeys?: number; sharedFetchedAt?: string; byokWindows?: QuotaWindow[]; effectiveBudget?: OpenRouterKeyResult["effectiveBudget"]; spendingLimit?: OpenRouterKeyResult["spendingLimit"]; creditBalance?: { includedUsd: number; purchasedUsd: number | null }; planType?: string; subscriptionActiveUntil?: string | null; resetCredits?: Array<{ id: string; title: string; description?: string | null; expiresAt?: string | null }>; apiSpend?: ApiSpend; fetchedAt?: string; error?: string | null; status?: string; errorKind?: string; cooldownUntil?: number; stale?: boolean; cached?: boolean }>; usage: Usage; serverNow: string; cache?: { fetchedAt?: string } };
 type UsageResponse = { version: string; apiVersion: number; serverNow: string; timezone: string; from: string; to: string; usage: Usage };
-type ProvidersResponse = { providerOrder: string[]; providers: Record<string, Provider>; usageSources: Record<string, UsageSourceConfig>; usageSourceLabels?: Record<string, string>; remoteTriggerPort?: number };
+type ProvidersResponse = { providerOrder: string[]; providers: Record<string, Provider>; usageSources: Record<string, UsageSourceConfig>; usageSourceLabels?: Record<string, string>; cursorLastEventTime?: string | null; remoteTriggerPort?: number };
 type AppState = { days: number; range: string; modelsRange: "today" | "selected"; representation: ChartRepresentation; dashboard: Dashboard | null; hostSelections: Map<string, boolean>; sourceSelections: Map<string, boolean>; chartScrollLeft: number; serverClock?: { time: number; monotonic: number; wall: number; resyncing?: boolean }; quotaRefreshing: Set<string>; quotaRefreshed: Set<string>; quotaGridRefreshing: boolean; quotaExpanded?: string | null };
 const timeFormatStorageKey = "quota-dashboard.time-format";
 const storedTimeFormat = localStorage.getItem(timeFormatStorageKey);
@@ -3005,15 +3005,40 @@ function cursorImportSummary(result: CursorImportResult): string {
   return `<div class="import-result-title">✓ Imported ${result.cursorRows} Cursor row${result.cursorRows === 1 ? "" : "s"}${escapeHtml(range)} on ${escapeHtml(result.hostId)}</div><div class="import-stats">${stats.map(([label, value]) => `<div class="import-stat${label === "moved host" && value ? " import-warning" : ""}"><span class="import-stat-value">${value}</span><span class="import-stat-label">${label}</span></div>`).join("")}</div>${notes.length || unpriced.length ? `<ul class="import-notes">${[...notes, ...unpriced].join("")}</ul>` : ""}`;
 }
 
-function renderCursorImportSettings(usage: Usage | undefined): void {
+/**
+ * Grok's own CSV export, from the UTC day of the last imported Cursor row through today: at most the latest 31 days,
+ * or the last 30 days before the first import. UTC days, because a local date can be a day after the row's UTC date
+ * and would then skip rows.
+ */
+function cursorExport(lastEventTime: string | null | undefined, now = Date.now()): { href: string; from: string; to: string } {
+  const day = 86_400_000;
+  const today = Math.floor(now / day) * day;
+  const end = today + day;
+  const lastDay = Math.floor(Date.parse(lastEventTime || "") / day) * day;
+  const start = Number.isFinite(lastDay) ? Math.min(today, Math.max(lastDay, end - 31 * day)) : end - 30 * day;
+  const iso = (time: number) => new Date(time).toISOString();
+  const query = new URLSearchParams({ scope: "user", startTime: iso(start), endTime: iso(end) });
+  return { href: `https://grok.com/dashboard/api/dashboard/v2/export-billing-items-csv?${query}`, from: iso(start).slice(0, 10), to: iso(today).slice(0, 10) };
+}
+
+function renderCursorImportSettings(usage: Usage | undefined, lastEventTime?: string | null): void {
   const hosts = usage?.hosts || [];
   const localHost = hosts.find((host) => host.local)?.hostId || "";
   const options = (localHost ? hosts : [{ hostId: "", local: true } as UsageHost, ...hosts]).map((host) => ({ id: host.hostId, label: host.hostId ? `${host.hostId}${host.local ? " (local)" : ""}` : "Local machine" }));
   const selected = options.find((option) => option.id === localHost) ?? options[0];
   const hostOptions = options.map((host) => `<button type="button" role="menuitemradio" tabindex="-1" aria-checked="${host.id === selected.id}" class="${host.id === selected.id ? "active" : ""}" data-import-host="${escapeHtml(host.id)}">${escapeHtml(host.label)}</button>`).join("");
-  $("#usage-import-settings").innerHTML = `<p class="dialog-copy cold-copy">Upload the usage CSV exported from the xAI dashboard. Only Cursor rows are imported. Grok Build rows are skipped because ccusage already counts them. ccusage prices the rows with its own pricing and your pricingOverrides, and importing the same rows again is safe.</p><form id="cursor-import-form" class="cold-usage-form"><label class="cold-field"><span>File</span><span class="import-drop"><span class="import-drop-icon" aria-hidden="true">⇪</span><span class="import-drop-copy"><span class="import-file-name" id="import-file-name">Choose a CSV file</span><span class="import-file-meta" id="import-file-meta">xAI unified usage export, up to 10 MB</span></span><input id="import-file" type="file" accept=".csv,text/csv" required /></span></label><div class="cold-field"><span id="import-host-label">Machine</span><div class="range-menu cold-host-menu"><button class="range-menu-button" id="import-host-button" type="button" aria-labelledby="import-host-label import-host-button" aria-haspopup="menu" aria-expanded="false" aria-controls="import-host-options">${escapeHtml(selected.label)}</button><div class="range-menu-items" id="import-host-options" role="menu" aria-labelledby="import-host-label">${hostOptions}</div></div><span class="import-hint">Optional. Defaults to this machine. Rows imported before move to the machine you pick.</span></div><button class="text-button cold-submit" type="submit">Import usage</button></form><div id="import-result" class="import-result" role="status" aria-live="polite" hidden></div>`;
+  $("#usage-import-settings").innerHTML = `<p class="dialog-copy cold-copy">Upload the usage CSV exported from the xAI dashboard. Only Cursor rows are imported. Grok Build rows are skipped because ccusage already counts them. ccusage prices the rows with its own pricing and your pricingOverrides, and importing the same rows again is safe.</p><form id="cursor-import-form" class="cold-usage-form"><label class="cold-field"><span>File</span><span class="import-drop"><span class="import-drop-icon" aria-hidden="true">⇪</span><span class="import-drop-copy"><span class="import-file-name" id="import-file-name">Choose a CSV file</span><span class="import-file-meta" id="import-file-meta">xAI unified usage export, up to 10 MB</span></span><input id="import-file" type="file" accept=".csv,text/csv" required /></span></label><div class="cold-field"><span id="import-host-label">Machine</span><div class="range-menu cold-host-menu"><button class="range-menu-button" id="import-host-button" type="button" aria-labelledby="import-host-label import-host-button" aria-haspopup="menu" aria-expanded="false" aria-controls="import-host-options">${escapeHtml(selected.label)}</button><div class="range-menu-items" id="import-host-options" role="menu" aria-labelledby="import-host-label">${hostOptions}</div></div><span class="import-hint">Optional. Defaults to this machine. Rows imported before move to the machine you pick.</span></div><div class="import-actions"><span class="import-export"><a class="text-button" id="cursor-export-link" target="_blank" rel="noopener noreferrer" aria-describedby="cursor-export-range">Export CSV from Grok ↗</a><span class="import-hint" id="cursor-export-range"></span></span><button class="import-submit cold-submit" type="submit">Import usage</button></div></form><div id="import-result" class="import-result" role="status" aria-live="polite" hidden></div>`;
   const settings = $("#usage-import-settings") as HTMLElement;
   let importHost = selected.id;
+  const exportLink = $("#cursor-export-link") as HTMLAnchorElement;
+  const updateExport = () => {
+    const { href, from, to } = cursorExport(lastEventTime);
+    exportLink.href = href;
+    $("#cursor-export-range").textContent = `${from === to ? formatCalendarDay(from) : compactUsageDateRange(from, to)} (UTC)`;
+  };
+  updateExport();
+  // Settings can stay open past midnight, so bring the dates up to date before the link is followed or copied.
+  for (const name of ["pointerdown", "focus", "click"]) exportLink.addEventListener(name, updateExport);
   bindRangeMenus(settings);
   settings.querySelectorAll<HTMLButtonElement>("[data-import-host]").forEach((item) => item.addEventListener("click", () => {
     importHost = item.dataset.importHost || "";
@@ -3142,7 +3167,7 @@ async function loadSettings(): Promise<void> {
   const usageSettings = usageIds.map((id) => `<label class="setting-row"><div class="setting-copy"><div class="provider-name">${sourceIcon(id)}${escapeHtml(usageNames(id))} usage</div><div class="provider-sub">${id === "cursor" ? "Imported from the xAI usage CSV" : "Provider group from shared ccusage output"}${usageDisplaySource(id) !== id ? ` · shown as ${escapeHtml(usageNames(usageDisplaySource(id)))}` : ""}</div></div><input class="switch" type="checkbox" data-kind="usage" data-provider="${escapeHtml(id)}" ${data.usageSources?.[id]?.enabled ? "checked" : ""} aria-label="Enable ${escapeHtml(usageNames(id))} usage" /></label>`).join("");
   $("#provider-settings").innerHTML = `<p class="settings-group">Quota providers</p>${quotaSettings}<p class="settings-group">Usage sources</p>${usageSettings}`;
   renderAppearanceSettings(data, usageIds);
-  renderCursorImportSettings(state.dashboard?.usage);
+  renderCursorImportSettings(state.dashboard?.usage, data.cursorLastEventTime);
   renderColdUsageSettings(state.dashboard?.usage);
   renderDeviceSettings();
   document.querySelectorAll<HTMLButtonElement>(".order-button").forEach((button) => button.addEventListener("click", async () => { const id = button.dataset.provider || ""; const index = providerOrder.indexOf(id); const nextIndex = index + (button.dataset.orderDirection === "up" ? -1 : 1); if (index < 0 || nextIndex < 0 || nextIndex >= providerOrder.length) return; const nextOrder = [...providerOrder]; [nextOrder[index], nextOrder[nextIndex]] = [nextOrder[nextIndex], nextOrder[index]]; document.querySelectorAll<HTMLButtonElement>(".order-button").forEach((item) => { item.disabled = true; }); try { const save = await fetch("/api/v1/providers/order", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ order: nextOrder }) }); if (!save.ok) throw new Error("Provider order could not be saved"); providerOrder = nextOrder; if (state.dashboard) renderQuotas(state.dashboard); await loadSettings(); showToast("Provider order saved"); } catch (error) { showToast(error instanceof Error ? error.message : "Provider order could not be saved"); await loadSettings(); } }));

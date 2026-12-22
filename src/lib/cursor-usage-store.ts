@@ -158,6 +158,24 @@ export class CursorUsageStore {
     return hosts.then((found) => new Set(found));
   }
 
+  private latestCache: { revision: number; time: Promise<string | null> } | null = null;
+
+  /** Time of the newest imported event on any host, or null without imports. Cached until the next import. */
+  latestEventTime(): Promise<string | null> {
+    if (this.latestCache?.revision === this.revision) return this.latestCache.time;
+    const time = (async () => {
+      // Files hold one UTC month each, so the newest one with rows decides. Moved rows can leave an empty file behind.
+      for (const month of (await this.months()).reverse()) {
+        const events = await this.readShard(month);
+        if (events.length) return events.reduce((latest, event) => event.time > latest ? event.time : latest, "");
+      }
+      return null;
+    })();
+    this.latestCache = { revision: this.revision, time };
+    time.catch(() => { if (this.latestCache?.time === time) this.latestCache = null; });
+    return time;
+  }
+
   async hasEvents(): Promise<boolean> {
     return (await this.months()).length > 0;
   }
