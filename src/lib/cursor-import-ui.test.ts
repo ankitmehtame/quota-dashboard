@@ -54,8 +54,13 @@ test("Cursor import defaults to the local machine, posts the CSV to the chosen m
   const exportEvents: Record<string, Array<(event?: unknown) => unknown>> = {};
   let onTimeout!: () => void;
   const opened: string[] = [];
+  let keys = "";
+  class FakeMouse {
+    button = 0; shiftKey = false; ctrlKey = false; preventDefault = () => {};
+    constructor(public type: string, init: object = {}) { Object.assign(this, init); }
+  }
   // Like a browser: the link opens unless a click handler prevents it.
-  const exportLink = { href: "", click() { let prevented = false; for (const callback of exportEvents.click) callback({ preventDefault() { prevented = true; } }); if (!prevented) opened.push(exportLink.href); }, addEventListener(name: string, callback: (event?: unknown) => unknown) { (exportEvents[name] ??= []).push(callback); } };
+  const exportLink = { href: "", dispatchEvent(event: FakeMouse) { let prevented = false; event.preventDefault = () => { prevented = true; }; for (const callback of exportEvents[event.type]) callback(event); if (!prevented && event.button !== 2) { opened.push(exportLink.href); keys = `${event.shiftKey ? "shift" : ""}${event.ctrlKey ? "ctrl" : ""}`; } }, click() { exportLink.dispatchEvent(new FakeMouse("click")); }, addEventListener(name: string, callback: (event?: unknown) => unknown) { (exportEvents[name] ??= []).push(callback); } };
   const exportRange = { textContent: "" };
   Object.assign(elements, { "#cursor-export-link": exportLink, "#cursor-export-range": exportRange });
   const dialog = { open: true };
@@ -72,7 +77,7 @@ test("Cursor import defaults to the local machine, posts the CSV to the chosen m
   const toasts: string[] = [];
   const response = { hostId, rows: 3, cursorRows: 2, added: 2, updated: 0, moved: 1, skipped: 1, skippedByProduct: { "grok-build": 1 }, invalid: 0, from: "2026-11-27", to: "2026-11-27", unpricedModels: [{ model: "<model>", rows: 1 }] };
   runInNewContext(`${escape}\n${dates}\n${renderer}\nrenderCursorImportSettings(usage, "2026-12-19T23:30:00.000Z");`, {
-    Date: FakeDate, URLSearchParams, document, setTimeout: (callback: () => void) => { onTimeout = callback; },
+    Date: FakeDate, URLSearchParams, document, MouseEvent: FakeMouse, window: {}, setTimeout: (callback: () => void) => { onTimeout = callback; },
     usage: { hosts: [{ hostId: "controller", local: true }, { hostId }] },
     bindRangeMenus() {}, closeRangeMenus() {}, showToast(message: string) { toasts.push(message); }, loadDashboard: async () => { reloaded++; if (dashboardFails) throw new Error("Dashboard request failed"); }, loadSettings: async () => { settingsReloaded++; result.innerHTML = ""; result.hidden = true; },
     fetch: async (url: string, options: { body: unknown; headers: Record<string, string> }) => {
@@ -151,6 +156,19 @@ test("Cursor import defaults to the local machine, posts the CSV to the chosen m
   assert.deepEqual(opened, []);
   await settle();
   assert.deepEqual(opened.splice(0), [exportUrl("2026-12-22", "2026-12-23")]);
+  // The replayed click keeps its keys, and a middle click waits too. A right click opens nothing.
+  for (const [type, init, expected] of [["click", { shiftKey: true }, "shift"], ["auxclick", { button: 1 }, "ctrl"]] as const) {
+    now += 60_000;
+    exportLink.dispatchEvent(new FakeMouse(type, init));
+    assert.deepEqual(opened, []);
+    await settle();
+    assert.deepEqual(opened.splice(0), [exportUrl("2026-12-22", "2026-12-23")]);
+    assert.equal(keys, expected);
+  }
+  now += 60_000;
+  exportLink.dispatchEvent(new FakeMouse("auxclick", { button: 2 }));
+  await settle();
+  assert.deepEqual(opened, []);
   // A server that does not answer, or fails, does not hold the link back.
   now += 60_000;
   providers = () => new Promise(() => {});

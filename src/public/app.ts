@@ -3072,14 +3072,20 @@ function renderCursorImportSettings(usage: Usage | undefined, lastEventTime?: st
   // Enter on an already focused link, or a quick tap, gets here without a recent answer: wait briefly for one, then
   // follow the link. The wait is short because browsers only allow a new tab soon after the click.
   let following = false;
-  exportLink.addEventListener("click", async (event) => {
+  const follow = async (event: MouseEvent) => {
+    if (event.button === 2) return;
     updateExport();
     if (following || Date.now() - askedAt < 5_000) return;
     event.preventDefault();
     await Promise.race([refreshCursorExport?.(), new Promise((resolve) => setTimeout(resolve, 1_000))]);
     following = true;
-    try { exportLink.click(); } finally { following = false; }
-  });
+    // Keep what the keys asked for, such as Shift for a new window. A middle click opens like Ctrl or Cmd and a click.
+    const middle = event.button === 1;
+    const replay = new MouseEvent("click", { bubbles: true, cancelable: true, view: window, shiftKey: event.shiftKey, altKey: event.altKey, ctrlKey: event.ctrlKey || middle, metaKey: event.metaKey || middle });
+    try { exportLink.dispatchEvent(replay); } finally { following = false; }
+  };
+  exportLink.addEventListener("click", follow);
+  exportLink.addEventListener("auxclick", follow);
   bindRangeMenus(settings);
   settings.querySelectorAll<HTMLButtonElement>("[data-import-host]").forEach((item) => item.addEventListener("click", () => {
     importHost = item.dataset.importHost || "";
