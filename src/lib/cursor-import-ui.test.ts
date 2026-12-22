@@ -12,7 +12,7 @@ const html = readFileSync(new URL("../public/index.html", import.meta.url), "utf
 const exportUrl = (from: string, end: string) => `https://grok.com/dashboard/api/dashboard/v2/export-billing-items-csv?scope=user&startTime=${from}T00%3A00%3A00.000Z&endTime=${end}T00%3A00%3A00.000Z`;
 
 test("the Grok export runs from the last imported UTC day through today, within 31 days", () => {
-  const range = (last: string | null | undefined) => runInNewContext(`${renderer}\ncursorExport(last, Date.parse("2026-12-21T15:42:00.000Z"))`, { last, URLSearchParams });
+  const range = (last: string | null | undefined) => runInNewContext(`${renderer}\ncursorExport(last, Date.parse("2026-12-21T15:42:00.000Z"))`, { last, URLSearchParams, document: { addEventListener() {} } });
   const check = (last: string | null | undefined, from: string) => assert.deepEqual({ ...range(last) }, { href: exportUrl(from, "2026-12-22"), from, to: "2026-12-21" });
   check("2026-12-19T23:30:00.000Z", "2026-12-19");
   check("2026-12-21T01:00:00.000Z", "2026-12-21");
@@ -51,12 +51,17 @@ test("Cursor import defaults to the local machine, posts the CSV to the chosen m
     "#usage-import-settings": settings, "#import-host-button": trigger, "#import-file": fileInput,
     "#import-file-name": fileName, "#import-file-meta": fileMeta, "#cursor-import-form": form, "#import-result": result,
   };
-  const exportEvents: Record<string, () => void> = {};
-  const exportLink = { href: "", addEventListener(name: string, callback: () => void) { exportEvents[name] = callback; } };
+  const exportEvents: Record<string, Array<() => void>> = {};
+  const exportLink = { href: "", addEventListener(name: string, callback: () => void) { (exportEvents[name] ??= []).push(callback); } };
   const exportRange = { textContent: "" };
   Object.assign(elements, { "#cursor-export-link": exportLink, "#cursor-export-range": exportRange });
+  const dialog = { open: true };
+  Object.assign(elements, { "#settings-dialog": dialog });
+  let onVisibility!: () => void;
+  const document = { visibilityState: "visible", addEventListener(_event: string, callback: () => void) { onVisibility = callback; } };
   let now = Date.parse("2026-12-21T23:59:00.000Z");
   class FakeDate extends Date { static now() { return now; } }
+  let providers: () => Promise<unknown> = async () => { throw new Error("offline"); };
   const requests: Array<{ url: string; body: unknown; contentType: string }> = [];
   let reloaded = 0;
   let settingsReloaded = 0;
@@ -64,10 +69,11 @@ test("Cursor import defaults to the local machine, posts the CSV to the chosen m
   const toasts: string[] = [];
   const response = { hostId, rows: 3, cursorRows: 2, added: 2, updated: 0, moved: 1, skipped: 1, skippedByProduct: { "grok-build": 1 }, invalid: 0, from: "2026-11-27", to: "2026-11-27", unpricedModels: [{ model: "<model>", rows: 1 }] };
   runInNewContext(`${escape}\n${dates}\n${renderer}\nrenderCursorImportSettings(usage, "2026-12-19T23:30:00.000Z");`, {
-    Date: FakeDate, URLSearchParams,
+    Date: FakeDate, URLSearchParams, document,
     usage: { hosts: [{ hostId: "controller", local: true }, { hostId }] },
     bindRangeMenus() {}, closeRangeMenus() {}, showToast(message: string) { toasts.push(message); }, loadDashboard: async () => { reloaded++; if (dashboardFails) throw new Error("Dashboard request failed"); }, loadSettings: async () => { settingsReloaded++; result.innerHTML = ""; result.hidden = true; },
     fetch: async (url: string, options: { body: unknown; headers: Record<string, string> }) => {
+      if (url === "/api/v1/providers") return { ok: true, json: providers };
       requests.push({ url, body: options.body, contentType: options.headers["Content-Type"] });
       return { ok: true, json: async () => response };
     },
@@ -83,9 +89,48 @@ test("Cursor import defaults to the local machine, posts the CSV to the chosen m
   now += 120_000;
   for (const name of ["pointerdown", "focus", "contextmenu", "click"]) {
     exportLink.href = "";
-    exportEvents[name]();
+    for (const callback of exportEvents[name]) callback();
     assert.equal(exportLink.href, exportUrl("2026-12-19", "2026-12-23"));
   }
+  // Rows imported in another tab or through the API move the start date without Settings being reopened.
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  await settle();
+  for (const [index, name] of ["pointerenter", "pointerdown", "focus"].entries()) {
+    const day = `2026-12-2${index}`;
+    providers = async () => ({ cursorLastEventTime: `${day}T08:00:00.000Z` });
+    for (const callback of exportEvents[name]) callback();
+    await settle();
+    assert.equal(exportLink.href, exportUrl(day, "2026-12-23"));
+  }
+  // Coming back to the page asks too, but only while Settings is open.
+  let asked = 0;
+  providers = async () => { asked++; return { cursorLastEventTime: "2026-12-21T08:00:00.000Z" }; };
+  document.visibilityState = "hidden";
+  onVisibility();
+  document.visibilityState = "visible";
+  dialog.open = false;
+  onVisibility();
+  await settle();
+  assert.equal(asked, 0);
+  dialog.open = true;
+  onVisibility();
+  await settle();
+  assert.equal(asked, 1);
+  assert.equal(exportLink.href, exportUrl("2026-12-21", "2026-12-23"));
+  // An older reply that arrives last does not undo a newer one, and a failed request keeps the dates.
+  let answerLate!: (data: unknown) => void;
+  providers = () => new Promise((resolve) => { answerLate = resolve; });
+  exportEvents.pointerenter[0]();
+  await settle();
+  providers = async () => ({ cursorLastEventTime: "2026-12-21T08:00:00.000Z" });
+  exportEvents.pointerenter[0]();
+  await settle();
+  answerLate({ cursorLastEventTime: "2026-12-01T08:00:00.000Z" });
+  await settle();
+  providers = async () => { throw new Error("offline"); };
+  exportEvents.pointerenter[0]();
+  await settle();
+  assert.equal(exportLink.href, exportUrl("2026-12-21", "2026-12-23"));
   onChange();
   assert.equal(fileName.textContent, "usage.csv");
   assert.equal(fileMeta.textContent, "2.0 KB");

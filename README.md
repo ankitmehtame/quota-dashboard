@@ -977,7 +977,9 @@ need `REMOTE_API_TOKEN` (see Remote usage).
 `GET /api/v1/usage` and the dashboard expose `usage.status`, `severity`, `error`,
 `sources`, `sourceLabels`, `analyticsRefreshing`, and normalized records. Analytics failures can make usage
 partial even when quota rows and usage hosts are healthy; saved data may be stale.
-`GET /api/v1/providers` exposes `usageSourceLabels` for display names. `GET /api/v1/time`
+`GET /api/v1/providers` exposes `usageSourceLabels` for display names and `cursorLastEventTime`,
+the time of the newest imported Cursor row on any machine, or `null` when there is none or
+the stored rows cannot be read. `GET /api/v1/time`
 returns only `{ version, apiVersion, serverNow }`, without loading usage. `POST
 /api/v1/quotas/:id/refresh` force-fetches one enabled provider's quota and returns
 `{ provider, quota, serverNow }`; it returns 404 for an unknown provider and 409 for a
