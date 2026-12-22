@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { aggregateByModel, costsEqual, diffDayUsage, mergeDayUsage, type UsageMergeOptions } from "./usage-merge.js";
+import { aggregateByModel, costsEqual, describeMergeDecisions, diffDayUsage, mergeDayUsage, type UsageMergeOptions } from "./usage-merge.js";
 import { normalizeUsageToolId } from "./usage-source-id.js";
 import type { UsageRecord } from "./usage.js";
 
@@ -297,4 +297,13 @@ test("a merge that keeps everything is unchanged", () => {
   const tools = mergeDayUsage([row(), row({ provider: "opencode" })], [row(), row({ provider: "opencode", outputTokens: 11 })], cold).tools;
   assert.equal(tools.get("claude")!.changed, false);
   assert.equal(tools.get("opencode")!.changed, true);
+});
+
+test("describes the changes of a cold run, and only the flagged decisions of a hot one", () => {
+  const { decisions } = mergeDayUsage([row(), row({ model: "model b" })], [row(), row({ model: "model b", outputTokens: 20, costUsd: 0.5 })], cold);
+  assert.deepEqual(describeMergeDecisions(decisions, "cold"), ['tool=claude model="model b" label=tokens-increased action=adopted flag=cost-decreased']);
+  const hotRun = mergeDayUsage([row()], [row({ outputTokens: 20, costUsd: 2 }), row({ provider: "codex", missingPricing: true, costUsd: 0 })], hot);
+  assert.deepEqual(describeMergeDecisions(hotRun.decisions, "hot"), []);
+  const lost = mergeDayUsage([row()], [row({ outputTokens: 20, missingPricing: true, costUsd: 0 })], hot);
+  assert.deepEqual(describeMergeDecisions(lost.decisions, "hot"), ["tool=claude model=\"model-a\" label=priced-to-unpriced action=kept-cost flag=lost-pricing"]);
 });
