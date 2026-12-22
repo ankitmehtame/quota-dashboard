@@ -1873,6 +1873,21 @@ test("a retry of a write that kept a cost leaves the file's raw source in place"
   });
 });
 
+test("a file whose cost was kept keeps the source of its tokens after a failed retry", async (t) => {
+  await withTickingStore(async (store, directory) => {
+    await store.ingest(coldRun("first", usage({ cost: 5 })));
+    const second = usage({ output: 20, cost: 0, missing: true });
+    await store.ingest(coldRun("second", second));
+    // The retry brings another tool, so it writes, and fails before it replaces raw.json.
+    await failAtRaw(t, () => store.ingest(coldRun("second", { daily: [...second.daily, ...usage({ tool: "claude", cost: 1 }).daily] })));
+    await store.ingest(coldRun("third", usage({ tool: "claude", output: 20, cost: 2 })));
+    const file = await codexFile(directory);
+    assert.deepEqual([file.runId, file.records[0].runId, file.records[0].costUsd], ["second", "first", 5]);
+    assert.notEqual(file.rawFile, file.records[0].rawFile);
+    assert.equal(JSON.parse(await readFile(join(directory, file.rawFile), "utf8")).runId, "second");
+  });
+});
+
 test("a file of another host or date fails a cold run instead of being taken over", async () => {
   for (const other of [{ hostId: "other" }, { date: "2026-09-17" }]) {
     await withStore(async (store, root) => {
