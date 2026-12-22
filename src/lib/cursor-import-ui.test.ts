@@ -60,11 +60,13 @@ test("Cursor import defaults to the local machine, posts the CSV to the chosen m
   const requests: Array<{ url: string; body: unknown; contentType: string }> = [];
   let reloaded = 0;
   let settingsReloaded = 0;
+  let dashboardFails = false;
+  const toasts: string[] = [];
   const response = { hostId, rows: 3, cursorRows: 2, added: 2, updated: 0, moved: 1, skipped: 1, skippedByProduct: { "grok-build": 1 }, invalid: 0, from: "2026-11-27", to: "2026-11-27", unpricedModels: [{ model: "<model>", rows: 1 }] };
   runInNewContext(`${escape}\n${dates}\n${renderer}\nrenderCursorImportSettings(usage, "2026-12-19T23:30:00.000Z");`, {
     Date: FakeDate, URLSearchParams,
     usage: { hosts: [{ hostId: "controller", local: true }, { hostId }] },
-    bindRangeMenus() {}, closeRangeMenus() {}, showToast() {}, loadDashboard: async () => { reloaded++; }, loadSettings: async () => { settingsReloaded++; result.innerHTML = ""; result.hidden = true; },
+    bindRangeMenus() {}, closeRangeMenus() {}, showToast(message: string) { toasts.push(message); }, loadDashboard: async () => { reloaded++; if (dashboardFails) throw new Error("Dashboard request failed"); }, loadSettings: async () => { settingsReloaded++; result.innerHTML = ""; result.hidden = true; },
     fetch: async (url: string, options: { body: unknown; headers: Record<string, string> }) => {
       requests.push({ url, body: options.body, contentType: options.headers["Content-Type"] });
       return { ok: true, json: async () => response };
@@ -79,7 +81,7 @@ test("Cursor import defaults to the local machine, posts the CSV to the chosen m
   assert.match(exportRange.textContent, /19.*21.*\(UTC\)$/);
   // Settings left open past midnight: the link is brought up to date before it is followed.
   now += 120_000;
-  for (const name of ["pointerdown", "focus", "click"]) {
+  for (const name of ["pointerdown", "focus", "contextmenu", "click"]) {
     exportLink.href = "";
     exportEvents[name]();
     assert.equal(exportLink.href, exportUrl("2026-12-19", "2026-12-23"));
@@ -102,4 +104,11 @@ test("Cursor import defaults to the local machine, posts the CSV to the chosen m
   assert.match(result.innerHTML, /import-stat import-warning"><span class="import-stat-value">1<\/span><span class="import-stat-label">moved host/);
   assert.match(result.innerHTML, /1 row unpriced: &lt;model&gt;\. Add it to ccusage pricingOverrides\./);
   assert.doesNotMatch(result.innerHTML, /<model>|<host>/);
+  // The rows are saved even when the dashboard reload fails: Settings still reloads and shows the summary.
+  dashboardFails = true;
+  await submit({ preventDefault() {} });
+  assert.deepEqual(toasts.slice(-2), ["Cursor usage imported", "Dashboard request failed"]);
+  assert.equal(settingsReloaded, 3);
+  assert.equal(result.hidden, false);
+  assert.match(result.innerHTML, /Imported 2 Cursor rows/);
 });
