@@ -3021,6 +3021,12 @@ function cursorExport(lastEventTime: string | null | undefined, now = Date.now()
   return { href: `https://grok.com/dashboard/api/dashboard/v2/export-billing-items-csv?${query}`, from: iso(start).slice(0, 10), to: iso(today).slice(0, 10) };
 }
 
+/** Re-reads the last imported row for the export link on screen. Set while the import form is rendered. */
+let refreshCursorExport: (() => Promise<void>) | undefined;
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && ($("#settings-dialog") as HTMLDialogElement).open) void refreshCursorExport?.();
+});
+
 function renderCursorImportSettings(usage: Usage | undefined, lastEventTime?: string | null): void {
   const hosts = usage?.hosts || [];
   const localHost = hosts.find((host) => host.local)?.hostId || "";
@@ -3031,15 +3037,32 @@ function renderCursorImportSettings(usage: Usage | undefined, lastEventTime?: st
   const settings = $("#usage-import-settings") as HTMLElement;
   let importHost = selected.id;
   const exportLink = $("#cursor-export-link") as HTMLAnchorElement;
+  const exportRange = $("#cursor-export-range");
+  let lastImported = lastEventTime;
   const updateExport = () => {
-    const { href, from, to } = cursorExport(lastEventTime);
+    const { href, from, to } = cursorExport(lastImported);
     exportLink.href = href;
-    $("#cursor-export-range").textContent = `${from === to ? formatCalendarDay(from) : compactUsageDateRange(from, to)} (UTC)`;
+    exportRange.textContent = `${from === to ? formatCalendarDay(from) : compactUsageDateRange(from, to)} (UTC)`;
   };
   updateExport();
   // Settings can stay open past midnight, so bring the dates up to date before the link is followed or copied.
   // The keyboard can open the context menu of an already focused link, so that counts too.
   for (const name of ["pointerdown", "focus", "contextmenu", "click"]) exportLink.addEventListener(name, updateExport);
+  // Another tab or the API can import rows while Settings is open. A click cannot wait for a request, so ask as soon
+  // as the link is approached, and when the page is shown again.
+  let latestRefresh = 0;
+  refreshCursorExport = async () => {
+    const refresh = ++latestRefresh;
+    try {
+      const response = await fetch("/api/v1/providers", { cache: "no-store" });
+      if (!response.ok) return;
+      const data = await response.json() as ProvidersResponse;
+      if (refresh !== latestRefresh) return;
+      lastImported = data.cursorLastEventTime;
+      updateExport();
+    } catch { /* Offline: keep the dates already shown. */ }
+  };
+  for (const name of ["pointerenter", "pointerdown", "focus"]) exportLink.addEventListener(name, () => void refreshCursorExport?.());
   bindRangeMenus(settings);
   settings.querySelectorAll<HTMLButtonElement>("[data-import-host]").forEach((item) => item.addEventListener("click", () => {
     importHost = item.dataset.importHost || "";
