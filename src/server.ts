@@ -16,6 +16,7 @@ import { createQuotaCache } from "./lib/quota-cache.js";
 import { createIconCache, isIconId, isIconSlug } from "./lib/provider-icons.js";
 import { resolveOpenRouterKeys, resolveOpenRouterUsageSelection } from "./lib/openrouter.js";
 import { filterUsageRecords, summarizeUsage } from "./lib/usage.js";
+import { describeMergeDecisions } from "./lib/usage-merge.js";
 import {
   DateBusyError,
   DEFAULT_SNAPSHOT_MANUAL_MAX_AGE_DAYS,
@@ -197,7 +198,14 @@ const iconCache = createIconCache({
   log: (message) => dailyLogger.log(message),
 });
 const remoteUsagePersistence = createRemoteUsagePersistence<UsageSnapshot>({
-  ingest: (message, options) => usageStore.ingest(message, options),
+  ingest: async (message, options) => {
+    const result = await usageStore.ingest(message, options);
+    // The run ID is the request's: a command's requestId, or the agent's own run.
+    for (const line of describeMergeDecisions(result.decisions ?? [], message.category)) {
+      dailyLogger.log(`remote ingest decision host=${message.hostId} date=${message.date} category=${message.category} runId=${message.runId} ${line}`);
+    }
+    return result;
+  },
   onStored: (message, result) => {
     dashboardCache.clear();
     dailyLogger.log(`remote persistence success host=${message.hostId} date=${message.date} category=${message.category} runId=${message.runId}${result.hotRunRecorded ? " hotRun=recorded" : ""}`);
@@ -479,6 +487,10 @@ async function runLocalUsageJob(range: { from: string; to: string }, category: "
           range,
           data: documents.get(date) ?? { daily: [] },
         }, { scheduled: category === "cold" && scheduled });
+        for (const line of describeMergeDecisions(stored.decisions ?? [], category)) {
+          if (category === "cold") logColdLocal(coldRequestId, `day ${date} decision ${line}`, false, scheduled);
+          else logHotLocal(coldRequestId, `day ${date} decision ${line}`, scheduled);
+        }
         if (category === "cold" && stored.skipped) logColdLocal(coldRequestId, `day ${date} skipped reason=${stored.skipped}`, false, scheduled);
         if (category === "cold") logColdLocal(coldRequestId, `day ${date} end elapsed=${elapsedSeconds(startedAt)}`, false, scheduled);
         else logHotLocal(coldRequestId, `day ${date} persisted elapsed=${elapsedSeconds(startedAt)}`, scheduled);

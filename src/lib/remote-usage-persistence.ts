@@ -22,21 +22,27 @@ export type RemoteUsagePersistence<T extends RawUsageContainer> = {
 /**
  * Stores remote usage messages one host at a time, in arrival order, so a run's dates land in the order the publisher
  * sent them. Errors are kept per date: a date that keeps failing would hold the host's hot run back, so another date's
- * success must not hide it. A date's own success, or a recorded hot run, clears it.
+ * success must not hide it. A date's own success (also a cold run that changed nothing), or a recorded hot run, clears it.
  */
 export function createRemoteUsagePersistence<T extends RawUsageContainer>(options: RemoteUsagePersistenceOptions<T>): RemoteUsagePersistence<T> {
   const chains = new Map<string, Promise<unknown>>();
   const errors = new Map<string, Map<string, string>>();
+  const clearDate = (hostId: string, date: string) => {
+    errors.get(hostId)?.delete(date);
+    if (errors.get(hostId)?.size === 0) errors.delete(hostId);
+  };
   return {
     store(message, storeOptions = {}) {
       const hostId = message.hostId;
       const previous = chains.get(hostId) || Promise.resolve();
       const next = previous.catch(() => undefined).then(() => options.ingest(message, storeOptions)).then((result): RemoteStoreOutcome => {
+        // A cold run that would change nothing has the date as it should be, so a retry that gets this far clears the
+        // date's error. It is still not "stored": nothing changed.
+        if (!result.written && result.skipped === "unchanged") clearDate(hostId, message.date);
         // Not written, for whatever reason: not "stored", so the date's error is kept.
         if (!result.written) return result.skipped ?? "skipped";
         if (result.hotRunRecorded) errors.delete(hostId);
-        else errors.get(hostId)?.delete(message.date);
-        if (errors.get(hostId)?.size === 0) errors.delete(hostId);
+        else clearDate(hostId, message.date);
         options.onStored?.(message, result);
         return "stored";
       }, (error) => {

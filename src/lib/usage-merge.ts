@@ -314,3 +314,13 @@ export function mergeDayUsage(stored: UsageRecord[], incoming: UsageRecord[], op
   for (const tool of tools.values()) tool.rows.sort((a, b) => order.get(recordKey(a.record))! - order.get(recordKey(b.record))!);
   return { tools, decisions, changed: [...tools.values()].some((tool) => tool.changed) };
 }
+
+/**
+ * The decisions worth a log line, each as `key=value` text. A cold run logs every change from what was stored; a hot
+ * run, which adopts new tokens on every refresh, only the flagged ones.
+ */
+export function describeMergeDecisions(decisions: readonly UsageMergeDecision[], category: string): string[] {
+  return decisions
+    .filter((decision) => decision.flag !== undefined || (category === "cold" && decision.label !== "identical"))
+    .map((decision) => `tool=${decision.toolId} model=${JSON.stringify(decision.model)} label=${decision.label} action=${decision.action}${decision.flag ? ` flag=${decision.flag}` : ""}`);
+}

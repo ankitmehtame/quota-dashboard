@@ -117,3 +117,23 @@ test("a message the ingest did not write is not counted as stored, so the date k
   assert.equal(await persistence.store(message("mac", "2026-09-18")), "skipped");
   assert.equal(persistence.error("mac"), "disk full");
 });
+
+test("a cold run that changed nothing clears the date's error without counting as stored", async () => {
+  let fail = true;
+  const stored: string[] = [];
+  const persistence = createRemoteUsagePersistence({
+    ingest: async () => {
+      if (fail) throw new Error("disk full");
+      return { written: false, skipped: "unchanged" };
+    },
+    onStored: (item) => stored.push(item.date),
+  });
+  await assert.rejects(persistence.store(message("mac", "2026-09-18")), /disk full/);
+  await assert.rejects(persistence.store(message("mac", "2026-09-17")), /disk full/);
+  fail = false;
+  assert.equal(await persistence.store(message("mac", "2026-09-18")), "unchanged");
+  assert.equal(persistence.error("mac"), "disk full", "the other date keeps its error");
+  assert.equal(await persistence.store(message("mac", "2026-09-17")), "unchanged");
+  assert.equal(persistence.error("mac"), null);
+  assert.deepEqual(stored, []);
+});
