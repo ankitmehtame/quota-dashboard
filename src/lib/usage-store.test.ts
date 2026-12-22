@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import fs from "node:fs/promises";
@@ -1655,5 +1655,132 @@ test("a kept row names its raw file, keeps an older archive name across merges, 
     for (const normalized of await store.readNormalizedAll("2026-09-18", "2026-09-18")) {
       for (const record of normalized.records) assert.equal("rawFile" in record, false);
     }
+  });
+});
+
+const codexFile = async (directory: string) => JSON.parse(await readFile(join(directory, "codex.json"), "utf8"));
+const storedRow = (file: { records: Array<Record<string, unknown>> }, model: string) => file.records.find((record) => record.model === model)!;
+
+test("a same-identity replay with other rows archives the raw file a kept row came from", async () => {
+  await withTickingStore(async (store, directory) => {
+    await store.ingest(coldRun("run", usage({ cost: 5 }, { model: "model-b", cost: 2 })));
+    await store.ingest(coldRun("run", usage({ output: 20, cost: 6 })));
+    const [archive] = await rawArchives(directory);
+    assert.ok(archive);
+    assert.equal(storedRow(await codexFile(directory), "model-b").rawFile, archive);
+    assert.match(await readFile(join(directory, archive), "utf8"), /model-b/);
+  });
+});
+
+test("a kept row whose raw file an interrupted write never stored names none, and a retry of that write keeps its name", async (t) => {
+  for (const next of ["other", "retry"]) {
+    await withTickingStore(async (store, directory) => {
+      await store.ingest(coldRun("first", usage({ cost: 5 })));
+      const second = coldRun("second", usage({ output: 20, cost: 6 }, { model: "model-b", cost: 2 }));
+      const original = fs.rename;
+      const renames = t.mock.method(fs, "rename", async (from: string, to: string) => {
+        if (String(to).endsWith("/raw.json")) throw new Error("rename failed");
+        return original(from, to);
+      });
+      syncBuiltinESMExports();
+      try {
+        await assert.rejects(store.ingest(second), /rename failed/);
+      } finally {
+        renames.mock.restore();
+        syncBuiltinESMExports();
+      }
+      if (next === "retry") {
+        await store.ingest(second);
+        const file = await codexFile(directory);
+        assert.deepEqual([file.runId, file.rawFile, storedRow(file, "model-b").rawFile], ["second", "raw.json", undefined]);
+        assert.match(await readFile(join(directory, "raw.json"), "utf8"), /model-b/);
+        return;
+      }
+      await store.ingest(coldRun("third", usage({ output: 30, cost: 7 })));
+      const kept = storedRow(await codexFile(directory), "model-b");
+      assert.deepEqual([kept.runId, "rawFile" in kept], ["second", false], "first's raw.json is not its source");
+      // A tool file kept whole loses the name the same way.
+      await store.ingest(coldRun("fourth", usage({ tool: "claude", cost: 1 })));
+      assert.equal("rawFile" in storedRow(await codexFile(directory), "model-b"), false, "and it stays unknown");
+    });
+  }
+});
+
+test("a kept row never takes a field it lacks from a newer run's file", async () => {
+  await withStore(async (store, root) => {
+    const directory = join(root, "my-laptop", "2026", "09", "18");
+    await store.ingest(coldRun("first", usage({ cost: 5 }, { model: "model-b", cost: 2 })));
+    await store.ingest(coldRun("second", usage({ output: 20, cost: 6 })));
+    await writeFile(join(directory, "codex.json"), JSON.stringify({ ...await codexFile(directory), pricingMode: "online" }));
+    await store.ingest(coldRun("third", usage({ output: 30, cost: 7 })));
+    const kept = storedRow(await codexFile(directory), "model-b");
+    assert.deepEqual([kept.runId, "pricingMode" in kept], ["first", false]);
+  });
+});
+
+test("a linked tool file is merged like the readers show it, and an unreadable one fails a cold run", async () => {
+  await withStore(async (store, root) => {
+    const directory = join(root, "my-laptop", "2026", "09", "18");
+    const path = join(directory, "codex.json");
+    await store.ingest(coldRun("full", usage({ cost: 10 })));
+    await rename(path, join(root, "moved.json"));
+    await symlink(join(root, "moved.json"), path);
+    assert.equal((await store.ingest(coldRun("pruned", usage({ input: 1, cost: 1 })))).skipped, "unchanged");
+    assert.equal((await lstat(path)).isSymbolicLink(), true);
+    await store.ingest(container(usage({ cost: 0, missing: true }), { category: "hot", runId: "offline" }));
+    assert.deepEqual(await stored(store), [["codex", "model-a", 100, 10, 10, false]]);
+    await rm(path);
+    await mkdir(path);
+    await assert.rejects(store.ingest(coldRun("pruned", usage({ tool: "claude", cost: 1 }))), /EISDIR/);
+  });
+});
+
+test("a kept cost that leaves the row as it was is no change, so the earlier run stays revertible", async () => {
+  await withStore(async (store) => {
+    await store.ingest(coldRun("run", usage({ cost: 10, missing: true })));
+    const result = await store.ingest(coldRun("again", usage({ cost: 0, missing: true })), { repriceHistorical: true });
+    assert.equal(result.skipped, "unchanged");
+    assert.deepEqual(decisionsOf(result), [["codex", "model-a", "price-only", "kept", "lost-pricing"]]);
+    assert.equal((await store.revert("run", { hostIds: ["my-laptop"] })).refused, false);
+  });
+});
+
+test("a higher partial cost is adopted from the run that has it", async () => {
+  await withStore(async (store, root) => {
+    await store.ingest(coldRun("first", usage({ cost: 1 })));
+    const result = await store.ingest(coldRun("second", usage({ output: 20, cost: 3, missing: true })));
+    assert.deepEqual(decisionsOf(result), [["codex", "model-a", "priced-to-unpriced", "adopted", "lost-pricing"]]);
+    const file = await codexFile(join(root, "my-laptop", "2026", "09", "18"));
+    assert.deepEqual([file.runId, file.records[0].costUsd, file.records[0].runId, result.archivedRawFile], ["second", 3, undefined, undefined]);
+  });
+});
+
+test("forceReplace deletes absent tools whose files the merge cannot read, listed by raw.json or not", async () => {
+  await withStore(async (store, root) => {
+    const directory = join(root, "my-laptop", "2026", "09", "18");
+    await store.ingest(coldRun("old", usage({ cost: 5 }, { tool: "claude", cost: 2 }, { tool: "hermes", cost: 1 })));
+    // hermes stays from an earlier run: the next raw.json does not list it.
+    await store.ingest(coldRun("next", usage({ output: 20, cost: 6 }, { tool: "claude", cost: 2 })));
+    for (const tool of ["claude", "hermes"]) {
+      const file = JSON.parse(await readFile(join(directory, `${tool}.json`), "utf8"));
+      delete file.records[0].reasoningTokens;
+      await writeFile(join(directory, `${tool}.json`), JSON.stringify(file));
+    }
+    await store.ingest(coldRun("fix", usage({ cost: 3 })), { forceReplace: true });
+    assert.deepEqual(await stored(store), [["codex", "model-a", 100, 10, 3, false]]);
+    assert.equal((await store.revert("fix", { hostIds: ["my-laptop"] })).refused, false);
+    assert.equal((await stored(store)).length, 3);
+  });
+});
+
+test("a stopped run and a held date are skipped before their tool files are read", async () => {
+  await withStore(async (store, root) => {
+    await store.ingest(coldRun("old", usage({ cost: 1 })));
+    await store.ingest(coldRun("run", usage({ output: 20, cost: 2 })));
+    await store.revert("run", { hostIds: ["my-laptop"] });
+    await writeFile(join(root, "my-laptop", "2026", "09", "18", "codex.json"), "not json");
+    assert.equal((await store.ingest(coldRun("run", usage({ output: 20, cost: 2 })))).skipped, "run-stopped");
+    assert.equal((await store.ingest(coldRun("scheduled-2026-09-18", usage({ cost: 1 })), { scheduled: true })).skipped, "refill-hold");
+    await assert.rejects(store.ingest(coldRun("manual", usage({ cost: 1 }))), SyntaxError);
   });
 });
