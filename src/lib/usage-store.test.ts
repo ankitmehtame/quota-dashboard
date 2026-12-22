@@ -1,4 +1,4 @@
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -1819,6 +1819,113 @@ test("forceReplace deletes absent tools whose files the merge cannot read, liste
     assert.deepEqual(await stored(store), [["codex", "model-a", 100, 10, 3, false]]);
     assert.equal((await store.revert("fix", { hostIds: ["my-laptop"] })).refused, false);
     assert.deepEqual((await readdir(directory)).filter((name) => !name.startsWith("raw") && name.endsWith(".json")).sort(), ["amp.json", "claude.json", "codex.json", "hermes.json"]);
+  });
+});
+
+/** Run an ingest that fails when it replaces raw.json, after its tool files are in place. */
+async function failAtRaw(t: TestContext, run: () => Promise<unknown>) {
+  const original = fs.rename;
+  const renames = t.mock.method(fs, "rename", async (from: string, to: string) => {
+    if (String(to).endsWith("/raw.json")) throw new Error("rename failed");
+    return original(from, to);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(run(), /rename failed/);
+  } finally {
+    renames.mock.restore();
+    syncBuiltinESMExports();
+  }
+}
+
+test("a row of a failed same-identity retry is not credited to the raw file that lacks it", async (t) => {
+  await withTickingStore(async (store, directory) => {
+    await store.ingest(coldRun("run", usage({ cost: 5 })));
+    await failAtRaw(t, () => store.ingest(coldRun("run", usage({ cost: 5 }, { model: "model-b", cost: 2 }))));
+    await store.ingest(coldRun("next", usage({ output: 20, cost: 6 })));
+    const added = storedRow(await codexFile(directory), "model-b");
+    assert.deepEqual([added.runId, "rawFile" in added], ["run", false]);
+  });
+  // The same when the retry changed a row's amounts, and the row it left alone keeps its source.
+  await withTickingStore(async (store, directory) => {
+    await store.ingest(coldRun("run", usage({ cost: 5 }, { model: "model-b", cost: 2 })));
+    await failAtRaw(t, () => store.ingest(coldRun("run", usage({ output: 20, cost: 6 }, { model: "model-b", cost: 2 }))));
+    await store.ingest(coldRun("next", usage({ tool: "claude", cost: 1 })));
+    const file = await codexFile(directory);
+    const [archive] = await rawArchives(directory);
+    const source = (model: string) => {
+      const row = storedRow(file, model);
+      return row.runId === undefined ? file.rawFile : row.rawFile;
+    };
+    assert.deepEqual([source("model-a"), source("model-b")], [undefined, archive]);
+  });
+});
+
+test("a retry of a write that kept a cost leaves the file's raw source in place", async (t) => {
+  await withTickingStore(async (store, directory) => {
+    await store.ingest(coldRun("first", usage({ cost: 5 })));
+    const second = coldRun("second", usage({ output: 20, cost: 0, missing: true }));
+    await failAtRaw(t, () => store.ingest(second));
+    await store.ingest(second);
+    const file = await codexFile(directory);
+    assert.deepEqual([file.runId, file.rawFile, file.records[0].runId, file.records[0].costUsd], ["second", "raw.json", "first", 5]);
+    assert.ok((await rawArchives(directory)).includes(file.records[0].rawFile));
+  });
+});
+
+test("a file of another host or date fails a cold run instead of being taken over", async () => {
+  for (const other of [{ hostId: "other" }, { date: "2026-09-17" }]) {
+    await withStore(async (store, root) => {
+      const path = join(root, "my-laptop", "2026", "09", "18", "codex.json");
+      await store.ingest(coldRun("old", usage({ cost: 5 })));
+      const foreign = JSON.stringify({ ...JSON.parse(await readFile(path, "utf8")), ...other });
+      await writeFile(path, foreign);
+      await assert.rejects(store.ingest(coldRun("next", usage({ input: 1, cost: 1 }, { model: "model-b", cost: 2 }))), /codex\.json is not for my-laptop on 2026-09-18/);
+      assert.equal(await readFile(path, "utf8"), foreign);
+    });
+  }
+});
+
+test("a cold run in another timezone moves the files of the tools it reports, also when their rows stay", async () => {
+  await withStore(async (store, root) => {
+    const directory = join(root, "my-laptop", "2026", "09", "18");
+    await store.ingest(coldRun("old", usage({ cost: 5 }, { tool: "claude", cost: 2 })));
+    const result = await store.ingest(coldRun("moved", usage({ cost: 5 }, { tool: "claude", input: 1, cost: 1 }), { timezone: "Asia/Singapore" }));
+    assert.equal(result.written, true);
+    for (const tool of ["codex", "claude"]) assert.equal(JSON.parse(await readFile(join(directory, `${tool}.json`), "utf8")).timezone, "Asia/Singapore", tool);
+    assert.deepEqual((await stored(store)).map((row) => [row[0], row[4]]), [["claude", 2], ["codex", 5]], "no usage is lost");
+    assert.equal((await store.ingest(coldRun("again", usage({ cost: 5 }), { timezone: "Asia/Singapore" }))).skipped, "unchanged");
+  });
+});
+
+test("forceReplace removes an unlisted link that shows usage, and an unlisted file without rows", async () => {
+  await withStore(async (store, root) => {
+    const directory = join(root, "my-laptop", "2026", "09", "18");
+    await store.ingest(coldRun("old", usage({ cost: 5 }, { tool: "claude", cost: 2 })));
+    await store.ingest(coldRun("next", usage({ output: 20, cost: 6 })));
+    const moved = join(root, "moved.json");
+    await rename(join(directory, "claude.json"), moved);
+    await symlink(moved, join(directory, "claude.json"));
+    await writeFile(join(directory, "amp.json"), JSON.stringify({ hostId: "my-laptop", date: "2026-09-18", toolId: "amp", records: null }));
+    await symlink(join(root, "nowhere"), join(directory, "dangling.json"));
+    await symlink("loop.json", join(directory, "loop.json"));
+    await store.ingest(coldRun("fix", usage({ cost: 3 })), { forceReplace: true });
+    assert.deepEqual(await stored(store), [["codex", "model-a", 100, 10, 3, false]]);
+    await assert.rejects(lstat(join(directory, "amp.json")), /ENOENT/);
+    assert.match(await readFile(moved, "utf8"), /claude/, "only the link is removed");
+  });
+});
+
+test("forceReplace fails before it writes when a folder is in the place of a tool file", async () => {
+  await withStore(async (store, root) => {
+    const directory = join(root, "my-laptop", "2026", "09", "18");
+    await store.ingest(coldRun("old", usage({ cost: 5 }, { tool: "claude", cost: 2 })));
+    await rm(join(directory, "claude.json"));
+    await mkdir(join(directory, "claude.json"));
+    const before = await readFile(join(directory, "codex.json"), "utf8");
+    await assert.rejects(store.ingest(coldRun("fix", usage({ cost: 3 })), { forceReplace: true }), /EISDIR/);
+    assert.equal(await readFile(join(directory, "codex.json"), "utf8"), before);
+    await assert.rejects(lstat(join(directory, ".pending")), /ENOENT/);
   });
 });
 

@@ -219,7 +219,9 @@ function groupByKey(records: UsageRecord[]): Map<string, UsageRecord[]> {
   const groups = new Map<string, UsageRecord[]>();
   for (const record of records) {
     const key = recordKey(record);
-    groups.set(key, [...(groups.get(key) ?? []), record]);
+    const group = groups.get(key);
+    if (group) group.push(record);
+    else groups.set(key, [record]);
   }
   return groups;
 }
@@ -234,8 +236,17 @@ function costDecreased(stored: UsageRecord, incoming: UsageRecord): boolean {
   return incoming.costUsd < stored.costUsd && !costsEqual(incoming.costUsd, stored.costUsd);
 }
 
-function sameUsage(a: UsageRecord, b: UsageRecord): boolean {
-  return TOKEN_FIELDS.every((field) => a[field] === b[field]) && a.costUsd === b.costUsd && a.missingPricing === b.missingPricing;
+/** Any positive cost counts when the incoming one is $0: the tolerance is for rounding, not for losing a small cost. */
+function losesCost(stored: UsageRecord, incoming: UsageRecord): boolean {
+  return costDecreased(stored, incoming) || (incoming.costUsd === 0 && stored.costUsd > 0);
+}
+
+export function sameTokens(a: UsageRecord, b: UsageRecord): boolean {
+  return TOKEN_FIELDS.every((field) => a[field] === b[field]);
+}
+
+export function sameUsage(a: UsageRecord, b: UsageRecord): boolean {
+  return sameTokens(a, b) && a.costUsd === b.costUsd && a.missingPricing === b.missingPricing;
 }
 
 function coldRule(entry: UsageDiffEntry, options: UsageMergeOptions): MergeRule {
@@ -296,7 +307,7 @@ export function mergeDayUsage(stored: UsageRecord[], incoming: UsageRecord[], op
     // The label alone misses some lost prices: token decreases are labelled first, and a partly priced row can drop
     // to $0 while its tokens rise. Flagged also when the rule keeps the whole stored row. A forced replace takes the run
     // as it is.
-    if (!options.forceReplace && entry.stored && entry.incoming?.missingPricing && costDecreased(entry.stored, entry.incoming)) {
+    if (!options.forceReplace && entry.stored && entry.incoming?.missingPricing && losesCost(entry.stored, entry.incoming)) {
       rule = { action: rule.action === "adopted" ? "kept-cost" : "kept", flag: "lost-pricing" };
     }
     let keptCost: UsageRecord | undefined;

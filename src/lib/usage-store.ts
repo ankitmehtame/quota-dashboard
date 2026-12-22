@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { DEFAULT_ROLLING_DAYS, rollingDateRange } from "../remote/ccusage.js";
 import { sanitizeHostId } from "../remote/protocol.js";
 import { parseCcusage, type UsageRecord } from "./usage.js";
-import { aggregateByModel, mergeDayUsage, type MergedUsageRow, type UsageMergeDecision } from "./usage-merge.js";
+import { aggregateByModel, mergeDayUsage, sameTokens, sameUsage, type MergedUsageRow, type UsageMergeDecision } from "./usage-merge.js";
 import { isUsageSourceId, normalizeUsageToolId } from "./usage-source-id.js";
 export { normalizeUsageToolId } from "./usage-source-id.js";
 
@@ -493,17 +493,18 @@ type StoredToolFile = { value: Record<string, unknown>; records: UsageRecord[] }
 /**
  * Read the date's tool files for a merge, keyed by tool ID (the file name, never normalized again: an ID cut at the
  * length limit could change). A file that cannot be read, or holds invalid rows, fails the ingest when its tool is in
- * `required`; any other is left out and logged. A link is read only for a tool in `named` (by raw.json or the run), as
- * the readers of usage do.
+ * `required`; any other is left out and logged. A link is read for a tool in `named` (by raw.json or the run), as the
+ * readers of usage do, and with `forceReplace` for any tool, as it can show usage that the replacement must remove.
  *
  * `owned` lists the tools whose file belongs to this host and date, also when its rows are invalid: those named by
- * raw.json (`listed`), and any other file with the shape of a tool file. `forceReplace` may delete these. With
- * `failOnIo`, a file that cannot be read at all fails the ingest, as whose it is stays unknown.
+ * raw.json (`listed`), and any other file or link whose content names a tool, this host and this date. `forceReplace`
+ * may delete these. It fails on a file that cannot be read at all, as whose it is stays unknown, and on a folder in the
+ * place of a named tool's file, which it could not replace or delete once it is writing.
  */
 async function readStoredToolFiles(directory: string, hostId: string, date: string, options: {
-  required: ReadonlySet<string>; named: ReadonlySet<string>; listed: ReadonlySet<string>; failOnIo: boolean; log: (message: string) => void;
+  required: ReadonlySet<string>; named: ReadonlySet<string>; listed: ReadonlySet<string>; forceReplace: boolean; log: (message: string) => void;
 }): Promise<{ files: Map<string, StoredToolFile>; owned: Set<string> }> {
-  const { required, named, listed, failOnIo, log } = options;
+  const { required, named, listed, forceReplace, log } = options;
   const files = new Map<string, StoredToolFile>();
   const owned = new Set<string>();
   let names: string[];
@@ -518,35 +519,37 @@ async function readStoredToolFiles(directory: string, hostId: string, date: stri
     const path = join(directory, name);
     if (listed.has(toolId)) owned.add(toolId);
     try {
-      // The store writes only regular files. A link no run names is left alone: it can lead to another tool's file.
-      if (!named.has(toolId)) {
-        if (!(await lstat(path)).isFile()) {
-          log(`Leaving out ${path} from the merge: not a regular file`);
-          continue;
-        }
-      } else {
-        // Reading a named pipe or a device could block, and with it the date lock. A folder fails the read by itself.
-        const target = await stat(path);
-        if (!target.isFile() && !target.isDirectory()) throw new Error(`Invalid normalized usage file: ${name} is not a regular file`);
+      // The store writes only regular files. A merge leaves a link no run names alone: it can lead to another tool's file.
+      const target = await (named.has(toolId) || forceReplace ? stat(path) : lstat(path));
+      // Reading a named pipe or a device could block, and with it the date lock.
+      if (!target.isFile() && !(named.has(toolId) && target.isDirectory())) {
+        if (named.has(toolId)) throw new Error(`Invalid normalized usage file: ${name} is not a regular file`);
+        log(`Leaving out ${path} from the merge: not a regular file`);
+        continue;
       }
       const value = await readJson(path);
-      if (!isObject(value) || !Array.isArray(value.records)) throw new Error(`Invalid normalized usage file: ${name}`);
+      if (!isObject(value)) throw new Error(`Invalid normalized usage file: ${name}`);
       const ours = value.hostId === hostId && value.date === date && isUsageToolId(value.toolId);
       // Before the rows are checked: readers show a file with an invalid row too, so forceReplace must see it. They skip
       // one without a valid tool ID, so that is not usage to replace.
       if (ours) owned.add(toolId);
-      if (!value.records.every(isObject)) throw new Error(`Invalid normalized usage file: ${name}`);
+      if (!Array.isArray(value.records) || !value.records.every(isObject)) throw new Error(`Invalid normalized usage file: ${name}`);
+      // Rows of another host or date would be written back as this one's. A required file that names neither is taken as
+      // this date's, as it lies in its folder.
+      const foreign = (value.hostId !== undefined && value.hostId !== hostId) || (value.date !== undefined && value.date !== date);
+      if (foreign || (!ours && !required.has(toolId))) throw new Error(`Invalid normalized usage file: ${name} is not for ${hostId} on ${date}`);
       // Readers go by the file's own tool ID, so a file or link that holds another tool must not be merged as this one.
       if (value.toolId !== toolId) throw new Error(`Invalid normalized usage file: ${name} holds the tool ${JSON.stringify(value.toolId)}`);
       const records = value.records.map((record) => ({ ...record, provider: toolId })) as UsageRecord[];
       if (records.some((record) => record.date !== date)) throw new Error(`Invalid normalized usage file: ${name}: a record is not for ${date}`);
       // Checks the amounts and the tool ID, so the merge cannot fail on this file later.
       aggregateByModel(records);
-      if (!ours && !required.has(toolId)) throw new Error(`Invalid normalized usage file: ${name} is not for ${hostId} on ${date}`);
       files.set(toolId, { value, records });
     } catch (error) {
-      if (errorCode(error) === "ENOENT") continue;
-      if (required.has(toolId) || (failOnIo && !owned.has(toolId) && errorCode(error) !== undefined)) throw error;
+      const code = errorCode(error);
+      if (code === "ENOENT") continue;
+      if (required.has(toolId)) throw error;
+      if (forceReplace && code !== undefined && (code === "EISDIR" || (!owned.has(toolId) && !NO_CONTENT_LINK_CODES.has(code as string)))) throw error;
       log(`Leaving out the normalized usage file ${path} from the merge: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
@@ -2771,7 +2774,7 @@ export class FilesystemUsageStore {
       ? new Set<string>()
       : new Set([...previousToolIds, ...toolIds].filter((toolId) => cold || !reported.has(toolId)));
     const { files: storedFiles, owned } = await readStoredToolFiles(directory, hostId, container.date, {
-      required, named: new Set([...previousToolIds, ...toolIds]), listed: previousToolIds, failOnIo: forceReplace, log: this.log,
+      required, named: new Set([...previousToolIds, ...toolIds]), listed: previousToolIds, forceReplace, log: this.log,
     });
     const merge = mergeDayUsage([...storedFiles.values()].flatMap((file) => file.records), [...grouped.values()].flat(), {
       category: container.category,
@@ -2784,21 +2787,50 @@ export class FilesystemUsageStore {
     // the one it means. Otherwise the write that made it never stored its raw.json, or this run no longer holds the row,
     // so no file has its source and the name is dropped rather than left to point at another run's.
     const previousIdentity = identityOf(previousRaw);
-    const rawReference = (provenance: RowProvenance, inRun: boolean): "keep" | "archive" | "drop" => {
+    const rowKey = (record: UsageRecord) => JSON.stringify([record.provider, record.model]);
+    const byKey = (rows: UsageRecord[]) => new Map(aggregateByModel(rows).map((record) => [rowKey(record), record]));
+    const storedRows = byKey([...storedFiles.values()].flatMap((file) => file.records));
+    const incomingRows = byKey([...grouped.values()].flat());
+    // The raw.json on disk can have a file's identity without its rows: a retry under the same identity that brought
+    // other data failed before it replaced raw.json. Null when raw.json cannot be parsed, and then its identity decides.
+    let previousRows: Map<string, UsageRecord> | null | undefined;
+    const interrupted = previousPending.marker?.kind === "ingest" && sameIdentity({ runId: previousPending.marker.runId, generatedAt: previousPending.marker.generatedAt }, previousIdentity);
+    const inPreviousRaw = (record: UsageRecord): boolean => {
+      if (previousRows === undefined) {
+        try {
+          previousRows = byKey([...toolRecords(parseCcusage((previousRaw as RawUsageContainer).data)).values()].flat());
+        } catch {
+          previousRows = null;
+        }
+      }
+      if (previousRows === null) return true;
+      const source = previousRows.get(rowKey(record));
+      // The amounts are compared only when a retry is known to have failed: a raw.json parsed by an older version can
+      // give other amounts now.
+      return source !== undefined && (!interrupted || sameUsage(source, storedRows.get(rowKey(record))!));
+    };
+    const rawReference = (provenance: RowProvenance, inRun: boolean, inPrevious: () => boolean): "keep" | "archive" | "drop" => {
       if (provenance.rawFile !== "raw.json") return "keep";
       const { runId, generatedAt } = provenance;
       if (inRun && runId === container.runId && generatedAt === container.generatedAt) return "keep";
       if (previousRaw === null) return "drop";
       // Without an identity on either side there is nothing to tell them apart by.
       if (previousIdentity === null || runId === undefined || generatedAt === undefined) return "archive";
-      return sameIdentity({ runId, generatedAt }, previousIdentity) ? "archive" : "drop";
+      return sameIdentity({ runId, generatedAt }, previousIdentity) && inPrevious() ? "archive" : "drop";
     };
     const identicalRows = new Set(merge.decisions.filter((decision) => decision.label === "identical").map((decision) => JSON.stringify([decision.toolId, decision.model])));
     const rowReference = (record: UsageRecord, file: StoredToolFile, costOnly = false) =>
-      rawReference(rowProvenance(record, file.value), !costOnly && identicalRows.has(JSON.stringify([record.provider, record.model])));
-    // This run has a kept file's source only if it reports the tool, with at least one of the file's rows if it has any.
-    const fileReference = (toolId: string, file: StoredToolFile) => rawReference(ownProvenance(file.value), reported.has(toolId)
-      && (file.records.length === 0 || file.records.some((record) => identicalRows.has(JSON.stringify([record.provider, record.model])))));
+      rawReference(rowProvenance(record, file.value), !costOnly && identicalRows.has(rowKey(record)), () => inPreviousRaw(record));
+    // A kept file's own source is a run that reports the tool with the tokens of at least one of the file's rows, if it
+    // has any. A row's cost can come from an earlier run, and then the row says so itself.
+    const fileReference = (toolId: string, file: StoredToolFile) => rawReference(
+      ownProvenance(file.value),
+      reported.has(toolId) && (file.records.length === 0 || file.records.some((record) => {
+        const incoming = incomingRows.get(rowKey(record));
+        return incoming !== undefined && sameTokens(incoming, storedRows.get(rowKey(record))!);
+      })),
+      () => file.records.length === 0 || file.records.some(inPreviousRaw),
+    );
     const keptRowReference = (toolId: string, row: MergedUsageRow) => row.source === "incoming"
       ? "keep"
       : rowReference(row.source === "kept-cost" ? row.costFrom : row.record, storedFiles.get(toolId)!, row.source === "kept-cost");
@@ -2809,7 +2841,9 @@ export class FilesystemUsageStore {
       const isReported = reported.has(toolId);
       // A cold run writes only the tools its merge changed: a tool it reports with no rows and none stored gets no
       // empty file. A hot run writes every tool it reports, as before.
-      if (forceReplace ? isReported : merged?.changed || (!cold && isReported)) plans.push({ toolId, kind: "write", rows: merged?.rows ?? [] });
+      // A file in another timezone is rewritten even if its rows stay: the dashboard shows only files in its own.
+      const moved = isReported && stored !== undefined && stored.value.timezone !== container.timezone;
+      if (forceReplace ? isReported : merged?.changed || moved || (!cold && isReported)) plans.push({ toolId, kind: "write", rows: merged?.rows ?? [] });
       else if (forceReplace) {
         if (owned.has(toolId)) plans.push({ toolId, kind: "delete" });
       } else if (stored && (fileReference(toolId, stored) !== "keep" || stored.records.some((record) => rowReference(record, stored) !== "keep"))) {
