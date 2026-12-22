@@ -9,6 +9,21 @@ const renderer = app.slice(app.indexOf("function formatFileSize("), app.indexOf(
 const escape = app.slice(app.indexOf("const escapeHtml ="), app.indexOf("const usageSourceNames ="));
 const html = readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
 
+const exportUrl = (from: string, end: string) => `https://grok.com/dashboard/api/dashboard/v2/export-billing-items-csv?scope=user&startTime=${from}T00%3A00%3A00.000Z&endTime=${end}T00%3A00%3A00.000Z`;
+
+test("the Grok export runs from the last imported UTC day through today, within 31 days", () => {
+  const range = (last: string | null | undefined) => runInNewContext(`${renderer}\ncursorExport(last, Date.parse("2026-12-21T15:42:00.000Z"))`, { last, URLSearchParams });
+  const check = (last: string | null | undefined, from: string) => assert.deepEqual({ ...range(last) }, { href: exportUrl(from, "2026-12-22"), from, to: "2026-12-21" });
+  check("2026-12-19T23:30:00.000Z", "2026-12-19");
+  check("2026-12-21T01:00:00.000Z", "2026-12-21");
+  // Exactly 31 days still fits; anything older is cut to the latest 31.
+  check("2026-11-21T00:00:00.000Z", "2026-11-21");
+  check("2026-11-20T23:59:59.000Z", "2026-11-21");
+  // Nothing imported yet: 30 days. A row dated in the future never gives an empty range.
+  for (const last of [null, undefined, "nonsense"]) check(last, "2026-11-22");
+  check("2027-01-05T00:00:00.000Z", "2026-12-21");
+});
+
 test("Usage settings place the Cursor import above Load older usage", () => {
   assert.ok(html.indexOf('id="usage-import-settings"') > 0);
   assert.ok(html.indexOf('id="usage-import-settings"') < html.indexOf('id="usage-cold-settings"'));
@@ -36,11 +51,18 @@ test("Cursor import defaults to the local machine, posts the CSV to the chosen m
     "#usage-import-settings": settings, "#import-host-button": trigger, "#import-file": fileInput,
     "#import-file-name": fileName, "#import-file-meta": fileMeta, "#cursor-import-form": form, "#import-result": result,
   };
+  const exportEvents: Record<string, () => void> = {};
+  const exportLink = { href: "", addEventListener(name: string, callback: () => void) { exportEvents[name] = callback; } };
+  const exportRange = { textContent: "" };
+  Object.assign(elements, { "#cursor-export-link": exportLink, "#cursor-export-range": exportRange });
+  let now = Date.parse("2026-12-21T23:59:00.000Z");
+  class FakeDate extends Date { static now() { return now; } }
   const requests: Array<{ url: string; body: unknown; contentType: string }> = [];
   let reloaded = 0;
   let settingsReloaded = 0;
   const response = { hostId, rows: 3, cursorRows: 2, added: 2, updated: 0, moved: 1, skipped: 1, skippedByProduct: { "grok-build": 1 }, invalid: 0, from: "2026-11-27", to: "2026-11-27", unpricedModels: [{ model: "<model>", rows: 1 }] };
-  runInNewContext(`${escape}\n${dates}\n${renderer}\nrenderCursorImportSettings(usage);`, {
+  runInNewContext(`${escape}\n${dates}\n${renderer}\nrenderCursorImportSettings(usage, "2026-12-19T23:30:00.000Z");`, {
+    Date: FakeDate, URLSearchParams,
     usage: { hosts: [{ hostId: "controller", local: true }, { hostId }] },
     bindRangeMenus() {}, closeRangeMenus() {}, showToast() {}, loadDashboard: async () => { reloaded++; }, loadSettings: async () => { settingsReloaded++; result.innerHTML = ""; result.hidden = true; },
     fetch: async (url: string, options: { body: unknown; headers: Record<string, string> }) => {
@@ -52,6 +74,16 @@ test("Cursor import defaults to the local machine, posts the CSV to the chosen m
   assert.match(settings.innerHTML, /aria-checked="true" class="active" data-import-host="controller"/);
   assert.match(settings.innerHTML, /data-import-host="odd-&quot;&lt;host&gt;"/);
   assert.match(settings.innerHTML, /type="file" accept="\.csv,text\/csv"/);
+  assert.match(settings.innerHTML, /<a [^>]*id="cursor-export-link" target="_blank" rel="noopener noreferrer".*<button class="import-submit cold-submit" type="submit">Import usage<\/button>/);
+  assert.equal(exportLink.href, exportUrl("2026-12-19", "2026-12-22"));
+  assert.match(exportRange.textContent, /19.*21.*\(UTC\)$/);
+  // Settings left open past midnight: the link is brought up to date before it is followed.
+  now += 120_000;
+  for (const name of ["pointerdown", "focus", "click"]) {
+    exportLink.href = "";
+    exportEvents[name]();
+    assert.equal(exportLink.href, exportUrl("2026-12-19", "2026-12-23"));
+  }
   onChange();
   assert.equal(fileName.textContent, "usage.csv");
   assert.equal(fileMeta.textContent, "2.0 KB");

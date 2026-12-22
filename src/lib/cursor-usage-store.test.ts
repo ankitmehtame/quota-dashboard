@@ -31,6 +31,28 @@ test("keys events by billing ID across hosts and reports new, updated and moved 
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
+test("reports the newest event time across hosts, skipping emptied months, and recovers after a read failure", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cursor-store-"));
+  try {
+    const store = new CursorUsageStore(join(root, "data"));
+    assert.equal(await store.latestEventTime(), null);
+    await store.upsert([event("late", "2026-12-19T23:30:00.000Z"), event("early", "2026-12-02T00:00:00.000Z")], "host-1");
+    await store.upsert([event("old", "2026-11-05T00:00:00.000Z")], "host-2");
+    assert.equal(await store.latestEventTime(), "2026-12-19T23:30:00.000Z");
+    // Both December rows move to November, which leaves an empty December file.
+    await store.upsert([event("late", "2026-11-20T00:00:00.000Z"), event("early", "2026-11-02T00:00:00.000Z")], "host-1");
+    assert.ok((await readdir(join(root, "data"))).includes("2026-12.json"));
+    assert.equal(await store.latestEventTime(), "2026-11-20T00:00:00.000Z");
+    // A failed read is not cached.
+    const reopened = new CursorUsageStore(join(root, "data"));
+    const saved = await readFile(join(root, "data", "2026-11.json"), "utf8");
+    await writeFile(join(root, "data", "2026-11.json"), "{broken");
+    await assert.rejects(reopened.latestEventTime());
+    await writeFile(join(root, "data", "2026-11.json"), saved);
+    assert.equal(await reopened.latestEventTime(), "2026-11-20T00:00:00.000Z");
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 test("serializes concurrent uploads, shards by UTC month and pads reads for timezones", async () => {
   const root = await mkdtemp(join(tmpdir(), "cursor-store-"));
   try {
