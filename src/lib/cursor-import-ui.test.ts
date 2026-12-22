@@ -87,7 +87,7 @@ test("Cursor import defaults to the local machine, posts the CSV to the chosen m
     },
     $: (selector: string) => elements[selector],
   });
-  runInContext(`${escape}\n${dates}\n${renderer}\nrenderCursorImportSettings(usage, "2026-12-19T23:30:00.000Z");`, context);
+  runInContext(`${escape}\n${dates}\n${renderer}\naskCursorExportDate()("2026-12-19T23:30:00.000Z"); renderCursorImportSettings(usage);`, context);
   assert.match(settings.innerHTML, /aria-checked="true" class="active" data-import-host="controller"/);
   assert.match(settings.innerHTML, /data-import-host="odd-&quot;&lt;host&gt;"/);
   assert.match(settings.innerHTML, /type="file" accept="\.csv,text\/csv"/);
@@ -219,9 +219,24 @@ test("Cursor import defaults to the local machine, posts the CSV to the chosen m
   await settle();
   const redrawn = { href: "", addEventListener() {} };
   elements["#cursor-export-link"] = redrawn;
-  runInContext('renderCursorImportSettings(usage, "2026-12-22T08:00:00.000Z")', context);
+  runInContext('askCursorExportDate()("2026-12-22T08:00:00.000Z"); renderCursorImportSettings(usage)', context);
   late({ cursorLastEventTime: "2026-12-10T08:00:00.000Z" });
   await settle();
   assert.equal(redrawn.href, exportUrl("2026-12-22", "2026-12-23"));
   assert.deepEqual(opened, [exportUrl("2026-12-22", "2026-12-23")]);
+  // Settings data requested before the click's own request does not replace the newer answer, whichever lands first.
+  for (const settingsFirst of [true, false]) {
+    opened.length = 0;
+    now += 60_000;
+    runInContext("settingsAnswer = askCursorExportDate()", context);
+    waiting(new FakeMouse("click"));
+    await settle();
+    const redraw = () => runInContext('settingsAnswer("2026-12-15T08:00:00.000Z"); renderCursorImportSettings(usage)', context);
+    if (settingsFirst) redraw();
+    late({ cursorLastEventTime: "2026-12-21T08:00:00.000Z" });
+    await settle();
+    if (!settingsFirst) redraw();
+    assert.deepEqual(opened, [exportUrl("2026-12-21", "2026-12-23")]);
+    assert.equal(redrawn.href, exportUrl("2026-12-21", "2026-12-23"));
+  }
 });
