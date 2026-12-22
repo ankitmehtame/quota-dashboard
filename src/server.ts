@@ -1647,8 +1647,10 @@ async function handleApi(request: import("node:http").IncomingMessage, response:
 
 const MIME: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".json": "application/json; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".webmanifest": "application/manifest+json" };
 
-function etagMatches(request: import("node:http").IncomingMessage, etag: string): boolean {
-  return Boolean(request.headers["if-none-match"]?.split(",").map((value) => value.trim().replace(/^W\//, "")).includes(etag));
+/** Whether to answer 304 Not Modified, which only GET and HEAD may get. `*` matches any version. */
+function notModified(request: import("node:http").IncomingMessage, etag: string): boolean {
+  if (request.method !== "GET" && request.method !== "HEAD") return false;
+  return Boolean(request.headers["if-none-match"]?.split(",").map((value) => value.trim().replace(/^W\//, "")).some((value) => value === "*" || value === etag));
 }
 
 /** Files whose names stay the same between releases. Browsers check these on every load, so an update never mixes a new page with an old script. */
@@ -1664,7 +1666,7 @@ async function serveStatic(request: import("node:http").IncomingMessage, respons
     if (REVALIDATED.has(extname(file))) {
       headers["Cache-Control"] = "no-cache";
       headers.ETag = `"${createHash("sha256").update(content).digest("hex")}"`;
-      if (etagMatches(request, headers.ETag)) { response.writeHead(304, headers); return void response.end(); }
+      if (notModified(request, headers.ETag)) { response.writeHead(304, headers); return void response.end(); }
     }
     response.writeHead(200, headers);
     response.end(content);
@@ -1706,7 +1708,7 @@ const server = createServer(async (request, response) => {
       response.setHeader("ETag", etag);
       response.setHeader("X-Content-Type-Options", "nosniff");
       response.setHeader("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox");
-      if (etagMatches(request, etag)) {
+      if (notModified(request, etag)) {
         response.writeHead(304);
         return response.end();
       }

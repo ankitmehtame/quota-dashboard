@@ -51,9 +51,8 @@ globalThis.fetch = async (url, init) => {
     assert.equal(workerResponse.status, 200);
     assert.equal(workerResponse.headers.get("cache-control"), "no-cache");
     assert.equal(workerResponse.headers.get("content-type"), "text/javascript; charset=utf-8");
-    const appResponse = await request("/app.js");
     // An update must not leave browsers with a new page and an old script, so the script and styles are checked each time.
-    for (const path of ["/", "/app.js", "/styles.css"]) {
+    for (const path of ["/", "/app.js", "/styles.css", "/manifest.webmanifest"]) {
       const full = await request(path);
       assert.equal(full.headers.get("cache-control"), "no-cache");
       const etag = full.headers.get("etag")!;
@@ -61,10 +60,13 @@ globalThis.fetch = async (url, init) => {
       const unchanged = await request(path, { headers: { "if-none-match": `W/${etag}` } });
       assert.equal(unchanged.status, 304);
       assert.equal(unchanged.headers.get("etag"), etag);
+      assert.equal((await request(path, { method: "HEAD", headers: { "if-none-match": "*" } })).status, 304);
+      assert.equal((await request(path, { method: "POST", headers: { "if-none-match": etag } })).status, 200);
       const changed = await request(path, { headers: { "if-none-match": '"older"' } });
       assert.equal(changed.status, 200);
       assert.ok((await changed.text()).length > 0);
     }
+    assert.equal((await request("/icon.svg")).headers.get("cache-control"), "public, max-age=3600");
     const manifestResponse = await request("/manifest.webmanifest");
     assert.equal(manifestResponse.headers.get("cache-control"), "no-cache");
     assert.equal(manifestResponse.headers.get("content-type"), "application/manifest+json");
