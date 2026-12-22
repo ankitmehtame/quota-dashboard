@@ -510,14 +510,24 @@ async function readStoredToolFiles(directory: string, hostId: string, date: stri
     if (listed.has(toolId)) owned.add(toolId);
     try {
       // The store writes only regular files. A link no run names is left alone: it can lead to another tool's file.
-      if (!named.has(toolId) && !(await lstat(path)).isFile()) {
-        log(`Leaving out ${path} from the merge: not a regular file`);
-        continue;
+      if (!named.has(toolId)) {
+        if (!(await lstat(path)).isFile()) {
+          log(`Leaving out ${path} from the merge: not a regular file`);
+          continue;
+        }
+      } else {
+        // Reading a named pipe or a device could block, and with it the date lock. A folder fails the read by itself.
+        const target = await stat(path);
+        if (!target.isFile() && !target.isDirectory()) throw new Error(`Invalid normalized usage file: ${name} is not a regular file`);
       }
       const value = await readJson(path);
-      if (!isObject(value) || !Array.isArray(value.records) || !value.records.every(isObject)) throw new Error(`Invalid normalized usage file: ${name}`);
+      if (!isObject(value) || !Array.isArray(value.records)) throw new Error(`Invalid normalized usage file: ${name}`);
       const ours = value.hostId === hostId && value.date === date;
+      // Before the rows are checked: readers show a file with an invalid row too, so forceReplace must see it.
       if (ours) owned.add(toolId);
+      if (!value.records.every(isObject)) throw new Error(`Invalid normalized usage file: ${name}`);
+      // Readers go by the file's own tool ID, so a file or link that holds another tool must not be merged as this one.
+      if (value.toolId !== toolId) throw new Error(`Invalid normalized usage file: ${name} holds the tool ${JSON.stringify(value.toolId)}`);
       const records = value.records.map((record) => ({ ...record, provider: toolId })) as UsageRecord[];
       if (records.some((record) => record.date !== date)) throw new Error(`Invalid normalized usage file: ${name}: a record is not for ${date}`);
       // Checks the amounts and the tool ID, so the merge cannot fail on this file later.
@@ -2776,7 +2786,9 @@ export class FilesystemUsageStore {
     const identicalRows = new Set(merge.decisions.filter((decision) => decision.label === "identical").map((decision) => JSON.stringify([decision.toolId, decision.model])));
     const rowReference = (record: UsageRecord, file: StoredToolFile, costOnly = false) =>
       rawReference(rowProvenance(record, file.value), !costOnly && identicalRows.has(JSON.stringify([record.provider, record.model])));
-    const fileReference = (file: StoredToolFile) => rawReference(ownProvenance(file.value), true);
+    // This run has a kept file's source only if it reports the tool, with at least one of the file's rows if it has any.
+    const fileReference = (toolId: string, file: StoredToolFile) => rawReference(ownProvenance(file.value), reported.has(toolId)
+      && (file.records.length === 0 || file.records.some((record) => identicalRows.has(JSON.stringify([record.provider, record.model])))));
     const keptRowReference = (toolId: string, row: MergedUsageRow) => row.source === "incoming"
       ? "keep"
       : rowReference(row.source === "kept-cost" ? row.costFrom : row.record, storedFiles.get(toolId)!, row.source === "kept-cost");
@@ -2790,7 +2802,7 @@ export class FilesystemUsageStore {
       if (forceReplace ? isReported : merged?.changed || (!cold && isReported)) plans.push({ toolId, kind: "write", rows: merged?.rows ?? [] });
       else if (forceReplace) {
         if (owned.has(toolId)) plans.push({ toolId, kind: "delete" });
-      } else if (stored && (fileReference(stored) !== "keep" || stored.records.some((record) => rowReference(record, stored) !== "keep"))) {
+      } else if (stored && (fileReference(toolId, stored) !== "keep" || stored.records.some((record) => rowReference(record, stored) !== "keep"))) {
         plans.push({ toolId, kind: "retarget", file: stored });
       }
     }
@@ -2799,7 +2811,7 @@ export class FilesystemUsageStore {
     plans.sort((a, b) => Number(a.kind === "retarget") - Number(b.kind === "retarget"));
     const planNamesArchive = (plan: ToolPlan) => plan.kind === "write"
       ? plan.rows.some((row) => keptRowReference(plan.toolId, row) === "archive")
-      : plan.kind === "retarget" && (fileReference(plan.file) === "archive" || plan.file.records.some((record) => rowReference(record, plan.file) === "archive"));
+      : plan.kind === "retarget" && (fileReference(plan.toolId, plan.file) === "archive" || plan.file.records.some((record) => rowReference(record, plan.file) === "archive"));
     // Archive the replaced raw.json while anything kept still names it, and whenever a tool it lists is gone from the
     // run: the archive is then the only copy of that tool's raw usage, even if its file is gone too.
     const needsArchive = [...previousToolIds].some((toolId) => !reported.has(toolId)) || plans.some(planNamesArchive);
@@ -2880,7 +2892,7 @@ export class FilesystemUsageStore {
         } else {
           // Kept whole: only its references to the replaced raw.json change.
           const { value: file, records: rows } = plan.file;
-          const ofFile = fileReference(plan.file);
+          const ofFile = fileReference(plan.toolId, plan.file);
           value = {
             ...file,
             // Undefined leaves the field out of the JSON.
