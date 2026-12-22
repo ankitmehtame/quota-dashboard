@@ -1924,6 +1924,34 @@ test("a run in another timezone replaces the tools it reports, so usage that mov
   });
 });
 
+test("a run in another timezone that lost its pricing keeps the stored cost until a run prices the row", async () => {
+  for (const category of ["cold", "hot"]) {
+    await withStore(async (store) => {
+      const timezone = "America/Los_Angeles";
+      await store.ingest(coldRun("old", usage({ cost: 10 })));
+      const result = await store.ingest(coldRun("moved", usage({ input: 60, cost: 0, missing: true }), { timezone, category }));
+      assert.deepEqual(decisionsOf(result).map((decision) => decision.slice(3)), [["kept-cost", "lost-pricing"]]);
+      assert.deepEqual(await stored(store), [["codex", "model-a", 60, 10, 10, true]], "the run's tokens, so none count twice");
+      await store.ingest(coldRun("priced", usage({ input: 60, cost: 6 }), { timezone, category }));
+      assert.deepEqual(await stored(store), [["codex", "model-a", 60, 10, 6, false]]);
+    });
+  }
+});
+
+test("a row that an older version parsed differently keeps its raw file", async () => {
+  await withTickingStore(async (store, directory) => {
+    await store.ingest(coldRun("old", usage({ cost: 5 })));
+    // Versions before commit 8488922 read a cost written as text; this one reads it as missing.
+    const raw = JSON.parse(await readFile(join(directory, "raw.json"), "utf8"));
+    raw.data.daily[0].modelBreakdowns[0].cost = "5";
+    await writeFile(join(directory, "raw.json"), JSON.stringify(raw));
+    await store.ingest(coldRun("next", usage({ cost: 5 }, { model: "model-b", cost: 1 })));
+    const kept = storedRow(await codexFile(directory), "model-a");
+    assert.deepEqual([kept.runId, kept.costUsd], ["old", 5]);
+    assert.equal(JSON.parse(await readFile(join(directory, String(kept.rawFile)), "utf8")).runId, "old");
+  });
+});
+
 test("another name for the same timezone keeps the merge, and moves the file to the new name", async () => {
   for (const [before, after, kept] of [["UTC", "Etc/UTC", true], ["Asia/Calcutta", "Asia/Kolkata", true], ["Europe/London", "UTC", false]] as const) {
     await withStore(async (store) => {
