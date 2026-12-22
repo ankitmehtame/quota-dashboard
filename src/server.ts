@@ -1647,16 +1647,29 @@ async function handleApi(request: import("node:http").IncomingMessage, response:
 
 const MIME: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".json": "application/json; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".webmanifest": "application/manifest+json" };
 
-async function serveStatic(response: import("node:http").ServerResponse, pathname: string): Promise<void> {
+function etagMatches(request: import("node:http").IncomingMessage, etag: string): boolean {
+  return Boolean(request.headers["if-none-match"]?.split(",").map((value) => value.trim().replace(/^W\//, "")).includes(etag));
+}
+
+/** Files whose names stay the same between releases. Browsers check these on every load, so an update never mixes a new page with an old script. */
+const REVALIDATED = new Set([".html", ".js", ".css", ".webmanifest"]);
+
+async function serveStatic(request: import("node:http").IncomingMessage, response: import("node:http").ServerResponse, pathname: string): Promise<void> {
   const requested = pathname === "/" ? "/index.html" : pathname;
   const file = resolve(publicRoot, `.${normalize(requested)}`);
   if (!file.startsWith(`${publicRoot}/`)) return json(response, 403, { error: "Forbidden" });
   try {
     const content = await readFile(file);
-    response.writeHead(200, { "Content-Type": MIME[extname(file)] || "application/octet-stream", "Cache-Control": requested === "/sw.js" || [".html", ".webmanifest"].includes(extname(file)) ? "no-cache" : "public, max-age=3600" });
+    const headers: Record<string, string> = { "Content-Type": MIME[extname(file)] || "application/octet-stream", "Cache-Control": "public, max-age=3600" };
+    if (REVALIDATED.has(extname(file))) {
+      headers["Cache-Control"] = "no-cache";
+      headers.ETag = `"${createHash("sha256").update(content).digest("hex")}"`;
+      if (etagMatches(request, headers.ETag)) { response.writeHead(304, headers); return void response.end(); }
+    }
+    response.writeHead(200, headers);
     response.end(content);
   } catch {
-    if (pathname !== "/") return serveStatic(response, "/index.html");
+    if (pathname !== "/") return serveStatic(request, response, "/index.html");
     json(response, 404, { error: "Not found" });
   }
 }
@@ -1693,7 +1706,7 @@ const server = createServer(async (request, response) => {
       response.setHeader("ETag", etag);
       response.setHeader("X-Content-Type-Options", "nosniff");
       response.setHeader("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox");
-      if (request.headers["if-none-match"]?.split(",").map((value) => value.trim().replace(/^W\//, "")).includes(etag)) {
+      if (etagMatches(request, etag)) {
         response.writeHead(304);
         return response.end();
       }
@@ -1701,7 +1714,7 @@ const server = createServer(async (request, response) => {
       response.end(request.method === "HEAD" ? undefined : icon.svg);
     }
     else if (url.pathname.startsWith("/api/")) await handleApi(request, response, url, httpId);
-    else await serveStatic(response, url.pathname);
+    else await serveStatic(request, response, url.pathname);
   } catch (error) {
     const message = error && typeof error === "object" && "message" in error && typeof error.message === "string" ? error.message : "Internal server error";
     json(response, 500, { error: message });
