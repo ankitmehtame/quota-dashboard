@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { runInNewContext } from "node:vm";
+import { createContext, runInContext, runInNewContext } from "node:vm";
 
 const app = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
 const dates = app.slice(app.indexOf("function localApiDate("), app.indexOf("function formatTokens("));
@@ -60,7 +60,7 @@ test("Cursor import defaults to the local machine, posts the CSV to the chosen m
     constructor(public type: string, init: object = {}) { Object.assign(this, init); }
   }
   // Like a browser: the link opens unless a click handler prevents it.
-  const exportLink = { href: "", dispatchEvent(event: FakeMouse) { let prevented = false; event.preventDefault = () => { prevented = true; }; for (const callback of exportEvents[event.type]) callback(event); if (!prevented && event.button !== 2) { opened.push(exportLink.href); keys = `${event.shiftKey ? "shift" : ""}${event.ctrlKey ? "ctrl" : ""}`; } }, click() { exportLink.dispatchEvent(new FakeMouse("click")); }, addEventListener(name: string, callback: (event?: unknown) => unknown) { (exportEvents[name] ??= []).push(callback); } };
+  const exportLink = { href: "", dispatchEvent(event: FakeMouse) { let prevented = false; event.preventDefault = () => { prevented = true; }; for (const callback of exportEvents[event.type]) callback(event); if (!prevented && event.button < 2) { opened.push(exportLink.href); keys = `${event.shiftKey ? "shift" : ""}${event.ctrlKey ? "ctrl" : ""}`; } }, click() { exportLink.dispatchEvent(new FakeMouse("click")); }, addEventListener(name: string, callback: (event?: unknown) => unknown) { (exportEvents[name] ??= []).push(callback); } };
   const exportRange = { textContent: "" };
   Object.assign(elements, { "#cursor-export-link": exportLink, "#cursor-export-range": exportRange });
   const dialog = { open: true };
@@ -76,7 +76,7 @@ test("Cursor import defaults to the local machine, posts the CSV to the chosen m
   let dashboardFails = false;
   const toasts: string[] = [];
   const response = { hostId, rows: 3, cursorRows: 2, added: 2, updated: 0, moved: 1, skipped: 1, skippedByProduct: { "grok-build": 1 }, invalid: 0, from: "2026-11-27", to: "2026-11-27", unpricedModels: [{ model: "<model>", rows: 1 }] };
-  runInNewContext(`${escape}\n${dates}\n${renderer}\nrenderCursorImportSettings(usage, "2026-12-19T23:30:00.000Z");`, {
+  const context = createContext({
     Date: FakeDate, URLSearchParams, document, MouseEvent: FakeMouse, window: {}, setTimeout: (callback: () => void) => { onTimeout = callback; },
     usage: { hosts: [{ hostId: "controller", local: true }, { hostId }] },
     bindRangeMenus() {}, closeRangeMenus() {}, showToast(message: string) { toasts.push(message); }, loadDashboard: async () => { reloaded++; if (dashboardFails) throw new Error("Dashboard request failed"); }, loadSettings: async () => { settingsReloaded++; result.innerHTML = ""; result.hidden = true; },
@@ -87,6 +87,7 @@ test("Cursor import defaults to the local machine, posts the CSV to the chosen m
     },
     $: (selector: string) => elements[selector],
   });
+  runInContext(`${escape}\n${dates}\n${renderer}\nrenderCursorImportSettings(usage, "2026-12-19T23:30:00.000Z");`, context);
   assert.match(settings.innerHTML, /aria-checked="true" class="active" data-import-host="controller"/);
   assert.match(settings.innerHTML, /data-import-host="odd-&quot;&lt;host&gt;"/);
   assert.match(settings.innerHTML, /type="file" accept="\.csv,text\/csv"/);
@@ -165,8 +166,9 @@ test("Cursor import defaults to the local machine, posts the CSV to the chosen m
     assert.deepEqual(opened.splice(0), [exportUrl("2026-12-22", "2026-12-23")]);
     assert.equal(keys, expected);
   }
+  // Nor do the Back and Forward buttons.
   now += 60_000;
-  exportLink.dispatchEvent(new FakeMouse("auxclick", { button: 2 }));
+  for (const button of [2, 3, 4]) exportLink.dispatchEvent(new FakeMouse("auxclick", { button }));
   await settle();
   assert.deepEqual(opened, []);
   // A server that does not answer, or fails, does not hold the link back.
@@ -207,4 +209,19 @@ test("Cursor import defaults to the local machine, posts the CSV to the chosen m
   assert.equal(settingsReloaded, 3);
   assert.equal(result.hidden, false);
   assert.match(result.innerHTML, /Imported 2 Cursor rows/);
+  // An import that redraws the form while a click waits: the click follows the new date, not the older late reply.
+  opened.length = 0;
+  const waiting = exportEvents.click[0];
+  let late!: (data: unknown) => void;
+  providers = () => new Promise((resolve) => { late = resolve; });
+  now += 60_000;
+  waiting(new FakeMouse("click"));
+  await settle();
+  const redrawn = { href: "", addEventListener() {} };
+  elements["#cursor-export-link"] = redrawn;
+  runInContext('renderCursorImportSettings(usage, "2026-12-22T08:00:00.000Z")', context);
+  late({ cursorLastEventTime: "2026-12-10T08:00:00.000Z" });
+  await settle();
+  assert.equal(redrawn.href, exportUrl("2026-12-22", "2026-12-23"));
+  assert.deepEqual(opened, [exportUrl("2026-12-22", "2026-12-23")]);
 });
