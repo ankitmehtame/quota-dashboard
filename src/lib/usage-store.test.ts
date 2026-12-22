@@ -1617,7 +1617,8 @@ test("forceReplace replaces the whole tool set, leaves other files alone, and ca
   await withStore(async (store, root) => {
     const directory = join(root, "my-laptop", "2026", "09", "18");
     await store.ingest(coldRun("old", usage({ cost: 5 }, { tool: "claude", cost: 2 }), { generatedAt: "2026-09-18T10:00:00.000Z" }));
-    await writeFile(join(directory, "notes.json"), "{}");
+    // Not a tool file, although it is for this host and date: it names no tool.
+    await writeFile(join(directory, "notes.json"), JSON.stringify({ hostId: "my-laptop", date: "2026-09-18", records: [null] }));
     const usageBefore = await stored(store);
     const result = await store.ingest(coldRun("fix", usage({ input: 50, cost: 2 })), { forceReplace: true });
     assert.deepEqual(decisionsOf(result), [["claude", "model-a", "tool-missing", "dropped", null], ["codex", "model-a", "tokens-decreased", "adopted", null]]);
