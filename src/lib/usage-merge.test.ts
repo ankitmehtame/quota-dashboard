@@ -244,6 +244,11 @@ test("a lost price keeps the stored cost whatever the label", () => {
     assert.equal(partly.rows[0].costUsd, 1);
   }
   assert.deepEqual(decide({}, { missingPricing: true, costUsd: 0, inputTokens: 90 }).flag, "lost-pricing", "a kept row on a cold run");
+  // A cost below the comparison tolerance is still a cost.
+  for (const options of [cold, hot]) {
+    const tiny = decide({ missingPricing: true, costUsd: 5e-10 }, { missingPricing: true, costUsd: 0, outputTokens: 20 }, options);
+    assert.deepEqual([tiny.action, tiny.flag, tiny.rows[0].costUsd], ["kept-cost", "lost-pricing", 5e-10]);
+  }
   // A cheaper row that is still priced is the run's to set on a hot ingest.
   assert.equal(decide({}, { costUsd: 0.5, inputTokens: 90 }, hot).action, "adopted");
 });
