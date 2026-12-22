@@ -1633,18 +1633,18 @@ function apiSpendSentence(spent: number, budget: number): string {
 }
 
 /** A Codex account's API spend beside its plan's windows: a ring against the budget, or text when there is no share. */
-function apiSpendCell(spend: ApiSpend, now: number, rowKey: string): QuotaCell {
+function apiSpendCell(spend: ApiSpend, now: number, rowKey: string): string {
   const window = apiSpendWindow(spend, now);
   if (!window) {
-    if (spend.monthUsd === null) return { column: "other", html: quotaTextCell("—", "API spend", "", spend.error ?? "Not available") };
-    if (Date.parse(spend.fetchedAt) < utcPeriod("monthly", now).start) return { column: "other", html: quotaTextCell("Refresh", "API spend", "", "This reading is from the previous month (UTC); refresh to update") };
-    return { column: "other", html: quotaTextCell(remainingMoney(spend.monthUsd), "API spend", "", spend.error ?? "") };
+    if (spend.monthUsd === null) return quotaTextCell("—", "API spend", "", spend.error ?? "Not available");
+    if (Date.parse(spend.fetchedAt) < utcPeriod("monthly", now).start) return quotaTextCell("Refresh", "API spend", "", "This reading is from the previous month (UTC); refresh to update");
+    return quotaTextCell(remainingMoney(spend.monthUsd), "API spend", "", spend.error ?? "");
   }
   const sentence = window.valueLabel!;
-  return { column: "other", percent: window.usedPercent, html: quotaRingCell(window.usedPercent, window, now, spend.fetchedAt, { id: `${rowKey}:api-spend`, title: "API spend",
+  return quotaRingCell(window.usedPercent, window, now, spend.fetchedAt, { id: `${rowKey}:api-spend`, title: "API spend",
     used: `${ringUsed(window.usedPercent)} · ${sentence}`, label: "API spend", labelTitle: sentence,
     // Only the amount: a phone's column has no room for the budget too, which the tooltip and details give.
-    sub: remainingMoney(spend.monthUsd!), tone: window.usedPercent >= 100 ? "warning" : "" }) };
+    sub: remainingMoney(spend.monthUsd!), tone: window.usedPercent >= 100 ? "warning" : "" });
 }
 
 /** The API spend in an expanded row: the ring read out as a bar, and the longest total OpenAI reports. */
@@ -1728,10 +1728,15 @@ function quotaRow(key: string, id: string, provider: Provider, quota: Quota, pro
   const cells: QuotaCell[] = id === "openrouter" ? openRouterSummaryCells(quota, now, refreshedAt, "ring", key)
     : grouped ? (id === "antigravity" ? antigravitySummaryCells(windows, now, refreshedAt, key) : null) ?? groupedSummaryCells(windows, now, refreshedAt, "ring", key)
       : windowIdParts(windows).map((part, index) => ({ column: quotaColumn(windows[index]), html: quotaWindowCell(windows[index], now, refreshedAt, undefined, "ring", `${key}:${part}`), percent: windows[index].usedPercent }));
-  // Without plan windows the row says why instead, and the spend is in its details.
-  if (quota?.apiSpend && cells.length) cells.push(apiSpendCell(quota.apiSpend, now, key));
   const message = quota?.error || (provider.configured ? "Not available" : "Configure credentials on server");
-  const summaryCells = cells.length ? quotaCellsHtml(placeQuotaCells(cells).placed) : `<div class="quota-row-message${quota?.error ? " is-danger" : ""}">${escapeHtml(message)}</div>`;
+  const { placed } = placeQuotaCells(cells);
+  // API spend shares the Other column with a plan window there, so neither hides the other. Without plan windows the row
+  // says why instead, and the spend is in its details.
+  if (quota?.apiSpend && cells.length) {
+    const spend = apiSpendCell(quota.apiSpend, now, key);
+    placed.other = placed.other ? `<div class="quota-cell quota-cell-stack">${placed.other}${spend}</div>` : spend;
+  }
+  const summaryCells = cells.length ? quotaCellsHtml(placed) : `<div class="quota-row-message${quota?.error ? " is-danger" : ""}">${escapeHtml(message)}</div>`;
   const resetCredits = activeResetCredits(quota, now);
   const expiring = resetCredits.some((credit) => expiringSoon(credit.expiresAt, now));
   const note = quotaStatusNote(id, status, quota, providerQuota?.cooldownUntil, now);

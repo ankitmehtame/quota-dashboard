@@ -851,3 +851,5 @@ button.quota-reset-chip.is-expiring:hover { border-color: var(--orange); color: 
   .quota-subrow-end { display: none; }
 }
 .quota-api-spend { display: grid; gap: 6px; }
+/* A plan window and API spend in one column. */
+.quota-cell-stack { display: grid; gap: 8px; }

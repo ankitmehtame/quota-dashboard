@@ -40,6 +40,7 @@ import { createHttpRequestLog } from "./lib/http-request-log.js";
 import { ccusageErrorMessage, DEFAULT_CCUSAGE_MAX_BUFFER, DEFAULT_COLD_CCUSAGE_TIMEOUT_MS, DEFAULT_HOT_CCUSAGE_TIMEOUT_MS, DEFAULT_HOT_ONLINE_CCUSAGE_TIMEOUT_MS, DEFAULT_ROLLING_DAYS, rollingDateRange, runCcusage, runHotCcusage, sliceCcusageDocument, type HotCcusageResult } from "./remote/ccusage.js";
 import { DEFAULT_COLD_INTERVAL_MS, DEFAULT_PUBLISH_INTERVAL_MS } from "./remote/publisher.js";
 import { REMOTE_COMMANDS_PATH, REMOTE_INGEST_PATH, isValidHostId, isValidRequestId, parseIngestRequest, sanitizeHostId, usageSnapshots, type RemoteCommand, type UsageSnapshot } from "./remote/protocol.js";
+import { holdAdminKeys } from "./lib/openai-costs.js";
 import { COMMAND_TTL_MS, CoveringRunUnreadError, RemoteHostStore, type EnqueueResult } from "./lib/remote-host-store.js";
 
 function loadEnvironmentFile(path: string): void {
@@ -59,6 +60,7 @@ function loadEnvironmentFile(path: string): void {
 }
 
 loadEnvironmentFile(join(homedir(), ".config", "quota-dashboard", ".env"));
+holdAdminKeys();
 
 const root = dirname(fileURLToPath(import.meta.url));
 const publicRoot = join(root, "public");

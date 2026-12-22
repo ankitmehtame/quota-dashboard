@@ -666,4 +666,7 @@ test("a numbered entry that names the default Codex login can hold its API spend
   const resolve = async (extra: Record<string, string>) => (await resolveCodexAccounts({ ...env, ...extra }, home)).map(({ label, apiSpend }) => [label, apiSpend?.adminKey, apiSpend?.budgetUsd]);
   assert.deepEqual(await resolve({}), [["Me", "shared", 50]]);
   assert.deepEqual(await resolve({ CODEX_ACCOUNT_1_API_ADMIN_KEY: "own", CODEX_ACCOUNT_1_API_MONTHLY_BUDGET_USD: "80" }), [["Me", "own", 80]]);
+  // Without a key of its own, its budget still applies to the shared key.
+  assert.deepEqual(await resolve({ CODEX_ACCOUNT_1_API_MONTHLY_BUDGET_USD: "80" }), [["Me", "shared", 80]]);
+  assert.deepEqual(await resolve({ CODEX_ACCOUNT_1_API_MONTHLY_BUDGET_USD: "oops" }), [["Me", "shared", null]]);
 });
