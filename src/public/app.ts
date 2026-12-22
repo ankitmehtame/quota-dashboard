@@ -3038,7 +3038,8 @@ function renderCursorImportSettings(usage: Usage | undefined, lastEventTime?: st
   };
   updateExport();
   // Settings can stay open past midnight, so bring the dates up to date before the link is followed or copied.
-  for (const name of ["pointerdown", "focus", "click"]) exportLink.addEventListener(name, updateExport);
+  // The keyboard can open the context menu of an already focused link, so that counts too.
+  for (const name of ["pointerdown", "focus", "contextmenu", "click"]) exportLink.addEventListener(name, updateExport);
   bindRangeMenus(settings);
   settings.querySelectorAll<HTMLButtonElement>("[data-import-host]").forEach((item) => item.addEventListener("click", () => {
     importHost = item.dataset.importHost || "";
@@ -3070,7 +3071,8 @@ function renderCursorImportSettings(usage: Usage | undefined, lastEventTime?: st
       if (!response.ok) throw new Error(result.error || "Cursor usage could not be imported");
       const summary = cursorImportSummary(result as CursorImportResult);
       showToast("Cursor usage imported");
-      await loadDashboard(true);
+      // The rows are saved by now, so a failed reload must not keep the summary or the new export dates away.
+      await loadDashboard(true).catch((error: unknown) => showToast(error instanceof Error ? error.message : "Dashboard request failed"));
       // The first import adds the Cursor source toggle; reloading settings redraws this form, so show the summary after.
       await loadSettings();
       const output = $("#import-result") as HTMLElement;
