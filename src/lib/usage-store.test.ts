@@ -1924,6 +1924,17 @@ test("a run in another timezone replaces the tools it reports, so usage that mov
   });
 });
 
+test("another name for the same timezone keeps the merge, and moves the file to the new name", async () => {
+  for (const [before, after, kept] of [["UTC", "Etc/UTC", true], ["Asia/Calcutta", "Asia/Kolkata", true], ["Europe/London", "UTC", false]] as const) {
+    await withStore(async (store) => {
+      await store.ingest(coldRun("old", usage({ cost: 10 }), { timezone: before }));
+      await store.ingest(coldRun("pruned", usage({ input: 40, cost: 4 }), { timezone: after }));
+      const [file] = await store.readNormalizedAll("2026-09-18", "2026-09-18");
+      assert.deepEqual([file.timezone, file.records[0].inputTokens, file.records[0].costUsd], [after, kept ? 100 : 40, kept ? 10 : 4], `${before} to ${after}`);
+    });
+  }
+});
+
 test("a row with its cost and tokens from different runs keeps the raw files of both", async () => {
   await withTickingStore(async (store, directory) => {
     await store.ingest(coldRun("first", usage({ cost: 10 })));

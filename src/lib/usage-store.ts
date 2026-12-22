@@ -556,6 +556,27 @@ async function readStoredToolFiles(directory: string, hostId: string, date: stri
   return { files, owned };
 }
 
+/**
+ * Whether a date covers the same hours in both timezones. Compared by the clock, not the name: one timezone can have
+ * several names, such as UTC and Etc/UTC. False when a name is not a timezone.
+ */
+function sameHours(date: string, a: string, b: string): boolean {
+  if (a === b) return true;
+  try {
+    const [inA, inB] = [a, b].map((timeZone) => new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }));
+    // Offsets run from -12 to +14 hours, so the date lies within these hours. They are multiples of 15 minutes today.
+    const start = Date.parse(`${date}T00:00:00Z`) - 14 * 3_600_000;
+    for (let step = 0; step <= (24 + 26) * 4; step += 1) {
+      const time = new Date(start + step * 900_000);
+      const [clockA, clockB] = [inA.format(time), inB.format(time)];
+      if (clockA !== clockB && (clockA.startsWith(date) || clockB.startsWith(date))) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** What an ingest does with one tool's file. */
 type ToolPlan =
   | { toolId: string; kind: "write"; rows: MergedUsageRow[] }
@@ -2784,8 +2805,8 @@ export class FilesystemUsageStore {
     const { files: storedFiles, owned } = await readStoredToolFiles(directory, hostId, container.date, {
       required, named: new Set([...previousToolIds, ...toolIds]), listed: previousToolIds, forceReplace, log: this.log,
     });
-    // The same date in another timezone is other hours, so its rows cannot be compared with this run's.
-    const otherTimezone = new Set([...storedFiles].filter(([toolId, { value }]) => reported.has(toolId) && typeof value.timezone === "string" && value.timezone !== container.timezone).map(([toolId]) => toolId));
+    // The same date in a timezone with other hours: its rows cannot be compared with this run's.
+    const otherTimezone = new Set([...storedFiles].filter(([toolId, { value }]) => reported.has(toolId) && typeof value.timezone === "string" && !sameHours(container.date, value.timezone, container.timezone)).map(([toolId]) => toolId));
     const merge = mergeDayUsage([...storedFiles.values()].flatMap((file) => file.records), [...grouped.values()].flat(), {
       category: container.category,
       forceReplace,
