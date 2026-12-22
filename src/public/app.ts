@@ -3021,15 +3021,34 @@ function cursorExport(lastEventTime: string | null | undefined, now = Date.now()
   return { href: `https://grok.com/dashboard/api/dashboard/v2/export-billing-items-csv?${query}`, from: iso(start).slice(0, 10), to: iso(today).slice(0, 10) };
 }
 
-/** Re-reads the last imported row for the export link on screen. Set while the import form is rendered. */
-let refreshCursorExport: (() => Promise<void>) | undefined;
-/** Outlives the form, so a click that is still waiting when an import redraws it follows the new date. */
+/** The last imported row, for the export link. It outlives the form, which is redrawn after each import. */
 const cursorExportDate = { last: undefined as string | null | undefined, sent: 0, applied: 0, askedAt: -Infinity };
+/** Brings the link on screen up to date. Set while the import form is rendered. */
+let showCursorExport: (() => void) | undefined;
+
+/** Call before requesting the date, then pass the answer to the result. Replies can arrive out of order, so an answer is dropped once one to a later request is in. */
+function askCursorExportDate(): (last: string | null | undefined) => void {
+  const request = ++cursorExportDate.sent;
+  const askedAt = Date.now();
+  return (last) => {
+    if (request >= cursorExportDate.applied) Object.assign(cursorExportDate, { last, askedAt, applied: request });
+  };
+}
+
+async function refreshCursorExport(): Promise<void> {
+  const answer = askCursorExportDate();
+  try {
+    const response = await fetch("/api/v1/providers", { cache: "no-store" });
+    if (!response.ok) return;
+    answer((await response.json() as ProvidersResponse).cursorLastEventTime);
+    showCursorExport?.();
+  } catch { /* Offline: keep the dates already shown. */ }
+}
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible" && ($("#settings-dialog") as HTMLDialogElement).open) void refreshCursorExport?.();
+  if (document.visibilityState === "visible" && ($("#settings-dialog") as HTMLDialogElement).open) void refreshCursorExport();
 });
 
-function renderCursorImportSettings(usage: Usage | undefined, lastEventTime?: string | null): void {
+function renderCursorImportSettings(usage: Usage | undefined): void {
   const hosts = usage?.hosts || [];
   const localHost = hosts.find((host) => host.local)?.hostId || "";
   const options = (localHost ? hosts : [{ hostId: "", local: true } as UsageHost, ...hosts]).map((host) => ({ id: host.hostId, label: host.hostId ? `${host.hostId}${host.local ? " (local)" : ""}` : "Local machine" }));
@@ -3040,38 +3059,19 @@ function renderCursorImportSettings(usage: Usage | undefined, lastEventTime?: st
   let importHost = selected.id;
   const exportLink = $("#cursor-export-link") as HTMLAnchorElement;
   const exportRange = $("#cursor-export-range");
-  const date = cursorExportDate;
-  date.last = lastEventTime;
-  // Requests sent before this redraw may hold an older date, and the next click asks again.
-  date.applied = ++date.sent;
-  date.askedAt = -Infinity;
   const updateExport = () => {
-    const { href, from, to } = cursorExport(date.last);
+    const { href, from, to } = cursorExport(cursorExportDate.last);
     exportLink.href = href;
     exportRange.textContent = `${from === to ? formatCalendarDay(from) : compactUsageDateRange(from, to)} (UTC)`;
   };
+  showCursorExport = updateExport;
   updateExport();
   // Settings can stay open past midnight, so bring the dates up to date before the link is followed or copied.
   // The keyboard can open the context menu of an already focused link, so that counts too.
   for (const name of ["pointerdown", "focus", "contextmenu"]) exportLink.addEventListener(name, updateExport);
   // Another tab or the API can import rows while Settings is open, so ask again as the link is approached and when the
   // page is shown again.
-  refreshCursorExport = async () => {
-    const refresh = ++date.sent;
-    const startedAt = Date.now();
-    try {
-      const response = await fetch("/api/v1/providers", { cache: "no-store" });
-      if (!response.ok) return;
-      const data = await response.json() as ProvidersResponse;
-      // Replies can arrive out of order: only one older than what is already shown is dropped.
-      if (refresh < date.applied) return;
-      date.applied = refresh;
-      date.askedAt = startedAt;
-      date.last = data.cursorLastEventTime;
-      updateExport();
-    } catch { /* Offline: keep the dates already shown. */ }
-  };
-  for (const name of ["pointerenter", "pointerdown", "focus"]) exportLink.addEventListener(name, () => void refreshCursorExport?.());
+  for (const name of ["pointerenter", "pointerdown", "focus"]) exportLink.addEventListener(name, () => void refreshCursorExport());
   // Enter on an already focused link, or a quick tap, gets here without a recent answer: wait briefly for one, then
   // follow the link. The wait is short because browsers only allow a new tab soon after the click.
   let following = false;
@@ -3079,9 +3079,10 @@ function renderCursorImportSettings(usage: Usage | undefined, lastEventTime?: st
     // auxclick also covers the right, Back and Forward buttons, which must not open the link.
     if (event.button > 1) return;
     updateExport();
-    if (following || Date.now() - date.askedAt < 5_000) return;
+    if (following || Date.now() - cursorExportDate.askedAt < 5_000) return;
     event.preventDefault();
-    await Promise.race([refreshCursorExport?.(), new Promise((resolve) => setTimeout(resolve, 1_000))]);
+    await Promise.race([refreshCursorExport(), new Promise((resolve) => setTimeout(resolve, 1_000))]);
+    // The form may have been redrawn meanwhile, so this link needs the current date too.
     updateExport();
     following = true;
     // Keep what the keys asked for, such as Shift for a new window. A middle click opens like Ctrl or Cmd and a click.
@@ -3203,8 +3204,10 @@ function renderColdUsageSettings(usage: Usage | undefined): void {
 }
 
 async function loadSettings(): Promise<void> {
+  const answerExportDate = askCursorExportDate();
   const response = await fetch("/api/v1/providers");
   const data = await response.json() as ProvidersResponse;
+  answerExportDate(data.cursorLastEventTime);
   await fetchLabelIcons();
   settingsUsageSourceLabels = data.usageSourceLabels || {};
   remoteTriggerPort = data.remoteTriggerPort ?? null;
@@ -3221,7 +3224,7 @@ async function loadSettings(): Promise<void> {
   const usageSettings = usageIds.map((id) => `<label class="setting-row"><div class="setting-copy"><div class="provider-name">${sourceIcon(id)}${escapeHtml(usageNames(id))} usage</div><div class="provider-sub">${id === "cursor" ? "Imported from the xAI usage CSV" : "Provider group from shared ccusage output"}${usageDisplaySource(id) !== id ? ` · shown as ${escapeHtml(usageNames(usageDisplaySource(id)))}` : ""}</div></div><input class="switch" type="checkbox" data-kind="usage" data-provider="${escapeHtml(id)}" ${data.usageSources?.[id]?.enabled ? "checked" : ""} aria-label="Enable ${escapeHtml(usageNames(id))} usage" /></label>`).join("");
   $("#provider-settings").innerHTML = `<p class="settings-group">Quota providers</p>${quotaSettings}<p class="settings-group">Usage sources</p>${usageSettings}`;
   renderAppearanceSettings(data, usageIds);
-  renderCursorImportSettings(state.dashboard?.usage, data.cursorLastEventTime);
+  renderCursorImportSettings(state.dashboard?.usage);
   renderColdUsageSettings(state.dashboard?.usage);
   renderDeviceSettings();
   document.querySelectorAll<HTMLButtonElement>(".order-button").forEach((button) => button.addEventListener("click", async () => { const id = button.dataset.provider || ""; const index = providerOrder.indexOf(id); const nextIndex = index + (button.dataset.orderDirection === "up" ? -1 : 1); if (index < 0 || nextIndex < 0 || nextIndex >= providerOrder.length) return; const nextOrder = [...providerOrder]; [nextOrder[index], nextOrder[nextIndex]] = [nextOrder[nextIndex], nextOrder[index]]; document.querySelectorAll<HTMLButtonElement>(".order-button").forEach((item) => { item.disabled = true; }); try { const save = await fetch("/api/v1/providers/order", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ order: nextOrder }) }); if (!save.ok) throw new Error("Provider order could not be saved"); providerOrder = nextOrder; if (state.dashboard) renderQuotas(state.dashboard); await loadSettings(); showToast("Provider order saved"); } catch (error) { showToast(error instanceof Error ? error.message : "Provider order could not be saved"); await loadSettings(); } }));
