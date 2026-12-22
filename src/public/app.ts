@@ -1647,7 +1647,7 @@ function apiSpendCell(spend: ApiSpend, now: number, rowKey: string): string {
     sub: remainingMoney(spend.monthUsd!), tone: window.usedPercent >= 100 ? "warning" : "" });
 }
 
-/** The API spend in an expanded row: the ring read out as a bar, and the longest total OpenAI reports. */
+/** The API spend in an expanded row: the ring read out as a bar, and the past year's total. */
 function apiSpendDetails(spend: ApiSpend, now: number, rowKey: string): string {
   const window = apiSpendWindow(spend, now);
   const stale = spend.monthUsd !== null && Date.parse(spend.fetchedAt) < utcPeriod("monthly", now).start;
@@ -1731,12 +1731,10 @@ function quotaRow(key: string, id: string, provider: Provider, quota: Quota, pro
   const message = quota?.error || (provider.configured ? "Not available" : "Configure credentials on server");
   const { placed } = placeQuotaCells(cells);
   // API spend shares the Other column with a plan window there, so neither hides the other. Without plan windows the row
-  // says why instead, and the spend is in its details.
-  if (quota?.apiSpend && cells.length) {
-    const spend = apiSpendCell(quota.apiSpend, now, key);
-    placed.other = placed.other ? `<div class="quota-cell quota-cell-stack">${placed.other}${spend}</div>` : spend;
-  }
-  const summaryCells = cells.length ? quotaCellsHtml(placed) : `<div class="quota-row-message${quota?.error ? " is-danger" : ""}">${escapeHtml(message)}</div>`;
+  // says why in their columns, and the spend keeps its own.
+  const spend = quota?.apiSpend ? apiSpendCell(quota.apiSpend, now, key) : "";
+  if (spend) placed.other = placed.other ? `<div class="quota-cell quota-cell-stack">${placed.other}${spend}</div>` : spend;
+  const summaryCells = cells.length ? quotaCellsHtml(placed) : `<div class="quota-row-message${quota?.error ? " is-danger" : ""}${spend ? " has-spend" : ""}">${escapeHtml(message)}</div>${spend}`;
   const resetCredits = activeResetCredits(quota, now);
   const expiring = resetCredits.some((credit) => expiringSoon(credit.expiresAt, now));
   const note = quotaStatusNote(id, status, quota, providerQuota?.cooldownUntil, now);

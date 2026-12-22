@@ -300,8 +300,9 @@ ring is measured against: it does not limit spending at OpenAI.
 The spend is the key's whole organization, from `GET https://api.openai.com/v1/organization/costs`,
 by UTC month. It is billed apart from the ChatGPT plan, and nothing links the two, so check
 that the key belongs with the account. OpenAI may take a while to report recent use. The
-expanded row adds the spend of the past 365 days, which is as far back as OpenAI reports. OpenAI has
-no API for the remaining credit balance. If the spend cannot be read, the quota still shows.
+expanded row adds the spend of the past 365 days including today, because OpenAI does not
+report costs from more than a year ago. OpenAI has no API for the remaining credit balance.
+If either the spend or the quota cannot be read, the row still shows the other.
 
 An ordinary project key cannot read costs. Admin keys can manage the organization, so give
 this one read-only usage access if you can, and protect it accordingly. It is never sent to
