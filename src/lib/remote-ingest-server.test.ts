@@ -151,7 +151,7 @@ test("remote agents push usage, receive queued commands and acknowledge them ove
 
     // Likewise a hot run older than a newer cold chunk leaves that date alone, and still stores the dates it is newest for.
     const newerCold = { category: "cold", runId: "cold-newer", generatedAt: new Date(now + 30_000).toISOString(), days: [
-      { date: yesterday, data: { daily: [{ date: yesterday, agent: "codex", modelBreakdowns: [{ modelName: "model-a", inputTokens: 777_777, outputTokens: 1, cost: 7 }] }] } },
+      { date: yesterday, data: { daily: [{ date: yesterday, agent: "codex", modelBreakdowns: [{ modelName: "model-a", inputTokens: 777_777, outputTokens: 20, cost: 7 }] }] } },
     ] };
     assert.equal((await post(base, ingestBody({ sequence: 1, run: newerCold }))).status, 200);
     const olderHot = { ...run, runId: "hot-older", generatedAt: new Date(now + 10_000).toISOString() };
@@ -298,7 +298,9 @@ test("a remote scheduled run takes no snapshot of an empty date, a manual run do
   const { base, child, output } = await startServer(root, { REMOTE_API_TOKEN: TOKEN });
   try {
     const day = { date: "2026-03-01", data: { daily: [{ date: "2026-03-01", agent: "codex", modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: 1, cost: 1 }] }] } };
-    const run = (runId: string, minutes: number) => ({ category: "cold", runId, generatedAt: new Date(Date.parse("2026-03-02T00:00:00.000Z") + minutes * 60_000).toISOString(), days: [day] });
+    // Each later run has more tokens, so its cold merge writes the date.
+    const dayAt = (minutes: number) => ({ ...day, data: { daily: [{ ...day.data.daily[0], modelBreakdowns: [{ ...day.data.daily[0].modelBreakdowns[0], outputTokens: 1 + minutes }] }] } });
+    const run = (runId: string, minutes: number) => ({ category: "cold", runId, generatedAt: new Date(Date.parse("2026-03-02T00:00:00.000Z") + minutes * 60_000).toISOString(), days: [dayAt(minutes)] });
     assert.equal((await post(base, ingestBody({ sequence: 1, run: run("scheduled-2026-03-01", 0) }))).status, 200, output());
     assert.ok(!(await readdir(usage)).includes(".snapshots"), "a scheduled backfill of an empty date is not captured");
     assert.equal((await post(base, ingestBody({ sequence: 2, run: run("manual-1", 1) }))).status, 200);
@@ -562,7 +564,9 @@ test("a remote agent's cached-pricing warning shows on its host until an online 
     assert.equal((await post(base, ingestBody({ sequence: 0, status: "ok", error: null, warning: null, run: run("hot-old", -60_000) }))).status, 200);
     assert.equal((await laptop()).host.warning, warning, "a late, older upload is superseded and leaves the warning");
     // An upload whose dates are all skipped, because newer usage is already stored, stores nothing and leaves it too.
-    const cold = { category: "cold", runId: "cold-newer", generatedAt: new Date(now + 5_000).toISOString(), days: run("unused", 0).days };
+    // With more tokens: a cold run that changes nothing writes nothing, so it would not hold the later upload back.
+    const coldDays = [{ date: yesterday, data: { daily: [{ date: yesterday, agent: "codex", modelBreakdowns: [{ modelName: "model-a", inputTokens: 10, outputTokens: 21, cost: 1.5 }] }] } }, { date: today, data: { daily: [] } }];
+    const cold = { category: "cold", runId: "cold-newer", generatedAt: new Date(now + 5_000).toISOString(), days: coldDays };
     assert.equal((await post(base, ingestBody({ sequence: 4, run: cold }))).status, 200);
     assert.equal((await post(base, ingestBody({ sequence: 5, status: "ok", error: null, warning: null, run: run("hot-skipped", 3_000) }))).status, 200);
     assert.equal((await laptop()).host.warning, warning, "a run that stored no usage leaves the warning");
@@ -731,13 +735,20 @@ syncBuiltinESMExports();
   };
 }
 
+/**
+ * Each fixture row has more output tokens than the one before, so a cold run always replaces what an earlier fixture
+ * stored: these tests are about reverts and pruning, not the merge, which keeps a stored row when only its cost changes.
+ */
+let outputTokens = 1;
+const nextOutputTokens = () => outputTokens++;
+
 const runFolder = (data: string, runId: string) => join(data, ".snapshots", createHash("sha256").update(Buffer.from(runId, "utf16le")).digest("hex"));
 
 test("a background revert clears the dashboard cache, and usage stored while a dashboard is built is not left out of it", { timeout: 60_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), "quota-dashboard-cache-"));
   const data = join(root, "data", "usage");
   const today = new Date().toISOString().slice(0, 10);
-  const daily = (costs: Record<string, number>) => ({ daily: Object.entries(costs).map(([agent, cost]) => ({ date: today, agent, modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: 1, cost }] })) });
+  const daily = (costs: Record<string, number>) => ({ daily: Object.entries(costs).map(([agent, cost]) => ({ date: today, agent, modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: nextOutputTokens(), cost }] })) });
   const usage = (runId: string, cost: number, ageMs: number) => ({ schemaVersion: 2, hostId: "laptop", date: today, timezone: "UTC", category: "cold", runId, generatedAt: new Date(Date.now() - ageMs).toISOString(), data: daily({ codex: cost }) });
   const seeded = new FilesystemUsageStore({ dataRoot: data });
   await seeded.ingest(usage("old", 1, 120_000));
@@ -910,7 +921,7 @@ async function revertServer(env: (root: string) => Promise<{ env?: Record<string
   const data = join(root, "data", "usage");
   const day = (ago: number) => new Date(Date.now() - ago * 86_400_000).toISOString().slice(0, 10);
   const dates = [day(5), day(4)];
-  const usage = (runId: string, date: string, cost: number, ageMs: number) => ({ schemaVersion: 2, hostId: "laptop", date, timezone: "UTC", category: "cold", runId, generatedAt: new Date(Date.now() - ageMs).toISOString(), data: { daily: [{ date, agent: "codex", modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: 1, cost }] }] } });
+  const usage = (runId: string, date: string, cost: number, ageMs: number) => ({ schemaVersion: 2, hostId: "laptop", date, timezone: "UTC", category: "cold", runId, generatedAt: new Date(Date.now() - ageMs).toISOString(), data: { daily: [{ date, agent: "codex", modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: nextOutputTokens(), cost }] }] } });
   const seeded = new FilesystemUsageStore({ dataRoot: data });
   for (const date of dates) await seeded.ingest(usage("old", date, 1, 180_000));
   for (const date of dates) await seeded.ingest(usage("run", date, 5, 120_000));
@@ -1211,7 +1222,7 @@ test("every run in the list can be reverted, also one under an ID a backfill req
   const { dates, call, revert, costs } = server;
   try {
     const requestId = "agent\nrun";
-    const run = { category: "cold", runId: requestId, generatedAt: new Date().toISOString(), range: { from: dates[0], to: dates[0] }, days: [{ date: dates[0], data: { daily: [{ date: dates[0], agent: "codex", modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: 1, cost: 7 }] }] } }] };
+    const run = { category: "cold", runId: requestId, generatedAt: new Date().toISOString(), range: { from: dates[0], to: dates[0] }, days: [{ date: dates[0], data: { daily: [{ date: dates[0], agent: "codex", modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: nextOutputTokens(), cost: 7 }] }] } }] };
     assert.equal((await post(server.base, ingestBody({ run }))).status, 200);
     assert.deepEqual(await costs(), [7, 9]);
     assert.ok((await call("/snapshots")).body.runs.some((listed: { requestId: string }) => listed.requestId === requestId));
@@ -1247,7 +1258,7 @@ test("server snapshot pruning honors environment limits, protects queued remote 
         category: "cold",
         runId,
         generatedAt: daysAgo(ageDays),
-        data: { daily: [{ date: recentDate, agent: "codex", modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: 1, cost: 2 }] }] },
+        data: { daily: [{ date: recentDate, agent: "codex", modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: nextOutputTokens(), cost: 2 }] }] },
       }, { scheduled });
       store.close();
     };
@@ -1296,7 +1307,7 @@ test("server snapshot pruning honors environment limits, protects queued remote 
       runId: "prune-trigger",
       generatedAt: new Date().toISOString(),
       range: { from: triggerDate, to: triggerDate },
-      days: [{ date: triggerDate, data: { daily: [{ date: triggerDate, agent: "codex", modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: 1, cost: 3 }] }] } }],
+      days: [{ date: triggerDate, data: { daily: [{ date: triggerDate, agent: "codex", modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: nextOutputTokens(), cost: 3 }] }] } }],
     };
     assert.equal((await post(server.base, ingestBody({ run }))).status, 200);
     await logged(server.root, "Pruned snapshots:");
