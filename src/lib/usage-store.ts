@@ -2827,20 +2827,30 @@ export class FilesystemUsageStore {
     // identity that brought other data failed before it replaced raw.json. Only a date with a write marker can hold such
     // files, since every completed write settles the references of the files it keeps. Elsewhere the identity decides: an
     // older version may have parsed the same raw.json differently. It also decides when raw.json cannot be parsed (null).
-    let previousRows: Map<string, UsageRecord> | null | undefined;
+    let previousRows: Array<Map<string, UsageRecord>> | null | undefined;
+    // Set when a row does not match the raw.json with its identity. That file is then archived although nothing names
+    // it, so it is not lost at once if the mismatch has another cause than a failed retry.
+    let unmatchedRaw = false;
     const sameAmounts = (a: UsageRecord, b: UsageRecord) => sameTokens(a, b) && costsEqual(a.costUsd, b.costUsd);
     const inPreviousRaw = (record: UsageRecord, same: typeof sameTokens): boolean => {
       if (previousPending.bytes === null) return true;
       if (previousRows === undefined) {
         try {
-          previousRows = byKey([...toolRecords(parseCcusage((previousRaw as RawUsageContainer).data)).values()].flat());
+          const { data } = previousRaw as RawUsageContainer;
+          // Versions before 8488922 read a cost written as text, which now counts as missing.
+          const asBefore = JSON.parse(JSON.stringify(data), (key, value) => key === "cost" && typeof value === "string" ? Number(value) : value) as unknown;
+          previousRows = [data, asBefore].map((document) => byKey([...toolRecords(parseCcusage(document)).values()].flat()));
         } catch {
           previousRows = null;
         }
       }
       if (previousRows === null) return true;
-      const source = previousRows.get(rowKey(record));
-      return source !== undefined && same(source, storedRows.get(rowKey(record))!);
+      const matches = previousRows.some((rows) => {
+        const source = rows.get(rowKey(record));
+        return source !== undefined && same(source, storedRows.get(rowKey(record))!);
+      });
+      unmatchedRaw ||= !matches;
+      return matches;
     };
     const rawReference = (provenance: RowProvenance, inRun: boolean, inPrevious: () => boolean): "keep" | "archive" | "drop" => {
       if (provenance.rawFile !== "raw.json") return "keep";
@@ -2896,7 +2906,8 @@ export class FilesystemUsageStore {
       : plan.kind === "retarget" && (fileReference(plan.toolId, plan.file) === "archive" || plan.file.records.some((record) => rowReference(record, plan.file) === "archive" || tokenReference(record) === "archive"));
     // Archive the replaced raw.json while anything kept still names it, and whenever a tool it lists is gone from the
     // run: the archive is then the only copy of that tool's raw usage, even if its file is gone too.
-    const needsArchive = [...previousToolIds].some((toolId) => !reported.has(toolId)) || plans.some(planNamesArchive);
+    const namesArchive = plans.filter(planNamesArchive).length > 0;
+    const needsArchive = namesArchive || unmatchedRaw || [...previousToolIds].some((toolId) => !reported.has(toolId));
     // A cold run that keeps everything writes nothing. Not on a date without raw.json (an idle date must still count as
     // stored), and not over an interrupted write, which this one must finish.
     const unchanged = cold && !forceReplace && previousRaw !== null && previousPending.bytes === null && plans.every((plan) => plan.kind === "retarget");

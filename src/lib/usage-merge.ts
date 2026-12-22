@@ -165,7 +165,8 @@ export type UsageMergeAction = "kept" | "adopted" | "kept-cost" | "dropped";
 /**
  * Why a decision needs a second look: token kinds moved both ways (`tokens-mixed`), the adopted cost is lower although
  * tokens went up (`cost-decreased`), or the incoming row lost its pricing (`lost-pricing`): the stored cost is kept,
- * unless the incoming partial cost is at least as high, which is then adopted with its tokens.
+ * unless the incoming partial cost is at least as high, or the row is for other hours with other tokens (see
+ * `replaceTools`), and then the incoming row is adopted.
  */
 export type UsageMergeFlag = "tokens-mixed" | "cost-decreased" | "lost-pricing";
 
@@ -186,7 +187,8 @@ export type UsageMergeOptions = {
   /**
    * Tools whose stored rows cover other hours than the run's, because they are for the same date in another timezone.
    * The run's rows replace them as with `forceReplace`: keeping any would count usage that moved to another date twice.
-   * A cost that a row loses with its pricing is still kept, as the best known until a run prices the row again.
+   * A row that loses its pricing keeps its stored cost only when its tokens are the same, so that it is the same usage.
+   * With other tokens the cost can belong to usage that is now on another date, and would count twice.
    */
   replaceTools?: ReadonlySet<string>;
 };
@@ -315,7 +317,8 @@ export function mergeDayUsage(stored: UsageRecord[], incoming: UsageRecord[], op
     // to $0 while its tokens rise. Flagged also when the rule keeps the whole stored row. A forced replace takes the run
     // as it is.
     if (!options.forceReplace && entry.stored && entry.incoming?.missingPricing && losesCost(entry.stored, entry.incoming)) {
-      rule = { action: rule.action === "adopted" ? "kept-cost" : "kept", flag: "lost-pricing" };
+      const otherUsage = replace && !sameTokens(entry.stored, entry.incoming);
+      rule = { action: otherUsage ? "adopted" : rule.action === "adopted" ? "kept-cost" : "kept", flag: "lost-pricing" };
     }
     let keptCost: UsageRecord | undefined;
     if (rule.action === "kept-cost") {
