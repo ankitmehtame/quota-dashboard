@@ -1822,11 +1822,11 @@ test("forceReplace deletes absent tools whose files the merge cannot read, liste
   });
 });
 
-/** Run an ingest that fails when it replaces raw.json, after its tool files are in place. */
-async function failAtRaw(t: TestContext, run: () => Promise<unknown>) {
+/** Run an ingest that fails when it replaces a file: raw.json, after its tool files are in place, unless told otherwise. */
+async function failAtRaw(t: TestContext, run: () => Promise<unknown>, file = "/raw.json") {
   const original = fs.rename;
   const renames = t.mock.method(fs, "rename", async (from: string, to: string) => {
-    if (String(to).endsWith("/raw.json")) throw new Error("rename failed");
+    if (String(to).endsWith(file)) throw new Error("rename failed");
     return original(from, to);
   });
   syncBuiltinESMExports();
@@ -1901,15 +1901,58 @@ test("a file of another host or date fails a cold run instead of being taken ove
   }
 });
 
-test("a cold run in another timezone moves the files of the tools it reports, also when their rows stay", async () => {
-  await withStore(async (store, root) => {
-    const directory = join(root, "my-laptop", "2026", "09", "18");
-    await store.ingest(coldRun("old", usage({ cost: 5 }, { tool: "claude", cost: 2 })));
-    const result = await store.ingest(coldRun("moved", usage({ cost: 5 }, { tool: "claude", input: 1, cost: 1 }), { timezone: "Asia/Singapore" }));
-    assert.equal(result.written, true);
-    for (const tool of ["codex", "claude"]) assert.equal(JSON.parse(await readFile(join(directory, `${tool}.json`), "utf8")).timezone, "Asia/Singapore", tool);
-    assert.deepEqual((await stored(store)).map((row) => [row[0], row[4]]), [["claude", 2], ["codex", 5]], "no usage is lost");
-    assert.equal((await store.ingest(coldRun("again", usage({ cost: 5 }), { timezone: "Asia/Singapore" }))).skipped, "unchanged");
+test("a run in another timezone replaces the tools it reports, so usage that moved to another date counts once", async () => {
+  await withStore(async (store) => {
+    const day = (runId: string, date: string, input: number, timezone: string, cost = 1) => {
+      const data = usage({ input, cost }, { tool: "claude", cost: 2 });
+      return coldRun(runId, { daily: data.daily.map((entry) => ({ ...entry, date })) }, { date, timezone });
+    };
+    await store.ingest(day("old", "2026-09-18", 100, "UTC"));
+    await store.ingest(day("old", "2026-09-19", 80, "UTC"));
+    for (const [date, input] of [["2026-09-18", 130], ["2026-09-19", 50]] as const) {
+      assert.equal((await store.ingest(day("moved", date, input, "America/Los_Angeles"))).written, true);
+    }
+    const files = await store.readNormalizedAll("2026-09-18", "2026-09-19");
+    assert.deepEqual(files.map((file) => [file.date, file.toolId, file.timezone, file.records[0].inputTokens]), [
+      ["2026-09-18", "claude", "America/Los_Angeles", 100],
+      ["2026-09-18", "codex", "America/Los_Angeles", 130],
+      ["2026-09-19", "claude", "America/Los_Angeles", 100],
+      ["2026-09-19", "codex", "America/Los_Angeles", 50],
+    ], "claude's equal rows move too");
+    // From here on the timezone is the same, so the merge keeps what pruned logs lost.
+    assert.equal((await store.ingest(day("again", "2026-09-19", 10, "America/Los_Angeles"))).skipped, "unchanged");
+  });
+});
+
+test("a row with its cost and tokens from different runs keeps the raw files of both", async () => {
+  await withTickingStore(async (store, directory) => {
+    await store.ingest(coldRun("first", usage({ cost: 10 })));
+    await store.ingest(coldRun("second", usage({ input: 120, cost: 0, missing: true })));
+    await store.ingest(coldRun("third", usage({ input: 50, cost: 5 }, { model: "model-b", cost: 1 })));
+    const sources = async () => {
+      const kept = storedRow(await codexFile(directory), "model-a") as { inputTokens: number; costUsd: number; rawFile: string; tokenSource: { runId: string; rawFile: string } };
+      const runOf = async (name: string) => JSON.parse(await readFile(join(directory, name), "utf8")).runId;
+      return [kept.inputTokens, kept.costUsd, await runOf(kept.rawFile), kept.tokenSource.runId, await runOf(kept.tokenSource.rawFile)];
+    };
+    assert.deepEqual(await sources(), [120, 10, "first", "second", "second"]);
+    // More later writes than pruning keeps archives for, some of this file and some of another tool's.
+    for (let index = 1; index <= 6; index += 1) {
+      await store.ingest(coldRun(`later-${index}`, usage(index % 2 ? { tool: "claude", input: index, cost: index } : { model: "model-b", input: 100 + index, cost: 1 + index })));
+    }
+    assert.deepEqual(await sources(), [120, 10, "first", "second", "second"], "and pruning keeps them");
+    for (const record of await store.readRecords("my-laptop", "2026-09-18", "2026-09-18")) assert.equal("tokenSource" in record, false);
+  });
+});
+
+test("a second failed write does not hide that a row's raw file was never stored", async (t) => {
+  await withTickingStore(async (store, directory) => {
+    await store.ingest(coldRun("run", usage({ cost: 1 })));
+    await failAtRaw(t, () => store.ingest(coldRun("run", usage({ input: 120, cost: 2 }))));
+    // Fails once its own file is in place, so its marker replaces the first one.
+    await failAtRaw(t, () => store.ingest(coldRun("other", usage({ tool: "claude", cost: 1 }))), "/codex.json");
+    await store.ingest(coldRun("next", usage({ tool: "claude", output: 20, cost: 2 })));
+    const file = await codexFile(directory);
+    assert.deepEqual([file.records[0].inputTokens, file.runId, "rawFile" in file, "rawFile" in file.records[0]], [120, "run", false, false]);
   });
 });
 

@@ -183,6 +183,11 @@ export type UsageMergeOptions = {
    * counts whether or not it is listed.
    */
   reportedTools?: ReadonlySet<string>;
+  /**
+   * Tools whose stored rows cover other hours than the run's, because they are for the same date in another timezone.
+   * The run's rows replace them as with `forceReplace`: keeping any would count usage that moved to another date twice.
+   */
+  replaceTools?: ReadonlySet<string>;
 };
 
 /**
@@ -245,7 +250,7 @@ export function sameTokens(a: UsageRecord, b: UsageRecord): boolean {
   return TOKEN_FIELDS.every((field) => a[field] === b[field]);
 }
 
-export function sameUsage(a: UsageRecord, b: UsageRecord): boolean {
+function sameUsage(a: UsageRecord, b: UsageRecord): boolean {
   return sameTokens(a, b) && a.costUsd === b.costUsd && a.missingPricing === b.missingPricing;
 }
 
@@ -301,13 +306,14 @@ export function mergeDayUsage(stored: UsageRecord[], incoming: UsageRecord[], op
   const decisions: UsageMergeDecision[] = [];
   for (const entry of diffDayUsage(classified, incoming)) {
     const { toolId, model, label } = entry;
-    let rule: MergeRule = options.forceReplace
+    const replace = options.forceReplace || options.replaceTools?.has(toolId);
+    let rule: MergeRule = replace
       ? (entry.incoming ? { action: "adopted" } : { action: "dropped" })
       : options.category === "cold" ? coldRule(entry, options) : hotRule(entry, options);
     // The label alone misses some lost prices: token decreases are labelled first, and a partly priced row can drop
-    // to $0 while its tokens rise. Flagged also when the rule keeps the whole stored row. A forced replace takes the run
-    // as it is.
-    if (!options.forceReplace && entry.stored && entry.incoming?.missingPricing && losesCost(entry.stored, entry.incoming)) {
+    // to $0 while its tokens rise. Flagged also when the rule keeps the whole stored row. A replace takes the run as it
+    // is.
+    if (!replace && entry.stored && entry.incoming?.missingPricing && losesCost(entry.stored, entry.incoming)) {
       rule = { action: rule.action === "adopted" ? "kept-cost" : "kept", flag: "lost-pricing" };
     }
     let keptCost: UsageRecord | undefined;
