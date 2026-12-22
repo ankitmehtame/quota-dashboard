@@ -3078,6 +3078,8 @@ function renderCursorImportSettings(usage: Usage | undefined): void {
   const follow = async (event: MouseEvent) => {
     // auxclick also covers the right, Back and Forward buttons, which must not open the link.
     if (event.button > 1) return;
+    // WebKitGTK reports Back and Forward as auxclick with button 0, and follows the link unless that is cancelled.
+    if (event.type === "auxclick" && event.button === 0) { event.preventDefault(); return; }
     updateExport();
     if (following || Date.now() - cursorExportDate.askedAt < 5_000) return;
     event.preventDefault();
