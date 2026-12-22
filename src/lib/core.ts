@@ -31,6 +31,10 @@ export type RateLimitResetCredit = {
   expiresAt: string | null;
 };
 
+/** What a Codex account's OpenAI API organization spent, apart from the account's ChatGPT plan. Amounts are null when they
+ * could not be read, and the budget is null when its setting is invalid. */
+export type ApiSpend = { budgetUsd: number | null; monthUsd: number | null; pastYearUsd: number | null; fetchedAt: string; error: string | null };
+
 export type ProviderResult = {
   configured: boolean;
   status: string;
@@ -47,13 +51,15 @@ export type ProviderResult = {
   planType?: string | null;
   subscriptionActiveUntil?: string | null;
   resetCredits?: RateLimitResetCredit[];
+  /** Set on a Codex account with an OpenAI admin key. Its error is its own and does not affect the status. */
+  apiSpend?: ApiSpend;
   errorKind?: "configuration" | "authentication" | "network" | "server" | "rate_limit" | "response" | "internal";
   cooldownUntil?: number;
   stale?: boolean;
   cached?: boolean;
 };
 
-export type CodexAccountResult = Pick<ProviderResult, "configured" | "status" | "error" | "fetchedAt" | "windows" | "planType" | "subscriptionActiveUntil" | "resetCredits"> & {
+export type CodexAccountResult = Pick<ProviderResult, "configured" | "status" | "error" | "fetchedAt" | "windows" | "planType" | "subscriptionActiveUntil" | "resetCredits" | "apiSpend"> & {
   id: string;
   label: string;
   /** Set on the account OpenCode is using. */

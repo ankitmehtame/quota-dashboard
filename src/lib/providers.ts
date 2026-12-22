@@ -5,6 +5,7 @@ import { fetchClaude, resolveClaudeCredentials } from "./claude.js";
 import { fetchGrok, resolveGrokCredentials } from "./grok.js";
 import { fetchAntigravity, isAgyInstalled } from "./antigravity.js";
 import { fetchOpenRouter, resolveOpenRouterKeys, selectOpenRouterKeys, filterInactiveOpenRouterKeys } from "./openrouter.js";
+import { fetchApiSpend, resolveApiSpend, type ApiSpendConfig } from "./openai-costs.js";
 import { fetchOpenCodeGo, readOpenCodeChatGptAccountId, resolveOpenCodeGoCredentials } from "./opencode-go.js";
 export { fetchClaude, resolveClaudeCredentials, parseClaudeQuota, parseClaudeResetCredits, parseRetryAfter } from "./claude.js";
 export { fetchGrok, resolveGrokCredentials, parseGrokQuota } from "./grok.js";
@@ -107,7 +108,8 @@ export async function fetchOllama(): Promise<ProviderResult> {
   }
 }
 
-export type CodexAccount = { id: string; label: string; path: string; error: string | null };
+/** `apiSpend` holds an admin key, so an account stays server-side. */
+export type CodexAccount = { id: string; label: string; path: string; error: string | null; apiSpend: ApiSpendConfig | null };
 
 /** The file a path leads to, and an identifier that is equal for two names of one file (a symlink or a hard link). */
 async function loginFile(login: string): Promise<{ path: string; file: string }> {
@@ -125,9 +127,9 @@ export async function resolveCodexAccounts(env: NodeJS.ProcessEnv = process.env,
   // The .env file is not read by a shell, so "~" is still literal here. The rest of the path is left as it is: folding
   // ".." before the system follows a symlink could lead to another file.
   const expand = (path: string): string => path.startsWith("~/") ? `${home}${path.slice(1)}` : path;
-  const indices = [...new Set(Object.keys(env).flatMap((name) => /^CODEX_ACCOUNT_([0-9]+)_(?:LABEL|AUTH_PATH)$/.exec(name)?.[1] ?? []))]
+  const indices = [...new Set(Object.keys(env).flatMap((name) => /^CODEX_ACCOUNT_([0-9]+)_(?:LABEL|AUTH_PATH|API_ADMIN_KEY|API_MONTHLY_BUDGET_USD)$/.exec(name)?.[1] ?? []))]
     .sort((a, b) => a.length - b.length || a.localeCompare(b));
-  const main: CodexAccount = { id: "default", label: "Default", path: expand(env.CODEX_AUTH_PATH || "~/.codex/auth.json"), error: null };
+  const main: CodexAccount = { id: "default", label: "Default", path: expand(env.CODEX_AUTH_PATH || "~/.codex/auth.json"), error: null, apiSpend: resolveApiSpend(env, "CODEX_") };
   const { path: mainPath, file: mainFile } = await loginFile(main.path);
   main.path = mainPath;
   const seen = new Map([[mainFile, "the default Codex login"]]);
@@ -137,13 +139,15 @@ export async function resolveCodexAccounts(env: NodeJS.ProcessEnv = process.env,
     const pathName = `CODEX_ACCOUNT_${index}_AUTH_PATH`;
     const label = (env[`CODEX_ACCOUNT_${index}_LABEL`] ?? "").replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, 200) || `Account ${index}`;
     const configured = env[pathName]?.trim();
-    const account: CodexAccount = { id: `account-${index}`, label, path: configured ? expand(configured) : "", error: configured ? null : `${pathName} is missing or empty` };
+    const account: CodexAccount = { id: `account-${index}`, label, path: configured ? expand(configured) : "", error: configured ? null : `${pathName} is missing or empty`,
+      apiSpend: resolveApiSpend(env, `CODEX_ACCOUNT_${index}_`) };
     if (configured) {
       const { path, file } = await loginFile(account.path);
       account.path = path;
       if (file === mainFile && !mainNamed) {
-        // Listing the default login only gives it a name.
+        // Listing the default login only gives it a name, and API spend settings of its own.
         main.label = label;
+        main.apiSpend = account.apiSpend ?? main.apiSpend;
         mainNamed = true;
         continue;
       }
@@ -256,8 +260,14 @@ async function findOpenCodeAccount(ids: Array<string | null>): Promise<{ index: 
  * failed, a general one. */
 export async function fetchCodex(): Promise<ProviderResult> {
   const accounts = await resolveCodexAccounts();
-  const readings = await Promise.all(accounts.map((account): CodexReading | Promise<CodexReading> =>
-    account.error ? { result: result(false, [], account.error), accountId: null } : readCodexAccount(account.path)));
+  const readings = await Promise.all(accounts.map(async (account): Promise<CodexReading> => {
+    // API spend is billed apart from the ChatGPT plan, so neither reading depends on the other.
+    const [reading, apiSpend] = await Promise.all([
+      account.error ? { result: result(false, [], account.error), accountId: null } : readCodexAccount(account.path),
+      account.apiSpend ? fetchApiSpend(account.apiSpend) : undefined,
+    ]);
+    return apiSpend ? { ...reading, result: { ...reading.result, apiSpend } } : reading;
+  }));
   const results = readings.map((reading) => reading.result);
   const [first] = results;
   if (results.length === 1) return first;

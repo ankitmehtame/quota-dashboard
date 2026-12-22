@@ -150,7 +150,7 @@ const bearer = (init?: RequestInit) => new Headers(init?.headers).get("authoriza
 test("Codex accounts are the default login and the numbered ones, in number order", async (t) => {
   const { home, login } = await codexHome(t);
   await login(".codex", "main");
-  assert.deepEqual(await resolveCodexAccounts({}, home), [{ id: "default", label: "Default", path: join(home, ".codex/auth.json"), error: null }]);
+  assert.deepEqual(await resolveCodexAccounts({}, home), [{ id: "default", label: "Default", path: join(home, ".codex/auth.json"), error: null, apiSpend: null }]);
   const accounts = await resolveCodexAccounts({
     CODEX_ACCOUNT_10_AUTH_PATH: "/ten/auth.json", CODEX_ACCOUNT_2_LABEL: " Work\n", CODEX_ACCOUNT_2_AUTH_PATH: "~/.codex-work/auth.json",
     CODEX_ACCOUNT_3_LABEL: "No path", CODEX_ACCOUNT_X_AUTH_PATH: "/ignored",
@@ -634,4 +634,36 @@ test("fetches only Ollama balance and never falls back to usage", async () => {
     if (originalKey === undefined) delete process.env.OLLAMA_API_KEY;
     else process.env.OLLAMA_API_KEY = originalKey;
   }
+});
+
+test("API spend shows only on the Codex account with an admin key, and neither reading fails the other", async (t) => {
+  const { login } = await codexHome(t, { CODEX_ACCOUNT_1_AUTH_PATH: "~/.codex-work/auth.json", CODEX_ACCOUNT_1_API_ADMIN_KEY: "sk-admin-SECRET", CODEX_ACCOUNT_1_API_MONTHLY_BUDGET_USD: "20" });
+  await login(".codex", "main");
+  await login(".codex-work", "work");
+  let costs = 200;
+  let quota = 200;
+  mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.includes("/organization/costs")) return Response.json({ data: [], has_more: false }, { status: costs });
+    return url.endsWith("/usage") ? quota === 200 ? codexUsage(12) : new Response(null, { status: quota }) : Response.json({ credits: [] });
+  });
+  const result = await fetchCodex();
+  assert.deepEqual(result.codexAccounts!.map(({ apiSpend }) => apiSpend && [apiSpend.budgetUsd, apiSpend.monthUsd]), [undefined, [20, 0]]);
+  assert.equal(result.apiSpend, undefined);
+  assert.doesNotMatch(JSON.stringify(result), /SECRET/);
+  costs = 500;
+  const costsDown = await fetchCodex();
+  assert.deepEqual([costsDown.status, costsDown.codexAccounts![1].error, costsDown.codexAccounts![1].apiSpend!.error], ["ok", null, "OpenAI costs returned HTTP 500"]);
+  costs = 200;
+  quota = 503;
+  assert.equal((await fetchCodex()).codexAccounts![1].apiSpend!.monthUsd, 0);
+});
+
+test("a numbered entry that names the default Codex login can hold its API spend settings", async (t) => {
+  const { home, login } = await codexHome(t);
+  await login(".codex", "main");
+  const env = { CODEX_API_ADMIN_KEY: "shared", CODEX_ACCOUNT_1_LABEL: "Me", CODEX_ACCOUNT_1_AUTH_PATH: "~/.codex/auth.json" };
+  const resolve = async (extra: Record<string, string>) => (await resolveCodexAccounts({ ...env, ...extra }, home)).map(({ label, apiSpend }) => [label, apiSpend?.adminKey, apiSpend?.budgetUsd]);
+  assert.deepEqual(await resolve({}), [["Me", "shared", 50]]);
+  assert.deepEqual(await resolve({ CODEX_ACCOUNT_1_API_ADMIN_KEY: "own", CODEX_ACCOUNT_1_API_MONTHLY_BUDGET_USD: "80" }), [["Me", "own", 80]]);
 });

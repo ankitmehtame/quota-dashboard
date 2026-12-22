@@ -206,6 +206,7 @@ No machine-specific absolute paths or identifiers are stored in the application.
 - `QUOTA_CACHE_TTL_SECONDS` (defaults to `120` for existing providers; Claude and Antigravity use `300`)
 - `CODEX_AUTH_PATH` (defaults to `~/.codex/auth.json`)
 - `CODEX_ACCOUNT_<number>_LABEL` and `CODEX_ACCOUNT_<number>_AUTH_PATH` (more Codex accounts; see below)
+- `CODEX_API_ADMIN_KEY` and `CODEX_API_MONTHLY_BUDGET_USD`, or `CODEX_ACCOUNT_<number>_API_ADMIN_KEY` and `CODEX_ACCOUNT_<number>_API_MONTHLY_BUDGET_USD` (OpenAI API spend beside a Codex account; the budget defaults to `50`; see below)
 - `CLAUDE_OAUTH_TOKEN` (Claude subscription OAuth access token, not an API key)
 - `CLAUDE_AUTH_PATH` (explicit Claude credential file)
 - `CLAUDE_CONFIG_DIR` (directory containing `.credentials.json`)
@@ -277,6 +278,34 @@ account ID, but its newer "Sign in with ChatGPT" does not, so that sign-in shows
 note either. The icon is not about Codex CLI, which has its own login. In the API, the account has
 `inUseByOpenCode: true`, or the Codex quota has `openCodeAccountUnlisted: true`. Account IDs
 are never sent.
+
+### OpenAI API spend
+
+A Codex row can also show what an OpenAI API organization spent this month, as a ring
+against a monthly budget. Add an [admin key](https://platform.openai.com/settings/organization/admin-keys),
+which only an organization owner can create, to the account it should appear on:
+
+```dotenv
+CODEX_ACCOUNT_1_API_ADMIN_KEY=sk-admin-replace-me
+CODEX_ACCOUNT_1_API_MONTHLY_BUDGET_USD=50
+```
+
+`CODEX_API_ADMIN_KEY` and `CODEX_API_MONTHLY_BUDGET_USD` do the same for the default
+account, unless a numbered entry that names its login has an admin key of its own. Each
+account has its own budget, `50` when unset. The budget is only what the ring is measured
+against: it does not limit spending at OpenAI.
+
+The spend is the key's whole organization, from `GET https://api.openai.com/v1/organization/costs`,
+by UTC month. It is billed apart from the ChatGPT plan, and nothing links the two, so check
+that the key belongs with the account. OpenAI may take a while to report recent use. The
+expanded row adds the past year's spend, which is as far back as OpenAI reports. OpenAI has
+no API for the remaining credit balance. If the spend cannot be read, the quota still shows.
+
+An ordinary project key cannot read costs. Admin keys can manage the organization, so give
+this one read-only usage access if you can, and protect it accordingly. It is never sent to
+the browser.
+
+### Usage by Codex account
 
 Usage charts do not separate accounts, because `ccusage` does not report which one was used.
 
