@@ -2795,7 +2795,7 @@ export class FilesystemUsageStore {
     // other data failed before it replaced raw.json. Null when raw.json cannot be parsed, and then its identity decides.
     let previousRows: Map<string, UsageRecord> | null | undefined;
     const interrupted = previousPending.marker?.kind === "ingest" && sameIdentity({ runId: previousPending.marker.runId, generatedAt: previousPending.marker.generatedAt }, previousIdentity);
-    const inPreviousRaw = (record: UsageRecord): boolean => {
+    const inPreviousRaw = (record: UsageRecord, same: typeof sameUsage): boolean => {
       if (previousRows === undefined) {
         try {
           previousRows = byKey([...toolRecords(parseCcusage((previousRaw as RawUsageContainer).data)).values()].flat());
@@ -2807,7 +2807,7 @@ export class FilesystemUsageStore {
       const source = previousRows.get(rowKey(record));
       // The amounts are compared only when a retry is known to have failed: a raw.json parsed by an older version can
       // give other amounts now.
-      return source !== undefined && (!interrupted || sameUsage(source, storedRows.get(rowKey(record))!));
+      return source !== undefined && (!interrupted || same(source, storedRows.get(rowKey(record))!));
     };
     const rawReference = (provenance: RowProvenance, inRun: boolean, inPrevious: () => boolean): "keep" | "archive" | "drop" => {
       if (provenance.rawFile !== "raw.json") return "keep";
@@ -2820,16 +2820,16 @@ export class FilesystemUsageStore {
     };
     const identicalRows = new Set(merge.decisions.filter((decision) => decision.label === "identical").map((decision) => JSON.stringify([decision.toolId, decision.model])));
     const rowReference = (record: UsageRecord, file: StoredToolFile, costOnly = false) =>
-      rawReference(rowProvenance(record, file.value), !costOnly && identicalRows.has(rowKey(record)), () => inPreviousRaw(record));
+      rawReference(rowProvenance(record, file.value), !costOnly && identicalRows.has(rowKey(record)), () => inPreviousRaw(record, sameUsage));
     // A kept file's own source is a run that reports the tool with the tokens of at least one of the file's rows, if it
-    // has any. A row's cost can come from an earlier run, and then the row says so itself.
+    // has any. Only the tokens count: a row's cost can come from an earlier run, and then the row says so itself.
     const fileReference = (toolId: string, file: StoredToolFile) => rawReference(
       ownProvenance(file.value),
       reported.has(toolId) && (file.records.length === 0 || file.records.some((record) => {
         const incoming = incomingRows.get(rowKey(record));
         return incoming !== undefined && sameTokens(incoming, storedRows.get(rowKey(record))!);
       })),
-      () => file.records.length === 0 || file.records.some(inPreviousRaw),
+      () => file.records.length === 0 || file.records.some((record) => inPreviousRaw(record, sameTokens)),
     );
     const keptRowReference = (toolId: string, row: MergedUsageRow) => row.source === "incoming"
       ? "keep"
