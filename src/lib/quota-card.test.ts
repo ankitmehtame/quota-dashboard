@@ -1474,8 +1474,7 @@ test("a Codex row shows API spend as a third ring against its budget, with the p
     assert.deepEqual([...summary.matchAll(/class="quota-ring" type="button" data-focus-key="ring:codex:([^"]+)"/g)].length, 3);
     assert.match(summary, /quota-cell-stack">.*62% used.*API spend/s);
   }
-  // With no plan windows the row keeps its message, and the spend is in the details.
-  const bare = render({}, []);
-  assert.match(bare, /quota-row-message/);
-  assert.match(bare, /quota-api-spend/);
+  // With no plan windows the row says why, beside the spend.
+  const failed = renderBadge({}, { windows: [], error: "Codex quota returned HTTP 503", apiSpend: { budgetUsd: 50, monthUsd: 12.3, pastYearUsd: 148.2, fetchedAt: new Date().toISOString(), error: null } }, "error", true, "codex");
+  assert.match(failed.slice(failed.indexOf("quota-row-summary"), failed.indexOf("quota-row-details")), /quota-row-message is-danger has-spend">Codex quota returned HTTP 503<\/div><div class="quota-cell has-ring">.*API spend/s);
 });

@@ -69,7 +69,7 @@ export function parseCostsPage(payload: unknown): { days: Array<{ start: number;
   return typeof page.next_page === "string" && page.next_page ? { days, nextPage: page.next_page } : null;
 }
 
-/** What the key's whole organization spent this UTC month and in the past year, which is as far back as OpenAI reports. */
+/** What the key's whole organization spent this UTC month and in the past 365 days. OpenAI reports no more than a year. */
 export async function fetchApiSpend(config: ApiSpendConfig, now = Date.now()): Promise<ApiSpend> {
   const base = { budgetUsd: config.budgetUsd, monthUsd: null, pastYearUsd: null, fetchedAt: new Date(now).toISOString() };
   const date = new Date(now);
