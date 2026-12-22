@@ -1,7 +1,8 @@
 type QuotaWindow = { name?: string; usedPercent?: number | null; usedValue?: number | null; limitValue?: number | null; requestCount?: number | null; windowStart?: string | null; windowEnd?: string | null; unit?: string | null; resetAt?: string | null; windowSeconds?: number | null; valueLabel?: string | null; balanceLabel?: string | null; spentLabel?: string | null; group?: string };
 type Provider = { id: string; name: string; shortName: string; accent: string; description: string; enabled: boolean; configured: boolean; status: string };
 type OpenRouterKeyResult = { id: string; label: string; configured: boolean; status: string; error: string | null; fetchedAt: string; windows: QuotaWindow[]; accountBalanceUsd?: number; creditAccount?: true; duplicateOf?: string; byokWindows?: QuotaWindow[]; effectiveBudget?: { scope: string; limitUsd: number; remainingUsd: number | null }; spendingLimit?: { limitUsd: number; remainingUsd: number | null; reset: "daily" | "weekly" | "monthly" | "unknown" | null; includesByok: boolean | null } };
-type CodexAccountResult = { id: string; label: string; inUseByOpenCode?: boolean; configured: boolean; status: string; error: string | null; fetchedAt: string; windows: QuotaWindow[]; planType?: string; subscriptionActiveUntil?: string | null; resetCredits?: Array<{ id: string; title: string; description?: string | null; expiresAt?: string | null }> };
+type ApiSpend = { budgetUsd: number | null; monthUsd: number | null; pastYearUsd: number | null; fetchedAt: string; error: string | null };
+type CodexAccountResult = { id: string; label: string; inUseByOpenCode?: boolean; configured: boolean; status: string; error: string | null; fetchedAt: string; windows: QuotaWindow[]; planType?: string; subscriptionActiveUntil?: string | null; resetCredits?: Array<{ id: string; title: string; description?: string | null; expiresAt?: string | null }>; apiSpend?: ApiSpend };
 type PricingStatus = { missingPricing?: boolean };
 type ModelUsageItem = PricingStatus & { model: string; costUsd: number; totalTokens?: number };
 type UsageModel = ModelUsageItem & { provider: string };
@@ -14,7 +15,7 @@ type UsageRecord = PricingStatus & { hostId?: string; date: string; provider: st
 type UsageHost = { hostId: string; generatedAt?: string | null; category?: string | null; status: string; severity?: "warning" | "error" | null; error?: string | null; warning?: string | null; stale?: boolean; local?: boolean; active?: boolean; included?: boolean; complete?: boolean; missingDates?: string[]; usable?: boolean; disabledReason?: string | null; unreachable?: boolean };
 type UsageSourceStatus = { provider: string; status?: string; severity?: string | null; error?: string | null; complete?: boolean; lastDateComplete?: boolean; snapshotCoverage?: boolean };
 type Usage = PricingStatus & { totalCostUsd: number; totalTokens?: number; from?: string; to?: string; providers?: string[]; sources?: UsageSourceStatus[]; sourceLabels?: Record<string, string>; analyticsRefreshing?: boolean; daily?: UsageDay[]; byModel?: UsageModel[]; byProvider?: Array<PricingStatus & { provider: string; costUsd: number; totalTokens: number }>; records?: UsageRecord[]; error?: string | null; hosts?: UsageHost[] };
-type Dashboard = { version: string; providerOrder: string[]; providers: Record<string, Provider>; quotas: Record<string, { windows?: QuotaWindow[]; openrouterKeys?: OpenRouterKeyResult[]; codexAccounts?: CodexAccountResult[]; openCodeAccountUnlisted?: boolean; accountBalanceUsd?: number; sharedMonthlyUsd?: number; sharedKeys?: number; sharedFetchedAt?: string; byokWindows?: QuotaWindow[]; effectiveBudget?: OpenRouterKeyResult["effectiveBudget"]; spendingLimit?: OpenRouterKeyResult["spendingLimit"]; creditBalance?: { includedUsd: number; purchasedUsd: number | null }; planType?: string; subscriptionActiveUntil?: string | null; resetCredits?: Array<{ id: string; title: string; description?: string | null; expiresAt?: string | null }>; fetchedAt?: string; error?: string | null; status?: string; errorKind?: string; cooldownUntil?: number; stale?: boolean; cached?: boolean }>; usage: Usage; serverNow: string; cache?: { fetchedAt?: string } };
+type Dashboard = { version: string; providerOrder: string[]; providers: Record<string, Provider>; quotas: Record<string, { windows?: QuotaWindow[]; openrouterKeys?: OpenRouterKeyResult[]; codexAccounts?: CodexAccountResult[]; openCodeAccountUnlisted?: boolean; accountBalanceUsd?: number; sharedMonthlyUsd?: number; sharedKeys?: number; sharedFetchedAt?: string; byokWindows?: QuotaWindow[]; effectiveBudget?: OpenRouterKeyResult["effectiveBudget"]; spendingLimit?: OpenRouterKeyResult["spendingLimit"]; creditBalance?: { includedUsd: number; purchasedUsd: number | null }; planType?: string; subscriptionActiveUntil?: string | null; resetCredits?: Array<{ id: string; title: string; description?: string | null; expiresAt?: string | null }>; apiSpend?: ApiSpend; fetchedAt?: string; error?: string | null; status?: string; errorKind?: string; cooldownUntil?: number; stale?: boolean; cached?: boolean }>; usage: Usage; serverNow: string; cache?: { fetchedAt?: string } };
 type UsageResponse = { version: string; apiVersion: number; serverNow: string; timezone: string; from: string; to: string; usage: Usage };
 type ProvidersResponse = { providerOrder: string[]; providers: Record<string, Provider>; usageSources: Record<string, UsageSourceConfig>; usageSourceLabels?: Record<string, string>; remoteTriggerPort?: number };
 type AppState = { days: number; range: string; modelsRange: "today" | "selected"; representation: ChartRepresentation; dashboard: Dashboard | null; hostSelections: Map<string, boolean>; sourceSelections: Map<string, boolean>; chartScrollLeft: number; serverClock?: { time: number; monotonic: number; wall: number; resyncing?: boolean }; quotaRefreshing: Set<string>; quotaRefreshed: Set<string>; quotaGridRefreshing: boolean; quotaExpanded?: string | null };
@@ -1618,6 +1619,44 @@ function quotaRefreshButton(key: string, id: string, provider: Provider, status:
   return `<button class="${classes}" type="button" data-refresh-provider="${escapeHtml(id)}" data-focus-key="${escapeHtml(`refresh:${key}`)}" title="${escapeHtml(title)}" aria-label="${escapeHtml(label)}" aria-busy="${refreshing}" aria-disabled="${disabled}">${REFRESH_ICON}</button>`;
 }
 
+/** This UTC month's API spend as a window against the monthly budget. Null without both amounts, or when the reading is
+ * from an earlier month. */
+function apiSpendWindow(spend: ApiSpend, now: number): (QuotaWindow & { usedPercent: number }) | null {
+  const period = utcPeriod("monthly", now);
+  if (spend.monthUsd === null || spend.budgetUsd === null || Date.parse(spend.fetchedAt) < period.start) return null;
+  return { name: "API spend", usedPercent: Math.max(0, spend.monthUsd / spend.budgetUsd) * 100, valueLabel: apiSpendSentence(spend.monthUsd, spend.budgetUsd),
+    windowStart: new Date(period.start).toISOString(), resetAt: new Date(period.end).toISOString(), windowSeconds: (period.end - period.start) / 1000 };
+}
+
+function apiSpendSentence(spent: number, budget: number): string {
+  return `${remainingMoney(spent)} of ${remainingMoney(budget)} budget spent this UTC month`;
+}
+
+/** A Codex account's API spend beside its plan's windows: a ring against the budget, or text when there is no share. */
+function apiSpendCell(spend: ApiSpend, now: number, rowKey: string): QuotaCell {
+  const window = apiSpendWindow(spend, now);
+  if (!window) {
+    if (spend.monthUsd === null) return { column: "other", html: quotaTextCell("—", "API spend", "", spend.error ?? "Not available") };
+    if (Date.parse(spend.fetchedAt) < utcPeriod("monthly", now).start) return { column: "other", html: quotaTextCell("Refresh", "API spend", "", "This reading is from the previous month (UTC); refresh to update") };
+    return { column: "other", html: quotaTextCell(remainingMoney(spend.monthUsd), "API spend", "", spend.error ?? "") };
+  }
+  const sentence = window.valueLabel!;
+  return { column: "other", percent: window.usedPercent, html: quotaRingCell(window.usedPercent, window, now, spend.fetchedAt, { id: `${rowKey}:api-spend`, title: "API spend",
+    used: `${ringUsed(window.usedPercent)} · ${sentence}`, label: "API spend", labelTitle: sentence,
+    // Only the amount: a phone's column has no room for the budget too, which the tooltip and details give.
+    sub: remainingMoney(spend.monthUsd!), tone: window.usedPercent >= 100 ? "warning" : "" }) };
+}
+
+/** The API spend in an expanded row: the ring read out as a bar, and the longest total OpenAI reports. */
+function apiSpendDetails(spend: ApiSpend, now: number, rowKey: string): string {
+  const window = apiSpendWindow(spend, now);
+  const stale = spend.monthUsd !== null && Date.parse(spend.fetchedAt) < utcPeriod("monthly", now).start;
+  const month = window ? quotaDetailWindow(window, now, spend.fetchedAt, false, `${rowKey}:detail:api-spend`)
+    : `<div class="quota-resets-title">API spend</div>${spend.monthUsd === null ? "" : `<div class="quota-foot"><span>${escapeHtml(stale ? "The last reading is from the previous month · refresh to update" : `${remainingMoney(spend.monthUsd)} spent this UTC month`)}</span></div>`}`;
+  const year = spend.pastYearUsd === null ? "" : `<div class="quota-foot"><span>${escapeHtml(`${remainingMoney(spend.pastYearUsd)} spent in the past year · billed apart from the ChatGPT plan`)}</span></div>`;
+  return `<div class="quota-api-spend">${month}${year}${spend.error ? `<div class="quota-error">${escapeHtml(spend.error)}</div>` : ""}</div>`;
+}
+
 /** Text beside the refresh button only when something needs attention; a healthy row says nothing. */
 function quotaStatusNote(id: string, status: string, quota: Quota, cooldownUntil: number | undefined, now: number): QuotaStatusNote | null {
   if (state.quotaRefreshing?.has(id)) return null;
@@ -1675,7 +1714,7 @@ function quotaDetails(id: string, provider: Provider, quota: Quota, windows: Quo
   const error = quota?.error ? `<div class="quota-error">${escapeHtml(quota.error)}</div>` : "";
   // An OpenRouter key row is paused by its provider's cooldown, so that time is shown on each key's details.
   const cooldown = cooldownUntil && cooldownUntil > now ? `<div class="quota-foot">Retry after ${escapeHtml(formatTimeLeft(cooldownUntil, now))}</div>` : "";
-  const body = `${subtitle ? `<div class="quota-detail-sub">${escapeHtml(subtitle)}</div>` : ""}${plan}${stale}${windowLines}${openrouter}${creditBalance}${resets}${error}${cooldown}`;
+  const body = `${subtitle ? `<div class="quota-detail-sub">${escapeHtml(subtitle)}</div>` : ""}${plan}${stale}${windowLines}${quota?.apiSpend ? apiSpendDetails(quota.apiSpend, now, rowKey) : ""}${openrouter}${creditBalance}${resets}${error}${cooldown}`;
   return `${groups?.rows ?? ""}<div class="quota-detail-body">${body}</div>`;
 }
 
@@ -1686,9 +1725,11 @@ function quotaRow(key: string, id: string, provider: Provider, quota: Quota, pro
   const windows = id === "openrouter" ? [] : quota?.windows ?? [];
   const grouped = windows.some((window) => window.group);
   const status = provider.status === "disabled" ? "off" : provider.status === "error" ? "error" : provider.configured ? "connected" : "setup needed";
-  const cells = id === "openrouter" ? openRouterSummaryCells(quota, now, refreshedAt, "ring", key)
+  const cells: QuotaCell[] = id === "openrouter" ? openRouterSummaryCells(quota, now, refreshedAt, "ring", key)
     : grouped ? (id === "antigravity" ? antigravitySummaryCells(windows, now, refreshedAt, key) : null) ?? groupedSummaryCells(windows, now, refreshedAt, "ring", key)
       : windowIdParts(windows).map((part, index) => ({ column: quotaColumn(windows[index]), html: quotaWindowCell(windows[index], now, refreshedAt, undefined, "ring", `${key}:${part}`), percent: windows[index].usedPercent }));
+  // Without plan windows the row says why instead, and the spend is in its details.
+  if (quota?.apiSpend && cells.length) cells.push(apiSpendCell(quota.apiSpend, now, key));
   const message = quota?.error || (provider.configured ? "Not available" : "Configure credentials on server");
   const summaryCells = cells.length ? quotaCellsHtml(placeQuotaCells(cells).placed) : `<div class="quota-row-message${quota?.error ? " is-danger" : ""}">${escapeHtml(message)}</div>`;
   const resetCredits = activeResetCredits(quota, now);

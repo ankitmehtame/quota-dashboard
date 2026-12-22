@@ -850,3 +850,4 @@ button.quota-reset-chip.is-expiring:hover { border-color: var(--orange); color: 
   .quota-subrow-name { flex: 1 1 100%; padding-left: 0; }
   .quota-subrow-end { display: none; }
 }
+.quota-api-spend { display: grid; gap: 6px; }

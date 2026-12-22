@@ -617,7 +617,7 @@ test("the clock tick and a page coming back into view check for a stalled clock"
 function renderBadge(refresh: Record<string, unknown>, quota: Record<string, unknown>, status: string, configured = true, id = "claude"): string {
   return runInNewContext(`${icons}\n${renderer}\nquotaRows(id, provider, quota);`, {
     id, quota, provider: { id, shortName: id === "openrouter" ? "OpenRouter" : "Claude", description: "", accent: "orange", configured, status },
-    state: { hour12: false, ...refresh }, escapeHtml: (value: unknown) => String(value ?? "").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;"),
+    state: { hour12: false, ...refresh }, money: (value: number) => `$${value.toFixed(2)}`, escapeHtml: (value: unknown) => String(value ?? "").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;"),
   });
 }
 
@@ -1451,4 +1451,24 @@ test("an OpenRouter key without a balance shows its month's spend in the expande
 test("Ollama credits without a billing period say the reset is not reported", () => {
   const html = renderOllama({ included: { balance_usd: 2.06662, allowance_usd: 2.5 }, purchased: { balance_usd: 0 } });
   assert.match(html, /quota-reset-label">Reset not reported</);
+});
+
+test("a Codex row shows API spend as a third ring against its budget, with the past year in its details", () => {
+  const render = (apiSpend: Record<string, unknown>, windows: unknown[] = parseCodexQuota({ rate_limit: { primary_window: { used_percent: 12, limit_window_seconds: 18_000 }, secondary_window: { used_percent: 30, limit_window_seconds: 604_800 } } })) =>
+    renderBadge({}, { windows, apiSpend: { budgetUsd: 50, monthUsd: 12.3, pastYearUsd: 148.2, fetchedAt: new Date().toISOString(), error: null, ...apiSpend } }, "ok", true, "codex");
+  const html = render({});
+  assert.equal(html.match(/class="quota-ring"/g)?.length, 3);
+  assert.match(html, /data-focus-key="ring:codex:api-spend" aria-label="API spend: 24\.6% used · \$12\.30 of \$50\.00 budget spent this UTC month"/);
+  assert.match(html, /quota-cell-sub-text">\$12\.30</);
+  assert.match(html, /\$148\.20 spent in the past year/);
+  assert.match(render({ monthUsd: 60 }), /has-ring is-warning/);
+  // Without a share to show, the cell is text and the plan's rings stay.
+  const text = (html: string) => { assert.equal(html.match(/class="quota-ring"/g)?.length, 2); return html; };
+  assert.match(text(render({ monthUsd: null, pastYearUsd: null, error: "OpenAI costs returned HTTP 500" })), /quota-error">OpenAI costs returned HTTP 500</);
+  assert.match(text(render({ budgetUsd: null })), /quota-cell-value">\$12\.30</);
+  assert.match(text(render({ fetchedAt: "2020-01-01T00:00:00Z" })), /refresh to update/);
+  // With no plan windows the row keeps its message, and the spend is in the details.
+  const bare = render({}, []);
+  assert.match(bare, /quota-row-message/);
+  assert.match(bare, /quota-api-spend/);
 });

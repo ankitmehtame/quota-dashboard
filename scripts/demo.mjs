@@ -30,7 +30,7 @@ const window = (name, usedPercent, hours, elapsed) => ({ name, usedPercent, rese
 // Two Codex accounts. The provider's own fields repeat the first one, as the server sends them.
 const codexAccounts = [
   { id: 'default', label: 'Personal', configured: true, status: 'ok', error: null, fetchedAt: now(), windows: [window('5-hour', 67, 1, 4), window('weekly', 31, 102, 66)], planType: 'Plus', resetCredits: [{ id: 'demo-reset', title: 'Full reset', expiresAt: at(30) }, { id: 'demo-reset-later', title: 'Full reset', expiresAt: at(400) }] },
-  { id: 'account-1', label: 'Work', inUseByOpenCode: true, configured: true, status: 'ok', error: null, fetchedAt: now(), windows: [window('5-hour', 12, 3, 2), window('weekly', 88, 41, 127)], planType: 'Pro', resetCredits: [] },
+  { id: 'account-1', label: 'Work', inUseByOpenCode: true, configured: true, status: 'ok', error: null, fetchedAt: now(), windows: [window('5-hour', 12, 3, 2), window('weekly', 88, 41, 127)], planType: 'Pro', resetCredits: [], apiSpend: { budgetUsd: 50, monthUsd: 12.3, pastYearUsd: 148.2, fetchedAt: now(), error: null } },
 ];
 const quotas = {
   claude: { windows: [window('5-hour', 24, 3, 2), window('weekly', 42, 70, 98), window('Fable (Weekly)', 18, 70, 98)], planType: 'Max' },
@@ -42,7 +42,7 @@ const quotas = {
   antigravity: { windows: [{ ...window('Gemini Models · Five Hour Limit', 41, 2, 3), group: 'Gemini Models' }, { ...window('Gemini Models · Weekly Limit', 23, 126, 42), group: 'Gemini Models' }, { name: 'Claude and GPT models · Five Hour Limit', group: 'Claude and GPT models', usedPercent: 0, windowSeconds: 18000 }, { name: 'Claude and GPT models · Weekly Limit', group: 'Claude and GPT models', usedPercent: 0, windowSeconds: 604800 }] },
 };
 // A quota as just read, including each Codex account's own reading time.
-const fresh = (quota) => ({ ...quota, fetchedAt: now(), ...(quota.codexAccounts ? { codexAccounts: quota.codexAccounts.map((account) => ({ ...account, fetchedAt: now() })) } : {}) });
+const fresh = (quota) => ({ ...quota, fetchedAt: now(), ...(quota.codexAccounts ? { codexAccounts: quota.codexAccounts.map((account) => ({ ...account, fetchedAt: now(), ...(account.apiSpend ? { apiSpend: { ...account.apiSpend, fetchedAt: now() } } : {}) })) } : {}) });
 // [source, model, spend scale, used every N days]
 const models = [['codex', 'gpt-5.4'], ['opencode', 'claude-sonnet-4-6'], ['hermes', 'gemini-3.1-pro'], ['antigravity', 'gemini-4-neon', 1.4], ['antigravity', 'gemini-4-hydrogen-high', .6, 2], ['gemini', 'gemini-3.1-pro-preview', .15, 4], ['grok', 'grok-4.7-build-fast', 1.2, 3], ['grok', 'grok-4.7-build', .4, 3], ['cursor', 'gemini-4-neon-medium', .5, 2], ['cursor', 'grok-4.7-low', .3, 3]];
 
