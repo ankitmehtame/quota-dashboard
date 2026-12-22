@@ -23,13 +23,17 @@ test("service worker precaches icons, stores refreshed responses, and uses them 
     async match(request: Request) { for (const store of stores.values()) { const response = store.get(key(request)); if (response) return response.clone(); } },
   };
   let network: (request: Request) => Promise<Response> = async () => new Response("updated", { headers: { "content-type": "image/svg+xml" } });
-  stores.set("quota-dashboard-shell-v1", new Map());
+  // An older release's offline copy, which must not answer once this worker is installed.
+  stores.set("quota-dashboard-shell-v1", new Map([[key("/"), new Response("old page")]]));
+  let skippedWaiting = false;
   runInNewContext(source, { Request, Response, URL, caches, fetch: (request: Request) => network(request), self: {
-    location: { origin: "https://dashboard.test" }, clients: { claim: async () => {} },
+    location: { origin: "https://dashboard.test" }, clients: { claim: async () => {} }, skipWaiting: async () => { skippedWaiting = true; },
     addEventListener: (type: string, listener: (event: unknown) => void) => listeners.set(type, listener),
   } });
   const lifecycle = async (type: string) => { let pending!: Promise<unknown>; listeners.get(type)!({ waitUntil: (promise: Promise<unknown>) => { pending = promise; } }); await pending; };
   await lifecycle("install");
+  assert.equal(skippedWaiting, true);
+  assert.equal(stores.has("quota-dashboard-shell-v1"), true);
   await lifecycle("activate");
   assert.equal(stores.has("quota-dashboard-shell-v1"), false);
   const shellName = [...stores.keys()].find((name) => name.startsWith("quota-dashboard-shell-v3-"))!;
@@ -52,6 +56,11 @@ test("service worker precaches icons, stores refreshed responses, and uses them 
   assert.equal(await (await request("/icons/openai.svg?v=second"))!.text(), "updated");
   assert.equal(await (await request("/icons/hermes.svg?v=second"))!.text(), "bundled /icons/hermes.svg");
   assert.equal(await (await request("/icons/gemini.svg?v=second"))!.text(), "bundled /icons/gemini.svg");
+  const page = readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
+  const assets = [...page.matchAll(/(?:href|src)="(\/(?:styles\.css|app\.js)[^"]*)"/g)].map((match) => match[1]);
+  assert.equal(assets.length, 2);
+  for (const path of ["/", ...assets]) assert.equal(await (await request(path))!.text(), `bundled ${path}`);
+  assert.equal((await request("/app.js?v=older"))!.status, 503);
   network = async () => new Response("Not an SVG", { status: 500 });
   assert.equal(await (await request("/icons/openai.svg"))!.text(), "updated");
   assert.equal(await request("/api/v1/icons/refresh", "POST"), undefined);
