@@ -7,12 +7,33 @@ export const DEFAULT_API_BUDGET_USD = 50;
 /** An account's admin key and monthly budget. This type stays server-side: never put it in a response or log it. */
 export type ApiSpendConfig = { adminKey: string; budgetUsd: number | null; budgetName: string };
 
-/** The settings under a prefix such as `CODEX_` or `CODEX_ACCOUNT_1_`, or null without an admin key. A budget that is
- * not a positive amount is null rather than the default, so a typo never shows as a budget nobody set. */
-export function resolveApiSpend(env: NodeJS.ProcessEnv, prefix: string): ApiSpendConfig | null {
-  const adminKey = env[`${prefix}API_ADMIN_KEY`]?.trim();
+const ADMIN_KEY_NAME = /^CODEX_(?:ACCOUNT_[0-9]+_)?API_ADMIN_KEY$/;
+const heldAdminKeys: NodeJS.ProcessEnv = {};
+
+/** Moves the admin keys out of the process environment, which ccusage and the other commands the server runs inherit.
+ * An admin key can manage its organization, and none of them needs it. */
+export function holdAdminKeys(): void {
+  for (const name of Object.keys(process.env)) {
+    if (!ADMIN_KEY_NAME.test(name)) continue;
+    heldAdminKeys[name] = process.env[name];
+    delete process.env[name];
+  }
+}
+
+/** The process environment with the held admin keys. Never pass it to a child process. */
+export function environmentWithAdminKeys(): NodeJS.ProcessEnv {
+  return { ...process.env, ...heldAdminKeys };
+}
+
+/** The settings under prefixes such as `CODEX_` or `CODEX_ACCOUNT_1_`, or null without an admin key. The key and the
+ * budget each come from the first prefix that sets them. A budget that is not a positive amount is null rather than the
+ * default, so a typo never shows as a budget nobody set. */
+export function resolveApiSpend(env: NodeJS.ProcessEnv, ...prefixes: [string, ...string[]]): ApiSpendConfig | null {
+  const first = (setting: string) => prefixes.map((prefix) => `${prefix}${setting}`).find((name) => env[name]?.trim());
+  const keyName = first("API_ADMIN_KEY");
+  const adminKey = keyName && env[keyName]?.trim();
   if (!adminKey) return null;
-  const budgetName = `${prefix}API_MONTHLY_BUDGET_USD`;
+  const budgetName = first("API_MONTHLY_BUDGET_USD") ?? `${prefixes[0]}API_MONTHLY_BUDGET_USD`;
   const value = env[budgetName]?.trim();
   const budget = value ? /^\d+(?:\.\d+)?$/.test(value) ? Number(value) : NaN : DEFAULT_API_BUDGET_USD;
   return { adminKey, budgetUsd: Number.isFinite(budget) && budget > 0 ? budget : null, budgetName };
@@ -42,7 +63,9 @@ export function parseCostsPage(payload: unknown): { days: Array<{ start: number;
     }
     days.push({ start, usd });
   }
-  if (page.has_more !== true) return { days, nextPage: null };
+  // Anything but a clear answer could leave out later pages.
+  if (page.has_more === false) return { days, nextPage: null };
+  if (page.has_more !== true) return null;
   return typeof page.next_page === "string" && page.next_page ? { days, nextPage: page.next_page } : null;
 }
 
@@ -51,8 +74,11 @@ export async function fetchApiSpend(config: ApiSpendConfig, now = Date.now()): P
   const base = { budgetUsd: config.budgetUsd, monthUsd: null, pastYearUsd: null, fetchedAt: new Date(now).toISOString() };
   const date = new Date(now);
   const monthStart = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1) / 1000;
-  // OpenAI refuses a start over a year ago, so this begins a day later in case its date has already moved on.
-  const yearStart = Date.UTC(date.getUTCFullYear() - 1, date.getUTCMonth(), date.getUTCDate()) / 1000 + DAY_SECONDS;
+  // 365 days with today. OpenAI refuses a start over a year ago, and this is within one whether or not it has a leap day.
+  // The end is fixed, so pages read across midnight do not add the next day, which can belong to the next month.
+  const today = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()) / 1000;
+  const yearStart = today - 364 * DAY_SECONDS;
+  const end = today + DAY_SECONDS;
   try {
     // One time limit covers every page, so a slow answer holds up the account's quota no longer than its own requests do.
     const signal = AbortSignal.timeout(15_000);
@@ -61,15 +87,17 @@ export async function fetchApiSpend(config: ApiSpendConfig, now = Date.now()): P
     let page: string | null = null;
     const seen = new Set<string>();
     do {
-      const query = new URLSearchParams({ start_time: String(yearStart), bucket_width: "1d", limit: "180", ...(page ? { page } : {}) });
+      const query = new URLSearchParams({ start_time: String(yearStart), end_time: String(end), bucket_width: "1d", limit: "180", ...(page ? { page } : {}) });
       const response = await fetch(`${COSTS_ENDPOINT}?${query}`, {
         headers: { Authorization: `Bearer ${config.adminKey}`, Accept: "application/json" }, redirect: "error", signal,
       });
       if (response.status === 401 || response.status === 403) throw new CostsError(`OpenAI refused the admin key (HTTP ${response.status}); it needs permission to read usage`);
       if (!response.ok) throw new CostsError(`OpenAI costs returned HTTP ${response.status}`);
-      const parsed = parseCostsPage(await response.json().catch(() => null));
+      // Only a body that is not JSON is an invalid response; one that stops arriving is a failed request.
+      const parsed = parseCostsPage(await response.json().catch((error: unknown) => { if (error instanceof SyntaxError) return null; throw error; }));
       if (!parsed || (parsed.nextPage && seen.has(parsed.nextPage))) throw new CostsError("OpenAI costs response was not valid");
       for (const day of parsed.days) {
+        if (day.start < yearStart || day.start >= end) continue;
         pastYearUsd += day.usd;
         if (day.start >= monthStart) monthUsd += day.usd;
       }

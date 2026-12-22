@@ -1,6 +1,7 @@
 import test, { mock } from "node:test";
 import assert from "node:assert/strict";
-import { fetchApiSpend, parseCostsPage, resolveApiSpend } from "./openai-costs.js";
+import { spawnSync } from "node:child_process";
+import { environmentWithAdminKeys, fetchApiSpend, holdAdminKeys, parseCostsPage, resolveApiSpend } from "./openai-costs.js";
 
 const now = Date.UTC(2026, 11, 22, 15);
 const day = (date: string, ...values: unknown[]) => ({ object: "bucket", start_time: Date.parse(date) / 1000, results: values.map((value) => ({ amount: { value, currency: "usd" } })) });
@@ -26,8 +27,45 @@ test("API spend adds up the UTC month and the past year across pages", async (t)
   const spend = await fetchApiSpend(config, now);
   assert.deepEqual([spend.monthUsd, spend.pastYearUsd, spend.budgetUsd, spend.error], [2, 109, 50, null]);
   assert.deepEqual(urls.map((url) => url.searchParams.get("page")), [null, "page-2"]);
-  // OpenAI refuses to look back more than a year.
-  assert.equal(urls[0].searchParams.get("start_time"), String(Date.UTC(2025, 11, 23) / 1000));
+  assert.deepEqual(range(urls[1]), ["2025-12-23", "2026-12-23"]);
+});
+
+const range = (url: URL) => ["start_time", "end_time"].map((name) => new Date(Number(url.searchParams.get(name)) * 1000).toISOString().slice(0, 10));
+
+test("API spend covers 365 days, also around a leap day", async (t) => {
+  t.after(() => mock.restoreAll());
+  let asked: string[] = [];
+  mock.method(globalThis, "fetch", async (input: string | URL | Request) => { asked = range(new URL(String(input))); return Response.json({ data: [], has_more: false }); });
+  for (const [today, start, end] of [["2028-02-28", "2027-03-01", "2028-02-29"], ["2028-02-29", "2027-03-02", "2028-03-01"], ["2028-03-01", "2027-03-03", "2028-03-02"], ["2029-03-01", "2028-03-02", "2029-03-02"]]) {
+    await fetchApiSpend(config, Date.parse(`${today}T23:59:59Z`));
+    assert.deepEqual(asked, [start, end], today);
+  }
+});
+
+test("API spend read across the end of a month leaves out the next month", async (t) => {
+  t.after(() => mock.restoreAll());
+  mock.method(globalThis, "fetch", async () => Response.json({ data: [day("2026-12-31", 5), day("2027-01-01", 7)], has_more: false }));
+  const spend = await fetchApiSpend(config, Date.parse("2026-12-31T23:59:59.900Z"));
+  assert.deepEqual([spend.monthUsd, spend.pastYearUsd], [5, 5]);
+});
+
+test("the key and the budget each come from the first prefix that sets them", () => {
+  const env = { CODEX_API_ADMIN_KEY: "shared", CODEX_API_MONTHLY_BUDGET_USD: "30" };
+  const resolve = (extra: Record<string, string>) => resolveApiSpend({ ...env, ...extra }, "CODEX_ACCOUNT_1_", "CODEX_");
+  assert.deepEqual(resolve({}), { adminKey: "shared", budgetUsd: 30, budgetName: "CODEX_API_MONTHLY_BUDGET_USD" });
+  assert.deepEqual(resolve({ CODEX_ACCOUNT_1_API_MONTHLY_BUDGET_USD: "80" }), { adminKey: "shared", budgetUsd: 80, budgetName: "CODEX_ACCOUNT_1_API_MONTHLY_BUDGET_USD" });
+  assert.deepEqual(resolve({ CODEX_ACCOUNT_1_API_MONTHLY_BUDGET_USD: "oops" }), { adminKey: "shared", budgetUsd: null, budgetName: "CODEX_ACCOUNT_1_API_MONTHLY_BUDGET_USD" });
+  assert.equal(resolve({ CODEX_ACCOUNT_1_API_ADMIN_KEY: "own" })?.adminKey, "own");
+});
+
+test("held admin keys stay usable but are not in a child process's environment", (t) => {
+  const names = ["CODEX_API_ADMIN_KEY", "CODEX_ACCOUNT_12_API_ADMIN_KEY", "CODEX_API_MONTHLY_BUDGET_USD"];
+  t.after(() => { for (const name of names) delete process.env[name]; });
+  for (const name of names) process.env[name] = "40";
+  holdAdminKeys();
+  const child = spawnSync(process.execPath, ["-p", "Object.keys(process.env).filter((name) => /^CODEX_.*API_/.test(name)).join()"], { encoding: "utf8" });
+  assert.equal(child.stdout.trim(), "CODEX_API_MONTHLY_BUDGET_USD");
+  assert.deepEqual(names.map((name) => environmentWithAdminKeys()[name]), ["40", "40", "40"]);
 });
 
 test("API spend that cannot be read in full is an error, not a smaller amount", () => {
@@ -35,6 +73,7 @@ test("API spend that cannot be read in full is an error, not a smaller amount", 
   assert.equal(parseCostsPage({ data: [{ start_time: 1, results: [{ amount: { value: 1, currency: "eur" } }] }] }), null);
   assert.equal(parseCostsPage({ data: [], has_more: true, next_page: null }), null);
   assert.equal(parseCostsPage({ error: {} }), null);
+  for (const has_more of ["true", undefined, null, 1]) assert.equal(parseCostsPage({ data: [day("2026-12-01", 5)], has_more, next_page: "page-2" }), null, String(has_more));
 });
 
 test("API spend errors never quote the key, and an invalid budget still shows the spend", async (t) => {
@@ -48,6 +87,11 @@ test("API spend errors never quote the key, and an invalid budget still shows th
   respond = () => { throw new Error("sk-admin-SECRET"); };
   const failed = await read();
   assert.deepEqual([failed.monthUsd, failed.error], [null, "OpenAI costs request failed or timed out"]);
+  // A body that stops arriving is a failed request, and one that is not JSON an invalid response.
+  respond = () => new Response(new ReadableStream({ start(controller) { controller.error(new DOMException("sk-admin-SECRET", "TimeoutError")); } }));
+  assert.equal((await read()).error, "OpenAI costs request failed or timed out");
+  respond = () => new Response("<html>");
+  assert.equal((await read()).error, "OpenAI costs response was not valid");
   // A cursor that repeats must not loop.
   respond = () => Response.json({ data: [], has_more: true, next_page: "same" });
   assert.equal((await read()).error, "OpenAI costs response was not valid");

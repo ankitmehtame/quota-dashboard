@@ -1467,6 +1467,13 @@ test("a Codex row shows API spend as a third ring against its budget, with the p
   assert.match(text(render({ monthUsd: null, pastYearUsd: null, error: "OpenAI costs returned HTTP 500" })), /quota-error">OpenAI costs returned HTTP 500</);
   assert.match(text(render({ budgetUsd: null })), /quota-cell-value">\$12\.30</);
   assert.match(text(render({ fetchedAt: "2020-01-01T00:00:00Z" })), /refresh to update/);
+  // A plan window in the Other column shares it with the spend, whichever is used more.
+  for (const monthUsd of [1, 60]) {
+    const shared = render({ monthUsd }, parseCodexQuota({ rate_limit: { primary_window: { used_percent: 12, limit_window_seconds: 18_000 }, secondary_window: { used_percent: 62, limit_window_seconds: 30 * 86_400 } } }));
+    const summary = shared.slice(shared.indexOf("quota-row-summary"), shared.indexOf("quota-row-details"));
+    assert.deepEqual([...summary.matchAll(/class="quota-ring" type="button" data-focus-key="ring:codex:([^"]+)"/g)].length, 3);
+    assert.match(summary, /quota-cell-stack">.*62% used.*API spend/s);
+  }
   // With no plan windows the row keeps its message, and the spend is in the details.
   const bare = render({}, []);
   assert.match(bare, /quota-row-message/);

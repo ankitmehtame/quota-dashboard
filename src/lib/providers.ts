@@ -5,7 +5,7 @@ import { fetchClaude, resolveClaudeCredentials } from "./claude.js";
 import { fetchGrok, resolveGrokCredentials } from "./grok.js";
 import { fetchAntigravity, isAgyInstalled } from "./antigravity.js";
 import { fetchOpenRouter, resolveOpenRouterKeys, selectOpenRouterKeys, filterInactiveOpenRouterKeys } from "./openrouter.js";
-import { fetchApiSpend, resolveApiSpend, type ApiSpendConfig } from "./openai-costs.js";
+import { environmentWithAdminKeys, fetchApiSpend, resolveApiSpend, type ApiSpendConfig } from "./openai-costs.js";
 import { fetchOpenCodeGo, readOpenCodeChatGptAccountId, resolveOpenCodeGoCredentials } from "./opencode-go.js";
 export { fetchClaude, resolveClaudeCredentials, parseClaudeQuota, parseClaudeResetCredits, parseRetryAfter } from "./claude.js";
 export { fetchGrok, resolveGrokCredentials, parseGrokQuota } from "./grok.js";
@@ -123,7 +123,7 @@ async function loginFile(login: string): Promise<{ path: string; file: string }>
 
 /** The default Codex login, then the numbered ones. Each account has its own login file: a file listed twice is read
  * once, because two renewals at the same time would each replace the other's refresh token. */
-export async function resolveCodexAccounts(env: NodeJS.ProcessEnv = process.env, home = homedir()): Promise<CodexAccount[]> {
+export async function resolveCodexAccounts(env: NodeJS.ProcessEnv = environmentWithAdminKeys(), home = homedir()): Promise<CodexAccount[]> {
   // The .env file is not read by a shell, so "~" is still literal here. The rest of the path is left as it is: folding
   // ".." before the system follows a symlink could lead to another file.
   const expand = (path: string): string => path.startsWith("~/") ? `${home}${path.slice(1)}` : path;
@@ -145,9 +145,9 @@ export async function resolveCodexAccounts(env: NodeJS.ProcessEnv = process.env,
       const { path, file } = await loginFile(account.path);
       account.path = path;
       if (file === mainFile && !mainNamed) {
-        // Listing the default login only gives it a name, and API spend settings of its own.
+        // Listing the default login only gives it a name, and API spend settings that come before the unnumbered ones.
         main.label = label;
-        main.apiSpend = account.apiSpend ?? main.apiSpend;
+        main.apiSpend = resolveApiSpend(env, `CODEX_ACCOUNT_${index}_`, "CODEX_");
         mainNamed = true;
         continue;
       }

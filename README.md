@@ -286,24 +286,26 @@ against a monthly budget. Add an [admin key](https://platform.openai.com/setting
 which only an organization owner can create, to the account it should appear on:
 
 ```dotenv
+CODEX_ACCOUNT_1_LABEL=Work
+CODEX_ACCOUNT_1_AUTH_PATH=~/.codex-work/auth.json
 CODEX_ACCOUNT_1_API_ADMIN_KEY=sk-admin-replace-me
 CODEX_ACCOUNT_1_API_MONTHLY_BUDGET_USD=50
 ```
 
 `CODEX_API_ADMIN_KEY` and `CODEX_API_MONTHLY_BUDGET_USD` do the same for the default
-account, unless a numbered entry that names its login has an admin key of its own. Each
-account has its own budget, `50` when unset. The budget is only what the ring is measured
-against: it does not limit spending at OpenAI.
+account. A numbered entry that names the default login can set either one, and its value is
+used first. Each account has its own budget, `50` when unset. The budget is only what the
+ring is measured against: it does not limit spending at OpenAI.
 
 The spend is the key's whole organization, from `GET https://api.openai.com/v1/organization/costs`,
 by UTC month. It is billed apart from the ChatGPT plan, and nothing links the two, so check
 that the key belongs with the account. OpenAI may take a while to report recent use. The
-expanded row adds the past year's spend, which is as far back as OpenAI reports. OpenAI has
+expanded row adds the spend of the past 365 days, which is as far back as OpenAI reports. OpenAI has
 no API for the remaining credit balance. If the spend cannot be read, the quota still shows.
 
 An ordinary project key cannot read costs. Admin keys can manage the organization, so give
 this one read-only usage access if you can, and protect it accordingly. It is never sent to
-the browser.
+the browser or passed to the commands the dashboard runs, such as `ccusage`.
 
 ### Usage by Codex account
 
