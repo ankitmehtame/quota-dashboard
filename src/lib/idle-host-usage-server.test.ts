@@ -91,7 +91,9 @@ printf '{"daily":[]}\\n'
   // Another host's hot run is 30 minutes old, but it ran a cold backfill for today a minute ago. It is not stale.
   const oldHotAt = new Date(now.getTime() - 30 * 60_000).toISOString();
   await hotRun("backfill-mac", "old-hot", oldHotAt);
-  await store.ingest({ schemaVersion: 2, hostId: "backfill-mac", date: today, timezone: "UTC", category: "cold", runId: "new-cold", generatedAt: remoteHotAt, data: { daily: [] } });
+  // The backfill brings usage the hot run did not have: a cold run that changes nothing stored writes nothing, so it
+  // would not count as a run here.
+  await store.ingest({ schemaVersion: 2, hostId: "backfill-mac", date: today, timezone: "UTC", category: "cold", runId: "new-cold", generatedAt: remoteHotAt, data: { daily: [{ date: today, agent: "codex", modelBreakdowns: [{ modelName: "model-a", inputTokens: 1, outputTokens: 2, cost: 1 }] }] } });
   // A backfill that reached into a future date found nothing. It must not hide today's hot run.
   const future = new Date(now.getTime() + 2 * 86_400_000).toISOString().slice(0, 10);
   await store.ingest({ schemaVersion: 2, hostId: "idle-mac", date: future, timezone: "UTC", category: "cold", runId: "future-cold", generatedAt: new Date(now.getTime() - 30_000).toISOString(), data: { daily: [] } });
