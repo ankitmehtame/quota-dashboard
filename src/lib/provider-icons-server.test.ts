@@ -62,7 +62,7 @@ globalThis.fetch = async (url, init) => {
       assert.equal(unchanged.headers.get("etag"), etag);
       assert.equal((await request(path, { method: "HEAD", headers: { "if-none-match": "*" } })).status, 304);
       assert.equal((await request(path, { method: "POST", headers: { "if-none-match": etag } })).status, 200);
-      const changed = await request(path, { headers: { "if-none-match": '"older"' } });
+      const changed = await request(path, { headers: { "if-none-match": '"older,*,other"' } });
       assert.equal(changed.status, 200);
       assert.ok((await changed.text()).length > 0);
     }

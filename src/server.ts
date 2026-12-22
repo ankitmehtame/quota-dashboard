@@ -1647,10 +1647,11 @@ async function handleApi(request: import("node:http").IncomingMessage, response:
 
 const MIME: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".json": "application/json; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".webmanifest": "application/manifest+json" };
 
-/** Whether to answer 304 Not Modified, which only GET and HEAD may get. `*` matches any version. */
+/** Whether to answer 304 Not Modified, which only GET and HEAD may get. `*` on its own matches any version. */
 function notModified(request: import("node:http").IncomingMessage, etag: string): boolean {
   if (request.method !== "GET" && request.method !== "HEAD") return false;
-  return Boolean(request.headers["if-none-match"]?.split(",").map((value) => value.trim().replace(/^W\//, "")).some((value) => value === "*" || value === etag));
+  const header = request.headers["if-none-match"]?.trim();
+  return header === "*" || Boolean(header?.split(",").map((value) => value.trim().replace(/^W\//, "")).includes(etag));
 }
 
 /** Files whose names stay the same between releases. Browsers check these on every load, so an update never mixes a new page with an old script. */
