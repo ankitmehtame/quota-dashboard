@@ -478,6 +478,15 @@ function isNormalizedFileName(name: string): boolean {
   return name.endsWith(".json") && name !== "raw.json" && !name.startsWith("raw.");
 }
 
+function isUsageToolId(value: unknown): boolean {
+  try {
+    normalizeUsageToolId(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** A date's tool file as an ingest read it. `records` name the file's tool, which is the store's tool ID. */
 type StoredToolFile = { value: Record<string, unknown>; records: UsageRecord[] };
 
@@ -522,8 +531,9 @@ async function readStoredToolFiles(directory: string, hostId: string, date: stri
       }
       const value = await readJson(path);
       if (!isObject(value) || !Array.isArray(value.records)) throw new Error(`Invalid normalized usage file: ${name}`);
-      const ours = value.hostId === hostId && value.date === date;
-      // Before the rows are checked: readers show a file with an invalid row too, so forceReplace must see it.
+      const ours = value.hostId === hostId && value.date === date && isUsageToolId(value.toolId);
+      // Before the rows are checked: readers show a file with an invalid row too, so forceReplace must see it. They skip
+      // one without a valid tool ID, so that is not usage to replace.
       if (ours) owned.add(toolId);
       if (!value.records.every(isObject)) throw new Error(`Invalid normalized usage file: ${name}`);
       // Readers go by the file's own tool ID, so a file or link that holds another tool must not be merged as this one.
