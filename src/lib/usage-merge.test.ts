@@ -214,14 +214,18 @@ test("cold merge adopts new prices, more tokens and new tools and models", () =>
 
 test("priced to unpriced keeps the stored cost, hot or cold, and takes more tokens", () => {
   for (const options of [cold, hot]) {
-    assert.deepEqual(decide({}, { missingPricing: true, costUsd: 0 }, options), { action: "kept", flag: null, rows: [{ ...row(), source: "stored" }] });
+    assert.deepEqual(decide({}, { missingPricing: true, costUsd: 0 }, options), { action: "kept", flag: "lost-pricing", rows: [{ ...row(), source: "stored" }] });
     const more = decide({}, { missingPricing: true, costUsd: 0, outputTokens: 20 }, options);
     assert.equal(more.action, "kept-cost");
     assert.equal(more.flag, "lost-pricing");
     // Unpriced, so a run that prices the extra tokens later adopts its cost.
     assert.deepEqual(more.rows, [{ ...row({ outputTokens: 20, costUsd: 1, missingPricing: true }), source: "kept-cost" }]);
-    // A partly priced incoming row that costs more than the stored one keeps its own cost.
-    assert.equal(decide({}, { missingPricing: true, costUsd: 3, outputTokens: 20 }, options).rows[0].costUsd, 3);
+    // A partly priced incoming row that costs more than the stored one is the run's own row.
+    const higher = decide({}, { missingPricing: true, costUsd: 3, outputTokens: 20 }, options);
+    assert.deepEqual([higher.action, higher.flag, higher.rows[0].costUsd, higher.rows[0].source], ["adopted", "lost-pricing", 3, "incoming"]);
+    // Kept whole, and still flagged.
+    const same = mergeDayUsage([row()], [row({ missingPricing: true, costUsd: 0 })], options);
+    assert.deepEqual(describeMergeDecisions(same.decisions, options.category), ['tool=claude model="model-a" label=priced-to-unpriced action=kept flag=lost-pricing']);
   }
   const stored = { ...row(), runId: "old" } as UsageRecord;
   const [kept] = mergeDayUsage([stored], [row({ missingPricing: true, costUsd: 0, outputTokens: 20 })], cold).tools.get("claude")!.rows;
@@ -239,6 +243,7 @@ test("a lost price keeps the stored cost whatever the label", () => {
     assert.deepEqual([partly.action, partly.flag], ["kept-cost", "lost-pricing"]);
     assert.equal(partly.rows[0].costUsd, 1);
   }
+  assert.deepEqual(decide({}, { missingPricing: true, costUsd: 0, inputTokens: 90 }).flag, "lost-pricing", "a kept row on a cold run");
   // A cheaper row that is still priced is the run's to set on a hot ingest.
   assert.equal(decide({}, { costUsd: 0.5, inputTokens: 90 }, hot).action, "adopted");
 });

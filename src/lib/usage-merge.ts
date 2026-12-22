@@ -164,7 +164,8 @@ export type UsageMergeAction = "kept" | "adopted" | "kept-cost" | "dropped";
 
 /**
  * Why a decision needs a second look: token kinds moved both ways (`tokens-mixed`), the adopted cost is lower although
- * tokens went up (`cost-decreased`), or a cost was kept because the incoming row lost its pricing (`lost-pricing`).
+ * tokens went up (`cost-decreased`), or the incoming row lost its pricing (`lost-pricing`): the stored cost is kept,
+ * unless the incoming partial cost is at least as high, which is then adopted with its tokens.
  */
 export type UsageMergeFlag = "tokens-mixed" | "cost-decreased" | "lost-pricing";
 
@@ -229,6 +230,14 @@ function tokensIncreased(stored: UsageRecord, incoming: UsageRecord): boolean {
   return TOKEN_FIELDS.some((field) => incoming[field] > stored[field]);
 }
 
+function costDecreased(stored: UsageRecord, incoming: UsageRecord): boolean {
+  return incoming.costUsd < stored.costUsd && !costsEqual(incoming.costUsd, stored.costUsd);
+}
+
+function sameUsage(a: UsageRecord, b: UsageRecord): boolean {
+  return TOKEN_FIELDS.every((field) => a[field] === b[field]) && a.costUsd === b.costUsd && a.missingPricing === b.missingPricing;
+}
+
 function coldRule(entry: UsageDiffEntry, options: UsageMergeOptions): MergeRule {
   switch (entry.label) {
     case "identical":
@@ -239,7 +248,7 @@ function coldRule(entry: UsageDiffEntry, options: UsageMergeOptions): MergeRule 
     case "tokens-mixed":
       return { action: "kept", flag: "tokens-mixed" };
     case "priced-to-unpriced":
-      return tokensIncreased(entry.stored, entry.incoming) ? { action: "kept-cost", flag: "lost-pricing" } : { action: "kept" };
+      return tokensIncreased(entry.stored, entry.incoming) ? { action: "adopted", flag: "lost-pricing" } : { action: "kept" };
     case "unpriced-to-priced":
     case "model-added":
     case "tool-added":
@@ -247,7 +256,7 @@ function coldRule(entry: UsageDiffEntry, options: UsageMergeOptions): MergeRule 
     case "price-only":
       return options.repriceHistorical ? { action: "adopted" } : { action: "kept" };
     case "tokens-increased":
-      return entry.incoming.costUsd < entry.stored.costUsd && !costsEqual(entry.incoming.costUsd, entry.stored.costUsd)
+      return costDecreased(entry.stored, entry.incoming)
         ? { action: "adopted", flag: "cost-decreased" }
         : { action: "adopted" };
   }
@@ -261,7 +270,7 @@ function hotRule(entry: UsageDiffEntry, options: UsageMergeOptions): MergeRule {
     case "model-missing":
       return { action: "dropped" };
     case "priced-to-unpriced":
-      return tokensIncreased(entry.stored, entry.incoming) ? { action: "kept-cost", flag: "lost-pricing" } : { action: "kept" };
+      return tokensIncreased(entry.stored, entry.incoming) ? { action: "adopted", flag: "lost-pricing" } : { action: "kept" };
     default:
       return { action: "adopted" };
   }
@@ -285,23 +294,26 @@ export function mergeDayUsage(stored: UsageRecord[], incoming: UsageRecord[], op
       ? (entry.incoming ? { action: "adopted" } : { action: "dropped" })
       : options.category === "cold" ? coldRule(entry, options) : hotRule(entry, options);
     // The label alone misses some lost prices: token decreases are labelled first, and a partly priced row can drop
-    // to $0 while its tokens rise. A forced replace takes the run as it is.
-    if (!options.forceReplace && entry.stored && entry.incoming && rule.action === "adopted" && entry.incoming.missingPricing
-      && entry.incoming.costUsd < entry.stored.costUsd && !costsEqual(entry.incoming.costUsd, entry.stored.costUsd)) {
-      rule = { action: "kept-cost", flag: "lost-pricing" };
+    // to $0 while its tokens rise. Flagged also when the rule keeps the whole stored row. A forced replace takes the run
+    // as it is.
+    if (!options.forceReplace && entry.stored && entry.incoming?.missingPricing && costDecreased(entry.stored, entry.incoming)) {
+      rule = { action: rule.action === "adopted" ? "kept-cost" : "kept", flag: "lost-pricing" };
+    }
+    let keptCost: UsageRecord | undefined;
+    if (rule.action === "kept-cost") {
+      // The incoming tokens with the stored cost. It is a lower bound: the incoming row misses pricing, so the row does
+      // too, and a later run that prices it can still replace the cost (`unpriced-to-priced`).
+      const { stored: before, incoming: after } = entry as Extract<UsageDiffEntry, { stored: UsageRecord; incoming: UsageRecord }>;
+      keptCost = { ...after, costUsd: before.costUsd, missingPricing: true };
+      // With equal tokens that can be the stored row again, and then nothing changed.
+      if (sameUsage(before, keptCost)) rule = { ...rule, action: "kept" };
     }
     const key = JSON.stringify([toolId, model]);
     let rows: MergedUsageRow[];
     if (rule.action === "kept") rows = storedByKey.get(key)!.map((record) => ({ record, source: "stored" }));
     else if (rule.action === "adopted") rows = incomingByKey.get(key)!.map((record) => ({ record, source: "incoming" }));
     else if (rule.action === "dropped") rows = [];
-    else {
-      // The incoming tokens with the higher of the two costs. It is a lower bound: the incoming row misses pricing, so
-      // the row does too, and a later run that prices it can still replace the cost (`unpriced-to-priced`).
-      const { stored: before, incoming: after } = entry as Extract<UsageDiffEntry, { stored: UsageRecord; incoming: UsageRecord }>;
-      const record = { ...after, costUsd: Math.max(before.costUsd, after.costUsd), missingPricing: true };
-      rows = [{ record, source: "kept-cost", costFrom: storedByKey.get(key)![0] }];
-    }
+    else rows = [{ record: keptCost!, source: "kept-cost", costFrom: storedByKey.get(key)![0] }];
     const tool = tools.get(toolId) ?? { rows: [], changed: false };
     tool.rows.push(...rows);
     tool.changed ||= rule.action !== "kept";
