@@ -2075,10 +2075,15 @@ $("#quota-more").addEventListener("click", () => {
 });
 /** A ring's or tick's tooltip is fixed to the viewport, so it would stay behind when the list or the page scrolls. While
  * its ring or tick has focus (tabbing onto one out of view scrolls the list; a click or tap focuses it too) it follows
- * the ring, but only as long as the ring is in the list's visible area and in the window. Otherwise it closes. */
+ * the ring, but only as long as the ring is in the list's visible area and in the window. Otherwise it closes. A
+ * tooltip outside the list, such as the Build number's, follows its control until that leaves the window. */
 function followQuotaTooltipOnScroll(): void {
   const active = activeQuotaTooltip;
-  if (!active?.anchor.closest("#quota-grid")) return;
+  if (!active) return;
+  if (!active.anchor.closest("#quota-grid")) {
+    if (!quotaAnchorInList(active.anchor.getBoundingClientRect(), { top: 0, bottom: window.innerHeight })) closeActiveQuotaTooltip();
+    return;
+  }
   // The visible area starts below the sticky column titles when they show, since a ring under them is hidden.
   const grid = $("#quota-grid") as HTMLElement;
   const rect = grid.getBoundingClientRect();
@@ -3759,9 +3764,10 @@ let serverVersion: string | undefined;
 const versionRequests = { sent: 0, applied: 0 };
 let updateDismissed = false;
 
-/** Whether the page has the notice and the Build number's popup. A page loaded while the server moves from an older
- * release to this one can get the old HTML with this script, and must still load its data. The popup came last. */
-const hasUpdateNotice = () => Boolean($("#server-version"));
+/** Whether the page has the notice. A page loaded while the server moves from an older release to this one can get the
+ * old HTML with this script, and must still load its data. v0.122.0's page has the notice but not the Build number's
+ * popup; there the browser's own tooltip keeps showing the versions. */
+const hasUpdateNotice = () => Boolean($("#update-notice"));
 
 /** Offers a reload when the server runs another version than this page, whose own version build-pwa.mjs wrote into the
  * footer. "Another" rather than "newer", so a rollback counts too. Dismissing lasts until the server's version changes
@@ -3779,8 +3785,10 @@ function askServerVersion(): (version: unknown) => void {
     serverVersion = version;
     const build = $("#app-version");
     const tooltip = $("#app-version-tip");
-    $("#server-version").textContent = `Server: ${version}`;
-    if (activeQuotaTooltip?.tooltip === tooltip) positionQuotaTooltip(build, tooltip);
+    if (tooltip) {
+      $("#server-version").textContent = `Server: ${version}`;
+      if (activeQuotaTooltip?.tooltip === tooltip) positionQuotaTooltip(build, tooltip);
+    } else build.title = `This page: ${build.dataset.version}\nServer: ${version}`;
     $("#update-notice").hidden = updateDismissed || version === build.dataset.version;
   };
 }
@@ -3797,7 +3805,8 @@ async function checkServerVersion(): Promise<void> {
 
 function bindUpdateNotice(): void {
   if (!hasUpdateNotice()) return;
-  bindQuotaTooltipTrigger($("#app-version"), $("#app-version-tip"));
+  const tooltip = $("#app-version-tip");
+  if (tooltip) bindQuotaTooltipTrigger($("#app-version"), tooltip);
   $("#update-reload").addEventListener("click", () => location.reload());
   $("#update-dismiss").addEventListener("click", () => { updateDismissed = true; $("#update-notice").hidden = true; });
   document.addEventListener("visibilitychange", () => void checkServerVersion());

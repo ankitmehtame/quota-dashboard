@@ -229,6 +229,20 @@ test("scrolling the quota list keeps a focused ring's tooltip with its ring only
   assert.equal(inList({ top: 130, bottom: 174 }, list), false);
 });
 
+test("a tooltip outside the quota list closes once scrolling takes its control out of the window", () => {
+  const source = app.slice(app.indexOf("function followQuotaTooltipOnScroll("), app.indexOf('$("#quota-grid").addEventListener("scroll"'));
+  const inList = app.slice(app.indexOf("function quotaAnchorInList("), app.indexOf("function bindQuotaTooltipDismissal("));
+  const closes = (rect: { top: number; bottom: number }) => {
+    let closed = 0;
+    const anchor = { closest: () => null, getBoundingClientRect: () => rect };
+    new Function("activeQuotaTooltip", "window", "closeActiveQuotaTooltip", `${inList}\n${source}\nfollowQuotaTooltipOnScroll();`)({ anchor }, { innerHeight: 568 }, () => { closed += 1; });
+    return closed === 1;
+  };
+  assert.equal(closes({ top: 540, bottom: 556 }), false);
+  assert.equal(closes({ top: 600, bottom: 616 }), true);
+  assert.equal(closes({ top: -40, bottom: -24 }), true);
+});
+
 test("focus keeps a quota tooltip open: the pointer leaving does not close it, and focus scrolling stops below the titles", () => {
   const bind = app.slice(app.indexOf("function bindQuotaTooltipTrigger("), app.indexOf("function bindQuotaTooltipDismissal("));
   assert.equal(bind.match(/addEventListener\("pointerleave",[^;]*?event\.pointerType !== "touch" && !holdsOpen\(\)\)\s*hideSoon\(\)/g)?.length, 2);

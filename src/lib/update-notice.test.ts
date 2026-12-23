@@ -6,13 +6,16 @@ import { runInNewContext } from "node:vm";
 const app = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
 const source = app.slice(app.indexOf("const VERSION_CHECK_INTERVAL_MS"), app.indexOf("async function checkProviderIcons("));
 
-function harness(pageVersion = "1.2.0", hasNotice = true) {
+function harness(pageVersion = "1.2.0", page: "current" | "v0.122.0" | "older" = "current") {
   const element = () => {
     const listeners = new Map<string, () => void>();
-    return { hidden: true, textContent: `Build ${pageVersion}`, dataset: { version: pageVersion }, addEventListener: (name: string, listener: () => void) => { listeners.set(name, listener); }, fire: (name: string) => listeners.get(name)!() };
+    return { hidden: true, title: "", textContent: `Build ${pageVersion}`, dataset: { version: pageVersion }, addEventListener: (name: string, listener: () => void) => { listeners.set(name, listener); }, fire: (name: string) => listeners.get(name)!() };
   };
-  const elements: Record<string, ReturnType<typeof element>> = !hasNotice ? {} : { "#app-version": element(), "#app-version-tip": element(), "#server-version": { ...element(), textContent: "Server: not known yet" }, "#update-notice": element(), "#update-reload": element(), "#update-dismiss": element() };
-  const page = { ...element(), visibilityState: "visible" };
+  const elements: Record<string, ReturnType<typeof element>> = page === "older" ? { "#app-version": element() } : {
+    "#app-version": element(), ...(page === "current" ? { "#app-version-tip": element(), "#server-version": { ...element(), textContent: "Server: not known yet" } } : {}),
+    "#update-notice": element(), "#update-reload": element(), "#update-dismiss": element(),
+  };
+  const document = { ...element(), visibilityState: "visible" };
   const timers: Array<{ run: () => void; delay: number }> = [];
   const requests: string[] = [];
   const server = { reply: async (): Promise<unknown> => ({ ok: true, json: async () => ({ version: pageVersion }) }) };
@@ -21,8 +24,8 @@ function harness(pageVersion = "1.2.0", hasNotice = true) {
   const bound: unknown[][] = [];
   const popup = { activeQuotaTooltip: null as { tooltip: unknown } | null };
   const context = Object.assign(popup, {
-    bindQuotaTooltipTrigger: (...args: unknown[]) => { bound.push(args); }, positionQuotaTooltip: (...args: unknown[]) => { positioned.push(args); },
-    $: (selector: string) => elements[selector], document: page, AbortSignal,
+    bindQuotaTooltipTrigger: (...args: unknown[]) => { assert.ok(args[1], "the real one throws without a popup"); bound.push(args); }, positionQuotaTooltip: (...args: unknown[]) => { positioned.push(args); },
+    $: (selector: string) => elements[selector], document, AbortSignal,
     location: { reload: () => { reloads += 1; } },
     setInterval: (run: () => void, delay: number) => { timers.push({ run, delay }); },
     fetch: (url: string) => { requests.push(url); return server.reply(); },
@@ -30,7 +33,7 @@ function harness(pageVersion = "1.2.0", hasNotice = true) {
   const ask = runInNewContext(`const USAGE_REQUEST_TIMEOUT_MS = 20_000;\n${source}\nbindUpdateNotice();\naskServerVersion;`, context) as () => (version: unknown) => void;
   const note = (version: unknown) => ask()(version);
   const settle = () => new Promise((resolve) => setImmediate(resolve));
-  return { ask, note, popup, bound, positioned, elements, notice: elements["#update-notice"], page, timers, requests, server, settle, reloads: () => reloads };
+  return { ask, note, popup, bound, positioned, elements, notice: elements["#update-notice"], page: document, timers, requests, server, settle, reloads: () => reloads };
 }
 
 test("the notice shows only while the server runs another version, older ones included", () => {
@@ -79,9 +82,17 @@ test("a late reply from the old server cannot undo a dismissal or the hover text
 });
 
 test("an older page without the notice still works with this script", () => {
-  const { note, timers } = harness("1.2.0", false);
+  const { note, timers } = harness("1.2.0", "older");
   note("1.3.0");
   assert.equal(timers.length, 0);
+});
+
+test("v0.122.0's page, which has the notice but no popup, keeps both its notice and its tooltip with this script", () => {
+  const { note, notice, bound, elements } = harness("0.122.0", "v0.122.0");
+  note("0.123.0");
+  assert.equal(notice.hidden, false);
+  assert.equal(elements["#app-version"].title, "This page: 0.122.0\nServer: 0.123.0");
+  assert.equal(bound.length, 0);
 });
 
 test("the footer keeps the page's version, and its popup shows the server's separately", () => {
