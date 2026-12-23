@@ -232,15 +232,45 @@ test("scrolling the quota list keeps a focused ring's tooltip with its ring only
 test("a tooltip outside the quota list closes once scrolling takes its control out of the window", () => {
   const source = app.slice(app.indexOf("function followQuotaTooltipOnScroll("), app.indexOf('$("#quota-grid").addEventListener("scroll"'));
   const inList = app.slice(app.indexOf("function quotaAnchorInList("), app.indexOf("function bindQuotaTooltipDismissal("));
-  const closes = (rect: { top: number; bottom: number }) => {
+  const closes = (rect: { top: number; bottom: number }, seen = true) => {
     let closed = 0;
     const anchor = { closest: () => null, getBoundingClientRect: () => rect };
-    new Function("activeQuotaTooltip", "window", "closeActiveQuotaTooltip", `${inList}\n${source}\nfollowQuotaTooltipOnScroll();`)({ anchor }, { innerHeight: 568 }, () => { closed += 1; });
+    new Function("activeQuotaTooltip", "window", "closeActiveQuotaTooltip", `${inList}\n${source}\nfollowQuotaTooltipOnScroll();`)({ anchor, seen }, { innerHeight: 568 }, () => { closed += 1; });
     return closed === 1;
   };
   assert.equal(closes({ top: 540, bottom: 556 }), false);
   assert.equal(closes({ top: 600, bottom: 616 }), true);
   assert.equal(closes({ top: -40, bottom: -24 }), true);
+  // Keyboard focus opened it off-screen, and the page is still scrolling to its control.
+  assert.equal(closes({ top: 1609, bottom: 1625 }, false), false);
+});
+
+test("placing an open tooltip records that its control has been in the window", () => {
+  const source = app.slice(app.indexOf("function positionQuotaTooltip("), app.indexOf("function clearQuotaTooltip("));
+  const inList = app.slice(app.indexOf("function quotaAnchorInList("), app.indexOf("function bindQuotaTooltipDismissal("));
+  const tooltip = { style: { removeProperty() {} }, classList: { add() {} }, getBoundingClientRect: () => ({ width: 120, height: 50 }) };
+  let rect = { top: 1609, bottom: 1625, left: 16, width: 80, height: 16 };
+  const active: { tooltip: unknown; seen?: boolean } = { tooltip };
+  const place = runInNewContext(`${inList}\n${source}; positionQuotaTooltip;`, {
+    document: { getElementById: () => null }, activeQuotaTooltip: active, window: { innerWidth: 360, innerHeight: 740 }, getComputedStyle: () => ({ getPropertyValue: () => "" }),
+  }) as (anchor: unknown, tooltip: unknown) => void;
+  const anchor = { getBoundingClientRect: () => rect };
+  place(anchor, tooltip);
+  assert.equal(active.seen, undefined);
+  rect = { ...rect, top: 628, bottom: 644 };
+  place(anchor, tooltip);
+  assert.equal(active.seen, true);
+});
+
+test("a tooltip whose control sits under the update notice opens over the notice", () => {
+  const source = app.slice(app.indexOf("function clearOfUpdateNotice("), app.indexOf("function clearQuotaTooltip("));
+  const top = (anchorBottom: number, box: { left: number; top: number; width: number; height: number }, hidden = false) =>
+    new Function("document", `${source}; return clearOfUpdateNotice;`)({ getElementById: () => ({ hidden, getBoundingClientRect: () => ({ left: 17, right: 343, top: 658, bottom: 716 }) }) })({ bottom: anchorBottom }, box);
+  const box = { left: 8, top: 662, width: 200, height: 50 };
+  assert.equal(top(738, box), 598);
+  assert.equal(top(738, box, true), 662, "no notice");
+  assert.equal(top(738, { ...box, left: 400 }), 662, "beside the notice");
+  assert.equal(top(640, box), 662, "the control is above the notice, so moving up could cover it");
 });
 
 test("focus keeps a quota tooltip open: the pointer leaving does not close it, and focus scrolling stops below the titles", () => {
@@ -272,7 +302,7 @@ test("a scrolling tooltip too tall for either side of its anchor is cut to the l
   let rect = { top: 120, bottom: 150, left: 100, width: 80, height: 30 };
   const anchor = { getBoundingClientRect: () => rect };
   const run = runInNewContext(`${position}; ({ position: positionQuotaTooltip, clear: clearQuotaTooltip });`, {
-    window: { innerWidth: 850, innerHeight: 353 }, getComputedStyle: (element: unknown) => ({ getPropertyValue: () => "", overflowY: element === tooltip ? overflowY : "visible" }),
+    document: { getElementById: () => null }, activeQuotaTooltip: null, window: { innerWidth: 850, innerHeight: 353 }, getComputedStyle: (element: unknown) => ({ getPropertyValue: () => "", overflowY: element === tooltip ? overflowY : "visible" }),
   });
   // 102px above and 185px below a button near the top of a 353px screen: a 500px popup goes below, cut to 185px.
   run.position(anchor, tooltip);
@@ -313,7 +343,7 @@ test("a ring tooltip's bar keeps the provider's colour once moved to <body>, and
   const anchor = { getBoundingClientRect: () => rect };
   let accent = " #c96442";
   const run = runInNewContext(`${position}; ({ position: positionQuotaTooltip, clear: clearQuotaTooltip });`, {
-    window: { innerWidth: 320, innerHeight: 640 }, getComputedStyle: (element: unknown) => ({ getPropertyValue: (name: string) => (element === anchor && name === "--accent" ? accent : "") }),
+    document: { getElementById: () => null }, activeQuotaTooltip: null, window: { innerWidth: 320, innerHeight: 640 }, getComputedStyle: (element: unknown) => ({ getPropertyValue: (name: string) => (element === anchor && name === "--accent" ? accent : "") }),
   });
   // Opening copies the ring's row colour onto the tooltip, which no longer sits inside the row.
   run.position(anchor, tooltip);
