@@ -91,7 +91,7 @@ test("v0.122.0's page, which has the notice but no popup, keeps both its notice 
   const { note, notice, bound, elements } = harness("0.122.0", "v0.122.0");
   note("0.123.0");
   assert.equal(notice.hidden, false);
-  assert.equal(elements["#app-version"].title, "This page: 0.122.0\nServer: 0.123.0");
+  assert.equal(elements["#app-version"].title, "Client: 0.122.0\nServer: 0.123.0");
   assert.equal(bound.length, 0);
 });
 
@@ -106,6 +106,26 @@ test("the footer keeps the page's version, and its popup shows the server's sepa
   popup.activeQuotaTooltip = { tooltip: tip };
   note("1.4.0");
   assert.deepEqual(positioned, [[build, tip]], "an open popup is placed again for its new text");
+});
+
+test("the popup marks whether the page matches the server, once the server's version is known", () => {
+  const { note, elements } = harness();
+  const { dataset } = elements["#app-version-tip"] as unknown as { dataset: { status?: string } };
+  assert.equal(dataset.status, undefined);
+  note("1.2.0");
+  assert.equal(dataset.status, "match");
+  note("1.3.0");
+  assert.equal(dataset.status, "mismatch");
+  elements["#update-dismiss"].fire("click");
+  assert.equal(dataset.status, "mismatch", "dismissing the notice does not make the versions match");
+  note("1.2.0");
+  assert.equal(dataset.status, "match");
+  // The page's icons and the styles that show them use the same names.
+  const [html, styles] = ["index.html", "styles.css"].map((file) => readFileSync(new URL(`../public/${file}`, import.meta.url), "utf8"));
+  for (const status of ["match", "mismatch"]) {
+    assert.match(html, new RegExp(`<strong>Client:[^\n]*<svg class="version-${status}"[^\n]*</strong>`));
+    assert.ok(styles.includes(`.app-version-tip[data-status="${status}"] .version-${status} {`));
+  }
 });
 
 test("the version is checked on returning to the tab and every 15 minutes while it is visible", async () => {

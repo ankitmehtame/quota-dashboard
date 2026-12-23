@@ -3812,8 +3812,10 @@ function askServerVersion(): (version: unknown) => void {
     const tooltip = $("#app-version-tip");
     if (tooltip) {
       $("#server-version").textContent = `Server: ${version}`;
+      // The stylesheet shows the tick or the reload arrows for this; neither shows until the server's version is known.
+      tooltip.dataset.status = version === build.dataset.version ? "match" : "mismatch";
       if (activeQuotaTooltip?.tooltip === tooltip) positionQuotaTooltip(build, tooltip);
-    } else build.title = `This page: ${build.dataset.version}\nServer: ${version}`;
+    } else build.title = `Client: ${build.dataset.version}\nServer: ${version}`;
   };
 }
 
