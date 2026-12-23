@@ -519,6 +519,9 @@ footer { font-size: 12px; padding-bottom: 24px; }
 .version-button { padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; overflow-wrap: anywhere; cursor: default; }
 .version-button:hover { color: var(--text); }
 .app-version-tip.is-positioned { width: max-content; max-width: min(320px, calc(100vw - 16px)); text-align: left; }
+.app-version-tip svg { margin-left: 2px; vertical-align: -1px; }
+.version-match { color: var(--fresh); }
+.version-mismatch { color: var(--yellow); }
 dialog { padding: 26px; border-radius: 12px; max-height: 90dvh; overflow-y: auto; }
 .dialog-head h2 { font-size: 24px; }
 .dialog-copy, .dialog-note { font-size: 14px; }

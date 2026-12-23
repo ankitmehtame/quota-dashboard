@@ -6,13 +6,13 @@ import { runInNewContext } from "node:vm";
 const app = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
 const source = app.slice(app.indexOf("const VERSION_CHECK_INTERVAL_MS"), app.indexOf("async function checkProviderIcons("));
 
-function harness(pageVersion = "1.2.0", page: "current" | "v0.122.0" | "older" = "current") {
+function harness(pageVersion = "1.2.0", page: "current" | "v0.123.0" | "v0.122.0" | "older" = "current") {
   const element = () => {
     const listeners = new Map<string, () => void>();
-    return { hidden: true, title: "", textContent: `Build ${pageVersion}`, dataset: { version: pageVersion }, addEventListener: (name: string, listener: () => void) => { listeners.set(name, listener); }, fire: (name: string) => listeners.get(name)!() };
+    return { hidden: true, title: "", innerHTML: "", textContent: `Build ${pageVersion}`, dataset: { version: pageVersion }, addEventListener: (name: string, listener: () => void) => { listeners.set(name, listener); }, fire: (name: string) => listeners.get(name)!() };
   };
   const elements: Record<string, ReturnType<typeof element>> = page === "older" ? { "#app-version": element() } : {
-    "#app-version": element(), ...(page === "current" ? { "#app-version-tip": element(), "#server-version": { ...element(), textContent: "Server: not known yet" } } : {}),
+    "#app-version": element(), ...(page === "current" ? { "#version-status": element() } : {}), ...(page === "current" || page === "v0.123.0" ? { "#app-version-tip": element(), "#server-version": { ...element(), textContent: "Server: not known yet" } } : {}),
     "#update-notice": element(), "#update-reload": element(), "#update-dismiss": element(),
   };
   const document = { ...element(), visibilityState: "visible" };
@@ -91,7 +91,7 @@ test("v0.122.0's page, which has the notice but no popup, keeps both its notice 
   const { note, notice, bound, elements } = harness("0.122.0", "v0.122.0");
   note("0.123.0");
   assert.equal(notice.hidden, false);
-  assert.equal(elements["#app-version"].title, "This page: 0.122.0\nServer: 0.123.0");
+  assert.equal(elements["#app-version"].title, "Client: 0.122.0\nServer: 0.123.0");
   assert.equal(bound.length, 0);
 });
 
@@ -106,6 +106,32 @@ test("the footer keeps the page's version, and its popup shows the server's sepa
   popup.activeQuotaTooltip = { tooltip: tip };
   note("1.4.0");
   assert.deepEqual(positioned, [[build, tip]], "an open popup is placed again for its new text");
+});
+
+test("the popup marks whether the page matches the server, once the server's version is known", () => {
+  const { note, elements } = harness();
+  const icon = elements["#version-status"];
+  // The page starts without an icon (build-pwa.test.mjs), and only ever has the one that applies, label included.
+  assert.equal(icon.innerHTML, "");
+  const shows = (name: string, label: string) => {
+    assert.equal(icon.innerHTML.match(/<svg/g)?.length, 1);
+    assert.match(icon.innerHTML, new RegExp(`class="${name}" [^>]*role="img" aria-label="${label}"`));
+  };
+  note("1.2.0");
+  shows("version-match", "Same as the server");
+  note("1.3.0");
+  shows("version-mismatch", "Differs from the server");
+  elements["#update-dismiss"].fire("click");
+  shows("version-mismatch", "Differs from the server");
+  note("1.2.0");
+  shows("version-match", "Same as the server");
+});
+
+test("v0.123.0's page, whose popup has no place for the icon, still works with this script", () => {
+  const { note, notice, elements } = harness("0.123.0", "v0.123.0");
+  note("0.124.0");
+  assert.equal(notice.hidden, false);
+  assert.equal(elements["#server-version"].textContent, "Server: 0.124.0");
 });
 
 test("the version is checked on returning to the tab and every 15 minutes while it is visible", async () => {

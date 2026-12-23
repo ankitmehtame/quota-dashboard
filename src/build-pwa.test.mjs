@@ -95,7 +95,7 @@ test("production build uses the same versioned addresses and icons in the page, 
   assert.deepEqual(assetAddresses(worker), assetAddresses(page));
   assert.ok(page.includes(`data-version="${version}"`));
   assert.ok(page.includes(`>Build ${version}<`));
-  assert.ok(page.includes(`<strong>This page: ${version}</strong>`));
+  assert.ok(page.includes(`<strong>Client: ${version} <i id="version-status"></i></strong>`));
   const release = version.replace("+", ".");
   assert.ok(assetAddresses(page).app.startsWith(`/app.js?v=${release}-`));
   assert.ok(assetAddresses(page).styles.startsWith(`/styles.css?v=${release}-`));
