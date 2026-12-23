@@ -59,8 +59,11 @@ globalThis.fetch = async (url, init) => {
   const index = key === "Bearer ENV_DEFAULT_SECRET" ? 0 : key === "Bearer VALID_KEY_SECRET" ? 2 : key === "Bearer INVALID_KEY_SECRET" ? 7 : -1;
   appendFileSync(process.env.TEST_CALLS_PATH, index + "\\n");
   if (index === -1) throw new Error("UNEXPECTED_KEY_SECRET");
-  // If a route stops reading the cache, answer anyway so the assertions below fail instead of the test hanging.
-  await Promise.race([threeReads, new Promise(resolve => setTimeout(resolve, 10_000).unref())]);
+  // If fewer reads arrive, answer anyway so the test does not hang, and record it so that calls() fails.
+  await Promise.race([threeReads, new Promise(resolve => setTimeout(() => {
+    if (reads < 3) appendFileSync(process.env.TEST_CALLS_PATH, "gate expired\\n");
+    resolve();
+  }, 10_000).unref())]);
   if (index === 7) return new Response("RAW_ERROR_SECRET INVALID_KEY_SECRET", { status: 401 });
   return Response.json({ data: { label: "sk-or-v1-UPSTREAM_SECRET", usage: 10 + index, usage_daily: 0,
     usage_weekly: 3, usage_monthly: 6, limit: 20, limit_remaining: 14, limit_reset: "monthly", byok_usage: 1 } });
@@ -94,7 +97,11 @@ globalThis.fetch = async (url, init) => {
     responses.push(value);
     return value;
   };
-  const calls = async () => (await readFile(callsPath, "utf8")).trim().split("\n").map(Number);
+  const calls = async () => {
+    const text = await readFile(callsPath, "utf8");
+    assert.doesNotMatch(text, /gate expired/, "Fewer than three quota reads reached the cache within 10 seconds");
+    return text.trim().split("\n").map(Number);
+  };
   try {
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error(`Server failed to start: ${output}`)), 8000);
