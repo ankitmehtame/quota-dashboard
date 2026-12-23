@@ -3791,6 +3791,11 @@ let updateDismissed = false;
 /** Whether the page has the notice. A page loaded while the server moves from an older release to this one can get the
  * old HTML with this script, and must still load its data. v0.122.0's page has the notice but not the Build number's
  * popup; there the browser's own tooltip keeps showing the versions. */
+/** The popup's icon beside the page's version. The page has none until the server's version is known. Only the one that
+ * applies is added: a screen reader reads a closed popup's text too, including what the stylesheet hides. */
+const versionIcon = (name: string, label: string, path: string) => `<svg class="${name}" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="${label}"><path d="${path}"/></svg>`;
+const VERSION_MATCH_ICON = versionIcon("version-match", "Same as the server", "M5 12.5l4.5 4.5L19 7.5");
+const VERSION_MISMATCH_ICON = versionIcon("version-mismatch", "Differs from the server", "M20 7v5h-5M4 17v-5h5M6.1 6.1A8 8 0 0 1 20 12M4 12a8 8 0 0 0 13.9 5.9");
 const hasUpdateNotice = () => Boolean($("#update-notice"));
 
 /** Offers a reload when the server runs another version than this page, whose own version build-pwa.mjs wrote into the
@@ -3812,8 +3817,9 @@ function askServerVersion(): (version: unknown) => void {
     const tooltip = $("#app-version-tip");
     if (tooltip) {
       $("#server-version").textContent = `Server: ${version}`;
-      // The stylesheet shows the tick or the reload arrows for this; neither shows until the server's version is known.
-      tooltip.dataset.status = version === build.dataset.version ? "match" : "mismatch";
+      // v0.123.0's page has the popup without a place for the icon.
+      const status = $("#version-status");
+      if (status) status.innerHTML = version === build.dataset.version ? VERSION_MATCH_ICON : VERSION_MISMATCH_ICON;
       if (activeQuotaTooltip?.tooltip === tooltip) positionQuotaTooltip(build, tooltip);
     } else build.title = `Client: ${build.dataset.version}\nServer: ${version}`;
   };
