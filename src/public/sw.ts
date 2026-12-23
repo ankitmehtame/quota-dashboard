@@ -16,9 +16,12 @@ async function hasContentOf(address: string, content: ArrayBuffer): Promise<bool
  * Stores the page, script and styles only if they all belong to this release. The server may be moving to another release
  * while they load, and it answers with whatever files it has. If one does not match, the install fails, and the old worker
  * and its offline copy stay until the next try.
+ *
+ * The pages load last. A local rebuild can change only the page and keep every address, which the checks cannot see, so
+ * loading it late makes an old page less likely.
  */
 async function storeRelease(cache: Cache): Promise<void> {
-  const files = await Promise.all([...ASSETS, ...PAGES].map(async (path) => {
+  const load = (paths: string[]) => Promise.all(paths.map(async (path) => {
     const response = await fetch(path);
     const content = await response.clone().arrayBuffer();
     const text = new TextDecoder().decode(content);
@@ -26,6 +29,7 @@ async function storeRelease(cache: Cache): Promise<void> {
     if (!response.ok || !matches) throw new Error(`${path} is from another release`);
     return { path, response };
   }));
+  const files = [...await load(ASSETS), ...await load(PAGES)];
   await Promise.all(files.map(({ path, response }) => cache.put(path, response)));
 }
 

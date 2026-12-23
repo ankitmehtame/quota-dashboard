@@ -106,3 +106,21 @@ test("service worker keeps the old offline copy when the server moves to another
   await lifecycle("install");
   assert.equal(status.skippedWaiting, true);
 });
+
+test("service worker loads the page after the script and styles", async () => {
+  const { stores, server, lifecycle } = loadWorker();
+  // A rebuild that changes only the page finishes copying it while the script and styles load.
+  const loaded = new Set<string>();
+  server.respond = async (request) => {
+    const path = pathOf(request);
+    if (path !== "/" && path !== "/index.html") {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      loaded.add(path);
+      return currentRelease(request);
+    }
+    return new Response(loaded.has("/app.js") && loaded.has("/styles.css") ? page : `${page}<!-- old -->`);
+  };
+  await lifecycle("install");
+  const shell = [...stores].find(([name]) => name.startsWith("quota-dashboard-shell-v3-"))![1];
+  for (const path of ["/", "/index.html"]) assert.equal(await shell.get(`https://dashboard.test${path}`)!.text(), page);
+});
