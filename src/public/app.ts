@@ -375,7 +375,7 @@ function positionQuotaTooltip(anchor: HTMLElement, tooltip: HTMLElement): void {
   const belowTop = anchorRect.bottom + gap;
   const maxTop = Math.max(margin, window.innerHeight - height - margin);
   const top = clearOfUpdateNotice(anchorRect, { left, top: aboveTop >= margin ? aboveTop : belowTop <= maxTop ? belowTop : maxTop, width: tooltipRect.width, height });
-  if (activeQuotaTooltip?.tooltip === tooltip && quotaAnchorInList(anchorRect, { top: 0, bottom: window.innerHeight })) activeQuotaTooltip.seen = true;
+  if (activeQuotaTooltip?.tooltip === tooltip && quotaAnchorInWindow(anchor)) activeQuotaTooltip.seen = true;
 
   tooltip.style.left = `${Math.round(left)}px`;
   tooltip.style.top = `${Math.round(top)}px`;
@@ -385,14 +385,15 @@ function positionQuotaTooltip(anchor: HTMLElement, tooltip: HTMLElement): void {
 }
 
 /** The top for a tooltip whose control sits under the update notice, such as the Build number on a phone: over the notice
- * instead of behind it, so both can be read and Reload stays free. */
-function clearOfUpdateNotice(anchor: { bottom: number }, box: { left: number; top: number; width: number; height: number }): number {
+ * instead of behind it, so both can be read and Reload stays free. It stays put where moving would cover its control. */
+function clearOfUpdateNotice(anchor: { top: number }, box: { left: number; top: number; width: number; height: number }): number {
   const notice = document.getElementById("update-notice");
   if (!notice || notice.hidden) return box.top;
   const area = notice.getBoundingClientRect();
   const overlaps = box.left < area.right && box.left + box.width > area.left && box.top < area.bottom && box.top + box.height > area.top;
-  const over = area.top - box.height - 10;
-  return overlaps && anchor.bottom > area.top && over >= 8 ? over : box.top;
+  const bottom = area.top - 10;
+  const over = bottom - box.height;
+  return overlaps && bottom <= anchor.top && over >= 8 ? over : box.top;
 }
 
 function clearQuotaTooltip(tooltip: HTMLElement): void {
@@ -483,6 +484,13 @@ function bindQuotaTooltipTrigger(anchor: HTMLElement, tooltip: HTMLElement, show
 function quotaAnchorInList(anchor: { top: number; bottom: number }, list: { top: number; bottom: number }): boolean {
   const middle = (anchor.top + anchor.bottom) / 2;
   return middle >= list.top && middle <= list.bottom;
+}
+
+/** Whether a control outside the quota list is in view: in the window, and not under the sticky top bar unless it is one
+ * of the bar's own. */
+function quotaAnchorInWindow(anchor: HTMLElement): boolean {
+  const bar = anchor.closest(".topbar") ? null : document.querySelector(".topbar");
+  return quotaAnchorInList(anchor.getBoundingClientRect(), { top: Math.max(0, bar?.getBoundingClientRect().bottom ?? 0), bottom: window.innerHeight });
 }
 
 function bindQuotaTooltipDismissal(): void {
@@ -2087,16 +2095,16 @@ $("#quota-more").addEventListener("click", () => {
   // The button can disappear once the last rows are in view, so keyboard focus moves to the revealed row.
   target.querySelector<HTMLElement>("[data-toggle-row]")?.focus({ preventScroll: true });
 });
-/** A ring's or tick's tooltip is fixed to the viewport, so it would stay behind when the list or the page scrolls. While
- * its ring or tick has focus (tabbing onto one out of view scrolls the list; a click or tap focuses it too) it follows
- * the ring, but only as long as the ring is in the list's visible area and in the window. Otherwise it closes. A
- * tooltip outside the list, such as the Build number's, follows its control until that leaves the window; one opened by
- * keyboard focus stays while the page scrolls to its control. */
+/** A ring's or tick's tooltip is fixed to the viewport, so it would stay behind when the list or the page scrolls or the
+ * window changes size. While its ring or tick has focus (tabbing onto one out of view scrolls the list; a click or tap
+ * focuses it too) it follows the ring, but only as long as the ring is in the list's visible area and in the window.
+ * Otherwise it closes. A tooltip outside the list, such as the Build number's, follows its control until that leaves the
+ * window or goes under the top bar; one opened by keyboard focus stays while the page scrolls to its control. */
 function followQuotaTooltipOnScroll(): void {
   const active = activeQuotaTooltip;
   if (!active) return;
   if (!active.anchor.closest("#quota-grid")) {
-    if (active.seen && !quotaAnchorInList(active.anchor.getBoundingClientRect(), { top: 0, bottom: window.innerHeight })) closeActiveQuotaTooltip();
+    if (active.seen && !quotaAnchorInWindow(active.anchor)) closeActiveQuotaTooltip();
     return;
   }
   // The visible area starts below the sticky column titles when they show, since a ring under them is hidden.
@@ -2113,7 +2121,7 @@ $("#quota-grid").addEventListener("scroll", () => {
   updateQuotaMore();
 }, { passive: true });
 window.addEventListener("scroll", followQuotaTooltipOnScroll, { passive: true });
-window.addEventListener("resize", () => { sizePageScrollPadding(); sizeQuotaPanel(); });
+window.addEventListener("resize", () => { sizePageScrollPadding(); sizeQuotaPanel(); followQuotaTooltipOnScroll(); });
 // The top bar above the list can change height (it wraps on narrow screens), which moves the list and the page's
 // scroll padding.
 if (typeof ResizeObserver !== "undefined") new ResizeObserver(() => { sizePageScrollPadding(); sizeQuotaPanel(); }).observe($(".topbar"));

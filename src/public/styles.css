@@ -537,6 +537,8 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
 .update-notice button { flex: none; }
 /* Room to scroll the footer out from under the notice. */
 body:has(.update-notice:not([hidden])) footer { padding-bottom: calc(96px + env(safe-area-inset-bottom)); }
+/* Its text wraps to several lines here. */
+@media (max-width: 300px) { body:has(.update-notice:not([hidden])) footer { padding-bottom: calc(184px + env(safe-area-inset-bottom)); } }
 .toast { padding: 12px 16px; transition: opacity .2s, transform .2s; }
 .toast, .update-notice {
   max-width: min(480px, 100%);
