@@ -2,13 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:net";
-import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, mkdir, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ProviderResult } from "./core.js";
 
-test("server loads private OpenRouter .env pairs, shares refreshes across routes, keeps failures independent and omits secrets from APIs and logs", { timeout: 20_000 }, async () => {
+test("server loads private OpenRouter .env pairs, shares refreshes across routes, keeps failures independent and omits secrets from APIs and logs", { timeout: 30_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), "quota-openrouter-server-"));
   const home = join(root, "home");
   const configDirectory = join(home, ".config", "quota-dashboard");
@@ -31,10 +31,19 @@ test("server loads private OpenRouter .env pairs, shares refreshes across routes
   }));
   // The mock holds its answers until three quota reads have reached the quota cache, so the test's three concurrent
   // refreshes always overlap. A fixed delay does not: the dashboard builds usage first and can ask much later than the others.
-  // The hook wraps createQuotaCache because nothing outside the server can see when a request reaches the cache.
+  // Nothing outside the server can see a read reach the cache, so the test runs a copy of the build whose cache counts them.
+  const build = join(root, "dist");
+  await cp(fileURLToPath(new URL("..", import.meta.url)), build, { recursive: true });
+  await symlink(fileURLToPath(new URL("../../node_modules", import.meta.url)), join(root, "node_modules"));
+  const cachePath = join(build, "lib", "quota-cache.js");
+  const cacheSource = await readFile(cachePath, "utf8");
+  const uncounted = cacheSource.replace("export function createQuotaCache(", "function createUncountedCache(");
+  assert.notEqual(uncounted, cacheSource, "createQuotaCache was not found in quota-cache.js");
+  await writeFile(cachePath, `${uncounted}
+export const createQuotaCache = (options) => globalThis.countQuotaReads(createUncountedCache(options));
+`);
   await writeFile(preload, `
 import { appendFileSync } from "node:fs";
-import { registerHooks } from "node:module";
 let reads = 0;
 let release;
 const threeReads = new Promise(resolve => { release = resolve; });
@@ -43,21 +52,14 @@ globalThis.countQuotaReads = (cache) => ({ ...cache, get: (...args) => {
   if (++reads === 3) release();
   return result;
 } });
-registerHooks({ load(url, context, nextLoad) {
-  const loaded = nextLoad(url, context);
-  if (!url.endsWith("/lib/quota-cache.js")) return loaded;
-  const source = String(loaded.source);
-  const wrapped = source.replace("export function createQuotaCache(", "function createUncountedCache(");
-  if (wrapped === source) throw new Error("createQuotaCache was not found in quota-cache.js");
-  return { ...loaded, source: wrapped + "\\nexport const createQuotaCache = (options) => globalThis.countQuotaReads(createUncountedCache(options));\\n" };
-} });
 globalThis.fetch = async (url, init) => {
   if (String(url) !== "https://openrouter.ai/api/v1/key") throw new Error("Unexpected upstream URL");
   const key = new Headers(init.headers).get("authorization");
   const index = key === "Bearer ENV_DEFAULT_SECRET" ? 0 : key === "Bearer VALID_KEY_SECRET" ? 2 : key === "Bearer INVALID_KEY_SECRET" ? 7 : -1;
   appendFileSync(process.env.TEST_CALLS_PATH, index + "\\n");
   if (index === -1) throw new Error("UNEXPECTED_KEY_SECRET");
-  await threeReads;
+  // If a route stops reading the cache, answer anyway so the assertions below fail instead of the test hanging.
+  await Promise.race([threeReads, new Promise(resolve => setTimeout(resolve, 10_000).unref())]);
   if (index === 7) return new Response("RAW_ERROR_SECRET INVALID_KEY_SECRET", { status: 401 });
   return Response.json({ data: { label: "sk-or-v1-UPSTREAM_SECRET", usage: 10 + index, usage_daily: 0,
     usage_weekly: 3, usage_monthly: 6, limit: 20, limit_remaining: 14, limit_reset: "monthly", byok_usage: 1 } });
@@ -71,7 +73,7 @@ globalThis.fetch = async (url, init) => {
   await new Promise<void>((resolve) => socket.close(() => resolve()));
   const env = { ...process.env };
   for (const name of Object.keys(env)) if (name.startsWith("OPENROUTER_")) delete env[name];
-  const child = spawn(process.execPath, ["--import", preload, fileURLToPath(new URL("../server.js", import.meta.url))], {
+  const child = spawn(process.execPath, ["--import", preload, join(build, "server.js")], {
     env: { ...env, HOME: home, HOST: "127.0.0.1", PORT: String(port), CONFIG_PATH: configPath,
       OPENROUTER_API_KEY: "ENV_DEFAULT_SECRET", OPENCODE_AUTH_PATH: join(root, "missing-auth.json"),
       USAGE_DATA_DIR: join(root, "usage"), QUOTA_LOG_DIR: logs, USAGE_TIMEZONE: "UTC",
