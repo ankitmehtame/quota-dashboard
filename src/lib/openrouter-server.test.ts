@@ -8,8 +8,9 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ProviderResult } from "./core.js";
 
-test("server loads private OpenRouter .env pairs, shares refreshes across routes, keeps failures independent and omits secrets from APIs and logs", { timeout: 30_000 }, async () => {
+test("server loads private OpenRouter .env pairs, shares refreshes across routes, keeps failures independent and omits secrets from APIs and logs", { timeout: 30_000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "quota-openrouter-server-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
   const home = join(root, "home");
   const configDirectory = join(home, ".config", "quota-dashboard");
   const envPath = join(configDirectory, ".env");
@@ -149,6 +150,5 @@ globalThis.fetch = async (url, init) => {
       await exited;
       clearTimeout(timer);
     }
-    await rm(root, { recursive: true, force: true });
   }
 });
