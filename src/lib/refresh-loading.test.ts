@@ -245,7 +245,7 @@ test("a usage answer that arrives after its request was given up on is reported 
   const context = {
     state: { dashboard: shown, chartScrollLeft: 0 },
     document: { querySelector: () => null },
-    setUsageLoading: () => {}, usageQuery: () => "", sampleServerClock: () => {}, noteServerVersion: () => {}, mergeUsageSources: (usage: unknown) => usage,
+    setUsageLoading: () => {}, usageQuery: () => "", sampleServerClock: () => {}, askServerVersion: () => () => {}, mergeUsageSources: (usage: unknown) => usage,
     renderUsage: () => { throw new Error("late usage rendered"); }, renderStatus: () => {},
     showToast: (message: string) => toasts.push(message), $: () => statusCopy,
     // The response is parsed only after the deadline has passed.
@@ -286,7 +286,7 @@ function runLoadDashboard(fetchDashboard: (signal?: AbortSignal) => Promise<unkn
     state: { dashboard: null as unknown, range: "30d" },
     document: { querySelector: () => null },
     setUsageLoading: () => {}, $: element, usagePresetLabel: () => "", rerenderQuotas: () => {}, quotaGridLoads: 0,
-    usageQuery: () => "", mergeUsageSources: (usage: unknown) => usage, sampleServerClock: () => {}, noteServerVersion: () => {},
+    usageQuery: () => "", mergeUsageSources: (usage: unknown) => usage, sampleServerClock: () => {}, askServerVersion: () => () => {},
     renderQuotas: () => {}, renderUsage: () => {}, renderStatus: () => {}, providerOrder: [] as string[],
     fetch: (_url: string, init?: { signal?: AbortSignal }) => fetchDashboard(init?.signal),
     fetchToolColors: (signal?: AbortSignal) => { appearanceSignals.push(signal); return appearance(); },

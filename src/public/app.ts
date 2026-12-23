@@ -843,12 +843,13 @@ function resyncServerClock(): void {
   const anchor = state.serverClock;
   if (!anchor || anchor.resyncing || !serverClockDrifted() || !state.dashboard || hotUsagePoller || activeRefreshes > 0) return;
   anchor.resyncing = true;
+  const noteVersion = askServerVersion();
   void fetch("/api/v1/time", { signal: AbortSignal.timeout(USAGE_REQUEST_TIMEOUT_MS) })
     .then((response) => response.ok ? response.json() as Promise<{ version?: unknown; serverNow?: unknown }> : null)
     .then((data) => {
       if (!data || state.serverClock !== anchor) return;
       sampleServerClock(data.serverNow);
-      noteServerVersion(data);
+      noteVersion(data.version);
       renderRefreshFreshness();
       if (state.serverClock) reloadUsageAfterSleep(state.serverClock);
     })
@@ -862,10 +863,12 @@ function resyncServerClock(): void {
  * usage or another period's. A failure is left to the next refresh. */
 function reloadUsageAfterSleep(sample: NonNullable<AppState["serverClock"]>): void {
   const query = usageQuery();
+  const noteVersion = askServerVersion();
   void fetch(`/api/v1/usage?${query}`, { signal: AbortSignal.timeout(USAGE_REQUEST_TIMEOUT_MS) })
     .then((response) => response.ok ? response.json() as Promise<UsageResponse> : null)
     .then((data) => {
       if (!data || !state.dashboard || state.serverClock !== sample || usageQuery() !== query || hotUsagePoller || activeRefreshes > 0) return;
+      noteVersion(data.version);
       showUsageResponse(data);
     })
     .catch(() => undefined);
@@ -2015,12 +2018,13 @@ async function refreshProviderQuota(id: string): Promise<void> {
   rerenderQuotas();
   const name = state.dashboard?.providers[id]?.shortName || id;
   let updated = false;
+  const noteVersion = askServerVersion();
   try {
     const response = await fetch(`/api/v1/quotas/${encodeURIComponent(id)}/refresh`, { method: "POST" });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const data = await response.json() as { version: string; serverNow: string; provider: Provider; quota: Dashboard["quotas"][string] };
     sampleServerClock(data.serverNow);
-    noteServerVersion(data);
+    noteVersion(data.version);
     // A full dashboard load may have replaced state meanwhile; this result is still the newest for this provider.
     // Drop it if the provider was disabled while the request ran, so its card does not come back.
     if (!state.dashboard?.providers[id]?.enabled) return;
@@ -2893,7 +2897,6 @@ function showUsageResponse(data: UsageResponse): Usage {
   const scroll = document.querySelector<HTMLElement>(".chart-scroll");
   if (scroll) state.chartScrollLeft = scroll.scrollLeft;
   sampleServerClock(data.serverNow);
-  noteServerVersion(data);
   const usage = mergeUsageSources(data.usage);
   state.dashboard = { ...state.dashboard!, usage, serverNow: data.serverNow };
   renderUsage(usage, "preserve");
@@ -2913,12 +2916,14 @@ async function loadUsage(silent = false, signal?: AbortSignal): Promise<Usage | 
     return refreshedDashboard ? refreshedDashboard.usage : null;
   }
   if (!silent) setUsageLoading(true);
+  const noteVersion = askServerVersion();
   try {
     const response = await fetch(`/api/v1/usage?${usageQuery()}`, signal ? { signal } : undefined);
     if (!response.ok) throw new Error("Usage request failed");
     const data = await response.json() as UsageResponse;
     // Answered after the deadline or after a newer refresh began: report it like any abort, and write nothing.
     if (signal?.aborted) throw new Error("Usage request timed out");
+    noteVersion(data.version);
     return showUsageResponse(data);
   } catch (error) {
     // An aborted request's own message is the browser's wording; a timeout is the only abort a caller can see.
@@ -2952,6 +2957,7 @@ async function loadDashboard(refresh = false, signal?: AbortSignal): Promise<voi
   let gridLoadPending = refresh;
   const endGridLoad = () => { if (!gridLoadPending) return; gridLoadPending = false; quotaGridLoads = Math.max(0, quotaGridLoads - 1); state.quotaGridRefreshing = quotaGridLoads > 0; };
   if (refresh) { quotaGridLoads += 1; state.quotaGridRefreshing = true; rerenderQuotas(); }
+  const noteVersion = askServerVersion();
   try {
     const requests = Promise.all([fetch(`/api/v1/dashboard?${usageQuery()}${refresh ? "&refresh=1" : ""}`, signal ? { signal } : undefined), fetchToolColors(signal), fetchLabelIcons(signal)]);
     // The appearance requests drop a late answer themselves, but may first wait on a pending save: the deadline ends the
@@ -2968,7 +2974,7 @@ async function loadDashboard(refresh = false, signal?: AbortSignal): Promise<voi
     if (signal?.aborted) throw new Error("Dashboard request aborted");
     state.dashboard = { ...loaded, usage: mergeUsageSources(loaded.usage) };
     sampleServerClock(state.dashboard?.serverNow);
-    noteServerVersion(loaded);
+    noteVersion(loaded.version);
     endGridLoad();
     const dashboard = state.dashboard;
     if (dashboard) { providerOrder = dashboard.providerOrder; renderQuotas(dashboard); renderUsage(dashboard.usage, refresh ? "preserve" : "newest"); renderStatus(dashboard); }
@@ -3749,30 +3755,36 @@ function updateLabelIconError(id: string): void {
 
 const VERSION_CHECK_INTERVAL_MS = 15 * 60_000;
 let serverVersion: string | undefined;
-let serverVersionTime = -Infinity;
+const versionRequests = { sent: 0, applied: 0 };
 let updateDismissed = false;
 
 /** Offers a reload when the server runs another version than this page, whose own version build-pwa.mjs wrote into the
  * footer. "Another" rather than "newer", so a rollback counts too. Dismissing lasts until the server's version changes
- * again or the page is reloaded. Replies can arrive out of order, so one the server sent before the last one noted is
- * ignored: an old server's late reply must not undo a dismissal. */
-function noteServerVersion({ version, serverNow }: { version?: unknown; serverNow?: unknown }): void {
-  const time = Date.parse(String(serverNow));
-  if (typeof version !== "string" || !version || !(time >= serverVersionTime)) return;
-  serverVersionTime = time;
-  if (version !== serverVersion) updateDismissed = false;
-  serverVersion = version;
-  const build = $("#app-version");
-  build.title = `This page: ${build.dataset.version}\nServer: ${version}`;
-  $("#update-notice").hidden = updateDismissed || version === build.dataset.version;
+ * again or the page is reloaded.
+ *
+ * Call before sending a request, then pass the reply's version to the result. Replies can arrive out of order, so one is
+ * dropped once a later request's is in: an old server's late reply must not undo a dismissal. The requests give the order
+ * because the servers' clocks can differ or be set back. */
+function askServerVersion(): (version: unknown) => void {
+  const request = ++versionRequests.sent;
+  return (version) => {
+    if (typeof version !== "string" || !version || request < versionRequests.applied) return;
+    versionRequests.applied = request;
+    if (version !== serverVersion) updateDismissed = false;
+    serverVersion = version;
+    const build = $("#app-version");
+    build.title = `This page: ${build.dataset.version}\nServer: ${version}`;
+    $("#update-notice").hidden = updateDismissed || version === build.dataset.version;
+  };
 }
 
 /** A failure says nothing about the version (the server may be restarting), so it leaves the notice as it is. */
 async function checkServerVersion(): Promise<void> {
   if (document.visibilityState !== "visible") return;
+  const noteVersion = askServerVersion();
   try {
     const response = await fetch("/api/v1/time", { cache: "no-store", signal: AbortSignal.timeout(USAGE_REQUEST_TIMEOUT_MS) });
-    if (response.ok) noteServerVersion(await response.json() as { version?: unknown; serverNow?: unknown });
+    if (response.ok) noteVersion((await response.json() as { version?: unknown }).version);
   } catch { /* Offline or restarting: the next check asks again. */ }
 }
 
