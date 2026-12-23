@@ -3759,9 +3759,9 @@ let serverVersion: string | undefined;
 const versionRequests = { sent: 0, applied: 0 };
 let updateDismissed = false;
 
-/** Whether the page has the notice. A page loaded while the server moves from a release without it to this one can get
- * the old HTML with this script, and must still load its data. */
-const hasUpdateNotice = () => Boolean($("#update-notice"));
+/** Whether the page has the notice and the Build number's popup. A page loaded while the server moves from an older
+ * release to this one can get the old HTML with this script, and must still load its data. The popup came last. */
+const hasUpdateNotice = () => Boolean($("#server-version"));
 
 /** Offers a reload when the server runs another version than this page, whose own version build-pwa.mjs wrote into the
  * footer. "Another" rather than "newer", so a rollback counts too. Dismissing lasts until the server's version changes
@@ -3778,7 +3778,9 @@ function askServerVersion(): (version: unknown) => void {
     if (version !== serverVersion) updateDismissed = false;
     serverVersion = version;
     const build = $("#app-version");
-    build.title = `This page: ${build.dataset.version}\nServer: ${version}`;
+    const tooltip = $("#app-version-tip");
+    $("#server-version").textContent = `Server: ${version}`;
+    if (activeQuotaTooltip?.tooltip === tooltip) positionQuotaTooltip(build, tooltip);
     $("#update-notice").hidden = updateDismissed || version === build.dataset.version;
   };
 }
@@ -3795,6 +3797,7 @@ async function checkServerVersion(): Promise<void> {
 
 function bindUpdateNotice(): void {
   if (!hasUpdateNotice()) return;
+  bindQuotaTooltipTrigger($("#app-version"), $("#app-version-tip"));
   $("#update-reload").addEventListener("click", () => location.reload());
   $("#update-dismiss").addEventListener("click", () => { updateDismissed = true; $("#update-notice").hidden = true; });
   document.addEventListener("visibilitychange", () => void checkServerVersion());

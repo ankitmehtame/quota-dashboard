@@ -9,23 +9,28 @@ const source = app.slice(app.indexOf("const VERSION_CHECK_INTERVAL_MS"), app.ind
 function harness(pageVersion = "1.2.0", hasNotice = true) {
   const element = () => {
     const listeners = new Map<string, () => void>();
-    return { hidden: true, title: "", textContent: `Build ${pageVersion}`, dataset: { version: pageVersion }, addEventListener: (name: string, listener: () => void) => { listeners.set(name, listener); }, fire: (name: string) => listeners.get(name)!() };
+    return { hidden: true, textContent: `Build ${pageVersion}`, dataset: { version: pageVersion }, addEventListener: (name: string, listener: () => void) => { listeners.set(name, listener); }, fire: (name: string) => listeners.get(name)!() };
   };
-  const elements: Record<string, ReturnType<typeof element>> = !hasNotice ? {} : { "#app-version": element(), "#update-notice": element(), "#update-reload": element(), "#update-dismiss": element() };
+  const elements: Record<string, ReturnType<typeof element>> = !hasNotice ? {} : { "#app-version": element(), "#app-version-tip": element(), "#server-version": { ...element(), textContent: "Server: not known yet" }, "#update-notice": element(), "#update-reload": element(), "#update-dismiss": element() };
   const page = { ...element(), visibilityState: "visible" };
   const timers: Array<{ run: () => void; delay: number }> = [];
   const requests: string[] = [];
   const server = { reply: async (): Promise<unknown> => ({ ok: true, json: async () => ({ version: pageVersion }) }) };
   let reloads = 0;
-  const ask = runInNewContext(`const USAGE_REQUEST_TIMEOUT_MS = 20_000;\n${source}\nbindUpdateNotice();\naskServerVersion;`, {
+  const positioned: unknown[][] = [];
+  const bound: unknown[][] = [];
+  const popup = { activeQuotaTooltip: null as { tooltip: unknown } | null };
+  const context = Object.assign(popup, {
+    bindQuotaTooltipTrigger: (...args: unknown[]) => { bound.push(args); }, positionQuotaTooltip: (...args: unknown[]) => { positioned.push(args); },
     $: (selector: string) => elements[selector], document: page, AbortSignal,
     location: { reload: () => { reloads += 1; } },
     setInterval: (run: () => void, delay: number) => { timers.push({ run, delay }); },
     fetch: (url: string) => { requests.push(url); return server.reply(); },
-  }) as () => (version: unknown) => void;
+  });
+  const ask = runInNewContext(`const USAGE_REQUEST_TIMEOUT_MS = 20_000;\n${source}\nbindUpdateNotice();\naskServerVersion;`, context) as () => (version: unknown) => void;
   const note = (version: unknown) => ask()(version);
   const settle = () => new Promise((resolve) => setImmediate(resolve));
-  return { ask, note, elements, notice: elements["#update-notice"], page, timers, requests, server, settle, reloads: () => reloads };
+  return { ask, note, popup, bound, positioned, elements, notice: elements["#update-notice"], page, timers, requests, server, settle, reloads: () => reloads };
 }
 
 test("the notice shows only while the server runs another version, older ones included", () => {
@@ -63,7 +68,7 @@ test("a late reply from the old server cannot undo a dismissal or the hover text
   note("1.3.0");
   elements["#update-dismiss"].fire("click");
   late("1.2.0");
-  assert.equal(elements["#app-version"].title, "This page: 1.2.0\nServer: 1.3.0");
+  assert.equal(elements["#server-version"].textContent, "Server: 1.3.0");
   note("1.3.0");
   assert.equal(notice.hidden, true);
   // A failed later request says nothing, so the earlier one's reply still counts.
@@ -79,11 +84,17 @@ test("an older page without the notice still works with this script", () => {
   assert.equal(timers.length, 0);
 });
 
-test("the footer keeps the page's version, and its hover text shows the server's separately", () => {
-  const { note, elements } = harness();
+test("the footer keeps the page's version, and its popup shows the server's separately", () => {
+  const { note, elements, popup, bound, positioned } = harness();
+  const [build, tip] = [elements["#app-version"], elements["#app-version-tip"]];
+  assert.deepEqual(bound, [[build, tip]], "the shared popup opens it, not the browser's own tooltip");
   note("1.3.0");
-  assert.equal(elements["#app-version"].textContent, "Build 1.2.0");
-  assert.equal(elements["#app-version"].title, "This page: 1.2.0\nServer: 1.3.0");
+  assert.equal(build.textContent, "Build 1.2.0");
+  assert.equal(elements["#server-version"].textContent, "Server: 1.3.0");
+  assert.equal(positioned.length, 0, "a closed popup is not moved");
+  popup.activeQuotaTooltip = { tooltip: tip };
+  note("1.4.0");
+  assert.deepEqual(positioned, [[build, tip]], "an open popup is placed again for its new text");
 });
 
 test("the version is checked on returning to the tab and every 15 minutes while it is visible", async () => {
@@ -113,13 +124,13 @@ test("a failed reply or one without a version changes nothing", async () => {
   ];
   for (const shown of [false, true]) {
     if (shown) note("1.3.0");
-    const title = elements["#app-version"].title;
+    const shownServer = elements["#server-version"].textContent;
     for (const reply of replies) {
       server.reply = reply;
       timers[0].run();
       await settle();
       assert.equal(notice.hidden, !shown);
-      assert.equal(elements["#app-version"].title, title);
+      assert.equal(elements["#server-version"].textContent, shownServer);
     }
   }
 });
