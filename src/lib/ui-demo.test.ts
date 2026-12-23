@@ -36,7 +36,8 @@ test("isolated UI demo serves the application, sample ranges, and in-memory sett
   assert.equal(today.usage.from, today.usage.to);
   const changed = await fetch(`${origin}/api/v1/providers/claude/enabled`, { method: "PUT", body: JSON.stringify({ enabled: false }) });
   assert.equal(changed.status, 200);
-  const settings = await (await fetch(`${origin}/api/v1/providers`)).json() as { providers: Record<string, { enabled: boolean }> };
+  const settings = await (await fetch(`${origin}/api/v1/providers`)).json() as { version: string; providers: Record<string, { enabled: boolean }> };
+  assert.equal(settings.version, data.version);
   assert.equal(settings.providers.claude.enabled, false);
   const refreshed = await (await fetch(`${origin}/api/v1/quotas/codex/refresh`, { method: "POST" })).json() as { provider: { id: string }; quota: { fetchedAt: string; codexAccounts: Array<{ fetchedAt: string }> } };
   assert.equal(refreshed.provider.id, "codex");

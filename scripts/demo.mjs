@@ -122,7 +122,7 @@ const server = createServer(async (request, response) => {
         return json({ ok: true });
       }
       if (path === '/api/v1/appearance/colors') return json({ colors: toolColors });
-      if (path === '/api/v1/providers') return json({ providerOrder, providers, usageSources });
+      if (path === '/api/v1/providers') return json({ version, providerOrder, providers, usageSources });
       if (path === '/api/v1/icons/refresh') return json({ icons: {} });
       const quotaRefresh = path.match(/^\/api\/v1\/quotas\/([^/]+)\/refresh$/);
       if (quotaRefresh && request.method === 'POST') {
