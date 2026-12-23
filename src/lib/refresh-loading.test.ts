@@ -240,22 +240,30 @@ test("a usage answer that arrives after its request was given up on is reported 
   const loadUsageSource = app.slice(start, app.indexOf("\nasync function ", start + 1));
   const deadline = new AbortController();
   const toasts: string[] = [];
+  const versions: unknown[] = [];
+  const applied: string[] = [];
   const statusCopy = { textContent: "" };
   const shown = { usage: { hosts: ["shown"] } };
   const context = {
     state: { dashboard: shown, chartScrollLeft: 0 },
     document: { querySelector: () => null },
-    setUsageLoading: () => {}, usageQuery: () => "", sampleServerClock: () => {}, mergeUsageSources: (usage: unknown) => usage,
-    renderUsage: () => { throw new Error("late usage rendered"); }, renderStatus: () => {},
+    setUsageLoading: () => {}, usageQuery: () => "", sampleServerClock: () => {}, askServerVersion: () => (version: unknown) => { versions.push(version); }, mergeUsageSources: (usage: unknown) => usage,
+    showUsageResponse: (data: { usage: { hosts: string[] } }) => { applied.push(...data.usage.hosts); return data.usage; },
     showToast: (message: string) => toasts.push(message), $: () => statusCopy,
     // The response is parsed only after the deadline has passed.
-    fetch: async () => ({ ok: true, json: async () => { deadline.abort(); return { usage: { hosts: ["late"] }, serverNow: "" }; } }),
+    fetch: async () => ({ ok: true, json: async () => { deadline.abort(); return { version: "1.3.0", usage: { hosts: ["late"] }, serverNow: "" }; } }),
   };
   const loadUsage = runInNewContext(`${loadUsageSource}; loadUsage`, context) as (silent: boolean, signal?: AbortSignal) => Promise<unknown>;
   assert.equal(await loadUsage(false, deadline.signal), null);
   assert.equal(context.state.dashboard, shown);
   assert.deepEqual(toasts, ["Usage request timed out"]);
   assert.equal(statusCopy.textContent, "Usage request timed out");
+  assert.deepEqual([versions, applied], [[], []]);
+
+  // One in time is applied, and its version is checked.
+  context.fetch = async () => ({ ok: true, json: async () => ({ version: "1.3.0", usage: { hosts: ["new"] }, serverNow: "" }) });
+  await loadUsage(false, new AbortController().signal);
+  assert.deepEqual([versions, applied], [["1.3.0"], ["new"]]);
 });
 
 test("a refresh that loads the dashboard again does so within its deadline", async () => {
@@ -279,6 +287,7 @@ test("a refresh that loads the dashboard again does so within its deadline", asy
 
 function runLoadDashboard(fetchDashboard: (signal?: AbortSignal) => Promise<unknown>, appearance: () => Promise<void>) {
   const appearanceSignals: unknown[] = [];
+  const versions: unknown[] = [];
   const start = app.indexOf("async function loadDashboard(");
   const source = app.slice(start, app.indexOf("\nasync function ", start + 1) > 0 && app.indexOf("\nasync function ", start + 1) < app.indexOf("\nfunction ", start + 1) ? app.indexOf("\nasync function ", start + 1) : app.indexOf("\nfunction ", start + 1));
   const element = () => ({ textContent: "", innerHTML: "", hidden: false });
@@ -286,15 +295,21 @@ function runLoadDashboard(fetchDashboard: (signal?: AbortSignal) => Promise<unkn
     state: { dashboard: null as unknown, range: "30d" },
     document: { querySelector: () => null },
     setUsageLoading: () => {}, $: element, usagePresetLabel: () => "", rerenderQuotas: () => {}, quotaGridLoads: 0,
-    usageQuery: () => "", mergeUsageSources: (usage: unknown) => usage, sampleServerClock: () => {},
+    usageQuery: () => "", mergeUsageSources: (usage: unknown) => usage, sampleServerClock: () => {}, askServerVersion: () => (version: unknown) => { versions.push(version); },
     renderQuotas: () => {}, renderUsage: () => {}, renderStatus: () => {}, providerOrder: [] as string[],
     fetch: (_url: string, init?: { signal?: AbortSignal }) => fetchDashboard(init?.signal),
     fetchToolColors: (signal?: AbortSignal) => { appearanceSignals.push(signal); return appearance(); },
     fetchLabelIcons: async (signal?: AbortSignal) => { appearanceSignals.push(signal); }, Promise,
   };
   const loadDashboard = runInNewContext(`${source}; loadDashboard`, context) as (refresh: boolean, signal?: AbortSignal) => Promise<void>;
-  return { context, loadDashboard, appearanceSignals };
+  return { context, loadDashboard, appearanceSignals, versions };
 }
+
+test("a dashboard load checks the server's version", async () => {
+  const { loadDashboard, versions } = runLoadDashboard(async () => ({ ok: true, json: async () => ({ version: "1.3.0", usage: { hosts: [] }, providerOrder: [], serverNow: "" }) }), async () => {});
+  await loadDashboard(false);
+  assert.deepEqual(versions, ["1.3.0"]);
+});
 
 test("an aborted dashboard load writes nothing, even when its answer is parsed afterwards", async () => {
   const deadline = new AbortController();

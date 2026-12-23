@@ -32,6 +32,12 @@ release. Neither do proxies that treat the query string as part of the address, 
 is Cloudflare's default. The page and `sw.js` keep fixed addresses and are served with
 `Cache-Control: no-cache`.
 
+The Build number in the footer is the version of the open page. Hover over it to see the
+server's version too. When the two differ, after an update or a rollback, the page shows a
+notice with a **Reload** button; it never reloads by itself. It compares them when it loads
+data, when you return to the tab, and every 15 minutes while the tab is visible. Dismissing
+the notice hides it until the server's version changes again or the page is reloaded.
+
 Open `http://127.0.0.1:4173`. To expose it on your local network, run:
 
 ```sh
@@ -52,7 +58,7 @@ the server's LAN address. The demo has no authentication; use a trusted network.
 Application TypeScript source lives in `src/`; generated runtime JavaScript is written
 to `src/dist/` and is ignored by git. GitHub Actions uploads the contents of `src/dist/`
 as the `quota-dashboard-node` artifact. Each build also writes a deterministic Git-derived
-version to `src/dist/version.json`, which is shown in the dashboard footer. Tagged commits
+version to `src/dist/version.json` and into the page, whose footer shows it. Tagged commits
 use their `vX.Y.Z` tag; other commits use a version such as `0.1.0-dev.3+gba87213`.
 Extract it on a Node.js 22+ host and run
 `node server.js` from the extracted directory.

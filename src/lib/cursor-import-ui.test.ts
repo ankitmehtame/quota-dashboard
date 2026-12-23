@@ -243,16 +243,19 @@ test("Cursor import defaults to the local machine, posts the CSV to the chosen m
   }
 });
 
-test("Settings takes the export date from a good reply only", async () => {
+test("Settings takes the export date and the server's version from a good reply only", async () => {
   const loader = app.slice(app.indexOf("async function loadSettings("), app.indexOf("function showToast("));
   for (const ok of [true, false]) {
     const answers: unknown[] = [];
+    const versions: unknown[] = [];
     // Stops right after the reply is read; the rest of Settings has its own tests.
     await assert.rejects(runInNewContext(`${loader}\nloadSettings();`, {
       askCursorExportDate: () => (last: unknown) => { answers.push(last); },
-      fetch: async () => ({ ok, json: async () => (ok ? { cursorLastEventTime: "2026-12-21T08:00:00.000Z" } : { error: "Internal error" }) }),
+      askServerVersion: () => (version: unknown) => { versions.push(version); },
+      fetch: async () => ({ ok, json: async () => (ok ? { version: "1.3.0", cursorLastEventTime: "2026-12-21T08:00:00.000Z" } : { error: "Internal error" }) }),
       fetchLabelIcons: async () => { throw new Error("stop"); },
     }), /stop/);
     assert.deepEqual(answers, ok ? ["2026-12-21T08:00:00.000Z"] : []);
+    assert.deepEqual(versions, ok ? ["1.3.0"] : []);
   }
 });

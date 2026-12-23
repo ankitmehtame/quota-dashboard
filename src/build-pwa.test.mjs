@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildPwa } from "./build-pwa.mjs";
 
-const PAGE = '<link href="/styles.css?v=__STYLES_REVISION__"><script src="/app.js?v=__APP_REVISION__"></script>';
+const PAGE = '<link href="/styles.css?v=__STYLES_REVISION__"><script src="/app.js?v=__APP_REVISION__"></script><span data-version="__APP_VERSION__">Build __APP_VERSION__</span>';
 const assetAddresses = (text) => ({ styles: text.match(/"(\/styles\.css[^"]*)"/)[1], app: text.match(/"(\/app\.js[^"]*)"/)[1] });
 const cacheName = (worker) => worker.match(/"(quota-dashboard-shell-[^"]*)"/)[1];
 
@@ -46,7 +46,7 @@ test("PWA builds produce valid, stable PNG URLs and change them when the SVG cha
     assert.doesNotMatch(worker + html, /__[A-Z_]+__/);
     const addresses = assetAddresses(html);
     assert.deepEqual(assetAddresses(worker), addresses);
-    return { manifest, worker, addresses, cache: cacheName(worker) };
+    return { manifest, worker, html, addresses, cache: cacheName(worker) };
   }
 
   const first = await build("first");
@@ -78,6 +78,9 @@ test("PWA builds produce valid, stable PNG URLs and change them when the SVG cha
   const development = await build("development", { version: "1.2.0-dev.3+gba87213" });
   assert.match(development.addresses.app, /^\/app\.js\?v=1\.2\.0-dev\.3\.gba87213-[a-f0-9]{16}$/);
 
+  // The page shows the version in full and compares it with the server's, so it keeps the "+".
+  assert.ok(development.html.includes('<span data-version="1.2.0-dev.3+gba87213">Build 1.2.0-dev.3+gba87213</span>'));
+
   await assert.rejects(build("missing", { page: PAGE.replace("?v=__APP_REVISION__", "") }), /index\.html has no __APP_REVISION__/);
   await assert.rejects(build("unknown", { page: `${PAGE}__OTHER_VALUE__` }), /index\.html still has __OTHER_VALUE__/);
 });
@@ -90,6 +93,8 @@ test("production build uses the same versioned addresses and icons in the page, 
   const { version } = JSON.parse(await readFile(new URL("../version.json", base), "utf8"));
   assert.doesNotMatch(worker + page, /__[A-Z_]+__/);
   assert.deepEqual(assetAddresses(worker), assetAddresses(page));
+  assert.ok(page.includes(`data-version="${version}"`));
+  assert.ok(page.includes(`>Build ${version}</span>`));
   const release = version.replace("+", ".");
   assert.ok(assetAddresses(page).app.startsWith(`/app.js?v=${release}-`));
   assert.ok(assetAddresses(page).styles.startsWith(`/styles.css?v=${release}-`));

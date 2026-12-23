@@ -5,6 +5,9 @@ import { fileURLToPath } from 'node:url';
 import { resolve, sep } from 'node:path';
 
 const publicDir = resolve(fileURLToPath(new URL('../src/dist/public/', import.meta.url)));
+// The page offers a reload when the server's version is not its own. Without a build there is no version, and requests
+// answer with a hint to build first.
+const { version } = JSON.parse(await readFile(new URL('../src/dist/version.json', import.meta.url), 'utf8').catch(() => '{}'));
 const port = Number(process.env.DEMO_PORT || 4174);
 const host = process.env.DEMO_HOST || '127.0.0.1';
 const dayMs = 86_400_000;
@@ -119,7 +122,7 @@ const server = createServer(async (request, response) => {
         return json({ ok: true });
       }
       if (path === '/api/v1/appearance/colors') return json({ colors: toolColors });
-      if (path === '/api/v1/providers') return json({ providerOrder, providers, usageSources });
+      if (path === '/api/v1/providers') return json({ version, providerOrder, providers, usageSources });
       if (path === '/api/v1/icons/refresh') return json({ icons: {} });
       const quotaRefresh = path.match(/^\/api\/v1\/quotas\/([^/]+)\/refresh$/);
       if (quotaRefresh && request.method === 'POST') {
@@ -127,7 +130,7 @@ const server = createServer(async (request, response) => {
         if (!providers[id]) return json({ error: 'Unknown provider' }, 404);
         if (!providers[id].enabled || !quotas[id]) return json({ error: 'Provider is disabled' }, 409);
         await new Promise((resolve) => setTimeout(resolve, 600));
-        return json({ version: 'demo', apiVersion: 1, serverNow: now(), provider: providers[id], quota: fresh(quotas[id]) });
+        return json({ version, apiVersion: 1, serverNow: now(), provider: providers[id], quota: fresh(quotas[id]) });
       }
       if (path === '/api/v1/usage/cold/revert') return json({ error: 'Demo only. No usage is reverted.' }, 409);
       if (path === '/api/v1/usage/cold') return json({ error: 'Demo only. No historical collection is started.' }, 409);
@@ -136,8 +139,9 @@ const server = createServer(async (request, response) => {
         refreshReadyAt = Date.now() + 4_000;
         return json({ accepted: true });
       }
-      if (path === '/api/v1/usage') return json({ version: 'demo', apiVersion: 1, serverNow: now(), timezone: 'UTC', usage: usage(url) });
-      if (path === '/api/v1/dashboard') return json({ version: 'demo', providerOrder, providers, quotas: Object.fromEntries(Object.entries(quotas).map(([id, quota]) => [id, fresh(quota)])), serverNow: now(), cache: { fetchedAt: now() }, usage: usage(url) });
+      if (path === '/api/v1/time') return json({ version, apiVersion: 1, serverNow: now() });
+      if (path === '/api/v1/usage') return json({ version, apiVersion: 1, serverNow: now(), timezone: 'UTC', usage: usage(url) });
+      if (path === '/api/v1/dashboard') return json({ version, providerOrder, providers, quotas: Object.fromEntries(Object.entries(quotas).map(([id, quota]) => [id, fresh(quota)])), serverNow: now(), cache: { fetchedAt: now() }, usage: usage(url) });
       return json({ error: 'Unknown demo endpoint' }, 404);
     }
     // This worker never caches or intercepts requests. The demo has its own origin.
