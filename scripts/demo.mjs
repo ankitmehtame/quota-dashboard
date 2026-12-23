@@ -5,8 +5,9 @@ import { fileURLToPath } from 'node:url';
 import { resolve, sep } from 'node:path';
 
 const publicDir = resolve(fileURLToPath(new URL('../src/dist/public/', import.meta.url)));
-// The page offers a reload when the server's version is not its own.
-const { version } = JSON.parse(await readFile(new URL('../src/dist/version.json', import.meta.url), 'utf8'));
+// The page offers a reload when the server's version is not its own. Without a build there is no version, and requests
+// answer with a hint to build first.
+const { version } = JSON.parse(await readFile(new URL('../src/dist/version.json', import.meta.url), 'utf8').catch(() => '{}'));
 const port = Number(process.env.DEMO_PORT || 4174);
 const host = process.env.DEMO_HOST || '127.0.0.1';
 const dayMs = 86_400_000;

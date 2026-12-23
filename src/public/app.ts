@@ -844,10 +844,11 @@ function resyncServerClock(): void {
   if (!anchor || anchor.resyncing || !serverClockDrifted() || !state.dashboard || hotUsagePoller || activeRefreshes > 0) return;
   anchor.resyncing = true;
   void fetch("/api/v1/time", { signal: AbortSignal.timeout(USAGE_REQUEST_TIMEOUT_MS) })
-    .then((response) => response.ok ? response.json() as Promise<{ serverNow?: unknown }> : null)
+    .then((response) => response.ok ? response.json() as Promise<{ version?: unknown; serverNow?: unknown }> : null)
     .then((data) => {
       if (!data || state.serverClock !== anchor) return;
       sampleServerClock(data.serverNow);
+      noteServerVersion(data);
       renderRefreshFreshness();
       if (state.serverClock) reloadUsageAfterSleep(state.serverClock);
     })
@@ -2017,8 +2018,9 @@ async function refreshProviderQuota(id: string): Promise<void> {
   try {
     const response = await fetch(`/api/v1/quotas/${encodeURIComponent(id)}/refresh`, { method: "POST" });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const data = await response.json() as { serverNow: string; provider: Provider; quota: Dashboard["quotas"][string] };
+    const data = await response.json() as { version: string; serverNow: string; provider: Provider; quota: Dashboard["quotas"][string] };
     sampleServerClock(data.serverNow);
+    noteServerVersion(data);
     // A full dashboard load may have replaced state meanwhile; this result is still the newest for this provider.
     // Drop it if the provider was disabled while the request ran, so its card does not come back.
     if (!state.dashboard?.providers[id]?.enabled) return;
@@ -2891,7 +2893,7 @@ function showUsageResponse(data: UsageResponse): Usage {
   const scroll = document.querySelector<HTMLElement>(".chart-scroll");
   if (scroll) state.chartScrollLeft = scroll.scrollLeft;
   sampleServerClock(data.serverNow);
-  noteServerVersion(data.version);
+  noteServerVersion(data);
   const usage = mergeUsageSources(data.usage);
   state.dashboard = { ...state.dashboard!, usage, serverNow: data.serverNow };
   renderUsage(usage, "preserve");
@@ -2966,7 +2968,7 @@ async function loadDashboard(refresh = false, signal?: AbortSignal): Promise<voi
     if (signal?.aborted) throw new Error("Dashboard request aborted");
     state.dashboard = { ...loaded, usage: mergeUsageSources(loaded.usage) };
     sampleServerClock(state.dashboard?.serverNow);
-    noteServerVersion(loaded.version);
+    noteServerVersion(loaded);
     endGridLoad();
     const dashboard = state.dashboard;
     if (dashboard) { providerOrder = dashboard.providerOrder; renderQuotas(dashboard); renderUsage(dashboard.usage, refresh ? "preserve" : "newest"); renderStatus(dashboard); }
@@ -3747,13 +3749,17 @@ function updateLabelIconError(id: string): void {
 
 const VERSION_CHECK_INTERVAL_MS = 15 * 60_000;
 let serverVersion: string | undefined;
+let serverVersionTime = -Infinity;
 let updateDismissed = false;
 
 /** Offers a reload when the server runs another version than this page, whose own version build-pwa.mjs wrote into the
  * footer. "Another" rather than "newer", so a rollback counts too. Dismissing lasts until the server's version changes
- * again or the page is reloaded. */
-function noteServerVersion(version: unknown): void {
-  if (typeof version !== "string" || !version) return;
+ * again or the page is reloaded. Replies can arrive out of order, so one the server sent before the last one noted is
+ * ignored: an old server's late reply must not undo a dismissal. */
+function noteServerVersion({ version, serverNow }: { version?: unknown; serverNow?: unknown }): void {
+  const time = Date.parse(String(serverNow));
+  if (typeof version !== "string" || !version || !(time >= serverVersionTime)) return;
+  serverVersionTime = time;
   if (version !== serverVersion) updateDismissed = false;
   serverVersion = version;
   const build = $("#app-version");
@@ -3766,7 +3772,7 @@ async function checkServerVersion(): Promise<void> {
   if (document.visibilityState !== "visible") return;
   try {
     const response = await fetch("/api/v1/time", { cache: "no-store", signal: AbortSignal.timeout(USAGE_REQUEST_TIMEOUT_MS) });
-    if (response.ok) noteServerVersion((await response.json() as { version?: unknown }).version);
+    if (response.ok) noteServerVersion(await response.json() as { version?: unknown; serverNow?: unknown });
   } catch { /* Offline or restarting: the next check asks again. */ }
 }
 

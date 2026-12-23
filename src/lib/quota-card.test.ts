@@ -491,7 +491,7 @@ test("a sleep that stalls the monotonic clock asks the server for its time again
     hotUsagePoller: null as object | null, activeRefreshes: 0, USAGE_REQUEST_TIMEOUT_MS: 20_000,
     AbortSignal: { timeout: (ms: number) => ({ timeout: ms }) },
     usageQuery: () => "range=today",
-    renderRefreshFreshness: () => { renders += 1; },
+    renderRefreshFreshness: () => { renders += 1; }, noteServerVersion() {},
     showUsageResponse: (data: unknown) => { shown.push(data); },
     fetch: (url: string, init: { signal: unknown }) => new Promise((resolve, reject) => asks.push({ url, signal: init.signal, answer: (answer) => {
       if (answer instanceof Error) reject(answer);
@@ -702,6 +702,7 @@ const refresher = app.slice(app.indexOf("const refreshedQuotaTimers ="), app.ind
 function setupRefresh(result: Record<string, unknown>, options: { disableDuringFetch?: boolean; status?: number } = {}) {
   const renders: Array<{ refreshing: boolean; refreshed: boolean }> = [];
   const toasts: string[] = [];
+  const versions: Array<string | undefined> = [];
   const timers: Array<() => void> = [];
   const delays: number[] = [];
   const state = {
@@ -711,21 +712,22 @@ function setupRefresh(result: Record<string, unknown>, options: { disableDuringF
   const context = {
     state, Error, Promise,
     renderQuotas: () => renders.push({ refreshing: state.quotaRefreshing.has("claude"), refreshed: state.quotaRefreshed.has("claude") }),
-    renderStatus() {}, sampleServerClock() {}, estimatedServerNow: () => Date.now(), showToast: (message: string) => toasts.push(message),
+    renderStatus() {}, sampleServerClock() {}, noteServerVersion: (reply: { version?: string }) => versions.push(reply.version), estimatedServerNow: () => Date.now(), showToast: (message: string) => toasts.push(message),
     window: { setTimeout: (callback: () => void, delay: number) => { delays.push(delay); return timers.push(callback); }, clearTimeout() {} },
     fetch: async () => {
       if (options.disableDuringFetch) state.dashboard = { ...state.dashboard, providers: { claude: { ...state.dashboard.providers.claude, enabled: false } } };
       if (options.status === 0) throw new TypeError("Failed to fetch");
-      return { ok: (options.status ?? 200) < 400, status: options.status ?? 200, json: async () => ({ serverNow: "now", provider: { id: "claude", shortName: "Claude", enabled: true, status: "ok" }, quota: result }) };
+      return { ok: (options.status ?? 200) < 400, status: options.status ?? 200, json: async () => ({ version: "1.3.0", serverNow: "now", provider: { id: "claude", shortName: "Claude", enabled: true, status: "ok" }, quota: result }) };
     },
   };
   const { refresh, scheduleCooldownRender } = runInNewContext(`${refresher}\n({ refresh: refreshProviderQuota, scheduleCooldownRender });`, context) as { refresh: (id: string) => Promise<void>; scheduleCooldownRender: (data: unknown) => void };
-  return { refresh, scheduleCooldownRender, state, renders, toasts, timers, delays };
+  return { refresh, scheduleCooldownRender, state, renders, toasts, versions, timers, delays };
 }
 
 test("card refresh shows the checkmark only for a fresh successful result", async () => {
   const ok = setupRefresh({ status: "ok", windows: [], fetchedAt: "new" });
   await ok.refresh("claude");
+  assert.deepEqual(ok.versions, ["1.3.0"], "one card's refresh also checks the server's version");
   assert.deepEqual(ok.renders[0], { refreshing: true, refreshed: false });
   assert.equal(ok.state.dashboard.quotas.claude.fetchedAt, "new");
   assert.equal(ok.state.quotaRefreshed.has("claude"), true);

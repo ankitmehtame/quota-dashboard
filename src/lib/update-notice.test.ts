@@ -15,16 +15,20 @@ function harness(pageVersion = "1.2.0") {
   const page = { ...element(), visibilityState: "visible" };
   const timers: Array<{ run: () => void; delay: number }> = [];
   const requests: string[] = [];
-  const server = { reply: async (): Promise<unknown> => ({ ok: true, json: async () => ({ version: pageVersion }) }) };
+  const server = { reply: async (): Promise<unknown> => ({ ok: true, json: async () => reply(pageVersion) }) };
   let reloads = 0;
-  const note = runInNewContext(`const USAGE_REQUEST_TIMEOUT_MS = 20_000;\n${source}\nbindUpdateNotice();\nnoteServerVersion;`, {
+  const noteReply = runInNewContext(`const USAGE_REQUEST_TIMEOUT_MS = 20_000;\n${source}\nbindUpdateNotice();\nnoteServerVersion;`, {
     $: (selector: string) => elements[selector], document: page, AbortSignal,
     location: { reload: () => { reloads += 1; } },
     setInterval: (run: () => void, delay: number) => { timers.push({ run, delay }); },
     fetch: (url: string) => { requests.push(url); return server.reply(); },
-  }) as (version: unknown) => void;
+  }) as (reply: { version?: unknown; serverNow?: unknown }) => void;
+  let seconds = 0;
+  /** Each reply is a second newer than the one before, unless `at` says when the server sent it. */
+  const reply = (version?: unknown, at = ++seconds) => ({ version, serverNow: new Date(Date.UTC(2026, 11, 23) + at * 1000).toISOString() });
+  const note = (version: unknown, at?: number) => noteReply(reply(version, at));
   const settle = () => new Promise((resolve) => setImmediate(resolve));
-  return { note, elements, notice: elements["#update-notice"], page, timers, requests, server, settle, reloads: () => reloads };
+  return { note, reply, elements, notice: elements["#update-notice"], page, timers, requests, server, settle, reloads: () => reloads };
 }
 
 test("the notice shows only while the server runs another version, older ones included", () => {
@@ -56,6 +60,16 @@ test("a dismissed notice stays hidden until the server's version changes again",
   assert.equal(notice.hidden, false);
 });
 
+test("a late reply from the old server cannot undo a dismissal or the hover text", () => {
+  const { note, notice, elements } = harness();
+  note("1.3.0", 10);
+  elements["#update-dismiss"].fire("click");
+  note("1.2.0", 5);
+  assert.equal(elements["#app-version"].title, "This page: 1.2.0\nServer: 1.3.0");
+  note("1.3.0", 11);
+  assert.equal(notice.hidden, true);
+});
+
 test("the footer keeps the page's version, and its hover text shows the server's separately", () => {
   const { note, elements } = harness();
   note("1.3.0");
@@ -64,8 +78,8 @@ test("the footer keeps the page's version, and its hover text shows the server's
 });
 
 test("the version is checked on returning to the tab and every 15 minutes while it is visible", async () => {
-  const { page, notice, timers, requests, server, settle } = harness();
-  server.reply = async () => ({ ok: true, json: async () => ({ version: "1.3.0" }) });
+  const { page, notice, timers, requests, server, settle, reply } = harness();
+  server.reply = async () => ({ ok: true, json: async () => reply("1.3.0") });
   assert.deepEqual(timers.map(({ delay }) => delay), [15 * 60_000]);
   page.visibilityState = "hidden";
   page.fire("visibilitychange");
@@ -80,13 +94,13 @@ test("the version is checked on returning to the tab and every 15 minutes while 
 });
 
 test("a failed reply or one without a version changes nothing", async () => {
-  const { note, notice, elements, timers, server, settle } = harness();
+  const { note, notice, elements, timers, server, settle, reply: body } = harness();
   const replies: Array<() => Promise<unknown>> = [
     async () => { throw new Error("Offline"); },
-    async () => ({ ok: false, json: async () => ({ version: "1.3.0" }) }),
+    async () => ({ ok: false, json: async () => body("1.4.0") }),
     async () => ({ ok: true, json: async () => { throw new SyntaxError("Not JSON"); } }),
-    async () => ({ ok: true, json: async () => ({}) }),
-    async () => ({ ok: true, json: async () => ({ version: "" }) }),
+    async () => ({ ok: true, json: async () => body() }),
+    async () => ({ ok: true, json: async () => body("") }),
   ];
   for (const shown of [false, true]) {
     if (shown) note("1.3.0");
