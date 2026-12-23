@@ -212,7 +212,9 @@ const HOT_USAGE_POLL_TIMEOUT_MS = 4 * 60 * 1000;
 /** A usage request of a refresh that gets no answer in this time is abandoned, so a hung request cannot stall it. */
 const USAGE_REQUEST_TIMEOUT_MS = 20_000;
 let activeChartTooltip: { anchor: HTMLElement; tooltip: HTMLElement; centerX?: number } | null = null;
-let activeQuotaTooltip: { anchor: HTMLElement; tooltip: HTMLElement } | null = null;
+/** `seen`: the control has been in the window while its tooltip was open. Keyboard focus can open one before the page has
+ * scrolled to its control. */
+let activeQuotaTooltip: { anchor: HTMLElement; tooltip: HTMLElement; seen?: boolean } | null = null;
 // Set while a redraw puts focus back, so a tooltip the user had dismissed does not reopen by itself.
 let suppressQuotaTooltipFocus = false;
 /** A focused control whose open tooltip a hover on another control replaced; it comes back once that hover ends. */
@@ -372,13 +374,26 @@ function positionQuotaTooltip(anchor: HTMLElement, tooltip: HTMLElement): void {
   const aboveTop = anchorRect.top - height - gap;
   const belowTop = anchorRect.bottom + gap;
   const maxTop = Math.max(margin, window.innerHeight - height - margin);
-  const top = aboveTop >= margin ? aboveTop : belowTop <= maxTop ? belowTop : maxTop;
+  const top = clearOfUpdateNotice(anchorRect, { left, top: aboveTop >= margin ? aboveTop : belowTop <= maxTop ? belowTop : maxTop, width: tooltipRect.width, height });
+  if (activeQuotaTooltip?.tooltip === tooltip && quotaAnchorInWindow(anchor)) activeQuotaTooltip.seen = true;
 
   tooltip.style.left = `${Math.round(left)}px`;
   tooltip.style.top = `${Math.round(top)}px`;
   tooltip.style.bottom = "auto";
   tooltip.style.transform = "none";
   tooltip.style.visibility = "visible";
+}
+
+/** The top for a tooltip whose control sits under the update notice, such as the Build number on a phone: over the notice
+ * instead of behind it, so both can be read and Reload stays free. It stays put where moving would cover its control. */
+function clearOfUpdateNotice(anchor: { top: number }, box: { left: number; top: number; width: number; height: number }): number {
+  const notice = document.getElementById("update-notice");
+  if (!notice || notice.hidden) return box.top;
+  const area = notice.getBoundingClientRect();
+  const overlaps = box.left < area.right && box.left + box.width > area.left && box.top < area.bottom && box.top + box.height > area.top;
+  const bottom = area.top - 10;
+  const over = bottom - box.height;
+  return overlaps && bottom <= anchor.top && over >= 8 ? over : box.top;
 }
 
 function clearQuotaTooltip(tooltip: HTMLElement): void {
@@ -469,6 +484,13 @@ function bindQuotaTooltipTrigger(anchor: HTMLElement, tooltip: HTMLElement, show
 function quotaAnchorInList(anchor: { top: number; bottom: number }, list: { top: number; bottom: number }): boolean {
   const middle = (anchor.top + anchor.bottom) / 2;
   return middle >= list.top && middle <= list.bottom;
+}
+
+/** Whether a control outside the quota list is in view: in the window, and not under the sticky top bar unless it is one
+ * of the bar's own. */
+function quotaAnchorInWindow(anchor: HTMLElement): boolean {
+  const bar = anchor.closest(".topbar") ? null : document.querySelector(".topbar");
+  return quotaAnchorInList(anchor.getBoundingClientRect(), { top: Math.max(0, bar?.getBoundingClientRect().bottom ?? 0), bottom: window.innerHeight });
 }
 
 function bindQuotaTooltipDismissal(): void {
@@ -2073,27 +2095,34 @@ $("#quota-more").addEventListener("click", () => {
   // The button can disappear once the last rows are in view, so keyboard focus moves to the revealed row.
   target.querySelector<HTMLElement>("[data-toggle-row]")?.focus({ preventScroll: true });
 });
-/** A ring's or tick's tooltip is fixed to the viewport, so it would stay behind when the list or the page scrolls. While
- * its ring or tick has focus (tabbing onto one out of view scrolls the list; a click or tap focuses it too) it follows
- * the ring, but only as long as the ring is in the list's visible area and in the window. Otherwise it closes. */
-function followQuotaTooltipOnScroll(): void {
+/** A ring's or tick's tooltip is fixed to the viewport, so it would stay behind when the list or the page scrolls or the
+ * window changes size. While its ring or tick has focus (tabbing onto one out of view scrolls the list; a click or tap
+ * focuses it too) it follows the ring, but only as long as the ring is in the list's visible area and in the window.
+ * Otherwise it closes. A resize, unlike a scroll, keeps a hovered ring's tooltip too while the ring is in view. A tooltip
+ * outside the list, such as the Build number's, follows its control until that leaves the window or goes under the top
+ * bar; one opened by keyboard focus stays while the page scrolls to its control. */
+function followQuotaTooltip(resized: boolean): void {
   const active = activeQuotaTooltip;
-  if (!active?.anchor.closest("#quota-grid")) return;
+  if (!active) return;
+  if (!active.anchor.closest("#quota-grid")) {
+    if (active.seen && !quotaAnchorInWindow(active.anchor)) closeActiveQuotaTooltip();
+    return;
+  }
   // The visible area starts below the sticky column titles when they show, since a ring under them is hidden.
   const grid = $("#quota-grid") as HTMLElement;
   const rect = grid.getBoundingClientRect();
   const header = grid.querySelector<HTMLElement>(".quota-columns");
   const list = { top: rect.top + (header && header.offsetParent !== null ? header.offsetHeight : 0), bottom: rect.bottom };
   const anchor = active.anchor.getBoundingClientRect();
-  if (active.anchor === document.activeElement && quotaAnchorInList(anchor, list) && quotaAnchorInList(anchor, { top: 0, bottom: window.innerHeight })) positionQuotaTooltip(active.anchor, active.tooltip);
+  if ((resized || active.anchor === document.activeElement) && quotaAnchorInList(anchor, list) && quotaAnchorInList(anchor, { top: 0, bottom: window.innerHeight })) positionQuotaTooltip(active.anchor, active.tooltip);
   else closeActiveQuotaTooltip();
 }
 $("#quota-grid").addEventListener("scroll", () => {
-  followQuotaTooltipOnScroll();
+  followQuotaTooltip(false);
   updateQuotaMore();
 }, { passive: true });
-window.addEventListener("scroll", followQuotaTooltipOnScroll, { passive: true });
-window.addEventListener("resize", () => { sizePageScrollPadding(); sizeQuotaPanel(); });
+window.addEventListener("scroll", () => followQuotaTooltip(false), { passive: true });
+window.addEventListener("resize", () => { sizePageScrollPadding(); sizeQuotaPanel(); followQuotaTooltip(true); });
 // The top bar above the list can change height (it wraps on narrow screens), which moves the list and the page's
 // scroll padding.
 if (typeof ResizeObserver !== "undefined") new ResizeObserver(() => { sizePageScrollPadding(); sizeQuotaPanel(); }).observe($(".topbar"));
@@ -3759,8 +3788,9 @@ let serverVersion: string | undefined;
 const versionRequests = { sent: 0, applied: 0 };
 let updateDismissed = false;
 
-/** Whether the page has the notice. A page loaded while the server moves from a release without it to this one can get
- * the old HTML with this script, and must still load its data. */
+/** Whether the page has the notice. A page loaded while the server moves from an older release to this one can get the
+ * old HTML with this script, and must still load its data. v0.122.0's page has the notice but not the Build number's
+ * popup; there the browser's own tooltip keeps showing the versions. */
 const hasUpdateNotice = () => Boolean($("#update-notice"));
 
 /** Offers a reload when the server runs another version than this page, whose own version build-pwa.mjs wrote into the
@@ -3778,8 +3808,12 @@ function askServerVersion(): (version: unknown) => void {
     if (version !== serverVersion) updateDismissed = false;
     serverVersion = version;
     const build = $("#app-version");
-    build.title = `This page: ${build.dataset.version}\nServer: ${version}`;
     $("#update-notice").hidden = updateDismissed || version === build.dataset.version;
+    const tooltip = $("#app-version-tip");
+    if (tooltip) {
+      $("#server-version").textContent = `Server: ${version}`;
+      if (activeQuotaTooltip?.tooltip === tooltip) positionQuotaTooltip(build, tooltip);
+    } else build.title = `This page: ${build.dataset.version}\nServer: ${version}`;
   };
 }
 
@@ -3795,6 +3829,8 @@ async function checkServerVersion(): Promise<void> {
 
 function bindUpdateNotice(): void {
   if (!hasUpdateNotice()) return;
+  const tooltip = $("#app-version-tip");
+  if (tooltip) bindQuotaTooltipTrigger($("#app-version"), tooltip);
   $("#update-reload").addEventListener("click", () => location.reload());
   $("#update-dismiss").addEventListener("click", () => { updateDismissed = true; $("#update-notice").hidden = true; });
   document.addEventListener("visibilitychange", () => void checkServerVersion());

@@ -94,7 +94,8 @@ test("production build uses the same versioned addresses and icons in the page, 
   assert.doesNotMatch(worker + page, /__[A-Z_]+__/);
   assert.deepEqual(assetAddresses(worker), assetAddresses(page));
   assert.ok(page.includes(`data-version="${version}"`));
-  assert.ok(page.includes(`>Build ${version}</span>`));
+  assert.ok(page.includes(`>Build ${version}<`));
+  assert.ok(page.includes(`<strong>This page: ${version}</strong>`));
   const release = version.replace("+", ".");
   assert.ok(assetAddresses(page).app.startsWith(`/app.js?v=${release}-`));
   assert.ok(assetAddresses(page).styles.startsWith(`/styles.css?v=${release}-`));

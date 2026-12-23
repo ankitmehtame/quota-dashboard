@@ -32,8 +32,8 @@ release. Neither do proxies that treat the query string as part of the address, 
 is Cloudflare's default. The page and `sw.js` keep fixed addresses and are served with
 `Cache-Control: no-cache`.
 
-The Build number in the footer is the version of the open page. Hover over it to see the
-server's version too. When the two differ, after an update or a rollback, the page shows a
+The Build number in the footer is the version of the open page. Hover, focus or tap it to
+see the server's version too. When the two differ, after an update or a rollback, the page shows a
 notice with a **Reload** button; it never reloads by itself. It compares them when it loads
 data, when you return to the tab, and every 15 minutes while the tab is visible. Dismissing
 the notice hides it until the server's version changes again or the page is reloaded.
