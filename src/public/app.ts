@@ -2098,9 +2098,10 @@ $("#quota-more").addEventListener("click", () => {
 /** A ring's or tick's tooltip is fixed to the viewport, so it would stay behind when the list or the page scrolls or the
  * window changes size. While its ring or tick has focus (tabbing onto one out of view scrolls the list; a click or tap
  * focuses it too) it follows the ring, but only as long as the ring is in the list's visible area and in the window.
- * Otherwise it closes. A tooltip outside the list, such as the Build number's, follows its control until that leaves the
- * window or goes under the top bar; one opened by keyboard focus stays while the page scrolls to its control. */
-function followQuotaTooltipOnScroll(): void {
+ * Otherwise it closes. A resize, unlike a scroll, keeps a hovered ring's tooltip too while the ring is in view. A tooltip
+ * outside the list, such as the Build number's, follows its control until that leaves the window or goes under the top
+ * bar; one opened by keyboard focus stays while the page scrolls to its control. */
+function followQuotaTooltip(resized: boolean): void {
   const active = activeQuotaTooltip;
   if (!active) return;
   if (!active.anchor.closest("#quota-grid")) {
@@ -2113,15 +2114,15 @@ function followQuotaTooltipOnScroll(): void {
   const header = grid.querySelector<HTMLElement>(".quota-columns");
   const list = { top: rect.top + (header && header.offsetParent !== null ? header.offsetHeight : 0), bottom: rect.bottom };
   const anchor = active.anchor.getBoundingClientRect();
-  if (active.anchor === document.activeElement && quotaAnchorInList(anchor, list) && quotaAnchorInList(anchor, { top: 0, bottom: window.innerHeight })) positionQuotaTooltip(active.anchor, active.tooltip);
+  if ((resized || active.anchor === document.activeElement) && quotaAnchorInList(anchor, list) && quotaAnchorInList(anchor, { top: 0, bottom: window.innerHeight })) positionQuotaTooltip(active.anchor, active.tooltip);
   else closeActiveQuotaTooltip();
 }
 $("#quota-grid").addEventListener("scroll", () => {
-  followQuotaTooltipOnScroll();
+  followQuotaTooltip(false);
   updateQuotaMore();
 }, { passive: true });
-window.addEventListener("scroll", followQuotaTooltipOnScroll, { passive: true });
-window.addEventListener("resize", () => { sizePageScrollPadding(); sizeQuotaPanel(); followQuotaTooltipOnScroll(); });
+window.addEventListener("scroll", () => followQuotaTooltip(false), { passive: true });
+window.addEventListener("resize", () => { sizePageScrollPadding(); sizeQuotaPanel(); followQuotaTooltip(true); });
 // The top bar above the list can change height (it wraps on narrow screens), which moves the list and the page's
 // scroll padding.
 if (typeof ResizeObserver !== "undefined") new ResizeObserver(() => { sizePageScrollPadding(); sizeQuotaPanel(); }).observe($(".topbar"));

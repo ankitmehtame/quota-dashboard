@@ -207,14 +207,14 @@ test("a quota list too long for its space ends just past a whole row, never thro
 });
 
 test("scrolling the quota list keeps a focused ring's tooltip with its ring only while the ring is in view", () => {
-  const follow = app.slice(app.indexOf("function followQuotaTooltipOnScroll("), app.indexOf('$("#quota-grid").addEventListener("scroll"'));
-  assert.match(follow, /anchor === document\.activeElement && quotaAnchorInList\(anchor, list\) && quotaAnchorInList\(anchor, \{ top: 0, bottom: window\.innerHeight \}\)\)\s*positionQuotaTooltip\(active\.anchor, active\.tooltip\)/);
+  const follow = app.slice(app.indexOf("function followQuotaTooltip("), app.indexOf('$("#quota-grid").addEventListener("scroll"'));
+  assert.match(follow, /\(resized \|\| active\.anchor === document\.activeElement\) && quotaAnchorInList\(anchor, list\) && quotaAnchorInList\(anchor, \{ top: 0, bottom: window\.innerHeight \}\)\)\s*positionQuotaTooltip\(active\.anchor, active\.tooltip\)/);
   assert.match(follow, /else\s+closeActiveQuotaTooltip\(\)/);
   // The visible area starts below the sticky column titles when they show.
   assert.match(follow, /top: rect\.top \+ \(header && header\.offsetParent !== null \? header\.offsetHeight : 0\)/);
   // Both the list and the page scrolling move or close it.
-  assert.match(app, /\$\("#quota-grid"\)\.addEventListener\("scroll", \(\) => \{\s*followQuotaTooltipOnScroll\(\);/);
-  assert.match(app, /window\.addEventListener\("scroll", followQuotaTooltipOnScroll, \{ passive: true \}\)/);
+  assert.match(app, /\$\("#quota-grid"\)\.addEventListener\("scroll", \(\) => \{\s*followQuotaTooltip\(false\);/);
+  assert.match(app, /window\.addEventListener\("scroll", \(\) => followQuotaTooltip\(false\), \{ passive: true \}\)/);
   const inList = new Function(`${app.slice(app.indexOf("function quotaAnchorInList("), app.indexOf("function bindQuotaTooltipDismissal("))}; return quotaAnchorInList;`)();
   // A list whose top is 133 with 27px of column titles: the visible area starts at 160.
   const list = { top: 160, bottom: 460 };
@@ -229,14 +229,30 @@ test("scrolling the quota list keeps a focused ring's tooltip with its ring only
   assert.equal(inList({ top: 130, bottom: 174 }, list), false);
 });
 
+test("a resize keeps a hovered ring's tooltip while the ring is in view, and a scroll closes it", () => {
+  const source = app.slice(app.indexOf("function followQuotaTooltip("), app.indexOf('$("#quota-grid").addEventListener("scroll"'));
+  const inList = app.slice(app.indexOf("function quotaAnchorInList("), app.indexOf("function bindQuotaTooltipDismissal("));
+  const outcome = (resized: boolean, top: number) => {
+    const steps: string[] = [];
+    const anchor = { closest: () => ({}), getBoundingClientRect: () => ({ top, bottom: top + 44 }) };
+    const grid = { getBoundingClientRect: () => ({ top: 133, bottom: 460 }), querySelector: () => null };
+    new Function("activeQuotaTooltip", "window", "document", "$", "positionQuotaTooltip", "closeActiveQuotaTooltip", "resized", `${inList}\n${source}\nfollowQuotaTooltip(resized);`)(
+      { anchor }, { innerHeight: 568 }, { activeElement: null }, () => grid, () => steps.push("placed"), () => steps.push("closed"), resized);
+    return steps.join();
+  };
+  assert.equal(outcome(true, 200), "placed");
+  assert.equal(outcome(true, 500), "closed", "the smaller list no longer shows the ring");
+  assert.equal(outcome(false, 200), "closed");
+});
+
 test("a tooltip outside the quota list closes once its control leaves the window or goes under the top bar", () => {
-  const source = app.slice(app.indexOf("function followQuotaTooltipOnScroll("), app.indexOf('$("#quota-grid").addEventListener("scroll"'));
+  const source = app.slice(app.indexOf("function followQuotaTooltip("), app.indexOf('$("#quota-grid").addEventListener("scroll"'));
   const inList = app.slice(app.indexOf("function quotaAnchorInList("), app.indexOf("function bindQuotaTooltipDismissal("));
   const closes = (rect: { top: number; bottom: number }, seen = true, { barBottom = 76, inBar = false } = {}) => {
     let closed = 0;
     const anchor = { closest: (selector: string) => (inBar && selector === ".topbar" ? {} : null), getBoundingClientRect: () => rect };
     const document = { querySelector: () => ({ getBoundingClientRect: () => ({ bottom: barBottom }) }) };
-    new Function("activeQuotaTooltip", "window", "document", "closeActiveQuotaTooltip", `${inList}\n${source}\nfollowQuotaTooltipOnScroll();`)({ anchor, seen }, { innerHeight: 568 }, document, () => { closed += 1; });
+    new Function("activeQuotaTooltip", "window", "document", "closeActiveQuotaTooltip", `${inList}\n${source}\nfollowQuotaTooltip(false);`)({ anchor, seen }, { innerHeight: 568 }, document, () => { closed += 1; });
     return closed === 1;
   };
   assert.equal(closes({ top: 540, bottom: 556 }), false);
@@ -248,7 +264,7 @@ test("a tooltip outside the quota list closes once its control leaves the window
   assert.equal(closes({ top: 13, bottom: 53 }, true, { barBottom: -300 }), false);
   assert.equal(closes({ top: -40, bottom: -24 }, true, { barBottom: -300 }), true);
   // Shrinking the window can take the control out of it too.
-  assert.match(app, /addEventListener\("resize", \(\) => \{[^}]*followQuotaTooltipOnScroll\(\);/);
+  assert.match(app, /addEventListener\("resize", \(\) => \{[^}]*followQuotaTooltip\(true\);/);
   // Keyboard focus opened it off-screen, and the page is still scrolling to its control.
   assert.equal(closes({ top: 1609, bottom: 1625 }, false), false);
 });
