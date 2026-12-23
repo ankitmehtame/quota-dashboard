@@ -25,6 +25,13 @@ rebuild to change the installed app icon. Chrome checks the manifest periodicall
 and can update installed icons without reinstalling, but the update is not immediate.
 The manifest URL stays fixed and the server serves it with `Cache-Control: no-cache`.
 
+The build also puts the version and a content hash in the script and style addresses,
+such as `/app.js?v=0.120.0-0a1b2c3d4e5f6789`, and in the name of the offline cache.
+Each release has new addresses, so browsers do not use a cached copy from an older
+release. Neither do proxies that treat the query string as part of the address, which
+is Cloudflare's default. The page and `sw.js` keep fixed addresses and are served with
+`Cache-Control: no-cache`.
+
 Open `http://127.0.0.1:4173`. To expose it on your local network, run:
 
 ```sh
