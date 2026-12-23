@@ -29,15 +29,35 @@ test("server loads private OpenRouter .env pairs, shares refreshes across routes
     providers: Object.fromEntries(["claude", "codex", "openrouter", "opencode-go", "ollama"].map((id) => [id, { enabled: id === "openrouter" }])),
     usageSources: Object.fromEntries(["codex", "opencode", "hermes", "antigravity"].map((id) => [id, { enabled: false }])),
   }));
+  // The mock holds its answers until three quota reads have reached the quota cache, so the test's three concurrent
+  // refreshes always overlap. A fixed delay does not: the dashboard builds usage first and can ask much later than the others.
+  // The hook wraps createQuotaCache because nothing outside the server can see when a request reaches the cache.
   await writeFile(preload, `
 import { appendFileSync } from "node:fs";
+import { registerHooks } from "node:module";
+let reads = 0;
+let release;
+const threeReads = new Promise(resolve => { release = resolve; });
+globalThis.countQuotaReads = (cache) => ({ ...cache, get: (...args) => {
+  const result = cache.get(...args);
+  if (++reads === 3) release();
+  return result;
+} });
+registerHooks({ load(url, context, nextLoad) {
+  const loaded = nextLoad(url, context);
+  if (!url.endsWith("/lib/quota-cache.js")) return loaded;
+  const source = String(loaded.source);
+  const wrapped = source.replace("export function createQuotaCache(", "function createUncountedCache(");
+  if (wrapped === source) throw new Error("createQuotaCache was not found in quota-cache.js");
+  return { ...loaded, source: wrapped + "\\nexport const createQuotaCache = (options) => globalThis.countQuotaReads(createUncountedCache(options));\\n" };
+} });
 globalThis.fetch = async (url, init) => {
   if (String(url) !== "https://openrouter.ai/api/v1/key") throw new Error("Unexpected upstream URL");
   const key = new Headers(init.headers).get("authorization");
   const index = key === "Bearer ENV_DEFAULT_SECRET" ? 0 : key === "Bearer VALID_KEY_SECRET" ? 2 : key === "Bearer INVALID_KEY_SECRET" ? 7 : -1;
   appendFileSync(process.env.TEST_CALLS_PATH, index + "\\n");
   if (index === -1) throw new Error("UNEXPECTED_KEY_SECRET");
-  await new Promise(resolve => setTimeout(resolve, 50));
+  await threeReads;
   if (index === 7) return new Response("RAW_ERROR_SECRET INVALID_KEY_SECRET", { status: 401 });
   return Response.json({ data: { label: "sk-or-v1-UPSTREAM_SECRET", usage: 10 + index, usage_daily: 0,
     usage_weekly: 3, usage_monthly: 6, limit: 20, limit_remaining: 14, limit_reset: "monthly", byok_usage: 1 } });
