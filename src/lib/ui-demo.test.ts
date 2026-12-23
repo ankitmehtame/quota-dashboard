@@ -24,7 +24,8 @@ test("isolated UI demo serves the application, sample ranges, and in-memory sett
   const app = await (await fetch(`${origin}/app.js`)).text();
   assert.match(app, /days: 30, range: "relative-30"/);
   const data = await (await fetch(`${origin}/api/v1/dashboard?days=30&range=relative`)).json() as { version: string; quotas: { codex: { resetCredits: Array<{ title: string; expiresAt: string }> } }; usage: { records: Array<{ provider: string }>; hosts: Array<{ severity?: string }> } };
-  assert.equal(data.version, "demo");
+  // The page compares the two, so the demo must not report another version than its own page.
+  assert.equal(data.version, html.match(/data-version="([^"]+)"/)?.[1]);
   // Codex, OpenCode and Hermes report every day on both hosts; the sources shown merged (Gemini, Cursor) appear too.
   assert.equal(data.usage.records.filter((record) => ["codex", "opencode", "hermes"].includes(record.provider)).length, 180);
   for (const source of ["antigravity", "gemini", "grok", "cursor"]) assert.ok(data.usage.records.some((record) => record.provider === source), source);

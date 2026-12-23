@@ -21,7 +21,7 @@ function fill(name, text, values) {
   return text;
 }
 
-/** Writes the icons and manifest, and puts the version in the script, style and offline cache names. */
+/** Writes the icons and manifest, and puts the version in the page and in the script, style and offline cache names. */
 export async function buildPwa(source, output, version) {
   const svg = await readFile(join(source, "icon.svg"));
   const icons = [192, 512].map((size) => {
@@ -42,7 +42,7 @@ export async function buildPwa(source, output, version) {
   const assets = { __STYLES_REVISION__: await revision("styles.css"), __APP_REVISION__: await revision("app.js") };
 
   const pagePath = join(output, "index.html");
-  const page = fill("index.html", await readFile(pagePath, "utf8"), assets);
+  const page = fill("index.html", await readFile(pagePath, "utf8"), { ...assets, __APP_VERSION__: version });
   await writeFile(pagePath, page);
 
   // The page holds the script and style addresses, and the manifest holds the PNG ones, so this covers those files too.

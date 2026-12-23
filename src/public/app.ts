@@ -2630,8 +2630,6 @@ function renderStatus(data: Dashboard): void {
   // The top bar cuts the summary off with an ellipsis on narrow desktops; the full text stays on hover.
   $("#account-summary").title = accountSummary;
   renderRefreshFreshness();
-  $("#app-version").textContent = `Build ${data.version}`;
-  $("#app-version").setAttribute("title", `Build ${data.version}`);
 }
 
 function renderClock(): void {
@@ -2893,6 +2891,7 @@ function showUsageResponse(data: UsageResponse): Usage {
   const scroll = document.querySelector<HTMLElement>(".chart-scroll");
   if (scroll) state.chartScrollLeft = scroll.scrollLeft;
   sampleServerClock(data.serverNow);
+  noteServerVersion(data.version);
   const usage = mergeUsageSources(data.usage);
   state.dashboard = { ...state.dashboard!, usage, serverNow: data.serverNow };
   renderUsage(usage, "preserve");
@@ -2967,6 +2966,7 @@ async function loadDashboard(refresh = false, signal?: AbortSignal): Promise<voi
     if (signal?.aborted) throw new Error("Dashboard request aborted");
     state.dashboard = { ...loaded, usage: mergeUsageSources(loaded.usage) };
     sampleServerClock(state.dashboard?.serverNow);
+    noteServerVersion(loaded.version);
     endGridLoad();
     const dashboard = state.dashboard;
     if (dashboard) { providerOrder = dashboard.providerOrder; renderQuotas(dashboard); renderUsage(dashboard.usage, refresh ? "preserve" : "newest"); renderStatus(dashboard); }
@@ -3745,6 +3745,38 @@ function updateLabelIconError(id: string): void {
   });
 }
 
+const VERSION_CHECK_INTERVAL_MS = 15 * 60_000;
+let serverVersion: string | undefined;
+let updateDismissed = false;
+
+/** Offers a reload when the server runs another version than this page, whose own version build-pwa.mjs wrote into the
+ * footer. "Another" rather than "newer", so a rollback counts too. Dismissing lasts until the server's version changes
+ * again or the page is reloaded. */
+function noteServerVersion(version: unknown): void {
+  if (typeof version !== "string" || !version) return;
+  if (version !== serverVersion) updateDismissed = false;
+  serverVersion = version;
+  const build = $("#app-version");
+  build.title = `This page: ${build.dataset.version}\nServer: ${version}`;
+  $("#update-notice").hidden = updateDismissed || version === build.dataset.version;
+}
+
+/** A failure says nothing about the version (the server may be restarting), so it leaves the notice as it is. */
+async function checkServerVersion(): Promise<void> {
+  if (document.visibilityState !== "visible") return;
+  try {
+    const response = await fetch("/api/v1/time", { cache: "no-store", signal: AbortSignal.timeout(USAGE_REQUEST_TIMEOUT_MS) });
+    if (response.ok) noteServerVersion((await response.json() as { version?: unknown }).version);
+  } catch { /* Offline or restarting: the next check asks again. */ }
+}
+
+function bindUpdateNotice(): void {
+  $("#update-reload").addEventListener("click", () => location.reload());
+  $("#update-dismiss").addEventListener("click", () => { updateDismissed = true; $("#update-notice").hidden = true; });
+  document.addEventListener("visibilitychange", () => void checkServerVersion());
+  setInterval(() => void checkServerVersion(), VERSION_CHECK_INTERVAL_MS);
+}
+
 async function checkProviderIcons(): Promise<void> {
   try {
     const response = await fetch("/api/v1/icons/refresh", { method: "POST" });
@@ -3778,6 +3810,7 @@ void checkProviderIcons();
 bindRefreshTooltip("refresh-button", "refresh-freshness");
 bindRefreshTooltip("usage-refresh-button", "usage-refresh-freshness");
 bindQuotaTooltipDismissal();
+bindUpdateNotice();
 updateRangeControls();
 updateRepresentationControls(); renderClock(); setInterval(renderClock, 30_000); setInterval(() => { if (state.dashboard) renderQuotas(state.dashboard); }, 60_000);
 loadDashboard().catch((error) => { const message = error instanceof Error ? error.message : "Dashboard request failed"; $("#status-copy").textContent = message; showToast(message); })
