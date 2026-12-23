@@ -3215,9 +3215,10 @@ function renderColdUsageSettings(usage: Usage | undefined): void {
 
 async function loadSettings(): Promise<void> {
   const answerExportDate = askCursorExportDate();
+  const noteVersion = askServerVersion();
   const response = await fetch("/api/v1/providers");
-  const data = await response.json() as ProvidersResponse;
-  if (response.ok) answerExportDate(data.cursorLastEventTime);
+  const data = await response.json() as ProvidersResponse & { version?: unknown };
+  if (response.ok) { answerExportDate(data.cursorLastEventTime); noteVersion(data.version); }
   await fetchLabelIcons();
   settingsUsageSourceLabels = data.usageSourceLabels || {};
   remoteTriggerPort = data.remoteTriggerPort ?? null;
@@ -3758,6 +3759,10 @@ let serverVersion: string | undefined;
 const versionRequests = { sent: 0, applied: 0 };
 let updateDismissed = false;
 
+/** Whether the page has the notice. A page loaded while the server moves from a release without it to this one can get
+ * the old HTML with this script, and must still load its data. */
+const hasUpdateNotice = () => Boolean($("#update-notice"));
+
 /** Offers a reload when the server runs another version than this page, whose own version build-pwa.mjs wrote into the
  * footer. "Another" rather than "newer", so a rollback counts too. Dismissing lasts until the server's version changes
  * again or the page is reloaded.
@@ -3768,7 +3773,7 @@ let updateDismissed = false;
 function askServerVersion(): (version: unknown) => void {
   const request = ++versionRequests.sent;
   return (version) => {
-    if (typeof version !== "string" || !version || request < versionRequests.applied) return;
+    if (!hasUpdateNotice() || typeof version !== "string" || !version || request < versionRequests.applied) return;
     versionRequests.applied = request;
     if (version !== serverVersion) updateDismissed = false;
     serverVersion = version;
@@ -3789,6 +3794,7 @@ async function checkServerVersion(): Promise<void> {
 }
 
 function bindUpdateNotice(): void {
+  if (!hasUpdateNotice()) return;
   $("#update-reload").addEventListener("click", () => location.reload());
   $("#update-dismiss").addEventListener("click", () => { updateDismissed = true; $("#update-notice").hidden = true; });
   document.addEventListener("visibilitychange", () => void checkServerVersion());

@@ -6,12 +6,12 @@ import { runInNewContext } from "node:vm";
 const app = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
 const source = app.slice(app.indexOf("const VERSION_CHECK_INTERVAL_MS"), app.indexOf("async function checkProviderIcons("));
 
-function harness(pageVersion = "1.2.0") {
+function harness(pageVersion = "1.2.0", hasNotice = true) {
   const element = () => {
     const listeners = new Map<string, () => void>();
     return { hidden: true, title: "", textContent: `Build ${pageVersion}`, dataset: { version: pageVersion }, addEventListener: (name: string, listener: () => void) => { listeners.set(name, listener); }, fire: (name: string) => listeners.get(name)!() };
   };
-  const elements: Record<string, ReturnType<typeof element>> = { "#app-version": element(), "#update-notice": element(), "#update-reload": element(), "#update-dismiss": element() };
+  const elements: Record<string, ReturnType<typeof element>> = !hasNotice ? {} : { "#app-version": element(), "#update-notice": element(), "#update-reload": element(), "#update-dismiss": element() };
   const page = { ...element(), visibilityState: "visible" };
   const timers: Array<{ run: () => void; delay: number }> = [];
   const requests: string[] = [];
@@ -71,6 +71,12 @@ test("a late reply from the old server cannot undo a dismissal or the hover text
   ask();
   earlier("1.4.0");
   assert.equal(notice.hidden, false);
+});
+
+test("an older page without the notice still works with this script", () => {
+  const { note, timers } = harness("1.2.0", false);
+  note("1.3.0");
+  assert.equal(timers.length, 0);
 });
 
 test("the footer keeps the page's version, and its hover text shows the server's separately", () => {
