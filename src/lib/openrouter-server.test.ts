@@ -2,14 +2,15 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:net";
-import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, mkdir, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ProviderResult } from "./core.js";
 
-test("server loads private OpenRouter .env pairs, shares refreshes across routes, keeps failures independent and omits secrets from APIs and logs", { timeout: 20_000 }, async () => {
+test("server loads private OpenRouter .env pairs, shares refreshes across routes, keeps failures independent and omits secrets from APIs and logs", { timeout: 30_000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "quota-openrouter-server-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
   const home = join(root, "home");
   const configDirectory = join(home, ".config", "quota-dashboard");
   const envPath = join(configDirectory, ".env");
@@ -29,15 +30,40 @@ test("server loads private OpenRouter .env pairs, shares refreshes across routes
     providers: Object.fromEntries(["claude", "codex", "openrouter", "opencode-go", "ollama"].map((id) => [id, { enabled: id === "openrouter" }])),
     usageSources: Object.fromEntries(["codex", "opencode", "hermes", "antigravity"].map((id) => [id, { enabled: false }])),
   }));
+  // The mock holds its answers until three quota reads have reached the quota cache, so the test's three concurrent
+  // refreshes always overlap. A fixed delay does not: the dashboard builds usage first and can ask much later than the others.
+  // Nothing outside the server can see a read reach the cache, so the test runs a copy of the build whose cache counts them.
+  const build = join(root, "dist");
+  await cp(fileURLToPath(new URL("..", import.meta.url)), build, { recursive: true });
+  await symlink(fileURLToPath(new URL("../../node_modules", import.meta.url)), join(root, "node_modules"));
+  const cachePath = join(build, "lib", "quota-cache.js");
+  const cacheSource = await readFile(cachePath, "utf8");
+  const uncounted = cacheSource.replace("export function createQuotaCache(", "function createUncountedCache(");
+  assert.notEqual(uncounted, cacheSource, "createQuotaCache was not found in quota-cache.js");
+  await writeFile(cachePath, `${uncounted}
+export const createQuotaCache = (options) => globalThis.countQuotaReads(createUncountedCache(options));
+`);
   await writeFile(preload, `
 import { appendFileSync } from "node:fs";
+let reads = 0;
+let release;
+const threeReads = new Promise(resolve => { release = resolve; });
+globalThis.countQuotaReads = (cache) => ({ ...cache, get: (...args) => {
+  const result = cache.get(...args);
+  if (++reads === 3) release();
+  return result;
+} });
 globalThis.fetch = async (url, init) => {
   if (String(url) !== "https://openrouter.ai/api/v1/key") throw new Error("Unexpected upstream URL");
   const key = new Headers(init.headers).get("authorization");
   const index = key === "Bearer ENV_DEFAULT_SECRET" ? 0 : key === "Bearer VALID_KEY_SECRET" ? 2 : key === "Bearer INVALID_KEY_SECRET" ? 7 : -1;
   appendFileSync(process.env.TEST_CALLS_PATH, index + "\\n");
   if (index === -1) throw new Error("UNEXPECTED_KEY_SECRET");
-  await new Promise(resolve => setTimeout(resolve, 50));
+  // If fewer reads arrive, answer anyway so the test does not hang, and record it so that calls() fails.
+  await Promise.race([threeReads, new Promise(resolve => setTimeout(() => {
+    if (reads < 3) appendFileSync(process.env.TEST_CALLS_PATH, "gate expired\\n");
+    resolve();
+  }, 10_000).unref())]);
   if (index === 7) return new Response("RAW_ERROR_SECRET INVALID_KEY_SECRET", { status: 401 });
   return Response.json({ data: { label: "sk-or-v1-UPSTREAM_SECRET", usage: 10 + index, usage_daily: 0,
     usage_weekly: 3, usage_monthly: 6, limit: 20, limit_remaining: 14, limit_reset: "monthly", byok_usage: 1 } });
@@ -51,7 +77,7 @@ globalThis.fetch = async (url, init) => {
   await new Promise<void>((resolve) => socket.close(() => resolve()));
   const env = { ...process.env };
   for (const name of Object.keys(env)) if (name.startsWith("OPENROUTER_")) delete env[name];
-  const child = spawn(process.execPath, ["--import", preload, fileURLToPath(new URL("../server.js", import.meta.url))], {
+  const child = spawn(process.execPath, ["--import", preload, join(build, "server.js")], {
     env: { ...env, HOME: home, HOST: "127.0.0.1", PORT: String(port), CONFIG_PATH: configPath,
       OPENROUTER_API_KEY: "ENV_DEFAULT_SECRET", OPENCODE_AUTH_PATH: join(root, "missing-auth.json"),
       USAGE_DATA_DIR: join(root, "usage"), QUOTA_LOG_DIR: logs, USAGE_TIMEZONE: "UTC",
@@ -71,7 +97,11 @@ globalThis.fetch = async (url, init) => {
     responses.push(value);
     return value;
   };
-  const calls = async () => (await readFile(callsPath, "utf8")).trim().split("\n").map(Number);
+  const calls = async () => {
+    const text = await readFile(callsPath, "utf8");
+    assert.doesNotMatch(text, /gate expired/, "Fewer than three quota reads reached the cache within 10 seconds");
+    return text.trim().split("\n").map(Number);
+  };
   try {
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error(`Server failed to start: ${output}`)), 8000);
@@ -127,6 +157,5 @@ globalThis.fetch = async (url, init) => {
       await exited;
       clearTimeout(timer);
     }
-    await rm(root, { recursive: true, force: true });
   }
 });
