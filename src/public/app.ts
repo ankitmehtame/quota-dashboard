@@ -1699,9 +1699,10 @@ function apiCreditWindow(credit: ApiCredit, now: number): (QuotaWindow & { usedP
     windowStart: credit.periodStart, resetAt: credit.resetsAt, windowSeconds: (Date.parse(credit.resetsAt) - Date.parse(credit.periodStart)) / 1000 };
 }
 
-/** What is left of the credit: an estimate, as Anthropic does not report the balance. Spend past the credit leaves nothing. */
+/** What is left of the credit: an estimate, as Anthropic does not report the balance. Spend past the credit leaves nothing.
+ * Rounded to a millionth, as the subtraction can land just under a whole cent ($200 - $199.99) and read as "<$0.01". */
 function apiCreditLeft(credit: ApiCredit): string {
-  return remainingMoney(Math.max(0, credit.creditUsd! - credit.spentUsd!));
+  return remainingMoney(Math.max(0, Math.round((credit.creditUsd! - credit.spentUsd!) * 1e6) / 1e6));
 }
 
 /** The Claude API credit in an expanded row. The collapsed row has only what is left, under the name, since its columns are taken by the plan's windows.

@@ -360,8 +360,9 @@ Anthropic has no API for the credit or its balance. The dashboard reads the orga
 costs since the last reset from
 `GET https://api.anthropic.com/v1/organizations/analytics/cost` (beta), so what is left is
 an estimate. The collapsed row shows it under the name, as `$76.60 API credit`, unless the
-last read failed, the credit has reset since, or Anthropic has not reported any costs since the
-reset yet. The costs cover all of the organization's API use, including any beyond the credit.
+last read failed, one of these settings is invalid, the credit has reset since, or Anthropic has
+not reported any costs since the reset yet. The costs cover all of the organization's API use,
+including any beyond the credit.
 Costs that Anthropic reports as Claude Code or a Claude app, such as Cowork, are left out,
 since the credit does not cover them; Anthropic does not document whether Claude Code
 includes the Agent SDK, which the credit does cover. Costs without a product, such as code

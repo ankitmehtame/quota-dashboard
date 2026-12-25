@@ -1502,6 +1502,11 @@ test("a Claude row shows what is left of the API credit under its name, and the 
   const note = (text: string) => summaryOf(text).match(/class="quota-row-note[^"]*"(?: title="([^"]*)")?>([^<]*)</)?.slice(1);
   assert.deepEqual(note(html), ["About $76.60 of the $100.00 monthly API credit left", "$76.60 API credit"]);
   assert.equal(note(render({ spentUsd: 130 }))?.[1], "$0.00 API credit");
+  assert.equal(note(render({ creditUsd: 200, spentUsd: 199.99 }))?.[1], "$0.01 API credit");
+  assert.match(summaryOf(render({ spentUsd: 99.995 })), /quota-row-note[^>]*><\$0\.01 API credit</);
+  // The name column is too narrow for the line on a mid-width page, so it wraps where other notes are cut.
+  assert.match(summaryOf(html), /class="quota-row-note is-wrapping"/);
+  assert.match(readFileSync(new URL("../public/styles.css", import.meta.url), "utf8"), /\.quota-row-note\.is-wrapping \{ white-space: normal; \}/);
   assert.match(html, /quota-window-name">API credit<[^]*23\.4% used[^]*\$23\.40 of \$100\.00 used/);
   assert.match(html, /costs reported as Claude Code or a Claude app are not included/);
   // Some costs can be from after the data's time, so the credit has no pace. The plan's two windows have theirs.
