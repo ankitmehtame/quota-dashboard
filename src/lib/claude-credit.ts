@@ -17,14 +17,13 @@ const CREDIT_ERROR = "CLAUDE_API_MONTHLY_CREDIT_USD must be an amount above 0";
  * response or log it. The credit and the reset are null when their settings are invalid. */
 export type ApiCreditConfig = { adminKey: string; creditUsd: number | null; resetsAt: number | null };
 
-/** An ISO time with a timezone. A time without one would depend on the server's own, and an impossible date would roll over.
- * Costs come by the minute at best, so seconds round up: spend from before the reset must not count after it. */
+/** An ISO time with a timezone. A time without one would depend on the server's own, and an impossible date would roll over. */
 function resetTime(value: string | undefined): number | null {
   const match = /^(\d{4}-\d{2}-\d{2})T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/.exec(value ?? "");
   const day = match ? Date.parse(`${match[1]}T00:00:00Z`) : NaN;
   if (!match || !Number.isFinite(day) || new Date(day).toISOString().slice(0, 10) !== match[1]) return null;
   const time = Date.parse(value!);
-  return Number.isFinite(time) ? Math.ceil(time / MINUTE_MS) * MINUTE_MS : null;
+  return Number.isFinite(time) ? time : null;
 }
 
 export function resolveApiCredit(env: NodeJS.ProcessEnv): ApiCreditConfig | null {
@@ -81,12 +80,13 @@ export function parseCreditCostPage(payload: unknown): { cents: number; refreshe
 
 type CostRange = { from: number; to: number; byMinute: boolean };
 
-/** The ranges that cover the period so far, from a start on a whole minute. The API rounds a plain range down to the
- * hour, which would count spend from before a reset at 03:07 in the new period, so the reset's own hour is asked for by
- * the minute. */
+/** The ranges that cover the period so far. The API rounds a plain range down to the hour, which would count spend from
+ * before a reset at 03:07 in the new period, so the reset's own hour is asked for by the minute. That is the finest
+ * step, so a start with seconds rounds up. Only the query is rounded: a rounded reset could fall on the next day. */
 export function creditCostRanges(start: number, now: number): CostRange[] {
-  const firstHour = Math.ceil(start / HOUR_MS) * HOUR_MS;
-  return [{ from: start, to: Math.min(firstHour, Math.floor(now / MINUTE_MS) * MINUTE_MS), byMinute: true },
+  const from = Math.ceil(start / MINUTE_MS) * MINUTE_MS;
+  const firstHour = Math.ceil(from / HOUR_MS) * HOUR_MS;
+  return [{ from, to: Math.min(firstHour, Math.floor(now / MINUTE_MS) * MINUTE_MS), byMinute: true },
     { from: firstHour, to: Math.floor(now / HOUR_MS) * HOUR_MS, byMinute: false }].filter((range) => range.to > range.from);
 }
 
