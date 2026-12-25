@@ -1499,9 +1499,9 @@ test("a Claude row shows what is left of the API credit under its name, and the 
   const html = render({});
   assert.equal(rings(html), 2);
   assert.doesNotMatch(summaryOf(html), /quota-window-name">API credit|\$23\.40/);
-  const note = (text: string) => summaryOf(text).match(/class="quota-row-note" title="([^"]*)">([^<]*)</)?.slice(1);
-  assert.deepEqual(note(html), ["About $76.60 of the $100.00 monthly API credit left", "$76.60 API balance"]);
-  assert.equal(note(render({ spentUsd: 130 }))?.[1], "$0.00 API balance");
+  const note = (text: string) => summaryOf(text).match(/class="quota-row-note[^"]*"(?: title="([^"]*)")?>([^<]*)</)?.slice(1);
+  assert.deepEqual(note(html), ["About $76.60 of the $100.00 monthly API credit left", "$76.60 API credit"]);
+  assert.equal(note(render({ spentUsd: 130 }))?.[1], "$0.00 API credit");
   assert.match(html, /quota-window-name">API credit<[^]*23\.4% used[^]*\$23\.40 of \$100\.00 used/);
   assert.match(html, /costs reported as Claude Code or a Claude app are not included/);
   // Some costs can be from after the data's time, so the credit has no pace. The plan's two windows have theirs.
@@ -1535,6 +1535,6 @@ test("a Claude row shows what is left of the API credit under its name, and the 
   // A quota that cannot be read does not hide the credit.
   const failed = render({}, { windows: [], error: "Claude quota returned HTTP 503" });
   assert.match(summaryOf(failed), /quota-row-message is-danger">Claude quota returned HTTP 503</);
-  assert.equal(note(failed)?.[1], "$76.60 API balance");
+  assert.equal(note(failed)?.[1], "$76.60 API credit");
   assert.match(failed.slice(failed.indexOf("quota-row-details")), /API credit[^]*\$23\.40 of \$100\.00 used/);
 });

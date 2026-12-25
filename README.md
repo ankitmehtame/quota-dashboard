@@ -332,7 +332,8 @@ the browser or passed to the commands the dashboard runs, such as `ccusage`.
 
 Claude Max, Ultra and Team plans include a
 [monthly API credit](https://platform.claude.com/docs/en/about-claude/api-credits-for-subscribers)
-in a linked Claude Console organization. The expanded Claude row can show how much of it is used:
+in a linked Claude Console organization. The Claude row can show how much of it is left, and its
+details how much is used:
 
 ```dotenv
 CLAUDE_API_ADMIN_KEY=sk-ant-admin01-replace-me
@@ -358,9 +359,9 @@ passed to the build that `npm start` runs before the server.
 Anthropic has no API for the credit or its balance. The dashboard reads the organization's
 costs since the last reset from
 `GET https://api.anthropic.com/v1/organizations/analytics/cost` (beta), so what is left is
-an estimate. The collapsed row shows it under the name, as `$76.60 API balance`, unless the
-last read failed or the credit has reset since. The costs cover all of the organization's API
-use, including any beyond the credit.
+an estimate. The collapsed row shows it under the name, as `$76.60 API credit`, unless the
+last read failed, the credit has reset since, or Anthropic has not reported any costs since the
+reset yet. The costs cover all of the organization's API use, including any beyond the credit.
 Costs that Anthropic reports as Claude Code or a Claude app, such as Cowork, are left out,
 since the credit does not cover them; Anthropic does not document whether Claude Code
 includes the Agent SDK, which the credit does cover. Costs without a product, such as code

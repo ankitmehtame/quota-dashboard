@@ -1806,11 +1806,11 @@ function quotaRow(key: string, id: string, provider: Provider, quota: Quota, pro
   // An OpenRouter key's account balance sits under its name, so the window columns mean the same on every row. So does
   // what is left of the Claude API credit, only while its amounts are current; the details say why when they are not.
   const creditLeft = quota?.apiCredit && apiCreditWindow(quota.apiCredit, now) ? apiCreditLeft(quota.apiCredit) : "";
-  const balanceNote = id === "openrouter" && quota?.accountBalanceUsd !== undefined ? `${remainingMoney(quota.accountBalanceUsd)} balance` : creditLeft ? `${creditLeft} API balance` : "";
+  const balanceNote = id === "openrouter" && quota?.accountBalanceUsd !== undefined ? `${remainingMoney(quota.accountBalanceUsd)} balance` : creditLeft ? `${creditLeft} API credit` : "";
   const balanceTitle = creditLeft ? `About ${creditLeft} of the ${remainingMoney(quota!.apiCredit!.creditUsd!)} monthly API credit left` : "";
   // The title gives the full name, which a narrow column can cut (OpenRouter key labels in particular).
   const nameTitle = [provider.shortName, provider.description].filter(Boolean).join(" · ");
-  const name = `<div class="quota-row-name" title="${escapeHtml(nameTitle)}">${sourceIcon(id, 20)}<span class="quota-row-titles"><span class="quota-row-heading"><span class="quota-row-title">${escapeHtml(provider.shortName)}</span>${inUseByOpenCode ? openCodeMark(key) : ""}</span>${balanceNote ? `<span class="quota-row-note"${balanceTitle ? ` title="${escapeHtml(balanceTitle)}"` : ""}>${escapeHtml(balanceNote)}</span>` : ""}${statusNote}</span></div>`;
+  const name = `<div class="quota-row-name" title="${escapeHtml(nameTitle)}">${sourceIcon(id, 20)}<span class="quota-row-titles"><span class="quota-row-heading"><span class="quota-row-title">${escapeHtml(provider.shortName)}</span>${inUseByOpenCode ? openCodeMark(key) : ""}</span>${balanceNote ? `<span class="quota-row-note${creditLeft ? " is-wrapping" : ""}"${balanceTitle ? ` title="${escapeHtml(balanceTitle)}"` : ""}>${escapeHtml(balanceNote)}</span>` : ""}${statusNote}</span></div>`;
   const classes = ["quota-row", expanded ? "is-expanded" : "", expiring ? "has-expiring-reset" : ""].filter(Boolean).join(" ");
   return `<article class="${classes}" data-row-key="${escapeHtml(key)}" data-tool="${escapeHtml(toolId(id))}" style="--tool-color:${toolColorValue(id)}"><div class="quota-row-summary">${name}${summaryCells}${actions}</div><div class="quota-row-details" id="${escapeHtml(detailsId)}"${expanded ? "" : " hidden"}>${quotaDetails(id, provider, quota, windows, grouped, now, refreshedAt, quota?.cooldownUntil ?? providerQuota?.cooldownUntil, key)}</div></article>`;
 }
