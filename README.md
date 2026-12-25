@@ -147,11 +147,12 @@ OpenRouter's monthly spend counts as ahead of pace whenever the account balance 
 month ends, and its pill gives that run-out, as the cell's "out ~" date does. In the first three days of a month the
 spend rate is too noisy to project from, so neither gives a date.
 
-Collapsed rows show only these windows. Expand a row with its chevron, or by clicking
+Collapsed rows show only these windows, with OpenRouter's account balance and what is left of
+the Claude API credit under the provider's name. Expand a row with its chevron, or by clicking
 it, to see pacing, reset dates, plan and renewal, credit balances, errors and
 breakdowns such as Grok's per-product split. One row is open at a time, and the
 browser remembers which. The refresh button at the end of each row refreshes that
-provider. A line under the provider's name appears only when something needs attention
+provider. A status line under the provider's name appears only when something needs attention
 (paused, stale, error, setup needed). Below 720px wide, each row stacks: name and buttons
 on one line, its windows in three columns underneath. Each OpenRouter key has its own row,
 and so does each Codex account.
@@ -225,7 +226,7 @@ No machine-specific absolute paths or identifiers are stored in the application.
 - `CODEX_AUTH_PATH` (defaults to `~/.codex/auth.json`)
 - `CODEX_ACCOUNT_<number>_LABEL` and `CODEX_ACCOUNT_<number>_AUTH_PATH` (more Codex accounts; see below)
 - `CODEX_API_ADMIN_KEY` and `CODEX_API_MONTHLY_BUDGET_USD`, or `CODEX_ACCOUNT_<number>_API_ADMIN_KEY` and `CODEX_ACCOUNT_<number>_API_MONTHLY_BUDGET_USD` (OpenAI API spend beside a Codex account; the budget defaults to `50`; see below)
-- `CLAUDE_API_ADMIN_KEY`, `CLAUDE_API_CREDIT_RESETS_AT` and `CLAUDE_API_MONTHLY_CREDIT_USD` (monthly Claude API credit in the expanded Claude row; the credit defaults to `100`; see below)
+- `CLAUDE_API_ADMIN_KEY`, `CLAUDE_API_CREDIT_RESETS_AT` and `CLAUDE_API_MONTHLY_CREDIT_USD` (monthly Claude API credit on the Claude row; the credit defaults to `100`; see below)
 - `CLAUDE_OAUTH_TOKEN` (Claude subscription OAuth access token, not an API key)
 - `CLAUDE_AUTH_PATH` (explicit Claude credential file)
 - `CLAUDE_CONFIG_DIR` (directory containing `.credentials.json`)
@@ -331,7 +332,8 @@ the browser or passed to the commands the dashboard runs, such as `ccusage`.
 
 Claude Max, Ultra and Team plans include a
 [monthly API credit](https://platform.claude.com/docs/en/about-claude/api-credits-for-subscribers)
-in a linked Claude Console organization. The expanded Claude row can show how much of it is used:
+in a linked Claude Console organization. The Claude row can show how much of it is left, and its
+details how much is used:
 
 ```dotenv
 CLAUDE_API_ADMIN_KEY=sk-ant-admin01-replace-me
@@ -357,7 +359,10 @@ passed to the build that `npm start` runs before the server.
 Anthropic has no API for the credit or its balance. The dashboard reads the organization's
 costs since the last reset from
 `GET https://api.anthropic.com/v1/organizations/analytics/cost` (beta), so what is left is
-an estimate. It covers all of the organization's API use, including any beyond the credit.
+an estimate. The collapsed row shows it under the name, as `$76.60 API credit`, unless the
+last read failed, one of these settings is invalid, the credit has reset since, or Anthropic has
+not reported any costs since the reset yet. The costs cover all of the organization's API use,
+including any beyond the credit.
 Costs that Anthropic reports as Claude Code or a Claude app, such as Cowork, are left out,
 since the credit does not cover them; Anthropic does not document whether Claude Code
 includes the Agent SDK, which the credit does cover. Costs without a product, such as code
