@@ -1509,7 +1509,7 @@ test("a Claude row shows the API credit only in its details, with an estimate of
   for (const [credit, expected] of [
     [{ spentUsd: null, dataAt: null, error: "Anthropic costs returned HTTP 500" }, /quota-error">Anthropic costs returned HTTP 500</],
     [{ spentUsd: null, dataAt: null }, /has not reported costs since the reset yet/],
-    [{ creditUsd: null, error: "bad credit" }, /\$23\.40 used since the last reset/],
+    [{ creditUsd: null, error: "bad credit" }, /\$23\.40 used at the last successful reading/],
   ] as Array<[Record<string, unknown>, RegExp]>) {
     const text = render(credit);
     assert.equal(rings(text), 2);

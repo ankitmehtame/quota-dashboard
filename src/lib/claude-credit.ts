@@ -7,6 +7,8 @@ const MINUTE_MS = 60_000;
 // Anthropic's cost data is hours behind, so reading it more often than hourly shows nothing new.
 const READ_INTERVAL_MS = HOUR_MS;
 const RETRY_INTERVAL_MS = 300_000;
+// After a reset the first data takes hours, so waiting for it is slower than retrying a failure.
+const WAITING_INTERVAL_MS = 900_000;
 export const DEFAULT_API_CREDIT_USD = 100;
 const RESET_ERROR = "CLAUDE_API_CREDIT_RESETS_AT must be the credit's expiry from the Claude Console with its timezone, such as 2027-01-01T03:07:00Z";
 const CREDIT_ERROR = "CLAUDE_API_MONTHLY_CREDIT_USD must be an amount above 0";
@@ -15,13 +17,14 @@ const CREDIT_ERROR = "CLAUDE_API_MONTHLY_CREDIT_USD must be an amount above 0";
  * response or log it. The credit and the reset are null when their settings are invalid. */
 export type ApiCreditConfig = { adminKey: string; creditUsd: number | null; resetsAt: number | null };
 
-/** An ISO time with a timezone. A time without one would depend on the server's own, and an impossible date would roll over. */
+/** An ISO time with a timezone. A time without one would depend on the server's own, and an impossible date would roll over.
+ * Costs come by the minute at best, so seconds round up: spend from before the reset must not count after it. */
 function resetTime(value: string | undefined): number | null {
   const match = /^(\d{4}-\d{2}-\d{2})T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/.exec(value ?? "");
   const day = match ? Date.parse(`${match[1]}T00:00:00Z`) : NaN;
   if (!match || !Number.isFinite(day) || new Date(day).toISOString().slice(0, 10) !== match[1]) return null;
   const time = Date.parse(value!);
-  return Number.isFinite(time) ? time : null;
+  return Number.isFinite(time) ? Math.ceil(time / MINUTE_MS) * MINUTE_MS : null;
 }
 
 export function resolveApiCredit(env: NodeJS.ProcessEnv): ApiCreditConfig | null {
@@ -78,12 +81,12 @@ export function parseCreditCostPage(payload: unknown): { cents: number; refreshe
 
 type CostRange = { from: number; to: number; byMinute: boolean };
 
-/** The ranges that cover the period so far. The API rounds a plain range down to the hour, which would count spend from
- * before a reset at 03:07 in the new period, so the reset's own hour is asked for by the minute. */
+/** The ranges that cover the period so far, from a start on a whole minute. The API rounds a plain range down to the
+ * hour, which would count spend from before a reset at 03:07 in the new period, so the reset's own hour is asked for by
+ * the minute. */
 export function creditCostRanges(start: number, now: number): CostRange[] {
-  const from = Math.floor(start / MINUTE_MS) * MINUTE_MS;
-  const firstHour = Math.ceil(from / HOUR_MS) * HOUR_MS;
-  return [{ from, to: Math.min(firstHour, Math.floor(now / MINUTE_MS) * MINUTE_MS), byMinute: true },
+  const firstHour = Math.ceil(start / HOUR_MS) * HOUR_MS;
+  return [{ from: start, to: Math.min(firstHour, Math.floor(now / MINUTE_MS) * MINUTE_MS), byMinute: true },
     { from: firstHour, to: Math.floor(now / HOUR_MS) * HOUR_MS, byMinute: false }].filter((range) => range.to > range.from);
 }
 
@@ -127,10 +130,12 @@ export async function fetchApiCredit(config: ApiCreditConfig, now = Date.now()):
     const costs = await Promise.all(ranges.map((range) => fetchCosts(config.adminKey, range, signal)));
     // Until data from after the reset arrives, an empty answer does not mean that nothing was spent.
     if (!costs.length || costs[0].dataEnd === null) return period;
-    // An older range can be served from an older export, so the data ends in the first range it does not fill.
-    let dataEnd = costs[0].dataEnd;
-    for (let index = 1; index < costs.length && dataEnd === ranges[index - 1].to; index++) dataEnd = costs[index].dataEnd ?? dataEnd;
-    const cents = costs.reduce((sum, cost) => sum + cost.cents, 0);
+    // Each range can be served from its own export, so the total stops at the first range whose data does not fill it.
+    let { cents, dataEnd } = costs[0];
+    for (let index = 1; index < costs.length && dataEnd === ranges[index - 1].to; index++) {
+      cents += costs[index].cents;
+      dataEnd = costs[index].dataEnd ?? dataEnd;
+    }
     // 12 significant digits, so a float error does not read as just under the credit.
     return { ...period, spentUsd: Number((cents / 100).toPrecision(12)), dataAt: new Date(dataEnd).toISOString() };
   } catch (error) {
@@ -138,8 +143,8 @@ export async function fetchApiCredit(config: ApiCreditConfig, now = Date.now()):
   }
 }
 
-/** Reads the credit at most once an hour, or every five minutes while the spend is not known. A failure keeps the
- * period's last amount beside its error. A reset ends the wait early. */
+/** Reads the credit at most once an hour, or every 15 minutes while a new period has no data yet, or five after a
+ * failure, which keeps the period's last amount beside its error. A reset ends the wait early. */
 export function createApiCreditReader(resolve: () => ApiCreditConfig | null = () => resolveApiCredit(environmentWithAdminKeys()), now: () => number = Date.now) {
   let last: { value: ApiCredit; until: number } | undefined;
   let pending: Promise<ApiCredit> | undefined;
@@ -150,7 +155,7 @@ export function createApiCreditReader(resolve: () => ApiCreditConfig | null = ()
     return pending ??= fetchApiCredit(config, now()).then((read) => {
       const kept = last?.value;
       const value = read.error && kept && kept.periodStart === read.periodStart ? { ...read, spentUsd: kept.spentUsd, dataAt: kept.dataAt, fetchedAt: kept.fetchedAt } : read;
-      const next = now() + (read.spentUsd === null ? RETRY_INTERVAL_MS : READ_INTERVAL_MS);
+      const next = now() + (read.error ? RETRY_INTERVAL_MS : read.spentUsd === null ? WAITING_INTERVAL_MS : READ_INTERVAL_MS);
       last = { value: { ...value, error: value.error ?? (config.creditUsd === null ? CREDIT_ERROR : null) }, until: read.resetsAt ? Math.min(next, Date.parse(read.resetsAt)) : next };
       return last.value;
     }).finally(() => { pending = undefined; });

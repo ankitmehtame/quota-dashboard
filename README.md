@@ -356,8 +356,9 @@ costs since the last reset from `GET https://api.anthropic.com/v1/organizations/
 including any beyond the credit. Costs that Anthropic reports as Claude Code are left out,
 since the credit does not cover them; Anthropic does not document whether that includes the
 Agent SDK, which the credit does cover. The data is usually up to 4 hours behind and can take
-24, so it is read once an hour, or every five minutes while the spend is not known, and
-refreshing the row does not read it sooner. If either the costs or the quota cannot be read, the row still shows the other.
+24, so it is read once an hour. After a reset it is read every 15 minutes until the first data
+arrives, and after a failure every five minutes. Refreshing the row does not read it sooner.
+If either the costs or the quota cannot be read, the row still shows the other.
 
 A Console admin key cannot be made read-only and can manage the organization, so give it an
 expiration and protect it. It is never sent to the browser or passed to the commands the

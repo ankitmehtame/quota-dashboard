@@ -13,6 +13,7 @@ test("the credit defaults to $100, and neither setting is guessed from an invali
   assert.equal(resolve({ CLAUDE_API_MONTHLY_CREDIT_USD: "200" })?.creditUsd, 200);
   for (const value of ["0", "-5", "$100", "abc"]) assert.equal(resolve({ CLAUDE_API_MONTHLY_CREDIT_USD: value })?.creditUsd, null, value);
   assert.equal(resolve({ CLAUDE_API_CREDIT_RESETS_AT: "2027-01-01T08:37:00+05:30" })?.resetsAt, Date.parse(RESET));
+  assert.equal(resolve({ CLAUDE_API_CREDIT_RESETS_AT: "2027-01-01T03:07:40.5Z" })?.resetsAt, Date.parse("2027-01-01T03:08:00Z"), "spend from before the reset is not counted after it");
   for (const value of ["", "2027-01-01", "2027-01-01T03:07:00", "2027-02-30T00:00:00Z", "2027-13-01T00:00:00Z", "2027-01-01T25:00:00Z", "Jan 1, 2027"]) assert.equal(resolve({ CLAUDE_API_CREDIT_RESETS_AT: value })?.resetsAt, null, value);
   assert.equal(resolveApiCredit({ CLAUDE_API_ADMIN_KEY: " ", CLAUDE_API_CREDIT_RESETS_AT: RESET }), null);
 });
@@ -65,6 +66,13 @@ test("the ranges never start before the reset, and a request has no empty range"
   assert.deepEqual(ranges("2026-12-01T03:07:00Z", "2026-12-01T05:30:00Z"), [["03:07", "04:00", true], ["04:00", "05:00", false]]);
   assert.deepEqual(ranges("2026-12-01T03:00:00Z", "2026-12-01T03:30:00Z"), []);
   assert.deepEqual(ranges("2026-12-01T03:00:00Z", "2026-12-01T05:30:00Z"), [["03:00", "05:00", false]]);
+});
+
+test("the total stops where the data does, when only the older range is incomplete", async (t) => {
+  t.after(() => mock.restoreAll());
+  mockCosts((url) => byMinute(url) ? costs(["100"], { data_refreshed_at: "2026-12-01T03:30:00Z" }) : costs(["8000"], { data_refreshed_at: "2026-12-01T06:00:00Z" }));
+  const { spentUsd, dataAt } = await fetchApiCredit(config, Date.parse("2026-12-01T07:00:00Z"));
+  assert.deepEqual([spentUsd, dataAt], [1, "2026-12-01T03:30:00.000Z"]);
 });
 
 test("no rows is zero spend only once data from after the reset has arrived", async (t) => {
@@ -140,7 +148,7 @@ test("the credit is read hourly, and a failure keeps the period's amount and is 
   assert.equal(await createApiCreditReader(() => null)(), undefined);
 });
 
-test("a reset ends the hour early, and its unknown spend is retried without keeping the old amount", async (t) => {
+test("a reset ends the hour early, and its unknown spend is read again after 15 minutes without keeping the old amount", async (t) => {
   t.after(() => mock.restoreAll());
   const { clock, calls, read } = clockedReader("2027-01-01T03:05:00Z");
   assert.equal((await read())?.spentUsd, 5);
@@ -149,7 +157,9 @@ test("a reset ends the hour early, and its unknown spend is retried without keep
   assert.deepEqual([next?.spentUsd, next?.periodStart, next?.error], [null, "2027-01-01T03:07:00.000Z", null]);
   assert.equal(calls(), 2, "there is no range to ask for yet");
   clock.respond = () => Response.json(costs(["100"], { data_refreshed_at: "2027-01-01T03:10:00Z" }));
-  clock.minutes(5);
+  clock.minutes(14);
+  assert.deepEqual([(await read())?.spentUsd, calls()], [null, 2]);
+  clock.minutes(1);
   assert.equal((await read())?.spentUsd, 1);
 });
 
