@@ -10,7 +10,7 @@ import { type AppConfig, type ProviderId, DEFAULT_CONFIG, PROVIDER_IDS, isToolCo
 import { isUsageSourceId } from "./lib/usage-source-id.js";
 import type { ProviderResult } from "./lib/core.js";
 import { processColdDays } from "./lib/cold-range.js";
-import { fetchClaude, resolveClaudeCredentials, fetchGrok, resolveGrokCredentials, fetchOpenCodeGo, resolveOpenCodeGoCredentials, isProviderConfigured, PROVIDER_FETCHERS } from "./lib/providers.js";
+import { fetchClaudeWithCredit, resolveClaudeCredentials, fetchGrok, resolveGrokCredentials, fetchOpenCodeGo, resolveOpenCodeGoCredentials, isProviderConfigured, PROVIDER_FETCHERS } from "./lib/providers.js";
 import { createRenewingGrokResolver, renewGrokLogin } from "./lib/grok.js";
 import { createQuotaCache } from "./lib/quota-cache.js";
 import { createIconCache, isIconId, isIconSlug } from "./lib/provider-icons.js";
@@ -174,7 +174,7 @@ const quotaCache = createQuotaCache({
   prepare: async (id) => {
     if (id === "claude") {
       const credentials = await resolveClaudeCredentials();
-      return { configured: credentials.configured, identity: credentials.identity, fetch: () => fetchClaude(credentials) };
+      return { configured: credentials.configured, identity: credentials.identity, fetch: () => fetchClaudeWithCredit(credentials) };
     }
     if (id === "grok") {
       const credentials = await resolveGrokLogin();
@@ -391,7 +391,7 @@ async function configuredStatus(id: ProviderId, enabled: boolean): Promise<boole
   // A credential error fails locally without contacting the provider. An expired Grok login is not cached as a
   // failure, so the next quota fetch still renews it instead of serving the error until the cache expires.
   const expiredGrok = id === "grok" && credentials.errorKind === "authentication";
-  const failure = credentials.error && !expiredGrok ? id === "claude" ? await fetchClaude(credentials) : await fetchGrok(credentials) : undefined;
+  const failure = credentials.error && !expiredGrok ? id === "claude" ? await fetchClaudeWithCredit(credentials) : await fetchGrok(credentials) : undefined;
   quotaCache.observe(id, credentials.identity, failure);
   // An expired Grok login is still a detected login; its card carries the renewal error.
   return id === "grok" ? credentials.configured : Boolean(credentials.accessToken);

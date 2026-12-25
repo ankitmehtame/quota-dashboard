@@ -1489,3 +1489,33 @@ test("a Codex row shows API spend as a third ring against its budget, with the p
   const failed = renderBadge({}, { windows: [], error: "Codex quota returned HTTP 503", apiSpend: { budgetUsd: 50, monthUsd: 12.3, pastYearUsd: 148.2, fetchedAt: new Date().toISOString(), error: null } }, "error", true, "codex");
   assert.match(failed.slice(failed.indexOf("quota-row-summary"), failed.indexOf("quota-row-details")), /quota-row-message is-danger has-spend">Codex quota returned HTTP 503<\/div><div class="quota-cell has-ring">.*API spend/s);
 });
+
+test("the Claude row shows the API credit as a ring from its last reset, with an estimate of what is left", () => {
+  const now = Date.parse("2026-12-25T04:30:00Z");
+  const render = (apiCredit: Record<string, unknown>, quota: Record<string, unknown> = {}, at = now) => renderRow("claude", {
+    windows: parseClaudeQuota({ five_hour: { utilization: 12, resets_at: "2026-12-25T08:00:00Z" }, seven_day: { utilization: 30, resets_at: "2026-12-27T18:00:00Z" } }), ...quota,
+    apiCredit: { creditUsd: 100, spentUsd: 23.4, periodStart: "2026-12-01T03:07:00Z", resetsAt: "2027-01-01T03:07:00Z", dataAt: "2026-12-25T02:57:00Z", fetchedAt: "2026-12-25T04:00:00Z", error: null, ...apiCredit } }, {}, at);
+  const rings = (html: string) => summaryOf(html).match(/class="quota-ring"/g)?.length ?? 0;
+  const html = render({});
+  assert.equal(rings(html), 3);
+  assert.match(html, /data-focus-key="ring:claude:api-credit" aria-label="API credit: 23\.4% used · \$23\.40 of \$100\.00 used"/);
+  assert.match(html, /About \$76\.60 left · unused credit does not roll over/);
+  assert.match(html, /href="https:\/\/platform\.claude\.com\/spending\/billing" target="_blank" rel="noopener noreferrer"/);
+  assert.match(render({ spentUsd: 0 }), /\$0\.00 of \$100\.00 used/);
+  // Purchased credits can take the spend past the included credit.
+  assert.match(render({ spentUsd: 130 }), /has-ring is-warning[^]*About \$0\.00 left/);
+  // Without a share to show, the cell is text and the plan's rings stay.
+  for (const [credit, expected] of [
+    [{ spentUsd: null, dataAt: null, error: "Anthropic costs returned HTTP 500" }, /quota-error">Anthropic costs returned HTTP 500</],
+    [{ spentUsd: null, dataAt: null }, /has not reported costs since the reset yet/],
+    [{ creditUsd: null, error: "bad credit" }, /quota-cell-value">\$23\.40</],
+  ] as Array<[Record<string, unknown>, RegExp]>) {
+    const text = render(credit);
+    assert.equal(rings(text), 2);
+    assert.match(text, expected);
+  }
+  assert.match(render({}, {}, Date.parse("2027-01-01T03:07:00Z")), /quota-cell-value">Refresh<[^]*has reset since the last reading/);
+  // A quota that cannot be read does not hide the credit.
+  const failed = render({}, { windows: [], error: "Claude quota returned HTTP 503" });
+  assert.match(summaryOf(failed), /has-spend">Claude quota returned HTTP 503<\/div><div class="quota-cell has-ring">.*API credit/s);
+});

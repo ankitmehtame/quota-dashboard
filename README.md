@@ -222,6 +222,7 @@ No machine-specific absolute paths or identifiers are stored in the application.
 - `CODEX_AUTH_PATH` (defaults to `~/.codex/auth.json`)
 - `CODEX_ACCOUNT_<number>_LABEL` and `CODEX_ACCOUNT_<number>_AUTH_PATH` (more Codex accounts; see below)
 - `CODEX_API_ADMIN_KEY` and `CODEX_API_MONTHLY_BUDGET_USD`, or `CODEX_ACCOUNT_<number>_API_ADMIN_KEY` and `CODEX_ACCOUNT_<number>_API_MONTHLY_BUDGET_USD` (OpenAI API spend beside a Codex account; the budget defaults to `50`; see below)
+- `CLAUDE_API_ADMIN_KEY`, `CLAUDE_API_CREDIT_RESETS_AT` and `CLAUDE_API_MONTHLY_CREDIT_USD` (monthly Claude API credit beside the Claude quota; the credit defaults to `100`; see below)
 - `CLAUDE_OAUTH_TOKEN` (Claude subscription OAuth access token, not an API key)
 - `CLAUDE_AUTH_PATH` (explicit Claude credential file)
 - `CLAUDE_CONFIG_DIR` (directory containing `.credentials.json`)
@@ -322,6 +323,37 @@ If either the spend or the quota cannot be read, the row still shows the other.
 An ordinary project key cannot read costs. Admin keys can manage the organization, so give
 this one read-only usage access if you can, and protect it accordingly. It is never sent to
 the browser or passed to the commands the dashboard runs, such as `ccusage`.
+
+### Claude API credit
+
+Claude Max and Team plans include a
+[monthly API credit](https://platform.claude.com/docs/en/about-claude/api-credits-for-subscribers)
+in a linked Claude Console organization. The Claude row can show how much of it is used:
+
+```dotenv
+CLAUDE_API_ADMIN_KEY=sk-ant-admin01-replace-me
+CLAUDE_API_CREDIT_RESETS_AT=2027-01-01T03:07:00Z
+CLAUDE_API_MONTHLY_CREDIT_USD=100
+```
+
+- `CLAUDE_API_ADMIN_KEY` is an [admin key](https://platform.claude.com/keys/admin-keys) of
+  the linked organization. An individual Console account has to be converted to a team
+  organization before it can create one.
+- `CLAUDE_API_CREDIT_RESETS_AT` is the credit's expiry, from "Promotional credits" on the
+  Console's [billing page](https://platform.claude.com/spending/billing), with its timezone.
+  It moves on by itself every month (UTC), so set it again only when billing changes.
+- `CLAUDE_API_MONTHLY_CREDIT_USD` is optional and defaults to `100`, the Max plan's credit.
+
+Anthropic has no API for the credit or its balance. The dashboard reads the organization's
+costs since the last reset from `GET https://api.anthropic.com/v1/organizations/analytics/cost`
+(beta), so what is left is an estimate. It covers all of the organization's API use,
+including any beyond the credit, but not Claude Code on the plan. Anthropic's data is usually
+up to 4 hours behind and can take 24, so it is read once an hour, and refreshing the row does
+not read it sooner. If either the costs or the quota cannot be read, the row still shows the other.
+
+A Console admin key cannot be made read-only and can manage the organization, so give it an
+expiration and protect it. It is never sent to the browser or passed to the commands the
+dashboard runs, such as `ccusage`.
 
 ### Usage by Codex account
 

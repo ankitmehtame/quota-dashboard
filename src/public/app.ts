@@ -2,6 +2,7 @@ type QuotaWindow = { name?: string; usedPercent?: number | null; usedValue?: num
 type Provider = { id: string; name: string; shortName: string; accent: string; description: string; enabled: boolean; configured: boolean; status: string };
 type OpenRouterKeyResult = { id: string; label: string; configured: boolean; status: string; error: string | null; fetchedAt: string; windows: QuotaWindow[]; accountBalanceUsd?: number; creditAccount?: true; duplicateOf?: string; byokWindows?: QuotaWindow[]; effectiveBudget?: { scope: string; limitUsd: number; remainingUsd: number | null }; spendingLimit?: { limitUsd: number; remainingUsd: number | null; reset: "daily" | "weekly" | "monthly" | "unknown" | null; includesByok: boolean | null } };
 type ApiSpend = { budgetUsd: number | null; monthUsd: number | null; pastYearUsd: number | null; fetchedAt: string; error: string | null };
+type ApiCredit = { creditUsd: number | null; spentUsd: number | null; periodStart: string | null; resetsAt: string | null; dataAt: string | null; fetchedAt: string; error: string | null };
 type CodexAccountResult = { id: string; label: string; inUseByOpenCode?: boolean; configured: boolean; status: string; error: string | null; fetchedAt: string; windows: QuotaWindow[]; planType?: string; subscriptionActiveUntil?: string | null; resetCredits?: Array<{ id: string; title: string; description?: string | null; expiresAt?: string | null }>; apiSpend?: ApiSpend };
 type PricingStatus = { missingPricing?: boolean };
 type ModelUsageItem = PricingStatus & { model: string; costUsd: number; totalTokens?: number };
@@ -15,7 +16,7 @@ type UsageRecord = PricingStatus & { hostId?: string; date: string; provider: st
 type UsageHost = { hostId: string; generatedAt?: string | null; category?: string | null; status: string; severity?: "warning" | "error" | null; error?: string | null; warning?: string | null; stale?: boolean; local?: boolean; active?: boolean; included?: boolean; complete?: boolean; missingDates?: string[]; usable?: boolean; disabledReason?: string | null; unreachable?: boolean };
 type UsageSourceStatus = { provider: string; status?: string; severity?: string | null; error?: string | null; complete?: boolean; lastDateComplete?: boolean; snapshotCoverage?: boolean };
 type Usage = PricingStatus & { totalCostUsd: number; totalTokens?: number; from?: string; to?: string; providers?: string[]; sources?: UsageSourceStatus[]; sourceLabels?: Record<string, string>; analyticsRefreshing?: boolean; daily?: UsageDay[]; byModel?: UsageModel[]; byProvider?: Array<PricingStatus & { provider: string; costUsd: number; totalTokens: number }>; records?: UsageRecord[]; error?: string | null; hosts?: UsageHost[] };
-type Dashboard = { version: string; providerOrder: string[]; providers: Record<string, Provider>; quotas: Record<string, { windows?: QuotaWindow[]; openrouterKeys?: OpenRouterKeyResult[]; codexAccounts?: CodexAccountResult[]; openCodeAccountUnlisted?: boolean; accountBalanceUsd?: number; sharedMonthlyUsd?: number; sharedKeys?: number; sharedFetchedAt?: string; byokWindows?: QuotaWindow[]; effectiveBudget?: OpenRouterKeyResult["effectiveBudget"]; spendingLimit?: OpenRouterKeyResult["spendingLimit"]; creditBalance?: { includedUsd: number; purchasedUsd: number | null }; planType?: string; subscriptionActiveUntil?: string | null; resetCredits?: Array<{ id: string; title: string; description?: string | null; expiresAt?: string | null }>; apiSpend?: ApiSpend; fetchedAt?: string; error?: string | null; status?: string; errorKind?: string; cooldownUntil?: number; stale?: boolean; cached?: boolean }>; usage: Usage; serverNow: string; cache?: { fetchedAt?: string } };
+type Dashboard = { version: string; providerOrder: string[]; providers: Record<string, Provider>; quotas: Record<string, { windows?: QuotaWindow[]; openrouterKeys?: OpenRouterKeyResult[]; codexAccounts?: CodexAccountResult[]; openCodeAccountUnlisted?: boolean; accountBalanceUsd?: number; sharedMonthlyUsd?: number; sharedKeys?: number; sharedFetchedAt?: string; byokWindows?: QuotaWindow[]; effectiveBudget?: OpenRouterKeyResult["effectiveBudget"]; spendingLimit?: OpenRouterKeyResult["spendingLimit"]; creditBalance?: { includedUsd: number; purchasedUsd: number | null }; planType?: string; subscriptionActiveUntil?: string | null; resetCredits?: Array<{ id: string; title: string; description?: string | null; expiresAt?: string | null }>; apiSpend?: ApiSpend; apiCredit?: ApiCredit; fetchedAt?: string; error?: string | null; status?: string; errorKind?: string; cooldownUntil?: number; stale?: boolean; cached?: boolean }>; usage: Usage; serverNow: string; cache?: { fetchedAt?: string } };
 type UsageResponse = { version: string; apiVersion: number; serverNow: string; timezone: string; from: string; to: string; usage: Usage };
 type ProvidersResponse = { providerOrder: string[]; providers: Record<string, Provider>; usageSources: Record<string, UsageSourceConfig>; usageSourceLabels?: Record<string, string>; cursorLastEventTime?: string | null; remoteTriggerPort?: number };
 type AppState = { days: number; range: string; modelsRange: "today" | "selected"; representation: ChartRepresentation; dashboard: Dashboard | null; hostSelections: Map<string, boolean>; sourceSelections: Map<string, boolean>; chartScrollLeft: number; serverClock?: { time: number; monotonic: number; wall: number; resyncing?: boolean }; quotaRefreshing: Set<string>; quotaRefreshed: Set<string>; quotaGridRefreshing: boolean; quotaExpanded?: string | null };
@@ -1685,6 +1686,43 @@ function apiSpendDetails(spend: ApiSpend, now: number, rowKey: string): string {
   return `<div class="quota-api-spend">${month}${year}${spend.error ? `<div class="quota-error">${escapeHtml(spend.error)}</div>` : ""}</div>`;
 }
 
+/** Whether the credit has reset since it was read, so its amounts belong to the previous period. */
+function apiCreditExpired(credit: ApiCredit, now: number): boolean {
+  return credit.resetsAt !== null && Date.parse(credit.resetsAt) <= now;
+}
+
+/** The Claude API credit as a window from its last reset to its next. Null without both amounts, or after a reset. */
+function apiCreditWindow(credit: ApiCredit, now: number): (QuotaWindow & { usedPercent: number }) | null {
+  if (credit.spentUsd === null || credit.creditUsd === null || credit.periodStart === null || credit.resetsAt === null || apiCreditExpired(credit, now)) return null;
+  return { name: "API credit", usedPercent: Math.max(0, credit.spentUsd / credit.creditUsd) * 100, valueLabel: `${remainingMoney(credit.spentUsd)} of ${remainingMoney(credit.creditUsd)} used`,
+    windowStart: credit.periodStart, resetAt: credit.resetsAt, windowSeconds: (Date.parse(credit.resetsAt) - Date.parse(credit.periodStart)) / 1000 };
+}
+
+/** The Claude API credit beside the plan's windows: a ring, or text when there is no share to show. */
+function apiCreditCell(credit: ApiCredit, now: number, rowKey: string): string {
+  const window = apiCreditWindow(credit, now);
+  if (!window) {
+    if (apiCreditExpired(credit, now)) return quotaTextCell("Refresh", "API credit", "", "The credit has reset since this reading; refresh to update");
+    return quotaTextCell(credit.spentUsd === null ? "—" : remainingMoney(credit.spentUsd), "API credit", "", credit.error ?? "Anthropic has not reported costs since the reset yet");
+  }
+  const sentence = window.valueLabel!;
+  // Anthropic's data is hours behind, so the pace is measured to where the data ends.
+  return quotaRingCell(window.usedPercent, window, now, credit.dataAt ?? credit.fetchedAt, { id: `${rowKey}:api-credit`, title: "API credit",
+    used: `${ringUsed(window.usedPercent)} · ${sentence}`, label: "API credit", labelTitle: `${sentence} · resets ${formatTimeLeft(window.resetAt, now)}`,
+    sub: remainingMoney(credit.spentUsd!), tone: window.usedPercent >= 100 ? "warning" : "" });
+}
+
+/** The Claude API credit in an expanded row. What is left is an estimate, as Anthropic does not report the balance. */
+function apiCreditDetails(credit: ApiCredit, now: number, rowKey: string): string {
+  const window = apiCreditWindow(credit, now);
+  const line = (text: string) => `<div class="quota-foot"><span>${escapeHtml(text)}</span></div>`;
+  const reading = window ? `${quotaDetailWindow(window, now, credit.dataAt ?? credit.fetchedAt, false, `${rowKey}:detail:api-credit`)}${line(`About ${remainingMoney(Math.max(0, credit.creditUsd! - credit.spentUsd!))} left · unused credit does not roll over`)}`
+    : `<div class="quota-resets-title">API credit</div>${apiCreditExpired(credit, now) ? line("The credit has reset since the last reading · refresh to update")
+      : `${credit.spentUsd !== null ? line(`${remainingMoney(credit.spentUsd)} used since the last reset`) : credit.error ? "" : line("Anthropic has not reported costs since the reset yet")}${credit.resetsAt ? line(`Resets ${formatTimeLeft(credit.resetsAt, now)}`) : ""}`}`;
+  const data = credit.dataAt ? line(`Anthropic's costs up to ${formatDateTime(credit.dataAt, now)} · does not include Claude Code on your plan`) : "";
+  return `<div class="quota-api-spend">${reading}${data}<div class="quota-foot"><a class="quota-link" href="https://platform.claude.com/spending/billing" target="_blank" rel="noopener noreferrer" data-focus-key="${escapeHtml(`link:${rowKey}:api-credit`)}">Exact balance in the Claude Console</a></div>${credit.error ? `<div class="quota-error">${escapeHtml(credit.error)}</div>` : ""}</div>`;
+}
+
 /** Text beside the refresh button only when something needs attention; a healthy row says nothing. */
 function quotaStatusNote(id: string, status: string, quota: Quota, cooldownUntil: number | undefined, now: number): QuotaStatusNote | null {
   if (state.quotaRefreshing?.has(id)) return null;
@@ -1742,7 +1780,7 @@ function quotaDetails(id: string, provider: Provider, quota: Quota, windows: Quo
   const error = quota?.error ? `<div class="quota-error">${escapeHtml(quota.error)}</div>` : "";
   // An OpenRouter key row is paused by its provider's cooldown, so that time is shown on each key's details.
   const cooldown = cooldownUntil && cooldownUntil > now ? `<div class="quota-foot">Retry after ${escapeHtml(formatTimeLeft(cooldownUntil, now))}</div>` : "";
-  const body = `${subtitle ? `<div class="quota-detail-sub">${escapeHtml(subtitle)}</div>` : ""}${plan}${stale}${windowLines}${quota?.apiSpend ? apiSpendDetails(quota.apiSpend, now, rowKey) : ""}${openrouter}${creditBalance}${resets}${error}${cooldown}`;
+  const body = `${subtitle ? `<div class="quota-detail-sub">${escapeHtml(subtitle)}</div>` : ""}${plan}${stale}${windowLines}${quota?.apiSpend ? apiSpendDetails(quota.apiSpend, now, rowKey) : ""}${quota?.apiCredit ? apiCreditDetails(quota.apiCredit, now, rowKey) : ""}${openrouter}${creditBalance}${resets}${error}${cooldown}`;
   return `${groups?.rows ?? ""}<div class="quota-detail-body">${body}</div>`;
 }
 
@@ -1758,9 +1796,9 @@ function quotaRow(key: string, id: string, provider: Provider, quota: Quota, pro
       : windowIdParts(windows).map((part, index) => ({ column: quotaColumn(windows[index]), html: quotaWindowCell(windows[index], now, refreshedAt, undefined, "ring", `${key}:${part}`), percent: windows[index].usedPercent }));
   const message = quota?.error || (provider.configured ? "Not available" : "Configure credentials on server");
   const { placed } = placeQuotaCells(cells);
-  // API spend shares the Other column with a plan window there, so neither hides the other. Without plan windows the row
+  // API spend or credit shares the Other column with a plan window there, so neither hides the other. Without plan windows the row
   // says why in their columns, and the spend keeps its own.
-  const spend = quota?.apiSpend ? apiSpendCell(quota.apiSpend, now, key) : "";
+  const spend = quota?.apiSpend ? apiSpendCell(quota.apiSpend, now, key) : quota?.apiCredit ? apiCreditCell(quota.apiCredit, now, key) : "";
   if (spend) placed.other = placed.other ? `<div class="quota-cell quota-cell-stack">${placed.other}${spend}</div>` : spend;
   const summaryCells = cells.length ? quotaCellsHtml(placed) : `<div class="quota-row-message${quota?.error ? " is-danger" : ""}${spend ? " has-spend" : ""}">${escapeHtml(message)}</div>${spend}`;
   const resetCredits = activeResetCredits(quota, now);
