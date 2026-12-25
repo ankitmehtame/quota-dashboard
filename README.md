@@ -343,22 +343,26 @@ CLAUDE_API_MONTHLY_CREDIT_USD=100
   Console's [billing page](https://platform.claude.com/spending/billing), with its timezone.
   It moves on by itself every month, on the same UTC day and time or the last day of a
   shorter month, so set it again only when billing changes. If billing falls on the 29th to
-  31st, enter an expiry from a month that has that day, or later resets move to the 28th.
+  31st, enter an expiry from a month that has that day, or later resets move to that
+  month's last day.
 - `CLAUDE_API_MONTHLY_CREDIT_USD` is optional and defaults to `100`, the Max plan's credit.
   Set it on other plans: `200` for Ultra, or the pooled amount for Team.
 
 Keep the key in `~/.config/quota-dashboard/.env`. A key exported in the shell instead is also
 passed to the build that `npm start` runs before the server.
 
-Anthropic has no API for the credit or its balance. The dashboard reads the organization's
-costs since the last reset from `GET https://api.anthropic.com/v1/organizations/analytics/cost`
-(beta), so what is left is an estimate. It covers all of the organization's API use,
-including any beyond the credit. Costs that Anthropic reports as Claude Code are left out,
-since the credit does not cover them; Anthropic does not document whether that includes the
-Agent SDK, which the credit does cover. The data is usually up to 4 hours behind and can take
-24, so it is read once an hour. After a reset it is read every 15 minutes until the first data
-arrives, and after a failure every five minutes. Refreshing the row does not read it sooner.
-If either the costs or the quota cannot be read, the row still shows the other.
+Anthropic has no API for the credit or its balance. The dashboard reads the
+organization's costs since the last reset from
+`GET https://api.anthropic.com/v1/organizations/analytics/cost` (beta), so what is left is
+an estimate. It covers all of the organization's API use, including any beyond the credit.
+Costs that Anthropic reports as Claude Code or a Claude app, such as Cowork, are left
+out, since the credit does not cover them; Anthropic does not document whether Claude
+Code includes the Agent SDK, which the credit does cover. The row shows the time that
+Anthropic's data is from; some later costs may already be in it. The data is usually up
+to 4 hours behind and can take 24, so it is read once an hour. After a reset it is read
+every 15 minutes until the first data arrives, and after a failure every five minutes.
+Refreshing the row does not read it sooner. If either the costs or the quota cannot be
+read, the row still shows the other.
 
 A Console admin key cannot be made read-only and can manage the organization, so give it an
 expiration and protect it. It is never sent to the browser or passed to the commands the

@@ -24,7 +24,7 @@ test("the server reads API spend and credit with admin keys from .env, without p
   await writeFile(binary, `#!/bin/sh\nenv | cut -d= -f1 > '${seen}.tmp' && mv '${seen}.tmp' '${seen}'\nprintf '{"daily":[]}\\n'\n`);
   await chmod(binary, 0o700);
   // Answers for OpenAI and Anthropic costs, and only to the right key. Claude's quota is rate limited for a day. The
-  // file moves the server's clock on, and the Claude costs with it.
+  // file moves the server's clock on, and the Claude costs with it. Those take a moment, and note when they answered.
   const hours = join(root, "hours");
   const costReads = join(root, "cost-reads");
   await writeFile(hours, "0");
@@ -34,7 +34,7 @@ test("the server reads API spend and credit with admin keys from .env, without p
   globalThis.fetch = async (input, init) => String(input).startsWith("https://api.openai.com/v1/organization/costs") && new Headers(init?.headers).get("authorization") === "Bearer sk-admin-SECRET"
     ? Response.json({ data: [{ start_time: Math.floor(Date.now() / 86400000) * 86400, results: [{ amount: { value: 4, currency: "usd" } }] }], has_more: false })
     : String(input).startsWith("https://api.anthropic.com/api/oauth/usage") ? new Response(null, { status: 429, headers: { "retry-after": "86400" } })
-    : String(input).startsWith("https://api.anthropic.com/v1/organizations/analytics/cost") && (appendFileSync(${JSON.stringify(costReads)}, "x"), true) && new Headers(init?.headers).get("x-api-key") === "sk-ant-admin01-SECRET"
+    : String(input).startsWith("https://api.anthropic.com/v1/organizations/analytics/cost") && (appendFileSync(${JSON.stringify(costReads)}, "read\\n"), await new Promise((resolve) => setTimeout(resolve, 200)), appendFileSync(${JSON.stringify(costReads)}, realNow() + "\\n"), true) && new Headers(init?.headers).get("x-api-key") === "sk-ant-admin01-SECRET"
     ? Response.json({ data: new URL(String(input)).searchParams.has("time_bucket_width") ? [] : [{ group: { product: "messages_api" }, cost: { amount: String(2340 + hours() * 100), currency: "USD" } }], has_more: false, next_page: null, data_refreshed_at: new Date(Date.now()).toISOString() }) : new Response(null, { status: 404 });`;
   const child = spawn(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(mock)}`, fileURLToPath(new URL("../server.js", import.meta.url))], {
     env: { PATH: process.env.PATH, HOME: home, HOST: "127.0.0.1", PORT: String(port), CONFIG_PATH: join(root, "config.json"), USAGE_DATA_DIR: join(root, "usage"),
@@ -61,6 +61,12 @@ test("the server reads API spend and credit with admin keys from .env, without p
     assert.equal(await readFile(costReads, "utf8"), reads);
     assert.deepEqual(await claude("dashboard"), ["rate_limit", 25.4]);
     assert.notEqual(await readFile(costReads, "utf8"), reads);
+    // Every response's clock is from after the costs answered, so a reset in between is not missed.
+    for (const [index, path] of ["dashboard", "quotas", "widget-summary"].entries()) {
+      await writeFile(hours, String(4 + index * 2));
+      const { serverNow } = await (await fetch(`http://127.0.0.1:${port}/api/v1/${path}`)).json() as { serverNow: string };
+      assert.ok(Date.parse(serverNow) >= Number((await readFile(costReads, "utf8")).trim().split("\n").at(-1)), path);
+    }
     assert.doesNotMatch(quotas, /SECRET/);
     const names = (await until(() => readFile(seen, "utf8"))).split("\n").filter((name) => /^(?:CODEX|CLAUDE)_/.test(name)).sort();
     assert.deepEqual(names, ["CLAUDE_API_CREDIT_RESETS_AT", "CLAUDE_OAUTH_TOKEN", "CODEX_API_MONTHLY_BUDGET_USD"], "the rest of .env is passed on");

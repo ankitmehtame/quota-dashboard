@@ -964,6 +964,7 @@ async function liveQuotaCredit(id: string, quota: ProviderResult): Promise<Provi
   return { ...withLiveResetCredits(quota, Date.now()), ...(apiCredit ? { apiCredit } : {}) };
 }
 
+/** Waits for the credit, so a response takes its `serverNow` after this: a reset may have passed meanwhile. */
 async function liveQuotaCredits<T extends Record<string, ProviderResult>>(quotas: T): Promise<T> {
   return Object.fromEntries(await Promise.all(Object.entries(quotas).map(async ([id, quota]) => [id, await liveQuotaCredit(id, quota)]))) as T;
 }
@@ -989,7 +990,7 @@ async function dashboard(url: URL, config: AppConfig, revisions: { usage: number
   if (revision === quotaRevision && revisions.cursor === cursorUsageStore.revision && revisions.usage === usageStore.revision && wakeRevision === remoteWakeRevision && quotaEntries.every(([id, quota]) => quotaCache.isCurrent(id, quota))) {
     dashboardCache.set(cacheKey, { expiresAt, fetchedAt: value.serverNow, value });
   }
-  return { ...value, quotas: await liveQuotaCredits(quotas), cache: { fetchedAt: value.serverNow, expiresAt: new Date(expiresAt).toISOString() } };
+  return { ...value, quotas: await liveQuotaCredits(quotas), serverNow: new Date().toISOString(), cache: { fetchedAt: value.serverNow, expiresAt: new Date(expiresAt).toISOString() } };
 }
 
 function json(response: import("node:http").ServerResponse, status: number, body: unknown): void {
@@ -1575,12 +1576,12 @@ async function handleApi(request: import("node:http").IncomingMessage, response:
   if (request.method === "GET" && url.pathname === "/api/v1/quotas") {
     const enabled = config.providerOrder.filter((id) => config.providers[id].enabled);
     const entries = await Promise.all(enabled.map(async (id) => [id, await getQuota(id, url.searchParams.get("refresh") === "1")]));
-    return json(response, 200, { version: buildInfo.version, apiVersion: 1, serverNow: new Date().toISOString(), quotas: await liveQuotaCredits(Object.fromEntries(entries)) });
+    return json(response, 200, { version: buildInfo.version, apiVersion: 1, quotas: await liveQuotaCredits(Object.fromEntries(entries)), serverNow: new Date().toISOString() });
   }
   if (request.method === "GET" && url.pathname === "/api/v1/widget-summary") {
     const enabled = config.providerOrder.filter((id) => config.providers[id].enabled);
     const entries = await Promise.all(enabled.map(async (id) => [id, await getQuota(id)]));
-    return json(response, 200, { version: buildInfo.version, apiVersion: 1, serverNow: new Date().toISOString(), providers: await liveQuotaCredits(Object.fromEntries(entries)) });
+    return json(response, 200, { version: buildInfo.version, apiVersion: 1, providers: await liveQuotaCredits(Object.fromEntries(entries)), serverNow: new Date().toISOString() });
   }
   const quotaRefreshMatch = url.pathname.match(/^\/api\/v1\/quotas\/([^/]+)\/refresh$/);
   if (request.method === "POST" && quotaRefreshMatch) {

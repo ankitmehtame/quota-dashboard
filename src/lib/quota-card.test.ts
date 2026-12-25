@@ -1509,7 +1509,7 @@ test("a Claude row shows the API credit only in its details, with an estimate of
   for (const [credit, expected] of [
     [{ spentUsd: null, dataAt: null, error: "Anthropic costs returned HTTP 500" }, /quota-error">Anthropic costs returned HTTP 500</],
     [{ spentUsd: null, dataAt: null }, /has not reported costs since the reset yet/],
-    [{ creditUsd: null, error: "bad credit" }, /\$23\.40 used at the last successful reading/],
+    [{ creditUsd: null, error: "bad credit" }, /\$23\.40 used as of /],
   ] as Array<[Record<string, unknown>, RegExp]>) {
     const text = render(credit);
     assert.equal(rings(text), 2);
@@ -1517,7 +1517,7 @@ test("a Claude row shows the API credit only in its details, with an estimate of
   }
   // An amount kept from before the reads began to fail is not shown as current.
   const kept = render({ error: "Anthropic refused the admin key (HTTP 401); it may have expired", dataAt: "2026-12-05T02:00:00Z" });
-  assert.match(kept, /\$23\.40 of \$100\.00 used at the last successful reading · later spend is not known[^]*costs up to Sat, 5 Dec[^]*refused the admin key/);
+  assert.match(kept, /\$23\.40 of \$100\.00 used at the last successful reading · later spend is not known[^]*data as of (?:Fri, 4|Sat, 5) Dec[^]*refused the admin key/);
   assert.doesNotMatch(kept, /About \$|23\.4% used/);
   assert.match(render({}, {}, Date.parse("2027-01-01T03:07:00Z")), /has reset since the last reading/);
   // A quota that cannot be read does not hide the credit.

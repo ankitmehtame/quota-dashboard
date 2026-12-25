@@ -45,13 +45,14 @@ function mockCosts(answer: (url: URL) => unknown): URL[] {
 }
 const byMinute = (url: URL) => url.searchParams.get("time_bucket_width") === "1m";
 
-test("the spend adds up cents since the exact minute of the last reset, across pages and without Claude Code", async (t) => {
+test("the spend adds up cents since the exact minute of the last reset, across pages and without what the credit does not cover", async (t) => {
   t.after(() => mock.restoreAll());
   const claudeCode = { group: { product: "claude_code" }, cost: { amount: "9900.000000", currency: "USD" } };
+  const cowork = { group: { product: "cowork" }, cost: { amount: "700", currency: "USD" } };
   const unattributed = { group: { product: null }, cost: { amount: "790.000000", currency: "USD" } };
   // The older range is served from an older export, which still covers all of it.
   const urls = mockCosts((url) => byMinute(url) ? costs(["1000.000000"], { data_refreshed_at: "2026-12-24T09:05:22Z" })
-    : url.searchParams.get("page") ? { ...costs([]), data: [unattributed, claudeCode] } : costs(["1211.000000", "1999.000000"], { has_more: true, next_page: "page-2" }));
+    : url.searchParams.get("page") ? { ...costs([]), data: [unattributed, claudeCode, cowork] } : costs(["1211.000000", "1999.000000"], { has_more: true, next_page: "page-2" }));
   const credit = await fetchApiCredit(config, now);
   assert.deepEqual(credit, { creditUsd: 100, spentUsd: 50, periodStart: "2026-12-01T03:07:00.000Z", resetsAt: "2027-01-01T03:07:00.000Z",
     dataAt: "2026-12-25T02:57:08.000Z", fetchedAt: "2026-12-25T04:30:00.000Z", error: null });
@@ -72,11 +73,23 @@ test("the ranges never start before the reset, and a request has no empty range"
   assert.deepEqual(ranges("2026-12-01T03:00:00Z", "2026-12-01T05:30:00Z"), [["03:00", "05:00", false]]);
 });
 
-test("the total stops where the data does, when only the older range is incomplete", async (t) => {
+test("the total stops where the data does, when a range is incomplete or has no data yet", async (t) => {
   t.after(() => mock.restoreAll());
   mockCosts((url) => byMinute(url) ? costs(["100"], { data_refreshed_at: "2026-12-01T03:30:00Z" }) : costs(["8000"], { data_refreshed_at: "2026-12-01T06:00:00Z" }));
   const { spentUsd, dataAt } = await fetchApiCredit(config, Date.parse("2026-12-01T07:00:00Z"));
   assert.deepEqual([spentUsd, dataAt], [1, "2026-12-01T03:30:00.000Z"]);
+  mock.restoreAll();
+  mockCosts((url) => byMinute(url) ? costs(["100"], { data_refreshed_at: "2026-12-01T04:05:00Z" }) : costs(["500"], { data_refreshed_at: "2026-12-01T03:55:00Z" }));
+  const later = await fetchApiCredit(config, Date.parse("2026-12-01T07:00:00Z"));
+  assert.deepEqual([later.spentUsd, later.dataAt], [1, "2026-12-01T04:00:00.000Z"]);
+});
+
+test("pages from different exports are as recent as the older one", async (t) => {
+  t.after(() => mock.restoreAll());
+  mockCosts((url) => byMinute(url) || url.searchParams.get("page") ? costs(["100"], { data_refreshed_at: "2026-12-25T03:00:00Z" })
+    : costs(["100"], { data_refreshed_at: "2026-12-25T01:00:00Z", has_more: true, next_page: "page-2" }));
+  const { spentUsd, dataAt } = await fetchApiCredit(config, now);
+  assert.deepEqual([spentUsd, dataAt], [3, "2026-12-25T01:00:00.000Z"]);
 });
 
 test("data that ends in the minute of a reset with seconds is not data for the new period", async (t) => {
@@ -181,4 +194,7 @@ test("an invalid credit amount shows the spend with its error, and is not a fail
   assert.deepEqual([credit?.spentUsd, credit?.creditUsd, credit?.error], [5, null, "CLAUDE_API_MONTHLY_CREDIT_USD must be an amount above 0"]);
   clock.minutes(59); await read();
   assert.equal(calls(), 2);
+  clock.respond = () => new Response(null, { status: 500 });
+  clock.minutes(1);
+  assert.equal((await read())?.error, "Anthropic costs returned HTTP 500 · CLAUDE_API_MONTHLY_CREDIT_USD must be an amount above 0");
 });

@@ -59,8 +59,12 @@ class CostError extends Error {}
 type JsonObject = Record<string, unknown>;
 const object = (value: unknown): JsonObject => value && typeof value === "object" && !Array.isArray(value) ? value as JsonObject : {};
 
-/** One page of costs by product, which arrive as decimal strings in cents. Claude Code is left out, since the credit does
- * not cover it. A cost that cannot be read fails the page, since skipping it would understate the spend. */
+/** What the credit does not cover: Claude Code and the Claude apps. Anything else counts, also a row without a product,
+ * such as code execution, so that a product added later cannot hide spend. */
+const NOT_COVERED = new Set<unknown>(["claude_code", "cc_security_autopatch", "chat", "chat_cowork_unified", "cowork", "claude_design", "claude_in_chrome", "claude_meetings", "claude_tag", "office_agent", "science"]);
+
+/** One page of costs by product, which arrive as decimal strings in cents. Products the credit does not cover are left
+ * out. A cost that cannot be read fails the page, since skipping it would understate the spend. */
 export function parseCreditCostPage(payload: unknown): { cents: number; refreshedAt: number | null; nextPage: string | null } | null {
   const page = object(payload);
   if (!Array.isArray(page.data)) return null;
@@ -70,7 +74,7 @@ export function parseCreditCostPage(payload: unknown): { cents: number; refreshe
     const { amount, currency } = object(row.cost);
     const cost = typeof amount === "string" && amount.trim() ? Number(amount) : NaN;
     if (!Number.isFinite(cost) || currency !== "USD") return null;
-    if (object(row.group).product !== "claude_code") cents += cost;
+    if (!NOT_COVERED.has(object(row.group).product)) cents += cost;
   }
   const refreshedAt = page.data_refreshed_at === null ? null : typeof page.data_refreshed_at === "string" ? Date.parse(page.data_refreshed_at) : NaN;
   if (Number.isNaN(refreshedAt)) return null;
@@ -93,7 +97,8 @@ export function creditCostRanges(start: number, now: number): CostRange[] {
 /** A range's costs and where their data ends, which is null when none of it has arrived. */
 async function fetchCosts(adminKey: string, range: CostRange, signal: AbortSignal): Promise<{ cents: number; dataEnd: number | null }> {
   let cents = 0;
-  let refreshedAt: number | null = null;
+  // The earliest of its pages, since a newer export can arrive between them.
+  let refreshedAt = Infinity;
   let page: string | null = null;
   const seen = new Set<string>();
   do {
@@ -109,14 +114,14 @@ async function fetchCosts(adminKey: string, range: CostRange, signal: AbortSigna
     const parsed = parseCreditCostPage(await response.json().catch((error: unknown) => { if (error instanceof SyntaxError) return null; throw error; }));
     if (!parsed || (parsed.nextPage && seen.has(parsed.nextPage))) throw new CostError("Anthropic costs response was not valid");
     cents += parsed.cents;
-    refreshedAt = parsed.refreshedAt;
+    refreshedAt = Math.min(refreshedAt, parsed.refreshedAt ?? -Infinity);
     page = parsed.nextPage;
     if (page) seen.add(page);
   } while (page);
-  return { cents, dataEnd: refreshedAt === null || refreshedAt <= range.from ? null : Math.min(refreshedAt, range.to) };
+  return { cents, dataEnd: refreshedAt <= range.from ? null : Math.min(refreshedAt, range.to) };
 }
 
-/** What the key's organization spent since the credit's last reset, apart from Claude Code. Anthropic reports neither the
+/** What the key's organization spent since the credit's last reset on what it covers. Anthropic reports neither the
  * credit nor its balance, so both the amount and the reset come from the settings. The error is about reading the costs
  * or the reset setting; an invalid credit amount is the reader's to report. */
 export async function fetchApiCredit(config: ApiCreditConfig, now = Date.now()): Promise<ApiCredit> {
@@ -133,8 +138,10 @@ export async function fetchApiCredit(config: ApiCreditConfig, now = Date.now()):
     // Each range can be served from its own export, so the total stops at the first range whose data does not fill it.
     let { cents, dataEnd } = costs[0];
     for (let index = 1; index < costs.length && dataEnd === ranges[index - 1].to; index++) {
-      cents += costs[index].cents;
-      dataEnd = costs[index].dataEnd ?? dataEnd;
+      const next = costs[index];
+      if (next.dataEnd === null) break;
+      cents += next.cents;
+      dataEnd = next.dataEnd;
     }
     // 12 significant digits, so a float error does not read as just under the credit.
     return { ...period, spentUsd: Number((cents / 100).toPrecision(12)), dataAt: new Date(dataEnd).toISOString() };
@@ -156,7 +163,7 @@ export function createApiCreditReader(resolve: () => ApiCreditConfig | null = ()
       const kept = last?.value;
       const value = read.error && kept && kept.periodStart === read.periodStart ? { ...read, spentUsd: kept.spentUsd, dataAt: kept.dataAt, fetchedAt: kept.fetchedAt } : read;
       const next = now() + (read.error ? RETRY_INTERVAL_MS : read.spentUsd === null ? WAITING_INTERVAL_MS : READ_INTERVAL_MS);
-      last = { value: { ...value, error: value.error ?? (config.creditUsd === null ? CREDIT_ERROR : null) }, until: read.resetsAt ? Math.min(next, Date.parse(read.resetsAt)) : next };
+      last = { value: { ...value, error: [value.error, config.creditUsd === null ? CREDIT_ERROR : null].filter(Boolean).join(" · ") || null }, until: read.resetsAt ? Math.min(next, Date.parse(read.resetsAt)) : next };
       return last.value;
     }).finally(() => { pending = undefined; });
   };
