@@ -1,4 +1,4 @@
-type QuotaWindow = { name?: string; usedPercent?: number | null; usedValue?: number | null; limitValue?: number | null; requestCount?: number | null; windowStart?: string | null; windowEnd?: string | null; unit?: string | null; resetAt?: string | null; windowSeconds?: number | null; valueLabel?: string | null; balanceLabel?: string | null; spentLabel?: string | null; group?: string; isBudget?: true };
+type QuotaWindow = { name?: string; usedPercent?: number | null; usedValue?: number | null; limitValue?: number | null; requestCount?: number | null; windowStart?: string | null; windowEnd?: string | null; unit?: string | null; resetAt?: string | null; windowSeconds?: number | null; valueLabel?: string | null; balanceLabel?: string | null; spentLabel?: string | null; group?: string; limitName?: "budget" | "credit" };
 type Provider = { id: string; name: string; shortName: string; accent: string; description: string; enabled: boolean; configured: boolean; status: string };
 type OpenRouterKeyResult = { id: string; label: string; configured: boolean; status: string; error: string | null; fetchedAt: string; windows: QuotaWindow[]; accountBalanceUsd?: number; creditAccount?: true; duplicateOf?: string; byokWindows?: QuotaWindow[]; effectiveBudget?: { scope: string; limitUsd: number; remainingUsd: number | null }; spendingLimit?: { limitUsd: number; remainingUsd: number | null; reset: "daily" | "weekly" | "monthly" | "unknown" | null; includesByok: boolean | null } };
 type ApiSpend = { budgetUsd: number | null; monthUsd: number | null; pastYearUsd: number | null; fetchedAt: string; error: string | null };
@@ -1239,28 +1239,28 @@ type BalanceProjection = { balance: number; pooled: number; runsOut: number | nu
  * before the reset an ahead window reaches its limit, or how many points an under-paced one leaves unused. An on-pace
  * window gets no line. A projected time that has passed by `now`, as one from an old snapshot can, is told in the past.
  * OpenRouter's month gives its cell's run-out instead, so the two always agree, and no projection at all while the
- * month is too young for the cell to project. `limit` names what the share is of: a budget stops nothing, so it is not
- * called a limit. */
-function quotaPaceProjection(pace: QuotaPace, used: number, elapsed: number, position: number, start: number, end: number, now: number, balance: BalanceProjection | undefined, limit: "limit" | "budget"): string {
+ * month is too young for the cell to project. `limit` names what the share is of: a budget or an included credit stops
+ * nothing, so neither is called a limit. */
+function quotaPaceProjection(pace: QuotaPace, used: number, elapsed: number, position: number, start: number, end: number, now: number, balance: BalanceProjection | undefined, limit: "limit" | "budget" | "credit"): string {
   // A used-up balance is a reading, not a projection, so it is said however young the month.
   if (balance && balance.balance <= 0) return "Balance used up at the snapshot";
   if (pace === "on" || (balance && !balance.projects)) return "";
   if (pace === "under") return elapsed > 0 ? `~${Math.round(100 - (used / elapsed) * 100)} points unused at the reset` : "";
-  if (!balance && used >= 100) return `${limit === "budget" ? "Budget" : "Limit"} reached at the snapshot`;
+  if (!balance && used >= 100) return limit === "credit" ? "Credit used up at the snapshot" : `${limit === "budget" ? "Budget" : "Limit"} reached at the snapshot`;
   const time = balance ? balance.runsOut : start + (end - start) * (position / 100) * (100 / used);
   if (time === null) return "";
   // A run-out in the reset's last half-minute still reads as before it, not "~0m before".
   const when = `~${compactDuration(Math.max(end - time, 60_000))} before the reset (~${formatDateTime(time, now)})`;
-  if (time <= now) return `${balance ? "Balance ran out" : `Reached the ${limit}`} ${when}, at the snapshot's pace`;
-  return `${balance ? "Balance runs out" : `Reaches the ${limit}`} ${when}`;
+  if (time <= now) return `${balance ? "Balance ran out" : limit === "credit" ? "Used up the credit" : `Reached the ${limit}`} ${when}, at the snapshot's pace`;
+  return `${balance ? "Balance runs out" : limit === "credit" ? "Uses up the credit" : `Reaches the ${limit}`} ${when}`;
 }
 
 /** A small pill showing a window's pace, orange when ahead and green otherwise: at the start of a ring's second line,
- * before a bar cell's value, or leading a detail line's pacing row. Hovering, focusing or tapping it shows what the pace
- * means, the readings it comes from, where the window is heading and when it ends. `title` names the window, so the
- * pills in one row have different names. A bar's pill has ids of its own, as an expanded row shows a window's ring and
- * bar at once. `balance` marks OpenRouter's month (see quotaPaceProjection): a run-out before the reset makes it ahead
- * of pace. */
+ * before a bar cell's value, before the API credit under Claude's name, or leading a detail line's pacing row.
+ * Hovering, focusing or tapping it shows what the pace means, the readings it comes from, where the window is heading
+ * and when it ends. `title` names the window, so the pills in one row have different names. A bar's pill has ids of its
+ * own, as an expanded row shows a window's ring and bar at once. `balance` marks OpenRouter's month (see
+ * quotaPaceProjection): a run-out before the reset makes it ahead of pace. */
 function quotaPacePill(percent: number, window: QuotaWindow, now: number, refreshedAt: string | undefined, id: string, title: string, balance?: BalanceProjection, meter: "ring" | "bar" = "ring"): string {
   // A window that has reset since the reading shows no pace, as its ring shows no tick.
   const reset = upcomingReset(window, now);
@@ -1289,7 +1289,7 @@ function quotaPacePill(percent: number, window: QuotaWindow, now: number, refres
     : balance!.runsOut! <= now ? "At the snapshot's rate the balance ran out before the reset" : "At this rate the balance runs out before the reset";
   // quotaNowPosition found the window's start and reset, so its span is known.
   const span = quotaWindowSpan(window)!;
-  const projection = quotaPaceProjection(pace, used, elapsed, position, span.start, span.end, now, balance, window.isBudget ? "budget" : "limit");
+  const projection = quotaPaceProjection(pace, used, elapsed, position, span.start, span.end, now, balance, window.limitName ?? "limit");
   const tipId = quotaTipId(meter === "bar" ? "bar-pace" : "pace", id);
   const icon = `<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${PACE_ICON_PATHS[pace]}</svg>`;
   const snapshot = refreshedAt ? `<span>Snapshot: ${escapeHtml(formatDateTime(refreshedAt, now))}</span>` : "";
@@ -1653,7 +1653,7 @@ function quotaRefreshButton(key: string, id: string, provider: Provider, status:
 function apiSpendWindow(spend: ApiSpend, now: number): (QuotaWindow & { usedPercent: number }) | null {
   const period = utcPeriod("monthly", now);
   if (spend.monthUsd === null || spend.budgetUsd === null || Date.parse(spend.fetchedAt) < period.start) return null;
-  return { name: "API spend", isBudget: true, usedPercent: Math.max(0, spend.monthUsd / spend.budgetUsd) * 100, valueLabel: apiSpendSentence(spend.monthUsd, spend.budgetUsd),
+  return { name: "API spend", limitName: "budget", usedPercent: Math.max(0, spend.monthUsd / spend.budgetUsd) * 100, valueLabel: apiSpendSentence(spend.monthUsd, spend.budgetUsd),
     windowStart: new Date(period.start).toISOString(), resetAt: new Date(period.end).toISOString(), windowSeconds: (period.end - period.start) / 1000 };
 }
 
@@ -1695,7 +1695,7 @@ function apiCreditExpired(credit: ApiCredit, now: number): boolean {
  * the last read failed: its amounts are then older ones, which must not look current. */
 function apiCreditWindow(credit: ApiCredit, now: number): (QuotaWindow & { usedPercent: number }) | null {
   if (credit.error !== null || credit.spentUsd === null || credit.creditUsd === null || credit.periodStart === null || credit.resetsAt === null || apiCreditExpired(credit, now)) return null;
-  return { name: "API credit", usedPercent: Math.max(0, credit.spentUsd / credit.creditUsd) * 100, valueLabel: `${remainingMoney(credit.spentUsd)} of ${remainingMoney(credit.creditUsd)} used`,
+  return { name: "API credit", limitName: "credit", usedPercent: Math.max(0, credit.spentUsd / credit.creditUsd) * 100, valueLabel: `${remainingMoney(credit.spentUsd)} of ${remainingMoney(credit.creditUsd)} used`,
     windowStart: credit.periodStart, resetAt: credit.resetsAt, windowSeconds: (Date.parse(credit.resetsAt) - Date.parse(credit.periodStart)) / 1000 };
 }
 
@@ -1705,8 +1705,8 @@ function apiCreditLeft(credit: ApiCredit): string {
   return remainingMoney(Math.max(0, Math.round((credit.creditUsd! - credit.spentUsd!) * 1e6) / 1e6));
 }
 
-/** The Claude API credit in an expanded row. The collapsed row has only what is left, under the name, since its columns are taken by the plan's windows.
- * Its pace is measured at `dataAt`. The total can include some costs from after that, but only hours of a month's window. */
+/** The Claude API credit in an expanded row. The collapsed row has only its pace and what is left, under the name, since its columns are taken by the plan's windows.
+ * Its pace is measured at `dataAt`. The total can include some costs from after that, which can overstate the pace, mostly just after a reset. */
 function apiCreditDetails(credit: ApiCredit, now: number, rowKey: string): string {
   const window = apiCreditWindow(credit, now);
   const line = (text: string) => `<div class="quota-foot"><span>${escapeHtml(text)}</span></div>`;

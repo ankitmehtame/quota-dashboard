@@ -1517,8 +1517,20 @@ test("a Claude row shows what is left of the API credit under its name, and the 
   assert.deepEqual(notePill.exec(summaryOf(html))?.slice(1), ["under", "Under pace"]);
   assert.deepEqual(notePill.exec(summaryOf(render({ spentUsd: 77.4 })))?.slice(1), ["on", "On pace"]);
   assert.deepEqual(notePill.exec(summaryOf(render({ spentUsd: 95 })))?.slice(1), ["ahead", "Ahead of pace"]);
-  // Ten days in: 34% used is on pace then, though it would be under pace by now.
-  assert.equal(notePill.exec(summaryOf(render({ spentUsd: 34, dataAt: "2026-12-11T03:07:00Z" })))?.[1], "on");
+  // Ten days in: 34% used is on pace then, though it would be under pace by the read or now.
+  const older = render({ spentUsd: 34, dataAt: "2026-12-11T03:07:00Z" });
+  assert.equal(notePill.exec(summaryOf(older))?.[1], "on");
+  assert.match(older, /class="quota-pace is-on"[^>]*data-focus-key="bar-pace:claude:detail:api-credit"/);
+  // Spend can go past the credit, so neither pill calls it a limit.
+  for (const [credit, line] of [
+    [{ spentUsd: 95 }, /<span>Uses up the credit ~/g],
+    [{ spentUsd: 130 }, /<span>Credit used up at the snapshot<\/span>/g],
+    [{ spentUsd: 90, dataAt: "2026-12-11T03:07:00Z" }, /<span>Used up the credit ~[^<]*at the snapshot's pace<\/span>/g],
+  ] as Array<[Record<string, unknown>, RegExp]>) {
+    const text = render(credit);
+    assert.equal(text.match(line)?.length, 2);
+    assert.doesNotMatch(text, /the limit|Limit reached/);
+  }
   const ids = [...html.matchAll(/ id="([^"]+)"/g)].map((match) => match[1]);
   assert.equal(new Set(ids).size, ids.length);
   assert.match(html, /About \$76\.60 left · unused credit does not roll over/);

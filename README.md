@@ -142,7 +142,8 @@ reading:
 
 The Claude API credit has the same pill beside the amount under Claude's name and in its details.
 Its pace is measured at the time Anthropic's data is from. The total can include some costs from
-after that, which makes little difference over a month.
+after that, so the pace can read too high, mostly in the first days after a reset. Spending can go
+past the credit, so the pill says when the credit is used up instead of when a limit is reached.
 
 OpenRouter's monthly spend counts as ahead of pace whenever the account balance is projected to run out before the
 month ends, and its pill gives that run-out, as the cell's "out ~" date does. In the first three days of a month the
