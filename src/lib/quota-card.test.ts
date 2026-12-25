@@ -1499,20 +1499,40 @@ test("a Claude row shows what is left of the API credit under its name, and the 
   const html = render({});
   assert.equal(rings(html), 2);
   assert.doesNotMatch(summaryOf(html), /quota-window-name">API credit|\$23\.40/);
-  const note = (text: string) => summaryOf(text).match(/class="quota-row-note[^"]*"(?: title="([^"]*)")?>([^<]*)</)?.slice(1);
+  const note = (text: string) => summaryOf(text).match(/class="quota-row-note is-wrapping[^]*?<span title="([^"]*)">([^<]*)</)?.slice(1);
   assert.deepEqual(note(html), ["About $76.60 of the $100.00 monthly API credit left", "$76.60 API credit"]);
   assert.equal(note(render({ spentUsd: 130 }))?.[1], "$0.00 API credit");
   assert.equal(note(render({ creditUsd: 200, spentUsd: 199.99 }))?.[1], "$0.01 API credit");
-  assert.match(summaryOf(render({ spentUsd: 99.995 })), /quota-row-note[^>]*><\$0\.01 API credit</);
+  assert.match(summaryOf(render({ spentUsd: 99.995 })), /quota-row-note[^]*?<span title="[^"]*"><\$0\.01 API credit</);
   // The name column is too narrow for the line on a mid-width page, so it wraps where other notes are cut.
-  assert.match(summaryOf(html), /class="quota-row-note is-wrapping"/);
+  assert.match(summaryOf(html), /class="quota-row-note is-wrapping has-pace" title=""/);
   assert.match(readFileSync(new URL("../public/styles.css", import.meta.url), "utf8"), /\.quota-row-note\.is-wrapping \{ white-space: normal; \}/);
   assert.match(html, /quota-window-name">API credit<[^]*23\.4% used[^]*\$23\.40 of \$100\.00 used/);
   assert.match(html, /costs reported as Claude Code or a Claude app are not included/);
-  // Some costs can be from after the data's time, so the credit has no pace. The plan's two windows have theirs.
+  // The pace is set against the data's time, not the read's or now, in the details and under the name alike.
   const credit = html.slice(html.indexOf('quota-window-name">API credit<'));
   assert.match(credit, /% of window elapsed/);
-  assert.doesNotMatch(credit, /class="quota-pace |has-pace|Reaches the limit/);
+  assert.match(credit, /class="quota-pacing has-pace"><button class="quota-pace is-under"/);
+  const notePill = /quota-row-note is-wrapping has-pace" title=""><button class="quota-pace is-(\w+)"[^>]*data-focus-key="bar-pace:claude:api-credit" aria-label="API credit: ([^"]+)"/;
+  assert.deepEqual(notePill.exec(summaryOf(html))?.slice(1), ["under", "Under pace"]);
+  assert.deepEqual(notePill.exec(summaryOf(render({ spentUsd: 77.4 })))?.slice(1), ["on", "On pace"]);
+  assert.deepEqual(notePill.exec(summaryOf(render({ spentUsd: 95 })))?.slice(1), ["ahead", "Ahead of pace"]);
+  // Ten days in: 34% used is on pace then, though it would be under pace by the read or now.
+  const older = render({ spentUsd: 34, dataAt: "2026-12-11T03:07:00Z" });
+  assert.equal(notePill.exec(summaryOf(older))?.[1], "on");
+  assert.match(older, /class="quota-pace is-on"[^>]*data-focus-key="bar-pace:claude:detail:api-credit"/);
+  // Spend can go past the credit, so neither pill calls it a limit.
+  for (const [credit, line] of [
+    [{ spentUsd: 95 }, /<span>Uses up the credit ~/g],
+    [{ spentUsd: 130 }, /<span>Credit used up at the snapshot<\/span>/g],
+    [{ spentUsd: 90, dataAt: "2026-12-11T03:07:00Z" }, /<span>Used up the credit ~[^<]*at the snapshot's pace<\/span>/g],
+  ] as Array<[Record<string, unknown>, RegExp]>) {
+    const text = render(credit);
+    assert.equal(text.match(line)?.length, 2);
+    assert.doesNotMatch(text, /the limit|Limit reached/);
+  }
+  const ids = [...html.matchAll(/ id="([^"]+)"/g)].map((match) => match[1]);
+  assert.equal(new Set(ids).size, ids.length);
   assert.match(html, /About \$76\.60 left · unused credit does not roll over/);
   assert.match(html, /href="https:\/\/platform\.claude\.com\/spending\/billing" target="_blank" rel="noopener noreferrer"/);
   assert.match(render({ spentUsd: 0 }), /\$0\.00 of \$100\.00 used/);
