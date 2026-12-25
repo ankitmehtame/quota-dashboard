@@ -59,8 +59,9 @@ class CostError extends Error {}
 type JsonObject = Record<string, unknown>;
 const object = (value: unknown): JsonObject => value && typeof value === "object" && !Array.isArray(value) ? value as JsonObject : {};
 
-/** What the credit does not cover: Claude Code and the Claude apps. Anything else counts, also a row without a product,
- * such as code execution, so that a product added later cannot hide spend. */
+/** What the credit does not cover: Claude Code and the Claude apps. Anything else counts, so that a product added
+ * later cannot hide spend. So does a row without a product: that is code execution, or recent use whose product may come
+ * with a later refresh, and each read adds up the whole period again. */
 const NOT_COVERED = new Set<unknown>(["claude_code", "cc_security_autopatch", "chat", "chat_cowork_unified", "cowork", "claude_design", "claude_in_chrome", "claude_meetings", "claude_tag", "office_agent", "science"]);
 
 /** One page of costs by product, which arrive as decimal strings in cents. Products the credit does not cover are left

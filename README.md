@@ -351,18 +351,19 @@ CLAUDE_API_MONTHLY_CREDIT_USD=100
 Keep the key in `~/.config/quota-dashboard/.env`. A key exported in the shell instead is also
 passed to the build that `npm start` runs before the server.
 
-Anthropic has no API for the credit or its balance. The dashboard reads the
-organization's costs since the last reset from
+Anthropic has no API for the credit or its balance. The dashboard reads the organization's
+costs since the last reset from
 `GET https://api.anthropic.com/v1/organizations/analytics/cost` (beta), so what is left is
 an estimate. It covers all of the organization's API use, including any beyond the credit.
-Costs that Anthropic reports as Claude Code or a Claude app, such as Cowork, are left
-out, since the credit does not cover them; Anthropic does not document whether Claude
-Code includes the Agent SDK, which the credit does cover. The row shows the time that
-Anthropic's data is from; some later costs may already be in it. The data is usually up
-to 4 hours behind and can take 24, so it is read once an hour. After a reset it is read
-every 15 minutes until the first data arrives, and after a failure every five minutes.
-Refreshing the row does not read it sooner. If either the costs or the quota cannot be
-read, the row still shows the other.
+Costs that Anthropic reports as Claude Code or a Claude app, such as Cowork, are left out,
+since the credit does not cover them; Anthropic does not document whether Claude Code
+includes the Agent SDK, which the credit does cover. Costs without a product, such as code
+execution, count. Recent Claude Code use may be among them until Anthropic assigns its
+product, so the total can go down again. The row shows the time that Anthropic's data is
+from; some later costs may already be in it. The data is usually up to 4 hours behind and
+can take 24, so it is read once an hour. After a reset it is read every 15 minutes until the
+first data arrives, and after a failure every five minutes. Refreshing the row does not read
+it sooner. If either the costs or the quota cannot be read, the row still shows the other.
 
 A Console admin key cannot be made read-only and can manage the organization, so give it an
 expiration and protect it. It is never sent to the browser or passed to the commands the
