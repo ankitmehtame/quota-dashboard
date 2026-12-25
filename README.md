@@ -140,8 +140,9 @@ reading:
 - Under pace: about how many points will be left unused at the reset.
 - On pace: no projection.
 
-The Claude API credit has no pace, because its total can include some costs from after the time
-its data is from.
+The Claude API credit has the same pill beside the amount under Claude's name and in its details.
+Its pace is measured at the time Anthropic's data is from. The total can include some costs from
+after that, which makes little difference over a month.
 
 OpenRouter's monthly spend counts as ahead of pace whenever the account balance is projected to run out before the
 month ends, and its pill gives that run-out, as the cell's "out ~" date does. In the first three days of a month the

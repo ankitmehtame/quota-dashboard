@@ -1562,14 +1562,14 @@ function openRouterSummaryCells(quota: Quota, now: number, refreshedAt: string |
 }
 
 /** The details line for one window: name, reading and reset, then pacing and any provider breakdown. */
-function quotaDetailWindow(window: QuotaWindow, now: number, refreshedAt: string | undefined, noteMissingReset: boolean, meterId: string, paced = true): string {
+function quotaDetailWindow(window: QuotaWindow, now: number, refreshedAt: string | undefined, noteMissingReset: boolean, meterId: string): string {
   const percent = window.usedPercent;
   const reset = upcomingReset(window, now);
   const nowPosition = quotaNowPosition(window, now);
   const reading = percent == null ? escapeHtml(window.valueLabel || "Not available") : `${formatUsedPercent(percent)}% used`;
   const resetLabel = reset ? `<span class="quota-reset-label">Resets ${escapeHtml(formatTimeLeft(reset, now))}</span>`
     : noteMissingReset && !window.resetAt ? `<span class="quota-reset-label">Reset not reported</span>` : "";
-  const pill = percent == null || !paced ? "" : quotaPacePill(percent, window, now, refreshedAt, meterId, window.name || "Usage", undefined, "bar");
+  const pill = percent == null ? "" : quotaPacePill(percent, window, now, refreshedAt, meterId, window.name || "Usage", undefined, "bar");
   const pacing = nowPosition === null || percent == null ? "" : `<div class="quota-pacing${pill ? " has-pace" : ""}">${pill}<span>${formatUsedPercent(percent)}% used</span><span>${formatPercent(elapsedTenths(nowPosition))}% of window elapsed</span></div>`;
   const formattedLimit = window.unit === "USD" && window.limitValue != null ? money(window.limitValue) : quotaValue(window.limitValue, window.unit);
   const requests = window.requestCount == null ? "" : `${window.requestCount.toLocaleString("en-US")} ${window.requestCount === 1 ? "request" : "requests"}`;
@@ -1706,11 +1706,11 @@ function apiCreditLeft(credit: ApiCredit): string {
 }
 
 /** The Claude API credit in an expanded row. The collapsed row has only what is left, under the name, since its columns are taken by the plan's windows.
- * It has no pace: the total can include some costs from after `dataAt`, so there is no one time to set it against. */
+ * Its pace is measured at `dataAt`. The total can include some costs from after that, but only hours of a month's window. */
 function apiCreditDetails(credit: ApiCredit, now: number, rowKey: string): string {
   const window = apiCreditWindow(credit, now);
   const line = (text: string) => `<div class="quota-foot"><span>${escapeHtml(text)}</span></div>`;
-  const reading = window ? `${quotaDetailWindow(window, now, credit.dataAt ?? credit.fetchedAt, false, `${rowKey}:detail:api-credit`, false)}${line(`About ${apiCreditLeft(credit)} left · unused credit does not roll over`)}`
+  const reading = window ? `${quotaDetailWindow(window, now, credit.dataAt ?? credit.fetchedAt, false, `${rowKey}:detail:api-credit`)}${line(`About ${apiCreditLeft(credit)} left · unused credit does not roll over`)}`
     : `<div class="quota-resets-title">API credit</div>${apiCreditExpired(credit, now) ? line("The credit has reset since the last reading · refresh to update")
       : `${credit.spentUsd !== null ? line(`${remainingMoney(credit.spentUsd)}${credit.creditUsd !== null ? ` of ${remainingMoney(credit.creditUsd)} used at the last successful reading · later spend is not known` : " used in the last reading"}`) : credit.error ? "" : line("Anthropic has not reported costs since the reset yet")}${credit.resetsAt ? line(`Resets ${formatTimeLeft(credit.resetsAt, now)}`) : ""}`}`;
   const data = credit.dataAt ? line(`Anthropic's data as of ${formatDateTime(credit.dataAt, now)} · costs reported as Claude Code or a Claude app are not included`) : "";
@@ -1806,12 +1806,15 @@ function quotaRow(key: string, id: string, provider: Provider, quota: Quota, pro
   const statusNote = note ? `<span class="quota-row-status is-${note.tone}" title="${escapeHtml(note.title ?? note.text)}">${escapeHtml(note.text)}</span>` : "";
   // An OpenRouter key's account balance sits under its name, so the window columns mean the same on every row. So does
   // what is left of the Claude API credit, only while its amounts are current; the details say why when they are not.
-  const creditLeft = quota?.apiCredit && apiCreditWindow(quota.apiCredit, now) ? apiCreditLeft(quota.apiCredit) : "";
+  const creditWindow = quota?.apiCredit ? apiCreditWindow(quota.apiCredit, now) : null;
+  const creditLeft = creditWindow ? apiCreditLeft(quota!.apiCredit!) : "";
+  // The note's empty title keeps the name's own title from showing over the pill's tooltip.
+  const creditPill = creditWindow ? quotaPacePill(creditWindow.usedPercent, creditWindow, now, quota!.apiCredit!.dataAt ?? quota!.apiCredit!.fetchedAt, `${key}:api-credit`, "API credit", undefined, "bar") : "";
   const balanceNote = id === "openrouter" && quota?.accountBalanceUsd !== undefined ? `${remainingMoney(quota.accountBalanceUsd)} balance` : creditLeft ? `${creditLeft} API credit` : "";
   const balanceTitle = creditLeft ? `About ${creditLeft} of the ${remainingMoney(quota!.apiCredit!.creditUsd!)} monthly API credit left` : "";
   // The title gives the full name, which a narrow column can cut (OpenRouter key labels in particular).
   const nameTitle = [provider.shortName, provider.description].filter(Boolean).join(" · ");
-  const name = `<div class="quota-row-name" title="${escapeHtml(nameTitle)}">${sourceIcon(id, 20)}<span class="quota-row-titles"><span class="quota-row-heading"><span class="quota-row-title">${escapeHtml(provider.shortName)}</span>${inUseByOpenCode ? openCodeMark(key) : ""}</span>${balanceNote ? `<span class="quota-row-note${creditLeft ? " is-wrapping" : ""}"${balanceTitle ? ` title="${escapeHtml(balanceTitle)}"` : ""}>${escapeHtml(balanceNote)}</span>` : ""}${statusNote}</span></div>`;
+  const name = `<div class="quota-row-name" title="${escapeHtml(nameTitle)}">${sourceIcon(id, 20)}<span class="quota-row-titles"><span class="quota-row-heading"><span class="quota-row-title">${escapeHtml(provider.shortName)}</span>${inUseByOpenCode ? openCodeMark(key) : ""}</span>${creditLeft ? `<span class="quota-row-note is-wrapping${creditPill ? " has-pace" : ""}" title="">${creditPill}<span title="${escapeHtml(balanceTitle)}">${escapeHtml(balanceNote)}</span></span>` : balanceNote ? `<span class="quota-row-note">${escapeHtml(balanceNote)}</span>` : ""}${statusNote}</span></div>`;
   const classes = ["quota-row", expanded ? "is-expanded" : "", expiring ? "has-expiring-reset" : ""].filter(Boolean).join(" ");
   return `<article class="${classes}" data-row-key="${escapeHtml(key)}" data-tool="${escapeHtml(toolId(id))}" style="--tool-color:${toolColorValue(id)}"><div class="quota-row-summary">${name}${summaryCells}${actions}</div><div class="quota-row-details" id="${escapeHtml(detailsId)}"${expanded ? "" : " hidden"}>${quotaDetails(id, provider, quota, windows, grouped, now, refreshedAt, quota?.cooldownUntil ?? providerQuota?.cooldownUntil, key)}</div></article>`;
 }
