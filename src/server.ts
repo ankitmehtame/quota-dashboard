@@ -10,7 +10,7 @@ import { type AppConfig, type ProviderId, DEFAULT_CONFIG, PROVIDER_IDS, isToolCo
 import { isUsageSourceId } from "./lib/usage-source-id.js";
 import type { ProviderResult } from "./lib/core.js";
 import { processColdDays } from "./lib/cold-range.js";
-import { fetchClaudeWithCredit, resolveClaudeCredentials, fetchGrok, resolveGrokCredentials, fetchOpenCodeGo, resolveOpenCodeGoCredentials, isProviderConfigured, PROVIDER_FETCHERS } from "./lib/providers.js";
+import { fetchClaude, resolveClaudeCredentials, fetchGrok, resolveGrokCredentials, fetchOpenCodeGo, resolveOpenCodeGoCredentials, isProviderConfigured, PROVIDER_FETCHERS } from "./lib/providers.js";
 import { createRenewingGrokResolver, renewGrokLogin } from "./lib/grok.js";
 import { createQuotaCache } from "./lib/quota-cache.js";
 import { createIconCache, isIconId, isIconSlug } from "./lib/provider-icons.js";
@@ -41,6 +41,7 @@ import { ccusageErrorMessage, DEFAULT_CCUSAGE_MAX_BUFFER, DEFAULT_COLD_CCUSAGE_T
 import { DEFAULT_COLD_INTERVAL_MS, DEFAULT_PUBLISH_INTERVAL_MS } from "./remote/publisher.js";
 import { REMOTE_COMMANDS_PATH, REMOTE_INGEST_PATH, isValidHostId, isValidRequestId, parseIngestRequest, sanitizeHostId, usageSnapshots, type RemoteCommand, type UsageSnapshot } from "./remote/protocol.js";
 import { holdAdminKeys } from "./lib/openai-costs.js";
+import { createApiCreditReader } from "./lib/claude-credit.js";
 import { COMMAND_TTL_MS, CoveringRunUnreadError, RemoteHostStore, type EnqueueResult } from "./lib/remote-host-store.js";
 
 function loadEnvironmentFile(path: string): void {
@@ -174,7 +175,7 @@ const quotaCache = createQuotaCache({
   prepare: async (id) => {
     if (id === "claude") {
       const credentials = await resolveClaudeCredentials();
-      return { configured: credentials.configured, identity: credentials.identity, fetch: () => fetchClaudeWithCredit(credentials) };
+      return { configured: credentials.configured, identity: credentials.identity, fetch: () => fetchClaude(credentials) };
     }
     if (id === "grok") {
       const credentials = await resolveGrokLogin();
@@ -372,7 +373,11 @@ function syncIconAssignments(): Promise<{ config: AppConfig; revisions: Record<s
   return pending;
 }
 
+const readApiCredit = createApiCreditReader();
+
 async function getQuota(id: ProviderId, force = false): Promise<ProviderResult> {
+  // Started beside the quota, so the response does not wait for one after the other. The reader never rejects.
+  if (id === "claude") void readApiCredit();
   return quotaCache.get(id, force);
 }
 
@@ -391,7 +396,7 @@ async function configuredStatus(id: ProviderId, enabled: boolean): Promise<boole
   // A credential error fails locally without contacting the provider. An expired Grok login is not cached as a
   // failure, so the next quota fetch still renews it instead of serving the error until the cache expires.
   const expiredGrok = id === "grok" && credentials.errorKind === "authentication";
-  const failure = credentials.error && !expiredGrok ? id === "claude" ? await fetchClaudeWithCredit(credentials) : await fetchGrok(credentials) : undefined;
+  const failure = credentials.error && !expiredGrok ? id === "claude" ? await fetchClaude(credentials) : await fetchGrok(credentials) : undefined;
   quotaCache.observe(id, credentials.identity, failure);
   // An expired Grok login is still a detected login; its card carries the renewal error.
   return id === "grok" ? credentials.configured : Boolean(credentials.accessToken);
@@ -951,13 +956,16 @@ async function buildUsage(url: URL, config: AppConfig) {
   return { range, usage: { ...usage, from: range.from, to: range.to, providers: usageSources } };
 }
 
-// Every place that serves a quota result filters with the server clock, since a cached or saved result can outlive a grant.
-function liveQuotaCredit(quota: ProviderResult): ProviderResult {
-  return withLiveResetCredits(quota, Date.now());
+/** A quota result as served. Every place that serves one filters its reset grants with the server clock, since a cached
+ * or saved result can outlive a grant. The Claude API credit is added here, outside the quota cache, so that a quota
+ * cooldown or a sign-in problem does not hold it back. */
+async function liveQuotaCredit(id: string, quota: ProviderResult): Promise<ProviderResult> {
+  const apiCredit = id === "claude" ? await readApiCredit() : undefined;
+  return { ...withLiveResetCredits(quota, Date.now()), ...(apiCredit ? { apiCredit } : {}) };
 }
 
-function liveQuotaCredits<T extends Record<string, ProviderResult>>(quotas: T): T {
-  return Object.fromEntries(Object.entries(quotas).map(([id, quota]) => [id, liveQuotaCredit(quota)])) as T;
+async function liveQuotaCredits<T extends Record<string, ProviderResult>>(quotas: T): Promise<T> {
+  return Object.fromEntries(await Promise.all(Object.entries(quotas).map(async ([id, quota]) => [id, await liveQuotaCredit(id, quota)]))) as T;
 }
 
 /** `revisions` are the stores' from before `config` was loaded: which tools it lists comes from stored usage too. */
@@ -966,7 +974,7 @@ async function dashboard(url: URL, config: AppConfig, revisions: { usage: number
   const cacheKey = `${range.from}:${range.to}:${range.timeZone}`;
   const forceRefresh = url.searchParams.get("refresh") === "1";
   const cached = dashboardCache.get(cacheKey);
-  if (!forceRefresh && cached && Date.now() < cached.expiresAt) return { ...cached.value, quotas: liveQuotaCredits(cached.value.quotas), serverNow: new Date().toISOString(), cache: { fetchedAt: cached.fetchedAt, expiresAt: new Date(cached.expiresAt).toISOString() } };
+  if (!forceRefresh && cached && Date.now() < cached.expiresAt) return { ...cached.value, quotas: await liveQuotaCredits(cached.value.quotas), serverNow: new Date().toISOString(), cache: { fetchedAt: cached.fetchedAt, expiresAt: new Date(cached.expiresAt).toISOString() } };
   // An import or stored usage during this build clears the cache; do not put the earlier result back.
   const wakeRevision = remoteWakeRevision;
   const { usage } = await buildUsage(url, config);
@@ -981,7 +989,7 @@ async function dashboard(url: URL, config: AppConfig, revisions: { usage: number
   if (revision === quotaRevision && revisions.cursor === cursorUsageStore.revision && revisions.usage === usageStore.revision && wakeRevision === remoteWakeRevision && quotaEntries.every(([id, quota]) => quotaCache.isCurrent(id, quota))) {
     dashboardCache.set(cacheKey, { expiresAt, fetchedAt: value.serverNow, value });
   }
-  return { ...value, quotas: liveQuotaCredits(quotas), cache: { fetchedAt: value.serverNow, expiresAt: new Date(expiresAt).toISOString() } };
+  return { ...value, quotas: await liveQuotaCredits(quotas), cache: { fetchedAt: value.serverNow, expiresAt: new Date(expiresAt).toISOString() } };
 }
 
 function json(response: import("node:http").ServerResponse, status: number, body: unknown): void {
@@ -1567,12 +1575,12 @@ async function handleApi(request: import("node:http").IncomingMessage, response:
   if (request.method === "GET" && url.pathname === "/api/v1/quotas") {
     const enabled = config.providerOrder.filter((id) => config.providers[id].enabled);
     const entries = await Promise.all(enabled.map(async (id) => [id, await getQuota(id, url.searchParams.get("refresh") === "1")]));
-    return json(response, 200, { version: buildInfo.version, apiVersion: 1, serverNow: new Date().toISOString(), quotas: liveQuotaCredits(Object.fromEntries(entries)) });
+    return json(response, 200, { version: buildInfo.version, apiVersion: 1, serverNow: new Date().toISOString(), quotas: await liveQuotaCredits(Object.fromEntries(entries)) });
   }
   if (request.method === "GET" && url.pathname === "/api/v1/widget-summary") {
     const enabled = config.providerOrder.filter((id) => config.providers[id].enabled);
     const entries = await Promise.all(enabled.map(async (id) => [id, await getQuota(id)]));
-    return json(response, 200, { version: buildInfo.version, apiVersion: 1, serverNow: new Date().toISOString(), providers: liveQuotaCredits(Object.fromEntries(entries)) });
+    return json(response, 200, { version: buildInfo.version, apiVersion: 1, serverNow: new Date().toISOString(), providers: await liveQuotaCredits(Object.fromEntries(entries)) });
   }
   const quotaRefreshMatch = url.pathname.match(/^\/api\/v1\/quotas\/([^/]+)\/refresh$/);
   if (request.method === "POST" && quotaRefreshMatch) {
@@ -1580,7 +1588,7 @@ async function handleApi(request: import("node:http").IncomingMessage, response:
     if (!PROVIDER_IDS.includes(id)) return json(response, 404, { error: "Unknown provider" });
     if (!config.providers[id].enabled) return json(response, 409, { error: "Provider is disabled" });
     // Force only this provider. Cooldowns still apply, and the quota cache clears the dashboard cache on change.
-    const quota = liveQuotaCredit(await getQuota(id, true));
+    const quota = await liveQuotaCredit(id, await getQuota(id, true));
     return json(response, 200, { version: buildInfo.version, apiVersion: 1, serverNow: new Date().toISOString(), provider: providerStatus({ id, config: config.providers[id], result: quota }), quota });
   }
   const providerMatch = url.pathname.match(/^\/api\/v1\/providers\/([^/]+)\/(enabled|test)$/);
@@ -1596,7 +1604,7 @@ async function handleApi(request: import("node:http").IncomingMessage, response:
     }
     if (request.method === "POST" && providerMatch[2] === "test") {
       if (!config.providers[id].enabled) return json(response, 409, { error: "Provider is disabled" });
-      const quota = liveQuotaCredit(await getQuota(id, true));
+      const quota = await liveQuotaCredit(id, await getQuota(id, true));
       return json(response, 200, { provider: providerStatus({ id, config: config.providers[id], result: quota }), quota, verified: quota.status === "ok" && !quota.cached && !quota.stale });
     }
   }

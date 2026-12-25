@@ -1,14 +1,15 @@
-import type { ApiCredit, ProviderResult } from "./core.js";
-import { fetchClaude, type ClaudeCredentials } from "./claude.js";
+import type { ApiCredit } from "./core.js";
 import { environmentWithAdminKeys } from "./openai-costs.js";
 
 const COST_ENDPOINT = "https://api.anthropic.com/v1/organizations/analytics/cost";
 const HOUR_MS = 3_600_000;
+const MINUTE_MS = 60_000;
 // Anthropic's cost data is hours behind, so reading it more often than hourly shows nothing new.
 const READ_INTERVAL_MS = HOUR_MS;
 const RETRY_INTERVAL_MS = 300_000;
 export const DEFAULT_API_CREDIT_USD = 100;
 const RESET_ERROR = "CLAUDE_API_CREDIT_RESETS_AT must be the credit's expiry from the Claude Console with its timezone, such as 2027-01-01T03:07:00Z";
+const CREDIT_ERROR = "CLAUDE_API_MONTHLY_CREDIT_USD must be an amount above 0";
 
 /** The Console organization's admin key and its plan's monthly credit. This type stays server-side: never put it in a
  * response or log it. The credit and the reset are null when their settings are invalid. */
@@ -56,17 +57,18 @@ class CostError extends Error {}
 type JsonObject = Record<string, unknown>;
 const object = (value: unknown): JsonObject => value && typeof value === "object" && !Array.isArray(value) ? value as JsonObject : {};
 
-/** One page of costs, which arrive as decimal strings in cents. A cost that cannot be read fails the page, since skipping
- * it would understate the spend. */
+/** One page of costs by product, which arrive as decimal strings in cents. Claude Code is left out, since the credit does
+ * not cover it. A cost that cannot be read fails the page, since skipping it would understate the spend. */
 export function parseCreditCostPage(payload: unknown): { cents: number; refreshedAt: number | null; nextPage: string | null } | null {
   const page = object(payload);
   if (!Array.isArray(page.data)) return null;
   let cents = 0;
-  for (const row of page.data) {
-    const { amount, currency } = object(object(row).cost);
+  for (const raw of page.data) {
+    const row = object(raw);
+    const { amount, currency } = object(row.cost);
     const cost = typeof amount === "string" && amount.trim() ? Number(amount) : NaN;
     if (!Number.isFinite(cost) || currency !== "USD") return null;
-    cents += cost;
+    if (object(row.group).product !== "claude_code") cents += cost;
   }
   const refreshedAt = page.data_refreshed_at === null ? null : typeof page.data_refreshed_at === "string" ? Date.parse(page.data_refreshed_at) : NaN;
   if (Number.isNaN(refreshedAt)) return null;
@@ -74,51 +76,70 @@ export function parseCreditCostPage(payload: unknown): { cents: number; refreshe
   return page.has_more === true && typeof page.next_page === "string" && page.next_page ? { cents, refreshedAt, nextPage: page.next_page } : null;
 }
 
-/** What the key's whole organization spent since the credit's last reset. Anthropic reports neither the credit nor its
- * balance, so both the amount and the reset come from the settings. */
+type CostRange = { from: number; to: number; byMinute: boolean };
+
+/** The ranges that cover the period so far. The API rounds a plain range down to the hour, which would count spend from
+ * before a reset at 03:07 in the new period, so the reset's own hour is asked for by the minute. */
+export function creditCostRanges(start: number, now: number): CostRange[] {
+  const from = Math.floor(start / MINUTE_MS) * MINUTE_MS;
+  const firstHour = Math.ceil(from / HOUR_MS) * HOUR_MS;
+  return [{ from, to: Math.min(firstHour, Math.floor(now / MINUTE_MS) * MINUTE_MS), byMinute: true },
+    { from: firstHour, to: Math.floor(now / HOUR_MS) * HOUR_MS, byMinute: false }].filter((range) => range.to > range.from);
+}
+
+/** A range's costs and where their data ends, which is null when none of it has arrived. */
+async function fetchCosts(adminKey: string, range: CostRange, signal: AbortSignal): Promise<{ cents: number; dataEnd: number | null }> {
+  let cents = 0;
+  let refreshedAt: number | null = null;
+  let page: string | null = null;
+  const seen = new Set<string>();
+  do {
+    const query = new URLSearchParams({ starting_at: new Date(range.from).toISOString(), ending_at: new Date(range.to).toISOString(), "group_by[]": "product", limit: "1000",
+      ...(range.byMinute ? { time_bucket_width: "1m" } : {}), ...(page ? { page } : {}) });
+    const response = await fetch(`${COST_ENDPOINT}?${query}`, {
+      headers: { "x-api-key": adminKey, "anthropic-version": "2023-06-01", "anthropic-beta": "analytics-usage-cost-2026-08-24", Accept: "application/json" },
+      redirect: "error", signal,
+    });
+    if (response.status === 401 || response.status === 403) throw new CostError(`Anthropic refused the admin key (HTTP ${response.status}); it may have expired`);
+    if (!response.ok) throw new CostError(`Anthropic costs returned HTTP ${response.status}`);
+    // Only a body that is not JSON is an invalid response; one that stops arriving is a failed request.
+    const parsed = parseCreditCostPage(await response.json().catch((error: unknown) => { if (error instanceof SyntaxError) return null; throw error; }));
+    if (!parsed || (parsed.nextPage && seen.has(parsed.nextPage))) throw new CostError("Anthropic costs response was not valid");
+    cents += parsed.cents;
+    refreshedAt = parsed.refreshedAt;
+    page = parsed.nextPage;
+    if (page) seen.add(page);
+  } while (page);
+  return { cents, dataEnd: refreshedAt === null || refreshedAt <= range.from ? null : Math.min(refreshedAt, range.to) };
+}
+
+/** What the key's organization spent since the credit's last reset, apart from Claude Code. Anthropic reports neither the
+ * credit nor its balance, so both the amount and the reset come from the settings. The error is about reading the costs
+ * or the reset setting; an invalid credit amount is the reader's to report. */
 export async function fetchApiCredit(config: ApiCreditConfig, now = Date.now()): Promise<ApiCredit> {
   const base: ApiCredit = { creditUsd: config.creditUsd, spentUsd: null, periodStart: null, resetsAt: null, dataAt: null, fetchedAt: new Date(now).toISOString(), error: null };
   if (config.resetsAt === null) return { ...base, error: RESET_ERROR };
   const { start, end } = creditPeriod(config.resetsAt, now);
   const period = { ...base, periodStart: new Date(start).toISOString(), resetsAt: new Date(end).toISOString() };
-  const creditError = config.creditUsd === null ? "CLAUDE_API_MONTHLY_CREDIT_USD must be an amount above 0" : null;
-  // The API rounds both ends down to the hour, so in the reset's own hour there is no range to ask for.
-  const from = Math.floor(start / HOUR_MS) * HOUR_MS;
-  const to = Math.floor(now / HOUR_MS) * HOUR_MS;
-  if (to <= from) return { ...period, error: creditError };
   try {
     const signal = AbortSignal.timeout(15_000);
-    let cents = 0;
-    let refreshedAt: number | null = null;
-    let page: string | null = null;
-    const seen = new Set<string>();
-    do {
-      const query = new URLSearchParams({ starting_at: new Date(from).toISOString(), ending_at: new Date(to).toISOString(), ...(page ? { page } : {}) });
-      const response = await fetch(`${COST_ENDPOINT}?${query}`, {
-        headers: { "x-api-key": config.adminKey, "anthropic-version": "2023-06-01", "anthropic-beta": "analytics-usage-cost-2026-08-24", Accept: "application/json" },
-        redirect: "error", signal,
-      });
-      if (response.status === 401 || response.status === 403) throw new CostError(`Anthropic refused the admin key (HTTP ${response.status}); it may have expired`);
-      if (!response.ok) throw new CostError(`Anthropic costs returned HTTP ${response.status}`);
-      // Only a body that is not JSON is an invalid response; one that stops arriving is a failed request.
-      const parsed = parseCreditCostPage(await response.json().catch((error: unknown) => { if (error instanceof SyntaxError) return null; throw error; }));
-      if (!parsed || (parsed.nextPage && seen.has(parsed.nextPage))) throw new CostError("Anthropic costs response was not valid");
-      cents += parsed.cents;
-      refreshedAt = parsed.refreshedAt;
-      page = parsed.nextPage;
-      if (page) seen.add(page);
-    } while (page);
+    const ranges = creditCostRanges(start, now);
+    const costs = await Promise.all(ranges.map((range) => fetchCosts(config.adminKey, range, signal)));
     // Until data from after the reset arrives, an empty answer does not mean that nothing was spent.
-    if (refreshedAt === null || refreshedAt <= start) return { ...period, error: creditError };
+    if (!costs.length || costs[0].dataEnd === null) return period;
+    // An older range can be served from an older export, so the data ends in the first range it does not fill.
+    let dataEnd = costs[0].dataEnd;
+    for (let index = 1; index < costs.length && dataEnd === ranges[index - 1].to; index++) dataEnd = costs[index].dataEnd ?? dataEnd;
+    const cents = costs.reduce((sum, cost) => sum + cost.cents, 0);
     // 12 significant digits, so a float error does not read as just under the credit.
-    return { ...period, spentUsd: Number((cents / 100).toPrecision(12)), dataAt: new Date(refreshedAt).toISOString(), error: creditError };
+    return { ...period, spentUsd: Number((cents / 100).toPrecision(12)), dataAt: new Date(dataEnd).toISOString() };
   } catch (error) {
     return { ...period, error: error instanceof CostError ? error.message : "Anthropic costs request failed or timed out" };
   }
 }
 
-/** Reads the credit at most once an hour, or every five minutes while it fails. A failure keeps the period's last amount
- * beside its error. A reset ends the hour early. */
+/** Reads the credit at most once an hour, or every five minutes while the spend is not known. A failure keeps the
+ * period's last amount beside its error. A reset ends the wait early. */
 export function createApiCreditReader(resolve: () => ApiCreditConfig | null = () => resolveApiCredit(environmentWithAdminKeys()), now: () => number = Date.now) {
   let last: { value: ApiCredit; until: number } | undefined;
   let pending: Promise<ApiCredit> | undefined;
@@ -128,19 +149,10 @@ export function createApiCreditReader(resolve: () => ApiCreditConfig | null = ()
     if (last && now() < last.until) return last.value;
     return pending ??= fetchApiCredit(config, now()).then((read) => {
       const kept = last?.value;
-      const value = read.error && read.spentUsd === null && kept && kept.periodStart === read.periodStart
-        ? { ...read, spentUsd: kept.spentUsd, dataAt: kept.dataAt, fetchedAt: kept.fetchedAt } : read;
-      const next = now() + (read.error ? RETRY_INTERVAL_MS : READ_INTERVAL_MS);
-      last = { value, until: read.resetsAt ? Math.min(next, Date.parse(read.resetsAt)) : next };
-      return value;
+      const value = read.error && kept && kept.periodStart === read.periodStart ? { ...read, spentUsd: kept.spentUsd, dataAt: kept.dataAt, fetchedAt: kept.fetchedAt } : read;
+      const next = now() + (read.spentUsd === null ? RETRY_INTERVAL_MS : READ_INTERVAL_MS);
+      last = { value: { ...value, error: value.error ?? (config.creditUsd === null ? CREDIT_ERROR : null) }, until: read.resetsAt ? Math.min(next, Date.parse(read.resetsAt)) : next };
+      return last.value;
     }).finally(() => { pending = undefined; });
   };
-}
-
-const readApiCredit = createApiCreditReader();
-
-/** The Claude quota with the API credit. They are billed apart, so neither reading depends on the other. */
-export async function fetchClaudeWithCredit(credentials?: ClaudeCredentials): Promise<ProviderResult> {
-  const [quota, apiCredit] = await Promise.all([fetchClaude(credentials), readApiCredit()]);
-  return apiCredit ? { ...quota, apiCredit } : quota;
 }

@@ -1,14 +1,12 @@
 import { readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { resolveClaudeCredentials } from "./claude.js";
-import { fetchClaudeWithCredit } from "./claude-credit.js";
+import { fetchClaude, resolveClaudeCredentials } from "./claude.js";
 import { fetchGrok, resolveGrokCredentials } from "./grok.js";
 import { fetchAntigravity, isAgyInstalled } from "./antigravity.js";
 import { fetchOpenRouter, resolveOpenRouterKeys, selectOpenRouterKeys, filterInactiveOpenRouterKeys } from "./openrouter.js";
 import { environmentWithAdminKeys, fetchApiSpend, resolveApiSpend, type ApiSpendConfig } from "./openai-costs.js";
 import { fetchOpenCodeGo, readOpenCodeChatGptAccountId, resolveOpenCodeGoCredentials } from "./opencode-go.js";
-export { fetchClaudeWithCredit } from "./claude-credit.js";
 export { fetchClaude, resolveClaudeCredentials, parseClaudeQuota, parseClaudeResetCredits, parseRetryAfter } from "./claude.js";
 export { fetchGrok, resolveGrokCredentials, parseGrokQuota } from "./grok.js";
 export { fetchOpenCodeGo, resolveOpenCodeGoCredentials, parseOpenCodeGoConsoleStatus, parseOpenCodeGoUsage } from "./opencode-go.js";
@@ -381,7 +379,7 @@ export function parseCodexQuota(payload: unknown): QuotaWindow[] {
   return windows;
 }
 
-export const PROVIDER_FETCHERS: Record<ProviderId, () => Promise<ProviderResult>> = { claude: () => fetchClaudeWithCredit(), codex: fetchCodex, openrouter: fetchOpenRouter, "opencode-go": () => fetchOpenCodeGo(), ollama: fetchOllama, grok: () => fetchGrok(), antigravity: () => fetchAntigravity() };
+export const PROVIDER_FETCHERS: Record<ProviderId, () => Promise<ProviderResult>> = { claude: fetchClaude, codex: fetchCodex, openrouter: fetchOpenRouter, "opencode-go": () => fetchOpenCodeGo(), ollama: fetchOllama, grok: () => fetchGrok(), antigravity: () => fetchAntigravity() };
 
 export async function isProviderConfigured(id: ProviderId): Promise<boolean> {
   if (id === "claude") return Boolean((await resolveClaudeCredentials()).accessToken);

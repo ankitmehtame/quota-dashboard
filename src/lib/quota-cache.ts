@@ -55,7 +55,6 @@ export function createQuotaCache(options: {
 
   function clearSnapshot(state: State) {
     state.success = undefined;
-    // The API credit stays: it comes from the server's own settings, not from the account that changed.
     // Do not erase a server cooldown when toggling a provider or changing accounts.
     if (state.cached && state.cooldownUntil && state.cooldownUntil > now()) {
       state.cached = { cachedAt: now(), value: { ...state.cached.value, windows: [], creditBalance: undefined,

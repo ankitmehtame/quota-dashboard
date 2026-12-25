@@ -222,7 +222,7 @@ No machine-specific absolute paths or identifiers are stored in the application.
 - `CODEX_AUTH_PATH` (defaults to `~/.codex/auth.json`)
 - `CODEX_ACCOUNT_<number>_LABEL` and `CODEX_ACCOUNT_<number>_AUTH_PATH` (more Codex accounts; see below)
 - `CODEX_API_ADMIN_KEY` and `CODEX_API_MONTHLY_BUDGET_USD`, or `CODEX_ACCOUNT_<number>_API_ADMIN_KEY` and `CODEX_ACCOUNT_<number>_API_MONTHLY_BUDGET_USD` (OpenAI API spend beside a Codex account; the budget defaults to `50`; see below)
-- `CLAUDE_API_ADMIN_KEY`, `CLAUDE_API_CREDIT_RESETS_AT` and `CLAUDE_API_MONTHLY_CREDIT_USD` (monthly Claude API credit beside the Claude quota; the credit defaults to `100`; see below)
+- `CLAUDE_API_ADMIN_KEY`, `CLAUDE_API_CREDIT_RESETS_AT` and `CLAUDE_API_MONTHLY_CREDIT_USD` (monthly Claude API credit in the expanded Claude row; the credit defaults to `100`; see below)
 - `CLAUDE_OAUTH_TOKEN` (Claude subscription OAuth access token, not an API key)
 - `CLAUDE_AUTH_PATH` (explicit Claude credential file)
 - `CLAUDE_CONFIG_DIR` (directory containing `.credentials.json`)
@@ -326,9 +326,9 @@ the browser or passed to the commands the dashboard runs, such as `ccusage`.
 
 ### Claude API credit
 
-Claude Max and Team plans include a
+Claude Max, Ultra and Team plans include a
 [monthly API credit](https://platform.claude.com/docs/en/about-claude/api-credits-for-subscribers)
-in a linked Claude Console organization. The Claude row can show how much of it is used:
+in a linked Claude Console organization. The expanded Claude row can show how much of it is used:
 
 ```dotenv
 CLAUDE_API_ADMIN_KEY=sk-ant-admin01-replace-me
@@ -341,15 +341,23 @@ CLAUDE_API_MONTHLY_CREDIT_USD=100
   organization before it can create one.
 - `CLAUDE_API_CREDIT_RESETS_AT` is the credit's expiry, from "Promotional credits" on the
   Console's [billing page](https://platform.claude.com/spending/billing), with its timezone.
-  It moves on by itself every month (UTC), so set it again only when billing changes.
+  It moves on by itself every month, on the same UTC day and time or the last day of a
+  shorter month, so set it again only when billing changes. If billing falls on the 29th to
+  31st, enter an expiry from a month that has that day, or later resets move to the 28th.
 - `CLAUDE_API_MONTHLY_CREDIT_USD` is optional and defaults to `100`, the Max plan's credit.
+  Set it on other plans: `200` for Ultra, or the pooled amount for Team.
+
+Keep the key in `~/.config/quota-dashboard/.env`. A key exported in the shell instead is also
+passed to the build that `npm start` runs before the server.
 
 Anthropic has no API for the credit or its balance. The dashboard reads the organization's
 costs since the last reset from `GET https://api.anthropic.com/v1/organizations/analytics/cost`
 (beta), so what is left is an estimate. It covers all of the organization's API use,
-including any beyond the credit, but not Claude Code on the plan. Anthropic's data is usually
-up to 4 hours behind and can take 24, so it is read once an hour, and refreshing the row does
-not read it sooner. If either the costs or the quota cannot be read, the row still shows the other.
+including any beyond the credit. Costs that Anthropic reports as Claude Code are left out,
+since the credit does not cover them; Anthropic does not document whether that includes the
+Agent SDK, which the credit does cover. The data is usually up to 4 hours behind and can take
+24, so it is read once an hour, or every five minutes while the spend is not known, and
+refreshing the row does not read it sooner. If either the costs or the quota cannot be read, the row still shows the other.
 
 A Console admin key cannot be made read-only and can manage the organization, so give it an
 expiration and protect it. It is never sent to the browser or passed to the commands the
