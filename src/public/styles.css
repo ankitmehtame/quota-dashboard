@@ -871,6 +871,7 @@ button.quota-reset-chip.is-expiring:hover { border-color: var(--orange); color: 
   .quota-subrow-end { display: none; }
 }
 .quota-api-spend { display: grid; gap: 6px; }
+.quota-link { color: inherit; text-underline-offset: 2px; }
 /* The Other column is left for the API spend. */
 .quota-row-message.has-spend { grid-column: short / other; }
 /* A plan window and API spend in one column. */

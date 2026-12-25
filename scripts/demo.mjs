@@ -36,7 +36,7 @@ const codexAccounts = [
   { id: 'account-1', label: 'Work', inUseByOpenCode: true, configured: true, status: 'ok', error: null, fetchedAt: now(), windows: [window('5-hour', 12, 3, 2), window('weekly', 88, 41, 127)], planType: 'Pro', resetCredits: [], apiSpend: { budgetUsd: 50, monthUsd: 12.3, pastYearUsd: 148.2, fetchedAt: now(), error: null } },
 ];
 const quotas = {
-  claude: { windows: [window('5-hour', 24, 3, 2), window('weekly', 42, 70, 98), window('Fable (Weekly)', 18, 70, 98)], planType: 'Max' },
+  claude: { windows: [window('5-hour', 24, 3, 2), window('weekly', 42, 70, 98), window('Fable (Weekly)', 18, 70, 98)], planType: 'Max', apiCredit: { creditUsd: 100, spentUsd: 23.4, periodStart: at(-500), resetsAt: at(220), dataAt: at(-3), fetchedAt: now(), error: null } },
   codex: { windows: codexAccounts[0].windows, planType: codexAccounts[0].planType, resetCredits: codexAccounts[0].resetCredits, codexAccounts },
   openrouter: { openrouterKeys: [{ id: 'default', label: 'Default', configured: true, status: 'ok', error: null, fetchedAt: now(), accountBalanceUsd: 15.16, windows: [{ name: 'total', usedPercent: null, usedValue: 9.84, limitValue: null, unit: 'USD', valueLabel: '$9.84 spent' }, { name: 'monthly (UTC)', usedPercent: null, usedValue: 2.1, limitValue: null, unit: 'USD', valueLabel: '$2.10 spent' }], byokWindows: [{ name: 'total', valueLabel: '$7.41 spent' }] }] },
   'opencode-go': { windows: [window('weekly', 83, 30, 138), window('monthly', 56, 240, 480)] },

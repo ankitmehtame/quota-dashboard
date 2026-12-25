@@ -7,7 +7,7 @@ export const DEFAULT_API_BUDGET_USD = 50;
 /** An account's admin key and monthly budget. This type stays server-side: never put it in a response or log it. */
 export type ApiSpendConfig = { adminKey: string; budgetUsd: number | null; budgetName: string };
 
-const ADMIN_KEY_NAME = /^CODEX_(?:ACCOUNT_[0-9]+_)?API_ADMIN_KEY$/;
+const ADMIN_KEY_NAME = /^(?:CODEX_(?:ACCOUNT_[0-9]+_)?|CLAUDE_)API_ADMIN_KEY$/;
 const heldAdminKeys: NodeJS.ProcessEnv = {};
 
 /** Moves the admin keys out of the process environment, which ccusage and the other commands the server runs inherit.

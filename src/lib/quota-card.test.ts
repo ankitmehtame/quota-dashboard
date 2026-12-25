@@ -1489,3 +1489,44 @@ test("a Codex row shows API spend as a third ring against its budget, with the p
   const failed = renderBadge({}, { windows: [], error: "Codex quota returned HTTP 503", apiSpend: { budgetUsd: 50, monthUsd: 12.3, pastYearUsd: 148.2, fetchedAt: new Date().toISOString(), error: null } }, "error", true, "codex");
   assert.match(failed.slice(failed.indexOf("quota-row-summary"), failed.indexOf("quota-row-details")), /quota-row-message is-danger has-spend">Codex quota returned HTTP 503<\/div><div class="quota-cell has-ring">.*API spend/s);
 });
+
+test("a Claude row shows the API credit only in its details, with an estimate of what is left", () => {
+  const now = Date.parse("2026-12-25T04:30:00Z");
+  const render = (apiCredit: Record<string, unknown>, quota: Record<string, unknown> = {}, at = now) => renderRow("claude", {
+    windows: parseClaudeQuota({ five_hour: { utilization: 12, resets_at: "2026-12-25T08:00:00Z" }, seven_day: { utilization: 30, resets_at: "2026-12-27T18:00:00Z" } }), ...quota,
+    apiCredit: { creditUsd: 100, spentUsd: 23.4, periodStart: "2026-12-01T03:07:00Z", resetsAt: "2027-01-01T03:07:00Z", dataAt: "2026-12-25T02:57:00Z", fetchedAt: "2026-12-25T04:00:00Z", error: null, ...apiCredit } }, {}, at);
+  const rings = (html: string) => summaryOf(html).match(/class="quota-ring"/g)?.length ?? 0;
+  const html = render({});
+  assert.equal(rings(html), 2);
+  assert.doesNotMatch(summaryOf(html), /API credit|\$23\.40/);
+  assert.match(html, /quota-window-name">API credit<[^]*23\.4% used[^]*\$23\.40 of \$100\.00 used/);
+  assert.match(html, /costs reported as Claude Code or a Claude app are not included/);
+  // Some costs can be from after the data's time, so the credit has no pace. The plan's two windows have theirs.
+  const credit = html.slice(html.indexOf('quota-window-name">API credit<'));
+  assert.match(credit, /% of window elapsed/);
+  assert.doesNotMatch(credit, /class="quota-pace |has-pace|Reaches the limit/);
+  assert.match(html, /About \$76\.60 left · unused credit does not roll over/);
+  assert.match(html, /href="https:\/\/platform\.claude\.com\/spending\/billing" target="_blank" rel="noopener noreferrer"/);
+  assert.match(render({ spentUsd: 0 }), /\$0\.00 of \$100\.00 used/);
+  // Purchased credits can take the spend past the included credit.
+  assert.match(render({ spentUsd: 130 }), /\$130\.00 of \$100\.00 used[^]*About \$0\.00 left/);
+  // Without a share to show, the details say what is known.
+  for (const [credit, expected] of [
+    [{ spentUsd: null, dataAt: null, error: "Anthropic costs returned HTTP 500" }, /quota-error">Anthropic costs returned HTTP 500</],
+    [{ spentUsd: null, dataAt: null }, /has not reported costs since the reset yet/],
+    [{ creditUsd: null, error: "bad credit" }, /\$23\.40 used in the last reading</],
+  ] as Array<[Record<string, unknown>, RegExp]>) {
+    const text = render(credit);
+    assert.equal(rings(text), 2);
+    assert.match(text, expected);
+  }
+  // An amount kept from before the reads began to fail is not shown as current.
+  const kept = render({ error: "Anthropic refused the admin key (HTTP 401); it may have expired", dataAt: "2026-12-05T02:00:00Z" });
+  assert.match(kept, /\$23\.40 of \$100\.00 used at the last successful reading · later spend is not known[^]*data as of (?:Fri, 4|Sat, 5) Dec[^]*refused the admin key/);
+  assert.doesNotMatch(kept, /About \$|23\.4% used/);
+  assert.match(render({}, {}, Date.parse("2027-01-01T03:07:00Z")), /has reset since the last reading/);
+  // A quota that cannot be read does not hide the credit.
+  const failed = render({}, { windows: [], error: "Claude quota returned HTTP 503" });
+  assert.match(summaryOf(failed), /quota-row-message is-danger">Claude quota returned HTTP 503</);
+  assert.match(failed.slice(failed.indexOf("quota-row-details")), /API credit[^]*\$23\.40 of \$100\.00 used/);
+});

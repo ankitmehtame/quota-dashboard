@@ -35,6 +35,11 @@ export type RateLimitResetCredit = {
  * could not be read, and the budget is null when its setting is invalid. */
 export type ApiSpend = { budgetUsd: number | null; monthUsd: number | null; pastYearUsd: number | null; fetchedAt: string; error: string | null };
 
+/** The monthly Claude API credit of a Max, Ultra or Team plan, and what its Console organization spent on what it covers since the last reset. The
+ * spend is null when it could not be read or no data has arrived since the reset, and the credit and period are null when
+ * their settings are invalid. `dataAt` is where Anthropic's cost data stops being complete; some later costs may be in it. */
+export type ApiCredit = { creditUsd: number | null; spentUsd: number | null; periodStart: string | null; resetsAt: string | null; dataAt: string | null; fetchedAt: string; error: string | null };
+
 export type ProviderResult = {
   configured: boolean;
   status: string;
@@ -53,6 +58,8 @@ export type ProviderResult = {
   resetCredits?: RateLimitResetCredit[];
   /** Set on a Codex account with an OpenAI admin key. Its error is its own and does not affect the status. */
   apiSpend?: ApiSpend;
+  /** Set on Claude with a Console admin key. Its error is its own and does not affect the status. */
+  apiCredit?: ApiCredit;
   errorKind?: "configuration" | "authentication" | "network" | "server" | "rate_limit" | "response" | "internal";
   cooldownUntil?: number;
   stale?: boolean;
