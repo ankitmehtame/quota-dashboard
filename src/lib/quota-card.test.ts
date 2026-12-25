@@ -1490,7 +1490,7 @@ test("a Codex row shows API spend as a third ring against its budget, with the p
   assert.match(failed.slice(failed.indexOf("quota-row-summary"), failed.indexOf("quota-row-details")), /quota-row-message is-danger has-spend">Codex quota returned HTTP 503<\/div><div class="quota-cell has-ring">.*API spend/s);
 });
 
-test("a Claude row shows the API credit only in its details, with an estimate of what is left", () => {
+test("a Claude row shows what is left of the API credit under its name, and the rest in its details", () => {
   const now = Date.parse("2026-12-25T04:30:00Z");
   const render = (apiCredit: Record<string, unknown>, quota: Record<string, unknown> = {}, at = now) => renderRow("claude", {
     windows: parseClaudeQuota({ five_hour: { utilization: 12, resets_at: "2026-12-25T08:00:00Z" }, seven_day: { utilization: 30, resets_at: "2026-12-27T18:00:00Z" } }), ...quota,
@@ -1498,7 +1498,10 @@ test("a Claude row shows the API credit only in its details, with an estimate of
   const rings = (html: string) => summaryOf(html).match(/class="quota-ring"/g)?.length ?? 0;
   const html = render({});
   assert.equal(rings(html), 2);
-  assert.doesNotMatch(summaryOf(html), /API credit|\$23\.40/);
+  assert.doesNotMatch(summaryOf(html), /quota-window-name">API credit|\$23\.40/);
+  const note = (text: string) => summaryOf(text).match(/class="quota-row-note" title="([^"]*)">([^<]*)</)?.slice(1);
+  assert.deepEqual(note(html), ["About $76.60 of the $100.00 monthly API credit left", "$76.60 API balance"]);
+  assert.equal(note(render({ spentUsd: 130 }))?.[1], "$0.00 API balance");
   assert.match(html, /quota-window-name">API credit<[^]*23\.4% used[^]*\$23\.40 of \$100\.00 used/);
   assert.match(html, /costs reported as Claude Code or a Claude app are not included/);
   // Some costs can be from after the data's time, so the credit has no pace. The plan's two windows have theirs.
@@ -1518,15 +1521,20 @@ test("a Claude row shows the API credit only in its details, with an estimate of
   ] as Array<[Record<string, unknown>, RegExp]>) {
     const text = render(credit);
     assert.equal(rings(text), 2);
+    assert.equal(note(text), undefined);
     assert.match(text, expected);
   }
   // An amount kept from before the reads began to fail is not shown as current.
   const kept = render({ error: "Anthropic refused the admin key (HTTP 401); it may have expired", dataAt: "2026-12-05T02:00:00Z" });
   assert.match(kept, /\$23\.40 of \$100\.00 used at the last successful reading · later spend is not known[^]*data as of (?:Fri, 4|Sat, 5) Dec[^]*refused the admin key/);
   assert.doesNotMatch(kept, /About \$|23\.4% used/);
-  assert.match(render({}, {}, Date.parse("2027-01-01T03:07:00Z")), /has reset since the last reading/);
+  assert.equal(note(kept), undefined);
+  const reset = render({}, {}, Date.parse("2027-01-01T03:07:00Z"));
+  assert.match(reset, /has reset since the last reading/);
+  assert.equal(note(reset), undefined);
   // A quota that cannot be read does not hide the credit.
   const failed = render({}, { windows: [], error: "Claude quota returned HTTP 503" });
   assert.match(summaryOf(failed), /quota-row-message is-danger">Claude quota returned HTTP 503</);
+  assert.equal(note(failed)?.[1], "$76.60 API balance");
   assert.match(failed.slice(failed.indexOf("quota-row-details")), /API credit[^]*\$23\.40 of \$100\.00 used/);
 });
