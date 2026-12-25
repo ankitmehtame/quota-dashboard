@@ -1,6 +1,7 @@
 import test, { mock } from "node:test";
 import assert from "node:assert/strict";
-import { createApiCreditReader, creditCostRanges, creditPeriod, fetchApiCredit, parseCreditCostPage, resolveApiCredit } from "./claude-credit.js";
+import type { ApiCredit, ProviderResult } from "./core.js";
+import { createApiCreditReader, creditCostRanges, creditPeriod, fetchApiCredit, liveQuotas, parseCreditCostPage, resolveApiCredit } from "./claude-credit.js";
 
 const RESET = "2027-01-01T03:07:00Z";
 const now = Date.parse("2026-12-25T04:30:00Z");
@@ -197,4 +198,16 @@ test("an invalid credit amount shows the spend with its error, and is not a fail
   clock.respond = () => new Response(null, { status: 500 });
   clock.minutes(1);
   assert.equal((await read())?.error, "Anthropic costs returned HTTP 500 · CLAUDE_API_MONTHLY_CREDIT_USD must be an amount above 0");
+});
+
+test("a Codex reset that expires during the wait for the credit is not served", async () => {
+  let time = Date.parse("2027-01-01T03:06:59Z");
+  const codex = { resetCredits: [{ id: "old", title: "Reset", expiresAt: "2027-01-01T03:07:00Z" }, { id: "new", title: "Reset", expiresAt: "2027-01-02T00:00:00Z" }] } as unknown as ProviderResult;
+  const apiCredit = { spentUsd: 5 } as ApiCredit;
+  const readCredit = async () => { await Promise.resolve(); time += 2_000; return apiCredit; };
+  const served = await liveQuotas({ codex, claude: {} as ProviderResult }, readCredit, () => time);
+  assert.deepEqual(served.codex.resetCredits?.map((credit) => credit.id), ["new"]);
+  assert.deepEqual([served.claude.apiCredit, served.codex.apiCredit], [apiCredit, undefined]);
+  // Without Claude there is no credit to wait for.
+  await liveQuotas({ codex }, () => assert.fail("the credit was read"), () => time);
 });

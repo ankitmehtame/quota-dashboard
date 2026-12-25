@@ -140,6 +140,9 @@ reading:
 - Under pace: about how many points will be left unused at the reset.
 - On pace: no projection.
 
+The Claude API credit has no pace, because its total can include some costs from after the time
+its data is from.
+
 OpenRouter's monthly spend counts as ahead of pace whenever the account balance is projected to run out before the
 month ends, and its pill gives that run-out, as the cell's "out ~" date does. In the first three days of a month the
 spend rate is too noisy to project from, so neither gives a date.

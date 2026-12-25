@@ -1562,14 +1562,14 @@ function openRouterSummaryCells(quota: Quota, now: number, refreshedAt: string |
 }
 
 /** The details line for one window: name, reading and reset, then pacing and any provider breakdown. */
-function quotaDetailWindow(window: QuotaWindow, now: number, refreshedAt: string | undefined, noteMissingReset: boolean, meterId: string): string {
+function quotaDetailWindow(window: QuotaWindow, now: number, refreshedAt: string | undefined, noteMissingReset: boolean, meterId: string, paced = true): string {
   const percent = window.usedPercent;
   const reset = upcomingReset(window, now);
   const nowPosition = quotaNowPosition(window, now);
   const reading = percent == null ? escapeHtml(window.valueLabel || "Not available") : `${formatUsedPercent(percent)}% used`;
   const resetLabel = reset ? `<span class="quota-reset-label">Resets ${escapeHtml(formatTimeLeft(reset, now))}</span>`
     : noteMissingReset && !window.resetAt ? `<span class="quota-reset-label">Reset not reported</span>` : "";
-  const pill = percent == null ? "" : quotaPacePill(percent, window, now, refreshedAt, meterId, window.name || "Usage", undefined, "bar");
+  const pill = percent == null || !paced ? "" : quotaPacePill(percent, window, now, refreshedAt, meterId, window.name || "Usage", undefined, "bar");
   const pacing = nowPosition === null || percent == null ? "" : `<div class="quota-pacing${pill ? " has-pace" : ""}">${pill}<span>${formatUsedPercent(percent)}% used</span><span>${formatPercent(elapsedTenths(nowPosition))}% of window elapsed</span></div>`;
   const formattedLimit = window.unit === "USD" && window.limitValue != null ? money(window.limitValue) : quotaValue(window.limitValue, window.unit);
   const requests = window.requestCount == null ? "" : `${window.requestCount.toLocaleString("en-US")} ${window.requestCount === 1 ? "request" : "requests"}`;
@@ -1699,14 +1699,15 @@ function apiCreditWindow(credit: ApiCredit, now: number): (QuotaWindow & { usedP
     windowStart: credit.periodStart, resetAt: credit.resetsAt, windowSeconds: (Date.parse(credit.resetsAt) - Date.parse(credit.periodStart)) / 1000 };
 }
 
-/** The Claude API credit, shown only in an expanded row since the summary's columns are taken by the plan's windows. What is left is an estimate, as Anthropic does not report the balance. */
+/** The Claude API credit, shown only in an expanded row since the summary's columns are taken by the plan's windows. What is left is an estimate, as Anthropic does not report the balance.
+ * It has no pace: the total can include some costs from after `dataAt`, so there is no one time to set it against. */
 function apiCreditDetails(credit: ApiCredit, now: number, rowKey: string): string {
   const window = apiCreditWindow(credit, now);
   const line = (text: string) => `<div class="quota-foot"><span>${escapeHtml(text)}</span></div>`;
-  const reading = window ? `${quotaDetailWindow(window, now, credit.dataAt ?? credit.fetchedAt, false, `${rowKey}:detail:api-credit`)}${line(`About ${remainingMoney(Math.max(0, credit.creditUsd! - credit.spentUsd!))} left · unused credit does not roll over`)}`
+  const reading = window ? `${quotaDetailWindow(window, now, credit.dataAt ?? credit.fetchedAt, false, `${rowKey}:detail:api-credit`, false)}${line(`About ${remainingMoney(Math.max(0, credit.creditUsd! - credit.spentUsd!))} left · unused credit does not roll over`)}`
     : `<div class="quota-resets-title">API credit</div>${apiCreditExpired(credit, now) ? line("The credit has reset since the last reading · refresh to update")
-      : `${credit.spentUsd !== null ? line(`${remainingMoney(credit.spentUsd)}${credit.creditUsd !== null ? ` of ${remainingMoney(credit.creditUsd)} used at the last successful reading · later spend is not known` : ` used as of ${formatDateTime(credit.dataAt ?? credit.fetchedAt, now)}`}`) : credit.error ? "" : line("Anthropic has not reported costs since the reset yet")}${credit.resetsAt ? line(`Resets ${formatTimeLeft(credit.resetsAt, now)}`) : ""}`}`;
-  const data = credit.dataAt ? line(`Anthropic's data as of ${formatDateTime(credit.dataAt, now)} · Claude Code and the Claude apps are not included`) : "";
+      : `${credit.spentUsd !== null ? line(`${remainingMoney(credit.spentUsd)}${credit.creditUsd !== null ? ` of ${remainingMoney(credit.creditUsd)} used at the last successful reading · later spend is not known` : " used in the last reading"}`) : credit.error ? "" : line("Anthropic has not reported costs since the reset yet")}${credit.resetsAt ? line(`Resets ${formatTimeLeft(credit.resetsAt, now)}`) : ""}`}`;
+  const data = credit.dataAt ? line(`Anthropic's data as of ${formatDateTime(credit.dataAt, now)} · costs reported as Claude Code or a Claude app are not included`) : "";
   return `<div class="quota-api-spend">${reading}${data}<div class="quota-foot"><a class="quota-link" href="https://platform.claude.com/spending/billing" target="_blank" rel="noopener noreferrer" data-focus-key="${escapeHtml(`link:${rowKey}:api-credit`)}">Exact balance in the Claude Console</a></div>${credit.error ? `<div class="quota-error">${escapeHtml(credit.error)}</div>` : ""}</div>`;
 }
 

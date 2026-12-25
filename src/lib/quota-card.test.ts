@@ -1500,6 +1500,11 @@ test("a Claude row shows the API credit only in its details, with an estimate of
   assert.equal(rings(html), 2);
   assert.doesNotMatch(summaryOf(html), /API credit|\$23\.40/);
   assert.match(html, /quota-window-name">API credit<[^]*23\.4% used[^]*\$23\.40 of \$100\.00 used/);
+  assert.match(html, /costs reported as Claude Code or a Claude app are not included/);
+  // Some costs can be from after the data's time, so the credit has no pace. The plan's two windows have theirs.
+  const credit = html.slice(html.indexOf('quota-window-name">API credit<'));
+  assert.match(credit, /% of window elapsed/);
+  assert.doesNotMatch(credit, /class="quota-pace |has-pace|Reaches the limit/);
   assert.match(html, /About \$76\.60 left · unused credit does not roll over/);
   assert.match(html, /href="https:\/\/platform\.claude\.com\/spending\/billing" target="_blank" rel="noopener noreferrer"/);
   assert.match(render({ spentUsd: 0 }), /\$0\.00 of \$100\.00 used/);
@@ -1509,7 +1514,7 @@ test("a Claude row shows the API credit only in its details, with an estimate of
   for (const [credit, expected] of [
     [{ spentUsd: null, dataAt: null, error: "Anthropic costs returned HTTP 500" }, /quota-error">Anthropic costs returned HTTP 500</],
     [{ spentUsd: null, dataAt: null }, /has not reported costs since the reset yet/],
-    [{ creditUsd: null, error: "bad credit" }, /\$23\.40 used as of /],
+    [{ creditUsd: null, error: "bad credit" }, /\$23\.40 used in the last reading</],
   ] as Array<[Record<string, unknown>, RegExp]>) {
     const text = render(credit);
     assert.equal(rings(text), 2);

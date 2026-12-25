@@ -1,4 +1,4 @@
-import type { ApiCredit } from "./core.js";
+import { withLiveResetCredits, type ApiCredit, type ProviderResult } from "./core.js";
 import { environmentWithAdminKeys } from "./openai-costs.js";
 
 const COST_ENDPOINT = "https://api.anthropic.com/v1/organizations/analytics/cost";
@@ -168,4 +168,14 @@ export function createApiCreditReader(resolve: () => ApiCreditConfig | null = ()
       return last.value;
     }).finally(() => { pending = undefined; });
   };
+}
+
+/** Quota results as served. The Claude API credit is added here, outside the quota cache, so that a quota cooldown or a
+ * sign-in problem does not hold it back. Reset grants are filtered every time, since a cached or saved result can outlive
+ * one. That comes after the wait for the credit, during which a grant can expire or a period can end, so a response takes
+ * its `serverNow` after this too. */
+export async function liveQuotas<T extends Record<string, ProviderResult>>(quotas: T, readCredit: () => Promise<ApiCredit | undefined>, now: () => number = Date.now): Promise<T> {
+  const apiCredit = quotas.claude ? await readCredit() : undefined;
+  const at = now();
+  return Object.fromEntries(Object.entries(quotas).map(([id, quota]) => [id, { ...withLiveResetCredits(quota, at), ...(id === "claude" && apiCredit ? { apiCredit } : {}) }])) as T;
 }
