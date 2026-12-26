@@ -64,7 +64,7 @@ test("ignores malformed Codex reset credits payloads", () => {
   assert.deepEqual(parseCodexResetCredits({ credits: [] }), []);
   assert.deepEqual(parseCodexResetCredits({ credits: [{ id: "used", status: "redeemed", title: "Full reset" }] }), []);
   // A grant that is there but cannot be read is not reported as none.
-  for (const credit of [{ id: 123, status: "available" }, { id: "untitled", status: "available" }, "invalid"]) assert.equal(parseCodexResetCredits({ credits: [credit] }), undefined);
+  for (const credit of [{ id: 123, status: "available" }, { id: "untitled", status: "available" }, { id: "blank", status: "", title: "Full reset" }, "invalid"]) assert.equal(parseCodexResetCredits({ credits: [credit] }), undefined);
   assert.equal(parseCodexResetCredits({ credits: [{ id: "untitled", status: "available" }, { id: "one", status: "available", title: "Full reset" }] })?.length, 1);
 });
 
@@ -125,6 +125,22 @@ test("fetchCodex omits unavailable renewal dates without changing quota windows"
     assert.equal(result.subscriptionActiveUntil, null);
     assert.deepEqual(result.windows, parseCodexQuota(payload));
   }
+});
+
+test("a Codex quota is dated when it arrives, not after the wait for reset grants", async (t) => {
+  const { home } = await codexHome(t);
+  const authPath = join(home, "auth.json");
+  await writeFile(authPath, JSON.stringify({ tokens: { access_token: "access", account_id: "account" } }));
+  process.env.CODEX_AUTH_PATH = authPath;
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-31T23:59:59Z") });
+  mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+    if (String(input).endsWith("/usage")) return Response.json({ rate_limit: { primary_window: { used_percent: 99, limit_window_seconds: 18_000, reset_at: 1787012669 } } });
+    t.mock.timers.tick(2_000);
+    return Response.json({ credits: [] });
+  });
+  const result = await fetchCodex();
+  assert.equal(result.fetchedAt, "2026-12-31T23:59:59.000Z");
+  assert.deepEqual(result.resetCredits, []);
 });
 
 test("fetchCodex tells no reset grants from a failed grants request", async (t) => {

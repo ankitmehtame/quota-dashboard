@@ -82,6 +82,19 @@ test("Claude reset checks are hourly per identity, share pending checks, and ret
   assert.deepEqual((await fetchClaude(credentials)).resetCredits, []);
 });
 
+test("a Claude quota is dated when it arrives, not after the wait for reset grants", async (t) => {
+  testUserAgents(t);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-31T23:59:59Z") });
+  t.mock.method(globalThis, "fetch", async (url: string | URL | Request) => {
+    if (!String(url).includes("cedar_ember")) return Response.json({ five_hour: { utilization: 99, resets_at: "2027-01-01T00:00:00Z" } });
+    t.mock.timers.tick(2_000);
+    return Response.json({ cedar_ember: { eligible: true, grants: [] } });
+  });
+  const result = await fetchClaude({ configured: true, identity: "dated-on-arrival", accessToken: "FAKE" });
+  assert.equal(result.fetchedAt, "2026-12-31T23:59:59.000Z");
+  assert.deepEqual(result.resetCredits, []);
+});
+
 test("Claude reset failures keep known grants and successful windows until the next hourly check", async (t) => {
   let time = now;
   t.mock.method(Date, "now", () => time);

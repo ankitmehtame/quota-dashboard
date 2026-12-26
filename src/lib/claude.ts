@@ -247,9 +247,11 @@ export async function fetchClaude(credentials?: ClaudeCredentials): Promise<Prov
   }
   const windows = parseClaudeQuota(payload);
   if (!windows.some((window) => window.usedPercent !== null)) return fail("response", "Claude quota response did not include supported utilization measurements", cooldown);
+  // Dated before the wait for reset grants, which can take the reading past a reset or into another day.
+  const fetchedAt = new Date().toISOString();
   const reset = await claudeResetCredits(auth, cooldown !== undefined && cooldown > Date.now());
   const deadline = Math.max(cooldown ?? 0, reset.cooldownUntil ?? 0);
-  const result: ProviderResult = { configured: true, status: "ok", error: null, windows, resetCredits: reset.credits, fetchedAt: new Date().toISOString(),
+  const result: ProviderResult = { configured: true, status: "ok", error: null, windows, resetCredits: reset.credits, fetchedAt,
     ...(deadline > Date.now() ? { cooldownUntil: deadline } : {}) };
   // A failure that arrived while this request was in flight supersedes it, so only a still-current success becomes the replay candidate.
   if (resetState.generation === generation) resetState.lastOk = { identity: auth.identity, result: { ...result, cooldownUntil: undefined } };

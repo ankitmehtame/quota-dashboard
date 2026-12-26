@@ -649,8 +649,14 @@ Each reading has `at` (when it was read), `provider` and `type`:
 - `api-credit`: the Claude API credit, with `spentUsd`, `creditUsd`, `periodStart`,
   `resetsAt` and `dataAt`.
 
-An absent field was not reported; it does not mean zero. An empty `resetCredits` means that
-no grant was left.
+An absent field was not reported; it does not mean zero.
+
+`resetCredits` lists the unused reset grants the dashboard knew of, so take it as a hint and
+not as a record of their use. An empty list means that it knew of no usable grant. Grants
+that are paused, or that the dashboard cannot read, are left out. Claude's come from a
+separate check that runs at most once an hour and keeps its last answer when it fails (see
+[Claude subscription quota](#claude-subscription-quota)), so they can be older than `at`. A
+grant that is no longer listed may therefore have been used earlier, or not at all.
 
 A window can reset between two readings, even more than once, so check for that before
 subtracting one from the next. Compare `resetAt` where the window has one; without one,

@@ -34,6 +34,7 @@ export function quotaReadings(provider: ProviderId, result: ProviderResult): Quo
     const readings: QuotaReading[] = [];
     if (entry.status === "ok" && !result.stale && entry.fetchedAt) {
       const { creditBalance, spendingLimit, effectiveBudget } = entry;
+      const at = Date.parse(entry.fetchedAt);
       readings.push({ at: entry.fetchedAt, provider, type: "quota", ...account, ...withoutEmpty({
         planType: entry.planType,
         subscriptionActiveUntil: entry.subscriptionActiveUntil,
@@ -45,8 +46,8 @@ export function quotaReadings(provider: ProviderId, result: ProviderResult): Quo
         effectiveBudget: effectiveBudget && withoutEmpty({ scope: effectiveBudget.scope, limitUsd: effectiveBudget.limitUsd, remainingUsd: effectiveBudget.remainingUsd }),
         duplicateOf: entry.duplicateOf,
       }),
-        // An empty list is a report of its own: no grant is left.
-        ...(entry.resetCredits ? { resetCredits: entry.resetCredits.map(({ title, expiresAt }) => withoutEmpty({ title, expiresAt })) } : {}) });
+        // An empty list is a report of its own: no usable grant was known.
+        ...(entry.resetCredits ? { resetCredits: entry.resetCredits.filter(({ expiresAt }) => !expiresAt || !(Date.parse(expiresAt) <= at)).map(({ title, expiresAt }) => withoutEmpty({ title, expiresAt })) } : {}) });
     }
     if (entry.apiSpend && entry.apiSpend.monthUsd !== null) {
       const { budgetUsd, monthUsd, pastYearUsd, fetchedAt } = entry.apiSpend;

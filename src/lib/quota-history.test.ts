@@ -49,10 +49,13 @@ test("nested measurements keep only known fields that were reported", () => {
   assert.deepEqual(key.effectiveBudget, { scope: "workspace", limitUsd: 9 });
 });
 
-test("no reset grants left is told apart from grants that were not reported", () => {
+test("no usable reset grants is told apart from grants that were not reported", () => {
   const at = "2026-12-26T10:00:00.000Z";
   assert.deepEqual(quotaReadings("claude", quota(at, { resetCredits: [] }))[0].resetCredits, []);
   assert.equal("resetCredits" in quotaReadings("claude", quota(at))[0], false);
+  const grant = (title: string, expiresAt: string) => ({ id: title, title, description: null, expiresAt });
+  assert.deepEqual(quotaReadings("codex", quota(at, { resetCredits: [grant("expired", "2026-12-26T09:59:30.000Z"), grant("live", "2026-12-27T00:00:00.000Z")] }))[0].resetCredits,
+    [{ title: "live", expiresAt: "2026-12-27T00:00:00.000Z" }]);
 });
 
 test("two readings with the same time are both stored, but one served again is not, even with other reset grants", async () => {
