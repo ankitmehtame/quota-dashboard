@@ -127,16 +127,17 @@ test("fetchCodex omits unavailable renewal dates without changing quota windows"
   }
 });
 
-test("a Codex quota is dated when it arrives, not after the wait for reset grants", async (t) => {
+test("a Codex quota is dated when it is answered, not after its body or the wait for reset grants", async (t) => {
   const { home } = await codexHome(t);
   const authPath = join(home, "auth.json");
   await writeFile(authPath, JSON.stringify({ tokens: { access_token: "access", account_id: "account" } }));
   process.env.CODEX_AUTH_PATH = authPath;
   t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-31T23:59:59Z") });
   mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
-    if (String(input).endsWith("/usage")) return Response.json({ rate_limit: { primary_window: { used_percent: 99, limit_window_seconds: 18_000, reset_at: 1787012669 } } });
-    t.mock.timers.tick(2_000);
-    return Response.json({ credits: [] });
+    const body = String(input).endsWith("/usage") ? { rate_limit: { primary_window: { used_percent: 99, limit_window_seconds: 18_000, reset_at: 1787012669 } } } : { credits: [] };
+    const response = Response.json(body);
+    response.json = async () => { t.mock.timers.tick(1_000); return body; };
+    return response;
   });
   const result = await fetchCodex();
   assert.equal(result.fetchedAt, "2026-12-31T23:59:59.000Z");

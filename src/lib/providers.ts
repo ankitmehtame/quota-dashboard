@@ -305,12 +305,13 @@ async function fetchCodexAccount(path: string, auth: unknown, tokens: JsonObject
       credentials = await refreshCodexCredentials(path, auth, tokens, login.accountId);
       response = await fetch(CODEX_USAGE_ENDPOINT, { headers: codexHeaders(credentials), signal: AbortSignal.timeout(15_000) });
     }
+    // The quota was measured when this answered: before its body is read, and before the wait for reset credits, either
+    // of which can take the reading past a reset or into another day.
+    const fetchedAt = new Date().toISOString();
     if (!response.ok) return result(true, [], `Codex quota returned HTTP ${response.status}`);
     const payload = objectValue(await response.json());
     const windows = parseCodexQuota(payload);
     if (!windows.length) return result(true, [], "Codex quota response did not include a rate-limit window");
-    // Dated before the wait for reset credits, which can take the reading past a reset or into another day.
-    const quota = result(true, windows);
     let resetCredits: RateLimitResetCredit[] | undefined;
     try {
       const creditsResponse = await fetch(CODEX_RESET_CREDITS_ENDPOINT, { headers: codexHeaders(credentials), signal: AbortSignal.timeout(15_000) });
@@ -319,7 +320,8 @@ async function fetchCodexAccount(path: string, auth: unknown, tokens: JsonObject
       // Reset credits are supplementary; quota windows remain useful if this request fails. They are then unknown, not none.
     }
     return {
-      ...quota,
+      ...result(true, windows),
+      fetchedAt,
       planType: typeof payload.plan_type === "string" ? payload.plan_type : null,
       subscriptionActiveUntil: parseCodexRenewalDate(payload.subscription_active_until),
       resetCredits,

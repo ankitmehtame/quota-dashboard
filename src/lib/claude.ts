@@ -234,6 +234,9 @@ export async function fetchClaude(credentials?: ClaudeCredentials): Promise<Prov
   } catch {
     return fail("network", "Claude quota request failed or timed out");
   }
+  // The quota was measured when this answered: before its body is read, and before the wait for reset grants, either of
+  // which can take the reading past a reset or into another day.
+  const fetchedAt = new Date().toISOString();
   const cooldown = parseRetryAfter(response.headers.get("retry-after"));
   if (!response.ok) {
     if (response.status === 403 && response.headers.get("cf-mitigated") === "challenge") return fail("authentication", "Claude quota access was blocked by a Cloudflare network challenge; no automatic bypass is available", cooldown);
@@ -247,8 +250,6 @@ export async function fetchClaude(credentials?: ClaudeCredentials): Promise<Prov
   }
   const windows = parseClaudeQuota(payload);
   if (!windows.some((window) => window.usedPercent !== null)) return fail("response", "Claude quota response did not include supported utilization measurements", cooldown);
-  // Dated before the wait for reset grants, which can take the reading past a reset or into another day.
-  const fetchedAt = new Date().toISOString();
   const reset = await claudeResetCredits(auth, cooldown !== undefined && cooldown > Date.now());
   const deadline = Math.max(cooldown ?? 0, reset.cooldownUntil ?? 0);
   const result: ProviderResult = { configured: true, status: "ok", error: null, windows, resetCredits: reset.credits, fetchedAt,
