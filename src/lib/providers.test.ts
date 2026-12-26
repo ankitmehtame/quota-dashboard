@@ -136,7 +136,7 @@ test("a Codex quota is dated when it is answered, not after its body or the wait
   mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
     const body = String(input).endsWith("/usage") ? { rate_limit: { primary_window: { used_percent: 99, limit_window_seconds: 18_000, reset_at: 1787012669 } } } : { credits: [] };
     const response = Response.json(body);
-    response.json = async () => { t.mock.timers.tick(1_000); return body; };
+    Object.defineProperty(response, "json", { value: async () => { t.mock.timers.tick(1_000); return body; } });
     return response;
   });
   const result = await fetchCodex();

@@ -89,7 +89,7 @@ test("a Claude quota is dated when it is answered, not after its body or the wai
     const grants = String(url).includes("cedar_ember");
     const body = grants ? { cedar_ember: { eligible: true, grants: [] } } : { five_hour: { utilization: 99, resets_at: "2027-01-01T00:00:00Z" } };
     const response = Response.json(body);
-    response.json = async () => { t.mock.timers.tick(1_000); return body; };
+    Object.defineProperty(response, "json", { value: async () => { t.mock.timers.tick(1_000); return body; } });
     return response;
   });
   const result = await fetchClaude({ configured: true, identity: "dated-on-arrival", accessToken: "FAKE" });
