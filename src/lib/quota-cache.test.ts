@@ -517,3 +517,34 @@ test("each Codex account's reset credits are dropped once they expire, without c
   assert.equal(value.codexAccounts[0].resetCredits.length, 2);
   assert.equal(h.calls(), 1);
 });
+
+test("onResult receives each live result once, and never a cached or dropped one", async () => {
+  let release!: () => void;
+  let wait = Promise.resolve();
+  const seen: ProviderResult[] = [];
+  const cache = createQuotaCache({ now: () => start, onResult: (_id, value) => seen.push(value),
+    prepare: async () => ({ configured: true, identity: "A", fetch: async () => { await wait; return success(); } }) });
+  const [value] = await Promise.all([cache.get("claude"), cache.get("claude", true)]);
+  await cache.get("claude");
+  assert.deepEqual(seen, [value]);
+  wait = new Promise((resolve) => { release = resolve; });
+  const dropped = cache.get("claude", true);
+  await new Promise((resolve) => setImmediate(resolve));
+  cache.invalidate("claude");
+  release();
+  await dropped;
+  assert.equal(seen.length, 1);
+  // An account change seen during a request drops its result.
+  wait = new Promise((resolve) => { release = resolve; });
+  const conflicted = cache.get("claude", true);
+  await new Promise((resolve) => setImmediate(resolve));
+  cache.observe("claude", "B");
+  release();
+  await conflicted;
+  assert.equal(seen.length, 1);
+});
+
+test("a throwing onResult does not fail the request", async () => {
+  const cache = createQuotaCache({ onResult: () => { throw new Error("observer"); }, prepare: async () => ({ configured: true, fetch: async () => success() }) });
+  assert.equal((await cache.get("claude")).status, "ok");
+});
