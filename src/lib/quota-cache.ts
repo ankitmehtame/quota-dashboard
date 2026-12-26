@@ -15,6 +15,8 @@ export function createQuotaCache(options: {
   now?: () => number;
   ttl?: (id: ProviderId) => number;
   onChange?: () => void;
+  /** Receives each result a request brought back, once, unless it was dropped. A throw is ignored. */
+  onResult?: (id: ProviderId, value: ProviderResult) => void;
 }) {
   const now = options.now ?? Date.now;
   const states = new Map<ProviderId, State>();
@@ -158,7 +160,9 @@ export function createQuotaCache(options: {
       } else state.success = undefined;
       state.cached = { cachedAt: now(), value };
       options.onChange?.();
-      return settleObservation(value);
+      const settled = settleObservation(value);
+      if (settled === value) try { options.onResult?.(id, value); } catch { /* An observer must not fail the request. */ }
+      return settled;
     }).catch(() => {
       const value = safeError(configured);
       if (state.generation === generation) {

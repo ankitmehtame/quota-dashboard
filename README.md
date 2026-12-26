@@ -622,6 +622,56 @@ subject to network delay and server clock error. Measurement age stays separate.
 
 Local usage is collected in the background for one date at a time. The parsed result is separated into Codex, OpenCode, Hermes, and Antigravity groups using its provider/source fields; those groups are independently toggleable in the Providers dialog. Antigravity usage appears when the installed `ccusage` release supports that source. The dashboard reads normalized records from `USAGE_DATA_DIR` immediately and never waits for a `ccusage` process. Each host/date directory also keeps the exact current document in `raw.json` plus timestamped raw backups when a later complete result omits a previously present tool. After a hot run it also keeps that run's metadata, without usage data, in `raw.hot.json`. The dashboard reads that file first to decide whether a host's data is fresh, because a later cold run for the same date replaces `raw.json`. Once every date of a hot run is stored, the host directory's `hot-run.json` records that run, and the dashboard takes the host's freshness from it, so a refresh is not reported complete while one of the run's dates is still being written. If you restore an older `raw.json` by hand, delete `raw.hot.json` in that directory and the host's `hot-run.json` too. Usage collection does not read provider-local databases directly. Codex/ChatGPT quota is fetched directly from `https://chatgpt.com/backend-api/wham/usage` using the Codex OAuth credentials in `~/.codex/auth.json`; an expired access token is refreshed automatically when the endpoint returns `401`. OpenCode Go uses the Console sign-in or API key that OpenCode has selected, or `OPENCODE_GO_API_KEY` when set. OpenCode v2 keeps credentials in `opencode.db`, which the dashboard opens read-only for the OpenCode Go quota (this needs Node.js 22.13 or newer); API keys in `auth.json` are used only until OpenCode v2 has imported that file. The dashboard does not renew an expired Console sign-in: open OpenCode to renew it. A separate OpenCode Go API key is used only when OpenCode has no Console account selected, or the selected account has no Go subscription. If the selected account cannot be used, for example because it belongs to another Console server, the card says so. Quota comes from `https://opencode.ai/console/api/go/status`, falling back to `https://opencode.ai/inference/go/v1/usage` for API keys, and covers rolling, weekly, and monthly windows.
 
+### Quota history
+
+Every live quota reading is stored, whatever asked for it: a refresh, opening the page, a
+provider test, or an API client. Storing never contacts a provider, and there is no
+timer, so nothing is recorded while nobody asks for quotas. Cached, stale and failed
+results are not stored. The dashboard does not show the history; it is there for scripts
+and agents to read.
+
+Readings are kept in `quota-history/` next to `USAGE_DATA_DIR`, by default
+`~/.local/share/quota-dashboard/quota-history`, as one `YYYY-MM.jsonl` file per UTC month
+with one JSON object per line. They are never pruned. They can also be read with
+`GET /api/v1/quotas/history`, which returns `{ from, to, readings, serverNow }`, oldest
+first. Its optional parameters are `provider` (such as `claude`) and `from` and `to`
+(inclusive UTC dates, YYYY-MM-DD, at most 370 days; by default the last 30 days):
+
+```sh
+curl 'http://127.0.0.1:4173/api/v1/quotas/history?provider=claude&from=2026-12-01&to=2026-12-31'
+```
+
+Each reading has `at` (when it was read), `provider` and `type`:
+
+- `quota`: `windows`, each with its `name`, `usedPercent` or `usedValue`, and `resetAt`,
+  plus the plan, balances, limits and unused reset grants where the provider reports them.
+- `api-spend`: OpenAI API spend, with `monthUsd`, `pastYearUsd` and `budgetUsd`.
+- `api-credit`: the Claude API credit, with `spentUsd`, `creditUsd`, `periodStart`,
+  `resetsAt` and `dataAt`.
+
+An absent field was not reported; it does not mean zero.
+
+`resetCredits` lists the unused reset grants the dashboard knew of, so take it as a hint and
+not as a record of their use. An empty list means that it knew of no usable grant. Grants
+that are paused, or that the dashboard cannot read, are left out. Claude's come from a
+separate check, which normally runs at most once an hour, with one early recheck after a
+token refresh, and keeps its last answer when it fails (see
+[Claude subscription quota](#claude-subscription-quota)), so they can be older than `at`. A
+grant that is no longer listed may therefore have been used earlier, or not at all.
+
+A window can reset between two readings, even more than once, so check for that before
+subtracting one from the next. Compare `resetAt` where the window has one; without one,
+the readings do not show whether it reset. OpenRouter's daily, weekly and monthly windows
+never have one: they follow the UTC periods under
+[OpenRouter per-key usage](#openrouter-per-key-usage), so work out the period from `at`.
+
+OpenRouter keys have `accountId` and `accountLabel`, and so do Codex accounts when several
+are configured. A single Codex account has neither, and is `default` once there are more.
+`accountId` names the configured slot, such as `key-1`, not the credential in it. Changing
+the key or login in a slot continues that slot's history, and moving a key to another slot
+starts a new one. Other providers' readings have no account at all, so signing in to
+another account continues the same history there too.
+
 ### Grok (X Subscription) usage pool
 
 Enable Grok in Manage providers. It defaults to disabled. The row shows the weekly
@@ -1037,6 +1087,7 @@ The normalized, versioned API is designed for native clients and widgets:
 - `POST /api/v1/usage/cold`
 - `GET /api/v1/providers`
 - `GET /api/v1/quotas`
+- `GET /api/v1/quotas/history`
 - `POST /api/v1/quotas/:id/refresh`
 - `GET /api/v1/widget-summary`
 - `GET /api/v1/time`

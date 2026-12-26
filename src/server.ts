@@ -13,6 +13,7 @@ import { processColdDays } from "./lib/cold-range.js";
 import { fetchClaude, resolveClaudeCredentials, fetchGrok, resolveGrokCredentials, fetchOpenCodeGo, resolveOpenCodeGoCredentials, isProviderConfigured, PROVIDER_FETCHERS } from "./lib/providers.js";
 import { createRenewingGrokResolver, renewGrokLogin } from "./lib/grok.js";
 import { createQuotaCache } from "./lib/quota-cache.js";
+import { apiCreditReadings, QuotaHistory, quotaReadings } from "./lib/quota-history.js";
 import { createIconCache, isIconId, isIconSlug } from "./lib/provider-icons.js";
 import { resolveOpenRouterKeys, resolveOpenRouterUsageSelection } from "./lib/openrouter.js";
 import { filterUsageRecords, summarizeUsage } from "./lib/usage.js";
@@ -126,6 +127,7 @@ const usageStore: FilesystemUsageStore = new FilesystemUsageStore({
 });
 const openRouterUsageCollector = new OpenRouterUsageCollector(new OpenRouterUsageStore(join(dirname(usageDataRoot), "openrouter-usage")));
 const cursorUsageStore = new CursorUsageStore(join(dirname(usageDataRoot), "cursor-usage"));
+const quotaHistory = new QuotaHistory(join(dirname(usageDataRoot), "quota-history"), (message) => dailyLogger.log(message));
 const MAX_IMPORT_BYTES = 10 * 1024 * 1024;
 const CURSOR_PRICE_TTL_MS = 10 * 60 * 1000;
 const cursorPriceCache = new Map<string, { expiresAt: number; prices: Promise<CcusagePrices> }>();
@@ -192,6 +194,7 @@ const quotaCache = createQuotaCache({
     : id === "opencode-go" ? (await resolveOpenCodeGoCredentials()).identity : undefined,
   ttl: (id) => id === "claude" || id === "antigravity" ? 300_000 : Number.isFinite(configuredQuotaTtlMs) ? Math.max(0, configuredQuotaTtlMs) : 120_000,
   onChange: () => { quotaRevision++; dashboardCache.clear(); },
+  onResult: (id, value) => { void quotaHistory.record(quotaReadings(id, value)); },
 });
 const localHostId = sanitizeHostId(process.env.LOCAL_HOST_ID?.trim() || hostname());
 const dailyLogger = createDailyLogger({ name: "server" });
@@ -373,7 +376,12 @@ function syncIconAssignments(): Promise<{ config: AppConfig; revisions: Record<s
   return pending;
 }
 
-const readApiCredit = createApiCreditReader();
+const apiCreditReader = createApiCreditReader();
+async function readApiCredit() {
+  const credit = await apiCreditReader();
+  void quotaHistory.record(apiCreditReadings(credit));
+  return credit;
+}
 
 async function getQuota(id: ProviderId, force = false): Promise<ProviderResult> {
   // Started beside the quota, so the response does not wait for one after the other. The reader never rejects.
@@ -1446,6 +1454,24 @@ async function handleApi(request: import("node:http").IncomingMessage, response:
   }
   if (request.method === "GET" && url.pathname === "/api/v1/usage/cold/snapshots") return listColdSnapshots(request, response);
   if (request.method === "POST" && url.pathname === "/api/v1/usage/cold/revert") return revertColdRun(request, response, httpId);
+  if (request.method === "GET" && url.pathname === "/api/v1/quotas/history") {
+    const today = new Date().toISOString().slice(0, 10);
+    const to = url.searchParams.get("to") ?? today;
+    if (!isCalendarDate(to)) return json(response, 400, { error: "from and to must be an ordered YYYY-MM-DD range" });
+    const from = url.searchParams.get("from") ?? new Date(Date.parse(to) - 29 * DAY_MS).toISOString().slice(0, 10);
+    if (!isCalendarDate(from) || from > to) return json(response, 400, { error: "from and to must be an ordered YYYY-MM-DD range" });
+    if ((Date.parse(to) - Date.parse(from)) / DAY_MS >= 370) return json(response, 400, { error: "history range must not exceed 370 days" });
+    const provider = url.searchParams.get("provider") ?? undefined;
+    if (provider !== undefined && !PROVIDER_IDS.includes(provider as ProviderId)) return json(response, 404, { error: "Unknown provider" });
+    try {
+      const readings = await quotaHistory.read(from, to, provider as ProviderId | undefined);
+      return json(response, 200, { version: buildInfo.version, apiVersion: 1, from, to, readings, serverNow: new Date().toISOString() });
+    } catch (error) {
+      // The error's own message names the file's path.
+      dailyLogger.log(`Quota history could not be read: ${(error as NodeJS.ErrnoException)?.code ?? "unknown error"}`);
+      return json(response, 500, { error: "Quota history could not be read" });
+    }
+  }
   const revisions = { usage: usageStore.revision, cursor: cursorUsageStore.revision };
   const config = await loadConfig();
   if (url.pathname === "/api/v1/appearance/icons") {
@@ -1743,7 +1769,8 @@ async function shutdown(): Promise<void> {
   await localHotSchedulePromise?.catch(() => undefined);
   await localColdSchedulePromise?.catch(() => undefined);
   await Promise.all([localHotPromise, localColdPromise].map((job) => job?.catch(() => undefined)));
-  server.close(() => { void dailyLogger.close(2000).finally(() => process.exit(0)); });
+  // A request still open can store a reading, so the history is flushed after the last one ends.
+  server.close(() => { void quotaHistory.flush().then(() => dailyLogger.close(2000)).finally(() => process.exit(0)); });
 }
 
 process.once("SIGINT", () => void shutdown());

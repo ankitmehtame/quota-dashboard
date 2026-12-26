@@ -170,8 +170,25 @@ globalThis.fetch = async (url, init) => {
     }
     await request("/api/v1/providers");
     assert.equal(child.exitCode, null, output);
+    // One reading per successful live request, whatever asked for it: none for cached, stale or failed results.
+    const history = async (query = "") => (await request(`/api/v1/quotas/history${query}`) as unknown as { readings: Array<{ at: string; provider: string; windows: Array<{ usedPercent: number }> }> }).readings;
+    const requestsBefore = await calls();
+    const readings = await history("?provider=claude");
+    assert.deepEqual(readings.map((reading) => reading.windows[0].usedPercent), [12.5, 75, 75]);
+    assert.equal(readings[0].at, first.quotas.claude.fetchedAt);
+    assert.deepEqual(await history("?provider=grok"), []);
+    assert.deepEqual(await history("?from=2020-01-01&to=2020-01-31"), []);
+    assert.equal(await calls(), requestsBefore);
+    for (const [query, status] of [["from=2026-02-30", 400], ["from=2026-02-02&to=2026-02-01", 400], ["from=2020-01-01&to=2026-01-01", 400], ["provider=nope", 404]] as const) {
+      assert.equal((await fetch(`http://127.0.0.1:${port}/api/v1/quotas/history?${query}`)).status, status, query);
+    }
+    const stored = await Promise.all((await readdir(join(root, "quota-history"))).map((name) => readFile(join(root, "quota-history", name), "utf8")));
+    await mkdir(join(root, "quota-history", "2020-02.jsonl"));
+    const unreadable = await fetch(`http://127.0.0.1:${port}/api/v1/quotas/history?from=2020-02-01&to=2020-02-02`);
+    assert.equal(unreadable.status, 500);
+    assert.deepEqual(await unreadable.json(), { error: "Quota history could not be read" });
     const daily = (await Promise.all((await readdir(logs)).map((name) => readFile(join(logs, name), "utf8")))).join("\n");
-    assert.doesNotMatch(JSON.stringify([first, changed, failedC, daily, output]), /FAKE_ACCOUNT|RAW_RESPONSE_SECRET|credentials\.json|identity|authorization|[a-f0-9]{64}/i);
+    assert.doesNotMatch(JSON.stringify([first, changed, failedC, daily, output, stored]), /FAKE_ACCOUNT|RAW_RESPONSE_SECRET|credentials\.json|identity|authorization|[a-f0-9]{64}/i);
     assert.equal((await readFile(credentialsPath, "utf8")), JSON.stringify({ claudeAiOauth: { accessToken: "FAKE_ACCOUNT_C_TOKEN" } }));
   } finally {
     if (child.exitCode === null && child.signalCode === null) {
