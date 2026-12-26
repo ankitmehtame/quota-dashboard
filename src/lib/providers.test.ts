@@ -58,9 +58,10 @@ test("parses available Codex rate-limit reset credits", () => {
 });
 
 test("ignores malformed Codex reset credits payloads", () => {
-  assert.deepEqual(parseCodexResetCredits(null), []);
-  assert.deepEqual(parseCodexResetCredits({}), []);
-  assert.deepEqual(parseCodexResetCredits({ credits: null }), []);
+  assert.deepEqual(parseCodexResetCredits(null), undefined);
+  assert.deepEqual(parseCodexResetCredits({}), undefined);
+  assert.deepEqual(parseCodexResetCredits({ credits: null }), undefined);
+  assert.deepEqual(parseCodexResetCredits({ credits: [] }), []);
   assert.deepEqual(parseCodexResetCredits({ credits: [{ id: 123, status: "available" }, "invalid"] }), []);
 });
 
@@ -121,6 +122,22 @@ test("fetchCodex omits unavailable renewal dates without changing quota windows"
     assert.equal(result.subscriptionActiveUntil, null);
     assert.deepEqual(result.windows, parseCodexQuota(payload));
   }
+});
+
+test("fetchCodex tells no reset grants from a failed grants request", async (t) => {
+  const { home } = await codexHome(t);
+  const authPath = join(home, "auth.json");
+  await writeFile(authPath, JSON.stringify({ tokens: { access_token: "access", account_id: "account" } }));
+  process.env.CODEX_AUTH_PATH = authPath;
+  let status = 200;
+  mock.method(globalThis, "fetch", async (input: string | URL | Request) => String(input).endsWith("/usage")
+    ? Response.json({ rate_limit: { primary_window: { used_percent: 12, limit_window_seconds: 18_000, reset_at: 1787012669 } } })
+    : Response.json({ credits: [] }, { status }));
+  assert.deepEqual((await fetchCodex()).resetCredits, []);
+  status = 500;
+  const failed = await fetchCodex();
+  assert.equal(failed.status, "ok");
+  assert.equal(failed.resetCredits, undefined);
 });
 
 /** A home directory for Codex logins, with the process environment pointing at it until the test ends. */

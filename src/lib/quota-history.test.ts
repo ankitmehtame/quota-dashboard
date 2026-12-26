@@ -49,6 +49,27 @@ test("nested measurements keep only known fields that were reported", () => {
   assert.deepEqual(key.effectiveBudget, { scope: "workspace", limitUsd: 9 });
 });
 
+test("no reset grants left is told apart from grants that were not reported", () => {
+  const at = "2026-12-26T10:00:00.000Z";
+  assert.deepEqual(quotaReadings("claude", quota(at, { resetCredits: [] }))[0].resetCredits, []);
+  assert.equal("resetCredits" in quotaReadings("claude", quota(at))[0], false);
+});
+
+test("two readings with the same time are both stored, but one served again is not, even with other reset grants", async () => {
+  const parent = await mkdtemp(join(tmpdir(), "quota-history-"));
+  try {
+    const history = new QuotaHistory(join(parent, "quota-history"));
+    const at = "2026-12-26T10:00:00.000Z";
+    const first = quota(at, { resetCredits: [{ id: "a", title: "Full reset", description: null, expiresAt: null }] });
+    await history.record(quotaReadings("claude", first));
+    await history.record(quotaReadings("claude", { ...first, resetCredits: [] }));
+    await history.record(quotaReadings("claude", { ...first, resetCredits: undefined }));
+    await history.record(quotaReadings("claude", quota(at, { windows: [usageWindow({ name: "weekly", usedPercent: 41 })] })));
+    const stored = await history.read("2026-12-26", "2026-12-26");
+    assert.deepEqual(stored.map((reading) => (reading.windows as Array<{ usedPercent: number }>)[0].usedPercent), [40, 41]);
+  } finally { await rm(parent, { recursive: true, force: true }); }
+});
+
 test("the Claude API credit is stored only when its spend is known", () => {
   const credit = { creditUsd: 100, spentUsd: 5, periodStart: null, resetsAt: null, dataAt: null, fetchedAt: "2026-12-26T10:00:00.000Z", error: null };
   assert.deepEqual(apiCreditReadings(credit), [{ at: credit.fetchedAt, provider: "claude", type: "api-credit", creditUsd: 100, spentUsd: 5 }]);
@@ -69,7 +90,7 @@ test("history is appended by month, skips repeats, survives a restart and a torn
     assert.equal((await readFile(join(root, "2026-11.jsonl"), "utf8")).trim().split("\n").length, 1);
     assert.equal((await stat(root)).mode & 0o777, 0o700);
     assert.equal((await stat(join(root, "2026-11.jsonl"))).mode & 0o777, 0o600);
-    await appendFile(join(root, "2026-12.jsonl"), '{"at":"2026-12-0\n');
+    await appendFile(join(root, "2026-12.jsonl"), '{"at":"2026-12-0');
     const restarted = new QuotaHistory(root);
     await restarted.record(quotaReadings("claude", quota("2026-12-02T00:00:00.000Z")));
     assert.deepEqual((await restarted.read("2026-11-30", "2026-12-02")).map((entry) => entry.at), ["2026-11-30T23:59:00.000Z", "2026-12-01T00:00:00.000Z", "2026-12-02T00:00:00.000Z"]);

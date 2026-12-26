@@ -1,4 +1,4 @@
-import { appendFile, chmod, mkdir, readFile } from "node:fs/promises";
+import { chmod, mkdir, open, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ApiCredit, OpenRouterKeyResult, ProviderId, ProviderResult, QuotaWindow } from "./core.js";
 
@@ -44,8 +44,9 @@ export function quotaReadings(provider: ProviderId, result: ProviderResult): Quo
         spendingLimit: spendingLimit && withoutEmpty({ limitUsd: spendingLimit.limitUsd, remainingUsd: spendingLimit.remainingUsd, reset: spendingLimit.reset ?? "never", includesByok: spendingLimit.includesByok }),
         effectiveBudget: effectiveBudget && withoutEmpty({ scope: effectiveBudget.scope, limitUsd: effectiveBudget.limitUsd, remainingUsd: effectiveBudget.remainingUsd }),
         duplicateOf: entry.duplicateOf,
-        resetCredits: entry.resetCredits?.map(({ title, expiresAt }) => withoutEmpty({ title, expiresAt })),
-      }) });
+      }),
+        // An empty list is a report of its own: no grant is left.
+        ...(entry.resetCredits ? { resetCredits: entry.resetCredits.map(({ title, expiresAt }) => withoutEmpty({ title, expiresAt })) } : {}) });
     }
     if (entry.apiSpend && entry.apiSpend.monthUsd !== null) {
       const { budgetUsd, monthUsd, pastYearUsd, fetchedAt } = entry.apiSpend;
@@ -61,6 +62,22 @@ export function apiCreditReadings(credit: ApiCredit | undefined): QuotaReading[]
   return [{ at: fetchedAt, provider: "claude", type: "api-credit", ...withoutEmpty({ creditUsd, spentUsd, periodStart, resetsAt, dataAt }) }];
 }
 
+/** What makes a reading the same one served again. Claude's reset grants are left out, since they are read apart from the
+ * quota: a quota result kept while they are paused can come back with other grants, under its original time. */
+function fingerprint(reading: QuotaReading): string {
+  return JSON.stringify({ ...reading, resetCredits: undefined });
+}
+
+/** Appends whole lines. A write that stopped part way leaves a line without its end, which must not swallow the next one. */
+async function appendLines(path: string, lines: string): Promise<void> {
+  const file = await open(path, "a+", 0o600);
+  try {
+    const { size } = await file.stat();
+    const torn = size > 0 && (await file.read(Buffer.alloc(1), 0, 1, size - 1)).buffer[0] !== 0x0a;
+    await file.appendFile(`${torn ? "\n" : ""}${lines}`, "utf8");
+  } finally { await file.close(); }
+}
+
 /**
  * Every quota measurement the dashboard has read, one JSON object per line and one file per UTC month.
  * Files are only appended to. Writes run one at a time, and a failed write is logged and never fails a quota request.
@@ -71,7 +88,7 @@ export class QuotaHistory {
 
   constructor(private readonly root: string, private readonly log: (message: string) => void = () => {}) {}
 
-  /** Stores the readings that are new. One already stored is served again from a reader's own cache with the same time;
+  /** Stores the readings that are new. A reader can serve one already stored again from its own cache;
    * one whose write failed is tried again then. */
   record(readings: QuotaReading[]): Promise<void> {
     if (!readings.length) return this.queue;
@@ -79,7 +96,7 @@ export class QuotaHistory {
       const months = new Map<string, Map<string, QuotaReading>>();
       for (const reading of readings) {
         const key = JSON.stringify([reading.provider, reading.type, reading.accountId]);
-        if (this.latest.get(key) === reading.at) continue;
+        if (this.latest.get(key) === fingerprint(reading)) continue;
         const month = reading.at.slice(0, 7);
         months.set(month, (months.get(month) ?? new Map()).set(key, reading));
       }
@@ -87,8 +104,8 @@ export class QuotaHistory {
       await mkdir(this.root, { recursive: true, mode: 0o700 });
       await chmod(this.root, 0o700);
       for (const [month, entries] of months) {
-        await appendFile(this.path(month), [...entries.values()].map((reading) => `${JSON.stringify(reading)}\n`).join(""), { encoding: "utf8", mode: 0o600 });
-        for (const [key, reading] of entries) this.latest.set(key, reading.at);
+        await appendLines(this.path(month), [...entries.values()].map((reading) => `${JSON.stringify(reading)}\n`).join(""));
+        for (const [key, reading] of entries) this.latest.set(key, fingerprint(reading));
       }
     }).catch((error: unknown) => this.log(`Quota history could not be saved: ${(error as NodeJS.ErrnoException)?.code ?? "unknown error"}`));
   }

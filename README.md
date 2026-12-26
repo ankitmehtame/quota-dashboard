@@ -649,11 +649,21 @@ Each reading has `at` (when it was read), `provider` and `type`:
 - `api-credit`: the Claude API credit, with `spentUsd`, `creditUsd`, `periodStart`,
   `resetsAt` and `dataAt`.
 
-An absent field was not reported; it does not mean zero. A window can reset more than once
-between two readings, so compare `resetAt` before subtracting one from the next. Codex
-accounts, when there are several, and OpenRouter keys have `accountId` and `accountLabel`.
-Other readings do not say which account they came from, so signing in to another account
-continues the same history.
+An absent field was not reported; it does not mean zero. An empty `resetCredits` means that
+no grant was left.
+
+A window can reset between two readings, even more than once, so check for that before
+subtracting one from the next. Compare `resetAt` where the window has one; without one,
+the readings do not show whether it reset. OpenRouter's daily, weekly and monthly windows
+never have one: they follow the UTC periods under
+[OpenRouter per-key usage](#openrouter-per-key-usage), so work out the period from `at`.
+
+OpenRouter keys have `accountId` and `accountLabel`, and so do Codex accounts when several
+are configured. A single Codex account has neither, and is `default` once there are more.
+`accountId` names the configured slot, such as `key-1`, not the credential in it. Changing
+the key or login in a slot continues that slot's history, and moving a key to another slot
+starts a new one. Other providers' readings have no account at all, so signing in to
+another account continues the same history there too.
 
 ### Grok (X Subscription) usage pool
 

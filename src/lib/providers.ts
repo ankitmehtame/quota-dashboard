@@ -309,12 +309,12 @@ async function fetchCodexAccount(path: string, auth: unknown, tokens: JsonObject
     const payload = objectValue(await response.json());
     const windows = parseCodexQuota(payload);
     if (!windows.length) return result(true, [], "Codex quota response did not include a rate-limit window");
-    let resetCredits: RateLimitResetCredit[] = [];
+    let resetCredits: RateLimitResetCredit[] | undefined;
     try {
       const creditsResponse = await fetch(CODEX_RESET_CREDITS_ENDPOINT, { headers: codexHeaders(credentials), signal: AbortSignal.timeout(15_000) });
       if (creditsResponse.ok) resetCredits = parseCodexResetCredits(await creditsResponse.json());
     } catch {
-      // Reset credits are supplementary; quota windows remain useful if this request fails.
+      // Reset credits are supplementary; quota windows remain useful if this request fails. They are then unknown, not none.
     }
     return {
       ...result(true, windows),
@@ -343,9 +343,10 @@ export function parseCodexRenewalDate(value: unknown): string | null {
   return Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : null;
 }
 
-export function parseCodexResetCredits(payload: unknown): RateLimitResetCredit[] {
+/** The unused grants, or undefined when the answer does not list any grants, which is not the same as having none. */
+export function parseCodexResetCredits(payload: unknown): RateLimitResetCredit[] | undefined {
   const credits = objectValue(payload).credits;
-  if (!Array.isArray(credits)) return [];
+  if (!Array.isArray(credits)) return undefined;
   return credits.flatMap((rawCredit) => {
     const credit = objectValue(rawCredit);
     if (credit.status !== "available" || typeof credit.id !== "string" || typeof credit.title !== "string") return [];
