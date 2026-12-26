@@ -343,11 +343,12 @@ export function parseCodexRenewalDate(value: unknown): string | null {
   return Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : null;
 }
 
-/** The unused grants, or undefined when the answer does not list any grants, which is not the same as having none. */
+/** The unused grants, or undefined when the answer has no list or none of its available grants can be read, which is not
+ * the same as having none. */
 export function parseCodexResetCredits(payload: unknown): RateLimitResetCredit[] | undefined {
   const credits = objectValue(payload).credits;
   if (!Array.isArray(credits)) return undefined;
-  return credits.flatMap((rawCredit) => {
+  const readable = credits.flatMap((rawCredit) => {
     const credit = objectValue(rawCredit);
     if (credit.status !== "available" || typeof credit.id !== "string" || typeof credit.title !== "string") return [];
     return [{
@@ -357,6 +358,9 @@ export function parseCodexResetCredits(payload: unknown): RateLimitResetCredit[]
       expiresAt: typeof credit.expires_at === "string" ? credit.expires_at : null,
     }];
   });
+  // An entry without a readable status may be available too.
+  const maybeAvailable = credits.some((rawCredit) => { const { status } = objectValue(rawCredit); return typeof status !== "string" || status === "available"; });
+  return readable.length || !maybeAvailable ? readable : undefined;
 }
 
 export function parseCodexQuota(payload: unknown): QuotaWindow[] {

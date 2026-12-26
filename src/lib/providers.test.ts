@@ -62,7 +62,10 @@ test("ignores malformed Codex reset credits payloads", () => {
   assert.deepEqual(parseCodexResetCredits({}), undefined);
   assert.deepEqual(parseCodexResetCredits({ credits: null }), undefined);
   assert.deepEqual(parseCodexResetCredits({ credits: [] }), []);
-  assert.deepEqual(parseCodexResetCredits({ credits: [{ id: 123, status: "available" }, "invalid"] }), []);
+  assert.deepEqual(parseCodexResetCredits({ credits: [{ id: "used", status: "redeemed", title: "Full reset" }] }), []);
+  // A grant that is there but cannot be read is not reported as none.
+  for (const credit of [{ id: 123, status: "available" }, { id: "untitled", status: "available" }, "invalid"]) assert.equal(parseCodexResetCredits({ credits: [credit] }), undefined);
+  assert.equal(parseCodexResetCredits({ credits: [{ id: "untitled", status: "available" }, { id: "one", status: "available", title: "Full reset" }] })?.length, 1);
 });
 
 test("refreshes Codex credentials after an unauthorized quota response", async (t) => {
