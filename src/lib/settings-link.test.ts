@@ -115,14 +115,16 @@ test("Settings follows an address that changes while it loads", async () => {
 
 test("Back and Forward while a Settings address loads still open Settings once, from one load", async () => {
   // Another load would redraw Settings after it opened and undo edits.
-  for (const during of ["dashboard", "settings"]) {
+  for (const [during, click] of [["dashboard", false], ["settings", false], ["dashboard", true], ["settings", true]] as const) {
     const page = load("#settings/usage");
     await page.settle();
     if (during === "settings") await page.failDashboard();
     await page.navigate("");
     await page.navigate("#settings/sources");
+    // The button joins in, but does not change that Forward led here.
+    if (click) await page.click();
     if (during === "dashboard") {
-      assert.equal(page.asked(), false);
+      assert.equal(page.asked(), click);
       await page.failDashboard();
     }
     await page.answerSettings();

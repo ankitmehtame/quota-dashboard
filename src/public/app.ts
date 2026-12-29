@@ -3667,13 +3667,15 @@ function showSettingsSection(section: SettingsSection, updateUrl = true): void {
   if (updateUrl && settingsHashSection() !== section) history.replaceState(null, "", `#settings/${section}`);
 }
 
-/** The latest request to open Settings, while Settings loads for it. */
-let settingsRequest: { fromAddress: boolean; fromHistory: boolean } | null = null;
+/** What last asked to open Settings, while Settings loads for it. */
+let settingsRequest: "address" | "button" | null = null;
+/** Whether Back or Forward led to the current address. Closing Settings then goes back instead of changing the address. */
+let addressFromHistory = false;
 
 /** Opens Settings on the section in the address, or on the last used one if the address names none. */
-async function openSettings(fromAddress: boolean, fromHistory = false): Promise<void> {
+async function openSettings(from: "address" | "button"): Promise<void> {
   const loading = settingsRequest !== null;
-  settingsRequest = { fromAddress, fromHistory };
+  settingsRequest = from;
   // One load serves every request made meanwhile: another would redraw Settings after it opened and undo edits.
   if (loading) return;
   try {
@@ -3682,11 +3684,11 @@ async function openSettings(fromAddress: boolean, fromHistory = false): Promise<
     // Read only now: the address can change while Settings loads.
     const linked = settingsHashSection();
     // Back was pressed meanwhile, so the address no longer asks for Settings.
-    if (settingsRequest.fromAddress && !linked) return;
+    if (settingsRequest === "address" && !linked) return;
     const target = linked ?? storedSettingsSection();
     showSettingsSection(target, false);
     dialog.showModal();
-    if (linked) settingsHistoryPushed = settingsRequest.fromHistory; else { history.pushState(null, "", `#settings/${target}`); settingsHistoryPushed = true; }
+    if (linked) settingsHistoryPushed = addressFromHistory; else { history.pushState(null, "", `#settings/${target}`); settingsHistoryPushed = true; }
   } finally {
     settingsRequest = null;
   }
@@ -3695,7 +3697,7 @@ async function openSettings(fromAddress: boolean, fromHistory = false): Promise<
 /** Opens Settings whenever the address names a section, but not before `ready` settles. */
 function bindSettingsDialog(ready: Promise<unknown>): void {
   const dialog = $("#settings-dialog") as HTMLDialogElement;
-  $("#settings-button").addEventListener("click", () => void openSettings(false));
+  $("#settings-button").addEventListener("click", () => void openSettings("button"));
   $("#close-settings").addEventListener("click", () => dialog.close());
   $("#appearance-settings").addEventListener("focusout", (event: Event) => { const input = element(event.target) as HTMLInputElement; if (input.dataset.toolColor) colorEditStart.delete(input.dataset.toolColor); if (input.dataset.labelIcon) void previewLabelIcon(input); });
   $("#appearance-settings").addEventListener("keydown", (event: KeyboardEvent) => { const input = element(event.target) as HTMLInputElement; if (event.key === "Enter" && input.dataset.labelIcon) { event.preventDefault(); void previewLabelIcon(input); } });
@@ -3716,19 +3718,19 @@ function bindSettingsDialog(ready: Promise<unknown>): void {
     if (settingsHashSection()) { if (settingsHistoryPushed) history.back(); else history.replaceState(null, "", location.pathname + location.search); }
     settingsHistoryPushed = false;
   });
-  const openFromUrl = (fromHistory: boolean) => {
+  const openFromUrl = () => {
     const section = settingsHashSection();
     if (dialog.open) { if (section) showSettingsSection(section, false); else dialog.close(); return; }
-    if (section) openSettings(true, fromHistory).catch((error) => showToast(error instanceof Error ? error.message : "Settings could not be loaded"));
+    if (section) openSettings("address").catch((error) => showToast(error instanceof Error ? error.message : "Settings could not be loaded"));
   };
-  window.addEventListener("popstate", () => { if (dialog.open) openFromUrl(true); else void ready.then(() => openFromUrl(true)); });
+  window.addEventListener("popstate", () => { addressFromHistory = true; if (dialog.open) openFromUrl(); else void ready.then(openFromUrl); });
   window.addEventListener("pagehide", () => { void saveToolColors(true); void saveLabelIcons(true); });
   window.addEventListener("pageshow", (event) => {
     if (!event.persisted) return;
     void fetchToolColors().then(() => { applyToolColors(); document.querySelectorAll<HTMLElement>("[data-tool-row]").forEach((row) => updateColorRow(row.dataset.toolRow || "")); });
     void fetchLabelIcons().then(() => { if (state.dashboard) renderUsage(state.dashboard.usage, "preserve"); document.querySelectorAll<HTMLElement>("[data-tool-row]").forEach((row) => updateLabelIconRow(row.dataset.toolRow || "")); });
   });
-  void ready.then(() => openFromUrl(false));
+  void ready.then(openFromUrl);
 }
 
 $("#refresh-button").addEventListener("click", async () => {
