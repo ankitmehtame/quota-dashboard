@@ -65,6 +65,15 @@ test("a tap on the text beside a ring opens the ring's tooltip instead of the ro
   assert.match(click, /closest\("\.quota-row-summary"\)[^\n]*dataset\.rowKey;\s*if \(key\)\s*toggleQuotaRow\(key\);/);
 });
 
+test("pointing at the amount beside the credit's pill counts as pointing at the pill, across a redraw too", () => {
+  const area = app.slice(app.indexOf("function quotaHoverArea("), app.indexOf("function bindQuotaTooltipTrigger("));
+  const note = {};
+  const pill = { closest: (selector: string) => selector === ".quota-row-note.has-pace" ? note : null };
+  const ring = { closest: () => null };
+  assert.deepEqual(Array.from(runInNewContext(`${area}\n[quotaHoverArea(pill) === note, quotaHoverArea(ring) === ring]`, { note, pill, ring }) as boolean[]), [true, true]);
+  assert.match(app, /const hoverArea = quotaHoverArea\(anchor\);\s*hoverArea\.addEventListener\("pointerenter"/);
+});
+
 test("a press on a ring's text keeps its tooltip until the click, and a release without one closes it", () => {
   const binding = app.slice(app.indexOf("function closeActiveQuotaTooltip("), app.indexOf("function bindQuotaTooltips("));
   type Handler = (event: { pointerType?: string }) => void;

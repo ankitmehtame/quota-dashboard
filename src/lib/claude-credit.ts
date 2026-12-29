@@ -164,7 +164,8 @@ export function createApiCreditReader(resolve: () => ApiCreditConfig | null = ()
       const kept = last?.value;
       const value = read.error && kept && kept.periodStart === read.periodStart ? { ...read, spentUsd: kept.spentUsd, dataAt: kept.dataAt, fetchedAt: kept.fetchedAt } : read;
       const next = now() + (read.error ? RETRY_INTERVAL_MS : read.spentUsd === null ? WAITING_INTERVAL_MS : READ_INTERVAL_MS);
-      last = { value: { ...value, error: [value.error, config.creditUsd === null ? CREDIT_ERROR : null].filter(Boolean).join(" · ") || null }, until: read.resetsAt ? Math.min(next, Date.parse(read.resetsAt)) : next };
+      const until = read.resetsAt ? Math.min(next, Date.parse(read.resetsAt)) : next;
+      last = { value: { ...value, nextReadAt: new Date(until).toISOString(), error: [value.error, config.creditUsd === null ? CREDIT_ERROR : null].filter(Boolean).join(" · ") || null }, until };
       return last.value;
     }).finally(() => { pending = undefined; });
   };

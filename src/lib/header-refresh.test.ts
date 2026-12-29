@@ -465,7 +465,7 @@ test("a quota redraw brings back a hover-opened reset tooltip while the pointer 
   const bind = app.slice(app.indexOf("function bindQuotaTooltipTrigger("), app.indexOf("function bindQuotaTooltipDismissal("));
   assert.match(bind, /quotaTooltipOpeners\.set\(anchor, show\)/);
   // Only a tooltip that is open, not focus-restored, and under the pointer is remembered, by its chip's focus key.
-  assert.match(render, /const pointedKey = open && !tooltipWasOpen && \(open\.anchor\.matches\?\.\(":hover"\) \|\| open\.tooltip\.matches\?\.\(":hover"\)\) \? open\.anchor\.dataset\.focusKey : undefined;/);
+  assert.match(render, /const pointedKey = open && !tooltipWasOpen && \(quotaHoverArea\(open\.anchor\)\.matches\?\.\(":hover"\) \|\| open\.tooltip\.matches\?\.\(":hover"\)\) \? open\.anchor\.dataset\.focusKey : undefined;/);
   assert.ok(render.indexOf("const pointedKey") < render.indexOf("closeActiveQuotaTooltip()"));
   assert.ok(render.indexOf("bindQuotaTooltips()") < render.indexOf("quotaTooltipOpeners.get(pointedAnchor)"));
 });
