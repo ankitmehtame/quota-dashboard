@@ -1,10 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createModelFamilyStore, MODEL_CATALOG_URL, MODEL_FAMILIES_REFRESH_MS, MODEL_FAMILIES_RETRY_MS, parseModelCatalog, parseSnapshot } from "./model-families.js";
+import { createModelFamilyStore, MODEL_CATALOG_URL, MODEL_FAMILIES_REFRESH_MS, MODEL_FAMILIES_RETRY_MS, mergeModelCatalogs, parseModelCatalog, parseSnapshot } from "./model-families.js";
 
 const word = (index: number) => `fam${String.fromCharCode(97 + Math.floor(index / 26), 97 + index % 26)}`;
 /** A catalog large enough to be accepted: 30 made-up families of five models each, plus the given models. */
@@ -17,7 +17,7 @@ function catalog(extra: Record<string, unknown> = {}): Record<string, unknown> {
 const families = (names: string[]) => Object.fromEntries([...Array.from({ length: 25 }, (_, index) => word(index)), ...names].map((name) => [name, { name, maker: "maker" }]));
 
 test("families take the first word of the catalog's families, the models' spelling and their most common maker", () => {
-  const parsed = parseModelCatalog(catalog({
+  const { families: parsed } = parseModelCatalog(catalog({
     "openai/gpt-6.2-sol": { name: "GPT-6.2 Sol", family: "gpt-sol" },
     "openai/gpt-6-luna": { name: "GPT-6 Luna", family: "gpt-luna" },
     "copycat/gpt-clone": { name: "Gpt clone", family: "gpt" },
@@ -49,7 +49,7 @@ test("the copy that ships with the release is valid and knows the common familie
 
 type Reply = () => Response | Promise<Response>;
 async function harness(saved: unknown, bundled: unknown, run: (tools: {
-  store: () => ReturnType<typeof createModelFamilyStore>; replies: Reply[]; requests: Array<{ url: string; headers: Record<string, string>; redirect?: string }>;
+  store: () => ReturnType<typeof createModelFamilyStore>; path: string; replies: Reply[]; requests: Array<{ url: string; headers: Record<string, string>; redirect?: string }>;
   clock: { now: number }; logs: string[]; changes: () => number; readSaved: () => Promise<any>; files: () => Promise<string[]>;
 }) => Promise<void>): Promise<void> {
   const root = await mkdtemp(join(tmpdir(), "quota-model-families-"));
@@ -71,7 +71,7 @@ async function harness(saved: unknown, bundled: unknown, run: (tools: {
           if (!reply) throw new Error("Offline");
           return reply();
         }) as unknown as typeof fetch }),
-      replies, requests, clock, logs, changes: () => changes,
+      path, replies, requests, clock, logs, changes: () => changes,
       readSaved: async () => JSON.parse(await readFile(path, "utf8")), files: () => readdir(root),
     });
   } finally {
@@ -82,7 +82,7 @@ const ok = (document: unknown, etag = '"v2"'): Reply => () => new Response(JSON.
 const start = 1_800_000_000_000;
 
 test("the saved copy is used however old it is, without a request, and Composer always belongs to xAI", async () => {
-  await harness({ format: 1, checkedAt: start - 400 * MODEL_FAMILIES_REFRESH_MS, etag: '"v1"', families: families(["saved"]) }, { format: 1, checkedAt: 1, families: families(["bundled"]) }, async ({ store, requests }) => {
+  await harness({ format: 2, checkedAt: start - 400 * MODEL_FAMILIES_REFRESH_MS, etag: '"v1"', families: families(["saved"]) }, { format: 2, checkedAt: 1, families: families(["bundled"]) }, async ({ store, requests }) => {
     const result = await store().families();
     assert.ok(result.saved);
     assert.equal(result.bundled, undefined);
@@ -92,11 +92,11 @@ test("the saved copy is used however old it is, without a request, and Composer 
 });
 
 test("the bundled copy is used when the saved one is missing or damaged, or is older", async () => {
-  const bundled = { format: 1, checkedAt: start - 1000, families: families(["bundled"]) };
-  for (const saved of [undefined, "{\"format\":1,\"fam", { format: 1, checkedAt: start, families: { gpt: { name: "GPT", maker: "openai" } } }]) {
+  const bundled = { format: 2, checkedAt: start - 1000, families: families(["bundled"]) };
+  for (const saved of [undefined, "{\"format\":2,\"fam", { format: 2, checkedAt: start, families: { gpt: { name: "GPT", maker: "openai" } } }]) {
     await harness(saved, bundled, async ({ store }) => { assert.ok((await store().families()).bundled); });
   }
-  await harness({ format: 1, checkedAt: start - 5000, etag: '"v1"', families: families(["saved"]) }, bundled, async ({ store, replies, requests, clock }) => {
+  await harness({ format: 2, checkedAt: start - 5000, etag: '"v1"', families: families(["saved"]) }, bundled, async ({ store, replies, requests, clock }) => {
     const current = store();
     const result = await current.families();
     // A family only the saved copy has stays.
@@ -113,7 +113,7 @@ test("without any copy there are only the fixed families", async () => {
 });
 
 test("a check runs once a day, sends the ETag and nothing else, and an unchanged catalog keeps the copy", async () => {
-  await harness({ format: 1, checkedAt: start - MODEL_FAMILIES_REFRESH_MS + 1, etag: '"v1"', families: families(["saved"]) }, undefined, async ({ store, replies, requests, clock, changes, readSaved, files }) => {
+  await harness({ format: 2, checkedAt: start - MODEL_FAMILIES_REFRESH_MS + 1, etag: '"v1"', families: families(["saved"]) }, undefined, async ({ store, replies, requests, clock, changes, readSaved, files }) => {
     const current = store();
     await current.refresh();
     assert.equal(requests.length, 0);
@@ -132,7 +132,7 @@ test("a check runs once a day, sends the ETag and nothing else, and an unchanged
 });
 
 test("a changed catalog replaces the copy but keeps families that left it", async () => {
-  await harness({ format: 1, checkedAt: 0, etag: '"v1"', families: { ...families(["gone"]), gpt: { name: "Gpt", maker: "old" } } }, undefined, async ({ store, replies, changes, readSaved }) => {
+  await harness({ format: 2, checkedAt: 0, etag: '"v1"', families: { ...families(["gone"]), gpt: { name: "Gpt", maker: "old" } } }, undefined, async ({ store, replies, changes, readSaved }) => {
     const current = store();
     replies.push(ok(catalog({ "openai/gpt-7": { name: "GPT-7", family: "gpt" } })));
     await current.refresh();
@@ -149,7 +149,7 @@ test("a changed catalog replaces the copy but keeps families that left it", asyn
 });
 
 test("a failed or broken download leaves the saved copy alone and is tried again after an hour", async () => {
-  const saved = { format: 1, checkedAt: 0, etag: '"v1"', families: families(["saved"]) };
+  const saved = { format: 2, checkedAt: 0, etag: '"v1"', families: families(["saved"]) };
   const failures: Reply[] = [
     () => { throw new Error("Offline"); },
     () => new Response("busy", { status: 503 }),
@@ -178,7 +178,7 @@ test("a failed or broken download leaves the saved copy alone and is tried again
 });
 
 test("a copy with a time in the future or another format is still used, and checked at once", async () => {
-  for (const [saved, etag] of [[{ format: 1, checkedAt: start * 2, etag: '"v1"', families: families(["saved"]) }, '"v1"'], [{ format: 0, checkedAt: start, etag: '"v1"', families: families(["saved"]) }, undefined]] as const) {
+  for (const [saved, etag] of [[{ format: 2, checkedAt: start * 2, etag: '"v1"', families: families(["saved"]) }, '"v1"'], [{ format: 0, checkedAt: start, etag: '"v1"', families: families(["saved"]) }, undefined]] as const) {
     await harness(saved, undefined, async ({ store, replies, requests }) => {
       const current = store();
       assert.ok((await current.families()).saved);
@@ -188,4 +188,62 @@ test("a copy with a time in the future or another format is still used, and chec
       assert.equal(requests[0].headers["If-None-Match"], etag);
     });
   }
+});
+
+test("listed models keep the catalog's family, whatever their names say", async () => {
+  const listed = catalog({
+    "meta/llama-4": { name: "Llama 4", family: "llama" },
+    "nvidia/Llama-3.1-Nemotron-70b": { name: "Llama Nemotron", family: "nemotron" },
+    "one/shared": { name: "Shared", family: "llama" }, "two/shared": { name: "Shared", family: "nemotron" }, "three/shared": { name: "Shared", family: "llama" },
+  });
+  assert.equal(Object.hasOwn(parseModelCatalog(listed).models, "shared"), false);
+  await harness(undefined, undefined, async ({ store, replies }) => {
+    const current = store();
+    replies.push(ok(listed));
+    await current.refresh();
+    const names = ["nvidia/llama-3.1-nemotron-70b:free", "llama-3.1-nemotron-70b", "llama-4", "shared", "constructor", "llama-4"];
+    const expected = { "nvidia/llama-3.1-nemotron-70b:free": "nemotron", "llama-3.1-nemotron-70b": "nemotron", "llama-4": "llama" };
+    assert.deepEqual(await current.familyByModel(names), expected);
+    // After a restart too.
+    assert.deepEqual(await store().familyByModel(names), expected);
+  });
+});
+
+test("merging catalogs keeps what left and prefers what is newer", () => {
+  const gone = { name: "Gone", maker: "a" };
+  assert.deepEqual(
+    mergeModelCatalogs({ families: { gone, gpt: { name: "Gpt", maker: "old" } }, models: { "gone-1": "gone", "x-1": "gone" } }, { families: { gpt: { name: "GPT", maker: "openai" } }, models: { "x-1": "gpt" } }),
+    { families: { gone, gpt: { name: "GPT", maker: "openai" } }, models: { "gone-1": "gone", "x-1": "gpt" } });
+});
+
+test("a download that cannot be saved is used, and saving is tried again after an hour", async () => {
+  await harness(undefined, undefined, async ({ store, path, replies, requests, clock, logs, changes, readSaved }) => {
+    await mkdir(path);
+    const current = store();
+    replies.push(ok(catalog({ "new/new-1": { name: "New 1", family: "new" } })), () => new Response(null, { status: 304 }));
+    await current.refresh();
+    assert.ok((await current.families()).new);
+    assert.equal(logs.length, 1);
+    await rm(path, { recursive: true });
+    clock.now += MODEL_FAMILIES_RETRY_MS;
+    await current.refresh();
+    assert.equal(requests[1].headers["If-None-Match"], '"v2"');
+    assert.ok((await readSaved()).families.new);
+    assert.equal((await readSaved()).checkedAt, clock.now);
+    assert.equal(changes(), 1);
+    clock.now += MODEL_FAMILIES_RETRY_MS;
+    await current.refresh();
+    assert.equal(requests.length, 2);
+  });
+});
+
+test("a saved copy with a time in the future is not replaced by an older bundled one", async () => {
+  const named = (name: string) => ({ ...families(["saved"]), gpt: { name, maker: "openai" } });
+  await harness({ format: 2, checkedAt: start * 2, etag: '"v1"', families: named("Saved") }, { format: 2, checkedAt: start - 1000, families: named("Bundled") }, async ({ store, replies, requests }) => {
+    const current = store();
+    assert.equal((await current.families()).gpt.name, "Saved");
+    replies.push(() => new Response(null, { status: 304 }));
+    await current.refresh();
+    assert.equal(requests[0].headers["If-None-Match"], '"v1"');
+  });
 });

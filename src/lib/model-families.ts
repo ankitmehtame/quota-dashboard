@@ -12,13 +12,15 @@ const MAX_BYTES = 8 * 1024 * 1024;
 const MIN_MODELS = 100;
 const MIN_FAMILIES = 20;
 // Raise this when parseModelCatalog changes, so an unchanged catalog is downloaded and read again.
-const FORMAT = 1;
+export const MODEL_FAMILIES_FORMAT = 2;
 
 /** `name` is for display. `maker` is the models.dev ID of the company that makes the family, such as "openai". */
 export type ModelFamily = { name: string; maker: string };
 /** Families by the word that names them in lower case, such as "gpt". */
 export type ModelFamilies = Record<string, ModelFamily>;
-export type ModelFamilySnapshot = { format: number; checkedAt: number; etag?: string; families: ModelFamilies };
+/** `models` has the family word of each model by its name in lower case without the maker, such as "gpt-6.2-sol". */
+export type ModelCatalog = { families: ModelFamilies; models: Record<string, string> };
+export type ModelFamilySnapshot = ModelCatalog & { format: number; checkedAt: number; etag?: string };
 
 /** Families models.dev does not list. Cursor makes Composer, and the dashboard counts Cursor as part of xAI's Grok Build. */
 const EXTRA_FAMILIES: ModelFamilies = { composer: { name: "Composer", maker: "xai" } };
@@ -27,6 +29,8 @@ const NOT_FAMILIES = new Set(["auto", "other"]);
 
 const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 const isFamilyWord = (value: string): boolean => /^[a-z]{1,32}$/.test(value) && !NOT_FAMILIES.has(value);
+const isModelName = (value: string): boolean => /^[!-~]{1,200}$/.test(value);
+const modelName = (id: string): string => id.toLowerCase().split("/").pop()!;
 const isMaker = (value: unknown): value is string => typeof value === "string" && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(value);
 
 function mostCommon(counts: Map<string, number>): string | undefined {
@@ -38,9 +42,11 @@ function mostCommon(counts: Map<string, number>): string | undefined {
  * Reads the families out of the catalog. A model's `family` is finer than the page needs ("gpt-sol", "gpt-luna"), so
  * only its first word counts. Throws if the document does not look like the catalog.
  */
-export function parseModelCatalog(document: unknown): ModelFamilies {
+export function parseModelCatalog(document: unknown): ModelCatalog {
   if (!isObject(document)) throw new Error("Model catalog is not an object");
   const found = new Map<string, { makers: Map<string, number>; names: Map<string, number> }>();
+  // Null marks a name that makers use for different families, which is left to the page's guess.
+  const names = new Map<string, string | null>();
   let models = 0;
   for (const [id, model] of Object.entries(document)) {
     const maker = id.split("/")[0];
@@ -48,6 +54,8 @@ export function parseModelCatalog(document: unknown): ModelFamilies {
     const word = model.family.toLowerCase().split(/[^a-z]/)[0];
     if (!isFamilyWord(word)) continue;
     models++;
+    const name = modelName(id);
+    if (isModelName(name)) names.set(name, (names.get(name) ?? word) === word && names.get(name) !== null ? word : null);
     const entry = found.get(word) ?? { makers: new Map<string, number>(), names: new Map<string, number>() };
     found.set(word, entry);
     entry.makers.set(maker, (entry.makers.get(maker) ?? 0) + 1);
@@ -56,11 +64,17 @@ export function parseModelCatalog(document: unknown): ModelFamilies {
     if (spelled) entry.names.set(spelled, (entry.names.get(spelled) ?? 0) + 1);
   }
   if (models < MIN_MODELS || found.size < MIN_FAMILIES) throw new Error("Model catalog is incomplete");
-  return Object.fromEntries([...found].sort(([a], [b]) => a < b ? -1 : 1).map(([word, { makers, names }]) => [word, {
+  const families = Object.fromEntries([...found].sort(([a], [b]) => a < b ? -1 : 1).map(([word, { makers, names }]) => [word, {
     // OpenAI's o1, o3 and o4 have the family "o".
     name: word.length === 1 ? `${word}-series` : mostCommon(names) ?? word[0].toUpperCase() + word.slice(1),
     maker: mostCommon(makers)!,
   }]));
+  return { families, models: Object.fromEntries([...names].filter((entry): entry is [string, string] => entry[1] !== null).sort(([a], [b]) => a < b ? -1 : 1)) };
+}
+
+/** Adds a newer catalog to an older one. Families and models that have left models.dev stay, so past usage keeps its group. */
+export function mergeModelCatalogs(older: ModelCatalog, newer: ModelCatalog): ModelCatalog {
+  return { families: { ...older.families, ...newer.families }, models: { ...older.models, ...newer.models } };
 }
 
 /** Checks a saved or bundled copy. Throws if it cannot be used. */
@@ -71,7 +85,9 @@ export function parseSnapshot(value: unknown): ModelFamilySnapshot {
     if (isFamilyWord(word) && isObject(family) && typeof family.name === "string" && family.name.length > 0 && family.name.length <= 64 && isMaker(family.maker)) families[word] = { name: family.name, maker: family.maker };
   }
   if (Object.keys(families).length < MIN_FAMILIES) throw new Error("Invalid model families");
-  return { format: Number(value.format), checkedAt: value.checkedAt, ...(typeof value.etag === "string" ? { etag: value.etag } : {}), families };
+  // Copies in format 1 have no models.
+  const models = Object.fromEntries(Object.entries(isObject(value.models) ? value.models : {}).filter((entry): entry is [string, string] => isModelName(entry[0]) && typeof entry[1] === "string" && Object.hasOwn(families, entry[1])));
+  return { format: Number(value.format), checkedAt: value.checkedAt, ...(typeof value.etag === "string" ? { etag: value.etag } : {}), families, models };
 }
 
 async function readSnapshot(path: string): Promise<ModelFamilySnapshot | null> {
@@ -111,15 +127,15 @@ export function createModelFamilyStore(options: ModelFamilyStoreOptions) {
   function load(): Promise<ModelFamilySnapshot> {
     return loading ??= (async () => {
       const [saved, bundled] = await Promise.all([readSnapshot(options.path), readSnapshot(options.bundledPath)]);
+      if (!saved) return { format: MODEL_FAMILIES_FORMAT, checkedAt: 0, families: bundled?.families ?? {}, models: bundled?.models ?? {} };
       // A time in the future comes from a wrong clock and would block every check until then.
-      if (saved && saved.checkedAt > now()) saved.checkedAt = 0;
-      if (!saved) return { format: FORMAT, checkedAt: 0, families: bundled?.families ?? {} };
+      const checkedAt = saved.checkedAt > now() ? 0 : saved.checkedAt;
       if (bundled && bundled.checkedAt > saved.checkedAt) {
         // The dashboard was updated after a long time offline. Families only the saved copy has are kept. Without the
         // ETag the next check downloads the catalog, whatever version the saved copy came from.
-        return { format: FORMAT, checkedAt: saved.checkedAt, families: { ...saved.families, ...bundled.families } };
+        return { format: MODEL_FAMILIES_FORMAT, checkedAt, ...mergeModelCatalogs(saved, bundled) };
       }
-      return saved.format === FORMAT ? saved : { ...saved, format: FORMAT, checkedAt: 0, etag: undefined };
+      return saved.format === MODEL_FAMILIES_FORMAT ? { ...saved, checkedAt } : { ...saved, format: MODEL_FAMILIES_FORMAT, checkedAt: 0, etag: undefined };
     })();
   }
 
@@ -151,15 +167,16 @@ export function createModelFamilyStore(options: ModelFamilyStoreOptions) {
           await response.body?.cancel();
           throw new Error(`HTTP ${response.status}`);
         }
-        const families = parseModelCatalog(JSON.parse(await readBody(response)));
+        const catalog = parseModelCatalog(JSON.parse(await readBody(response)));
         const etag = response.headers.get("etag");
-        // Families that have left models.dev stay, so past usage keeps its group.
-        next = { format: FORMAT, checkedAt: now(), ...(etag ? { etag } : {}), families: { ...current.families, ...families } };
+        next = { format: MODEL_FAMILIES_FORMAT, checkedAt: now(), ...(etag ? { etag } : {}), ...mergeModelCatalogs(current, catalog) };
       }
+      // Used at once, but the check counts as done only when the copy is saved, so a failed save is tried again.
+      loading = Promise.resolve({ ...next, checkedAt: current.checkedAt });
+      if (JSON.stringify([next.families, next.models]) !== JSON.stringify([current.families, current.models])) options.onChange?.();
+      await save(next);
       loading = Promise.resolve(next);
       failedAt = undefined;
-      if (JSON.stringify(next.families) !== JSON.stringify(current.families)) options.onChange?.();
-      await save(next);
     } catch (error) {
       failedAt = now();
       options.log?.(`[models] family refresh failed error=${JSON.stringify(error instanceof Error ? error.message : "unknown")}`);
@@ -169,6 +186,12 @@ export function createModelFamilyStore(options: ModelFamilyStoreOptions) {
   return {
     async families(): Promise<ModelFamilies> {
       return { ...(await load()).families, ...EXTRA_FAMILIES };
+    },
+    /** The catalog's family word for each given model it lists. A route ("openai/") and a tag (":free") are ignored. */
+    async familyByModel(names: Iterable<string>): Promise<Record<string, string>> {
+      const { models } = await load();
+      const known = [...new Set(names)].map((name) => [name, modelName(name).replace(/:.*$/, "")] as const).filter(([, name]) => Object.hasOwn(models, name));
+      return Object.fromEntries(known.map(([name, listed]) => [name, models[listed]]));
     },
     /** Checks models.dev if the last check is over a day old. A failed check is tried again after an hour. Never rejects. */
     refresh(): Promise<void> {

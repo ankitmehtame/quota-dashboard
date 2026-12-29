@@ -16,7 +16,7 @@ type UsageRecord = PricingStatus & { hostId?: string; date: string; provider: st
 type ModelFamilyInfo = { name: string; maker: string };
 type UsageHost = { hostId: string; generatedAt?: string | null; category?: string | null; status: string; severity?: "warning" | "error" | null; error?: string | null; warning?: string | null; stale?: boolean; local?: boolean; active?: boolean; included?: boolean; complete?: boolean; missingDates?: string[]; usable?: boolean; disabledReason?: string | null; unreachable?: boolean };
 type UsageSourceStatus = { provider: string; status?: string; severity?: string | null; error?: string | null; complete?: boolean; lastDateComplete?: boolean; snapshotCoverage?: boolean };
-type Usage = PricingStatus & { totalCostUsd: number; totalTokens?: number; from?: string; to?: string; providers?: string[]; sources?: UsageSourceStatus[]; sourceLabels?: Record<string, string>; modelFamilies?: Record<string, ModelFamilyInfo>; analyticsRefreshing?: boolean; daily?: UsageDay[]; byModel?: UsageModel[]; byProvider?: Array<PricingStatus & { provider: string; costUsd: number; totalTokens: number }>; records?: UsageRecord[]; error?: string | null; hosts?: UsageHost[] };
+type Usage = PricingStatus & { totalCostUsd: number; totalTokens?: number; from?: string; to?: string; providers?: string[]; sources?: UsageSourceStatus[]; sourceLabels?: Record<string, string>; modelFamilies?: Record<string, ModelFamilyInfo>; familyByModel?: Record<string, string>; analyticsRefreshing?: boolean; daily?: UsageDay[]; byModel?: UsageModel[]; byProvider?: Array<PricingStatus & { provider: string; costUsd: number; totalTokens: number }>; records?: UsageRecord[]; error?: string | null; hosts?: UsageHost[] };
 type Dashboard = { version: string; providerOrder: string[]; providers: Record<string, Provider>; quotas: Record<string, { windows?: QuotaWindow[]; openrouterKeys?: OpenRouterKeyResult[]; codexAccounts?: CodexAccountResult[]; openCodeAccountUnlisted?: boolean; accountBalanceUsd?: number; sharedMonthlyUsd?: number; sharedKeys?: number; sharedFetchedAt?: string; byokWindows?: QuotaWindow[]; effectiveBudget?: OpenRouterKeyResult["effectiveBudget"]; spendingLimit?: OpenRouterKeyResult["spendingLimit"]; creditBalance?: { includedUsd: number; purchasedUsd: number | null }; planType?: string; subscriptionActiveUntil?: string | null; resetCredits?: Array<{ id: string; title: string; description?: string | null; expiresAt?: string | null }>; apiSpend?: ApiSpend; apiCredit?: ApiCredit; fetchedAt?: string; error?: string | null; status?: string; errorKind?: string; cooldownUntil?: number; stale?: boolean; cached?: boolean }>; usage: Usage; serverNow: string; cache?: { fetchedAt?: string } };
 type UsageResponse = { version: string; apiVersion: number; serverNow: string; timezone: string; from: string; to: string; usage: Usage };
 type ProvidersResponse = { providerOrder: string[]; providers: Record<string, Provider>; usageSources: Record<string, UsageSourceConfig>; usageSourceLabels?: Record<string, string>; cursorLastEventTime?: string | null; remoteTriggerPort?: number };
@@ -152,8 +152,8 @@ function familyInfo(id: string): ModelFamilyInfo | undefined {
   return word && Object.hasOwn(modelFamilies(), word) ? modelFamilies()[word] : undefined;
 }
 /**
- * The family of a model name. A route such as "openai/" is ignored, and the first family named wins, so
- * "deepseek-r1-distill-qwen" is DeepSeek. Names that hide the model, such as "auto", are Other.
+ * The family of a model: the one models.dev lists for it, or else the first one its name has, so "deepseek-r1-distill-qwen"
+ * is DeepSeek. A route such as "openai/" is ignored. Names that hide the model, such as "auto", are Other.
  */
 function modelFamily(model: string): string {
   const families = modelFamilies();
@@ -167,8 +167,9 @@ function modelFamily(model: string): string {
   }
   let id = familyMatcher.ids.get(model);
   if (id === undefined) {
-    const match = familyMatcher.pattern?.exec(model.toLowerCase().split("/").pop()!);
-    const word = match?.slice(1).find(Boolean);
+    const listed = typeof state !== "undefined" ? state.dashboard?.usage?.familyByModel : undefined;
+    const known = listed && Object.hasOwn(listed, model) && Object.hasOwn(families, listed[model]) ? listed[model] : undefined;
+    const word = known ?? familyMatcher.pattern?.exec(model.toLowerCase().split("/").pop()!)?.slice(1).find(Boolean);
     id = word ? `${familyPrefix}${word}` : otherFamily;
     familyMatcher.ids.set(model, id);
   }
@@ -3571,7 +3572,12 @@ function toolColorHex(id: string): string {
 }
 
 function setToolColor(id: string, color: string | null): void {
-  if (color === null || color === defaultToolHex(id)) delete toolColors[id]; else toolColors[id] = color;
+  restoreToolColor(id, color === defaultToolHex(id) ? null : color);
+}
+
+/** Sets a color even if it equals the default, which for a family is its tool's color and can change later. */
+function restoreToolColor(id: string, color: string | null): void {
+  if (color === null) delete toolColors[id]; else toolColors[id] = color;
   applyToolColors([id]);
   updateColorRow(id);
 }
@@ -3774,7 +3780,7 @@ function renderAppearanceSettings(data: ProvidersResponse, usageIds: string[]): 
     } else {
       const previous = colorUndo.get(id) ?? null;
       colorUndo.delete(id);
-      setToolColor(id, previous);
+      restoreToolColor(id, previous);
     }
   };
 }
@@ -4130,6 +4136,7 @@ bindRefreshTooltip("usage-refresh-button", "usage-refresh-freshness");
 bindQuotaTooltipDismissal();
 bindUpdateNotice();
 updateRangeControls();
+updateChartGroupControls();
 updateRepresentationControls(); renderClock(); setInterval(renderClock, 30_000); setInterval(() => { if (state.dashboard) renderQuotas(state.dashboard); }, 60_000);
 const firstDashboardLoad = loadDashboard().catch((error) => { const message = error instanceof Error ? error.message : "Dashboard request failed"; $("#status-copy").textContent = message; showToast(message); })
   .finally(() => { firstDashboardLoadPending = false; });

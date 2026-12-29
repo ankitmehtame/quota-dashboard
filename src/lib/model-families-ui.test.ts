@@ -37,6 +37,9 @@ test("model names map to families despite routes, prefixes, suffixes and unknown
   for (const [id, models] of Object.entries(expected)) for (const model of models) {
     assert.equal(runInNewContext(`${presentation}\nmodelFamily(model)`, { state: makeState(), model }), id, model);
   }
+  // models.dev's own family for a model comes before the name.
+  const usage = { modelFamilies, familyByModel: { "nvidia/llama-3.1-nemotron-70b": "nemotron", "gpt-5": "missing" } };
+  for (const [model, id] of [["nvidia/llama-3.1-nemotron-70b", "family:nemotron"], ["llama-4", "family:llama"], ["gpt-5", "family:gpt"]]) assert.equal(runInNewContext(`${presentation}\nmodelFamily(model)`, { state: makeState({ dashboard: { usage } }), model }), id, model);
   // A server without families, or an old offline copy, puts everything under Other.
   assert.equal(runInNewContext(`${presentation}\nmodelFamily("gpt-5")`, { state: makeState({ dashboard: null }) }), "family:other");
 });
@@ -57,7 +60,7 @@ test("changing a tool's color also changes the families that follow it, and Rese
   const colorState = between("const toolColorsPath =", "let savedLabelIcons");
   const rows = new Map(["claude", "family:claude", "family:kimi"].map((id) => [id, { input: { value: "" }, reset: { hidden: true }, undo: { hidden: true } }]));
   const drawn = ["claude", "family:claude", "codex"].map((tool) => ({ dataset: { tool }, color: "", style: { setProperty(_name: string, value: string) { drawn.find((item) => item.dataset.tool === tool)!.color = value; } } }));
-  const api = runInNewContext(`${escape}\n${presentation}\n${colorState}\n({ preview: previewToolColor, set: setToolColor, get colors() { return toolColors; } })`, {
+  const api = runInNewContext(`${escape}\n${presentation}\n${colorState}\n({ preview: previewToolColor, set: setToolColor, restore: restoreToolColor, get colors() { return toolColors; } })`, {
     state: makeState(),
     document: { querySelectorAll: (selector: string) => selector === "[data-tool]" ? drawn : [...rows].map(([id, value]) => ({ dataset: { toolRow: id }, querySelector: (target: string) => target.includes("tool-color") ? value.input : target.includes("reset") ? value.reset : value.undo })) },
   });
@@ -74,6 +77,11 @@ test("changing a tool's color also changes the families that follow it, and Rese
   api.set("family:claude", null);
   assert.deepEqual({ ...api.colors }, { claude: "#222222" });
   assert.equal(rows.get("family:claude")!.reset.hidden, true);
+  // Undo gives the family its own color back even while the tool has the same one.
+  api.restore("family:claude", "#222222");
+  assert.equal(rows.get("family:claude")!.reset.hidden, false);
+  api.set("claude", "#444444");
+  assert.deepEqual(drawn.map((item) => item.color), ["#444444", "#222222", ""]);
 });
 
 const record = (date: string, provider: string, model: string, costUsd: number, hostId = "one") => ({ date, provider, model, costUsd, hostId, inputTokens: costUsd * 10, cachedInputTokens: 0, cacheCreationTokens: 0, outputTokens: 0, reasoningTokens: 0 });

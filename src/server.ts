@@ -966,6 +966,7 @@ async function buildUsage(url: URL, config: AppConfig) {
     ...usageResult,
     sourceLabels,
     modelFamilies: await modelFamilies.families(),
+    familyByModel: await modelFamilies.familyByModel(usageResult.records.map((record) => record.model)),
     analyticsRefreshing: Boolean(openRouterHotPromise),
     hosts: usageSources.length ? hosts : [],
   };
