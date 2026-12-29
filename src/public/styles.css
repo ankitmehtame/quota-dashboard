@@ -646,7 +646,8 @@ body:has(.update-notice:not([hidden])) footer { padding-bottom: calc(96px + env(
 .import-file-meta, .import-hint { color: var(--faint); font: 12px var(--sans); text-transform: none; letter-spacing: 0; }
 .cold-field .import-drop input[type="file"] { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; padding: 0; border: 0; }
 .import-actions { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px 24px; }
-.import-submit { margin-left: auto; }
+/* Wide enough for the spinner and "Importing…", so the button does not wrap when an import starts. */
+.import-submit { margin-left: auto; min-width: 9.5em; }
 /* The zero-width space gives the spinner the label's baseline, so the row does not move when it appears. */
 .import-submit:disabled::before { content: '\200b'; box-sizing: border-box; width: 16px; height: 16px; line-height: 12px; border: 2px solid var(--line); border-top-color: var(--action); border-radius: 50%; animation: refresh-spin .9s linear infinite; }
 .import-drop:has(input:disabled), #import-host-button:disabled { opacity: .6; }
