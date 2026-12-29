@@ -42,15 +42,14 @@ test("Cursor import defaults to the local machine, posts the CSV to the chosen m
     addEventListener(_event: string, callback: () => void) { callbacks[index] = callback; },
     classList: { toggle() {} }, setAttribute() {},
   }));
-  const settings = { innerHTML: "", querySelectorAll: () => items };
   const file = { name: "usage.csv", size: 2048 };
   let onChange!: () => void;
-  const fileInput = { disabled: false, files: [file], addEventListener(_event: string, callback: () => void) { onChange = callback; } };
+  const fileInput = { disabled: false, files: [] as Array<typeof file>, addEventListener(_event: string, callback: () => void) { onChange = callback; } };
   let submit!: (event: { preventDefault(): void }) => Promise<void>;
-  const form = { addEventListener(_event: string, callback: typeof submit) { submit = callback; } };
+  const importForm = { addEventListener(_event: string, callback: typeof submit) { submit = callback; } };
   const elements: Record<string, unknown> = {
-    "#usage-import-settings": settings, "#import-host-button": trigger, "#import-file": fileInput,
-    "#import-file-name": fileName, "#import-file-meta": fileMeta, "#cursor-import-form": form, "#import-result": result, "#import-submit": submitButton,
+    "#import-host-button": trigger, "#import-file": fileInput,
+    "#import-file-name": fileName, "#import-file-meta": fileMeta, "#cursor-import-form": importForm, "#import-result": result, "#import-submit": submitButton,
   };
   const exportEvents: Record<string, Array<(event?: unknown) => unknown>> = {};
   let onTimeout!: () => void;
@@ -77,18 +76,31 @@ test("Cursor import defaults to the local machine, posts the CSV to the chosen m
   let dashboardFails = false;
   const toasts: string[] = [];
   const response = { hostId, rows: 3, cursorRows: 2, added: 2, updated: 0, moved: 1, skipped: 1, skippedByProduct: { "grok-build": 1 }, invalid: 0, from: "2026-11-27", to: "2026-11-27", unpricedModels: [{ model: "<model>", rows: 1 }] };
-  // A redraw gives fresh elements: enabled controls and an empty, hidden result.
-  const redrawForm = () => {
-    Object.assign(result, { innerHTML: "", hidden: true });
-    for (const control of [submitButton, fileInput, trigger]) control.disabled = false;
-    runInContext("renderCursorImportSettings(usage)", context);
+  // Like the page: new HTML gives fresh elements, so nothing of the old form is left.
+  let formHtml = "";
+  const settings = {
+    querySelectorAll: () => items,
+    get innerHTML() { return formHtml; },
+    set innerHTML(value: string) {
+      formHtml = value;
+      Object.assign(result, { innerHTML: "", hidden: true });
+      Object.assign(submitButton, { textContent: "Import usage", disabled: false });
+      Object.assign(trigger, { textContent: "controller (local)", disabled: false });
+      Object.assign(fileInput, { files: [], disabled: false });
+      fileName.textContent = "Choose a CSV file";
+    },
   };
+  elements["#usage-import-settings"] = settings;
+  // The part of loadSettings that matters here, answered when the test says so.
+  const reloadSettings = () => runInContext("askCursorImportRedraw()", context) as (usage: unknown) => void;
+  const choose = () => { fileInput.files = [file]; onChange(); };
   let importReply: () => Promise<unknown> = async () => ({ ok: true, json: async () => response });
   let dashboardReply: () => Promise<void> = async () => {};
   const context = createContext({
     Date: FakeDate, URLSearchParams, document, MouseEvent: FakeMouse, window: {}, setTimeout: (callback: () => void) => { onTimeout = callback; },
     usage: { hosts: [{ hostId: "controller", local: true }, { hostId }] },
-    bindRangeMenus() {}, closeRangeMenus() {}, showToast(message: string) { toasts.push(message); }, loadDashboard: async () => { reloaded++; await dashboardReply(); if (dashboardFails) throw new Error("Dashboard request failed"); }, loadSettings: async () => { settingsReloaded++; redrawForm(); },
+    bindRangeMenus() {}, closeRangeMenus() {}, showToast(message: string) { toasts.push(message); }, loadDashboard: async () => { reloaded++; await dashboardReply(); if (dashboardFails) throw new Error("Dashboard request failed"); }, loadSettings: async () => { settingsReloaded++; reloadSettings()(context.usage); },
+    state: { dashboard: { usage: { hosts: [{ hostId: "controller", local: true }, { hostId }] } } },
     fetch: async (url: string, options: { body: unknown; headers: Record<string, string> }) => {
       if (url === "/api/v1/providers") return { ok: true, json: providers };
       requests.push({ url, body: options.body, contentType: options.headers["Content-Type"] });
@@ -195,11 +207,14 @@ test("Cursor import defaults to the local machine, posts the CSV to the chosen m
   exportLink.click();
   await settle();
   assert.deepEqual(opened, [exportUrl("2026-12-22", "2026-12-23")]);
-  onChange();
+  choose();
   assert.equal(fileName.textContent, "usage.csv");
   assert.equal(fileMeta.textContent, "2.0 KB");
   await submit({ preventDefault() {} });
   assert.deepEqual(requests[0], { url: "/api/v1/usage/import?hostId=controller", body: file, contentType: "text/csv" });
+  // A finished import starts the form afresh.
+  assert.deepEqual([fileName.textContent, trigger.textContent], ["Choose a CSV file", "controller (local)"]);
+  choose();
   callbacks[1]();
   assert.equal(trigger.textContent, hostId);
   await submit({ preventDefault() {} });
@@ -215,50 +230,58 @@ test("Cursor import defaults to the local machine, posts the CSV to the chosen m
   assert.doesNotMatch(result.innerHTML, /<model>|<host>/);
   // The rows are saved even when the dashboard reload fails: Settings still reloads and shows the summary.
   dashboardFails = true;
+  choose();
   await submit({ preventDefault() {} });
   assert.deepEqual(toasts.slice(-2), ["Cursor usage imported", "Dashboard request failed"]);
   assert.equal(settingsReloaded, 3);
   assert.equal(result.hidden, false);
   assert.match(result.innerHTML, /Imported 2 Cursor rows/);
   dashboardFails = false;
-  // The form says what is going on until everything is loaded, also when Settings is redrawn meanwhile.
+  // Settings reloads before, during or after an import never replace what its form shows.
   file.name = "<usage>.csv";
   let answerImport!: (reply: unknown) => void;
   let answerDashboard!: () => void;
   importReply = () => new Promise((resolve) => { answerImport = resolve; });
   dashboardReply = () => new Promise((resolve) => { answerDashboard = resolve; });
-  const busy = () => [submitButton, fileInput, trigger].map((control) => control.disabled);
+  const form = () => ({ label: submitButton.textContent, locked: [submitButton, fileInput, trigger].map((control) => control.disabled), file: fileName.textContent, chosen: fileInput.files.length, machine: trigger.textContent });
+  const chosen = { file: "<usage>.csv", chosen: 1, machine: hostId };
+  const locked = [true, true, true];
+  const open = [false, false, false];
+  choose();
+  callbacks[1]();
+  const before = reloadSettings();
   let importing = submit({ preventDefault() {} });
-  for (const redraw of [false, true]) {
-    if (redraw) redrawForm();
-    assert.equal(submitButton.textContent, "Importing…");
-    assert.deepEqual(busy(), [true, true, true]);
-    assert.equal(result.hidden, false);
-    assert.match(result.innerHTML, /Importing &lt;usage&gt;\.csv/);
-  }
-  answerImport({ ok: true, json: async () => response });
-  await settle();
-  for (const redraw of [false, true]) {
-    if (redraw) redrawForm();
-    assert.equal(submitButton.textContent, "Updating…");
-    assert.deepEqual(busy(), [true, true, true]);
-    assert.match(result.innerHTML, /Imported 2 Cursor rows/);
-  }
-  answerDashboard();
-  await importing;
-  assert.equal(submitButton.textContent, "Import usage");
-  assert.deepEqual(busy(), [false, false, false]);
+  let during = reloadSettings();
+  before(context.usage);
+  reloadSettings()(context.usage);
+  assert.deepEqual(form(), { label: "Importing…", locked, ...chosen });
   assert.equal(result.hidden, false);
-  assert.match(result.innerHTML, /Imported 2 Cursor rows/);
-  // A failed import frees the form for another try and leaves no progress or older summary behind.
-  importing = submit({ preventDefault() {} });
+  assert.match(result.innerHTML, /Importing &lt;usage&gt;\.csv/);
+  // A failed import frees the form for another try with the same file and machine.
   answerImport({ ok: false, json: async () => ({ error: "Bad CSV" }) });
   await importing;
+  during(context.usage);
   assert.equal(toasts.at(-1), "Bad CSV");
-  assert.equal(submitButton.textContent, "Import usage");
-  assert.deepEqual(busy(), [false, false, false]);
+  assert.deepEqual(form(), { label: "Import usage", locked: open, ...chosen });
+  assert.deepEqual([result.hidden, result.innerHTML], [true, ""]);
+  importing = submit({ preventDefault() {} });
+  assert.equal(requests.at(-1)!.url, `/api/v1/usage/import?hostId=${encodeURIComponent(hostId)}`);
+  answerImport({ ok: true, json: async () => response });
+  await settle();
+  during = reloadSettings();
+  reloadSettings()(context.usage);
+  assert.deepEqual(form(), { label: "Updating…", locked, ...chosen });
+  assert.match(result.innerHTML, /Imported 2 Cursor rows/);
+  answerDashboard();
+  await importing;
+  // A reload requested during the import can finish after it.
+  during(context.usage);
+  assert.deepEqual(form(), { label: "Import usage", locked: open, file: "Choose a CSV file", chosen: 0, machine: "controller (local)" });
+  assert.equal(result.hidden, false);
+  assert.match(result.innerHTML, /Imported 2 Cursor rows/);
+  // Settings opened later starts clean.
+  reloadSettings()(context.usage);
   assert.equal(result.hidden, true);
-  assert.equal(result.innerHTML, "");
   // An import that redraws the form while a click waits: the click follows the new date, not the older late reply.
   opened.length = 0;
   const waiting = exportEvents.click[0];
@@ -299,6 +322,7 @@ test("Settings takes the export date and the server's version from a good reply 
     // Stops right after the reply is read; the rest of Settings has its own tests.
     await assert.rejects(runInNewContext(`${loader}\nloadSettings();`, {
       askCursorExportDate: () => (last: unknown) => { answers.push(last); },
+      askCursorImportRedraw: () => () => {},
       askServerVersion: () => (version: unknown) => { versions.push(version); },
       fetch: async () => ({ ok, json: async () => (ok ? { version: "1.3.0", cursorLastEventTime: "2026-12-21T08:00:00.000Z" } : { error: "Internal error" }) }),
       fetchLabelIcons: async () => { throw new Error("stop"); },

@@ -3141,18 +3141,26 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && ($("#settings-dialog") as HTMLDialogElement).open) void refreshCursorExport();
 });
 
-/** The Cursor import that is running, or null: the import button's label and what the box under the form shows. */
-let cursorImport: { label: string; html: string } | null = null;
+let cursorImportRunning = false;
+let cursorImportsStarted = 0;
 
-/** Show `cursorImport` in the form, which may have been redrawn since the import started. */
-function showCursorImport(): void {
-  const submit = $("#import-submit") as HTMLButtonElement;
-  submit.textContent = cursorImport?.label ?? "Import usage";
-  for (const control of [submit, $("#import-file") as HTMLInputElement, $("#import-host-button") as HTMLButtonElement]) control.disabled = cursorImport !== null;
-  if (cursorImport) showCursorImportResult(cursorImport.html);
+/**
+ * Call before Settings data is requested. The returned function redraws the import form, unless an import was running
+ * at the call or has started since: a redraw would drop its progress, its result, and the chosen file and machine.
+ */
+function askCursorImportRedraw(): (usage: Usage | undefined) => void {
+  const started = cursorImportRunning ? null : cursorImportsStarted;
+  return (usage) => {
+    if (started === cursorImportsStarted) renderCursorImportSettings(usage);
+    else showCursorExport?.();
+  };
 }
 
-function showCursorImportResult(html: string): void {
+/** Lock the import form and say what the import is doing. A null label unlocks it. */
+function showCursorImport(label: string | null, html: string): void {
+  const submit = $("#import-submit") as HTMLButtonElement;
+  submit.textContent = label ?? "Import usage";
+  for (const control of [submit, $("#import-file") as HTMLInputElement, $("#import-host-button") as HTMLButtonElement]) control.disabled = label !== null;
   const output = $("#import-result") as HTMLElement;
   output.innerHTML = html;
   output.hidden = !html;
@@ -3229,30 +3237,29 @@ function renderCursorImportSettings(usage: Usage | undefined): void {
     if (file.size > 10 * 1024 * 1024) { showToast("CSV must be 10 MB or smaller"); return; }
     const hostId = importHost;
     let summary = "";
-    cursorImport = { label: "Importing…", html: `<div class="import-progress">Importing ${escapeHtml(file.name)}. This can take a few seconds.</div>` };
-    showCursorImport();
+    cursorImportRunning = true;
+    cursorImportsStarted++;
+    showCursorImport("Importing…", `<div class="import-progress">Importing ${escapeHtml(file.name)}. This can take a few seconds.</div>`);
     try {
       const response = await fetch(`/api/v1/usage/import${hostId ? `?hostId=${encodeURIComponent(hostId)}` : ""}`, { method: "POST", headers: { "Content-Type": "text/csv" }, body: file });
       const result = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(result.error || "Cursor usage could not be imported");
       summary = cursorImportSummary(result as CursorImportResult);
       showToast("Cursor usage imported");
-      cursorImport = { label: "Updating…", html: summary };
-      showCursorImport();
+      showCursorImport("Updating…", summary);
       // The rows are saved by now, so a failed reload must not keep the summary or the new export dates away.
       await loadDashboard(true).catch((error: unknown) => showToast(error instanceof Error ? error.message : "Dashboard request failed"));
-      // The first import adds the Cursor source toggle. Reloading settings redraws this form, which keeps the summary.
+      // The first import adds the Cursor source toggle.
       await loadSettings();
     } catch (error) {
       showToast(error instanceof Error ? error.message : "Cursor usage could not be imported");
     } finally {
-      cursorImport = null;
-      showCursorImport();
-      showCursorImportResult(summary);
+      cursorImportRunning = false;
+      // A finished import starts the form afresh. A failed one keeps the file and machine for another try.
+      if (summary) renderCursorImportSettings(state.dashboard?.usage);
+      showCursorImport(null, summary);
     }
   });
-  // Settings can be reopened or reloaded while an import runs.
-  showCursorImport();
 }
 
 function renderDeviceSettings(): void {
@@ -3322,6 +3329,7 @@ function renderColdUsageSettings(usage: Usage | undefined): void {
 async function loadSettings(): Promise<void> {
   const answerExportDate = askCursorExportDate();
   const noteVersion = askServerVersion();
+  const redrawCursorImport = askCursorImportRedraw();
   const response = await fetch("/api/v1/providers");
   const data = await response.json() as ProvidersResponse & { version?: unknown };
   if (response.ok) { answerExportDate(data.cursorLastEventTime); noteVersion(data.version); }
@@ -3341,7 +3349,7 @@ async function loadSettings(): Promise<void> {
   const usageSettings = usageIds.map((id) => `<label class="setting-row"><div class="setting-copy"><div class="provider-name">${sourceIcon(id)}${escapeHtml(usageNames(id))} usage</div><div class="provider-sub">${id === "cursor" ? "Imported from the xAI usage CSV" : "Provider group from shared ccusage output"}${usageDisplaySource(id) !== id ? ` · shown as ${escapeHtml(usageNames(usageDisplaySource(id)))}` : ""}</div></div><input class="switch" type="checkbox" data-kind="usage" data-provider="${escapeHtml(id)}" ${data.usageSources?.[id]?.enabled ? "checked" : ""} aria-label="Enable ${escapeHtml(usageNames(id))} usage" /></label>`).join("");
   $("#provider-settings").innerHTML = `<p class="settings-group">Quota providers</p>${quotaSettings}<p class="settings-group">Usage sources</p>${usageSettings}`;
   renderAppearanceSettings(data, usageIds);
-  renderCursorImportSettings(state.dashboard?.usage);
+  redrawCursorImport(state.dashboard?.usage);
   renderColdUsageSettings(state.dashboard?.usage);
   renderDeviceSettings();
   document.querySelectorAll<HTMLButtonElement>(".order-button").forEach((button) => button.addEventListener("click", async () => { const id = button.dataset.provider || ""; const index = providerOrder.indexOf(id); const nextIndex = index + (button.dataset.orderDirection === "up" ? -1 : 1); if (index < 0 || nextIndex < 0 || nextIndex >= providerOrder.length) return; const nextOrder = [...providerOrder]; [nextOrder[index], nextOrder[nextIndex]] = [nextOrder[nextIndex], nextOrder[index]]; document.querySelectorAll<HTMLButtonElement>(".order-button").forEach((item) => { item.disabled = true; }); try { const save = await fetch("/api/v1/providers/order", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ order: nextOrder }) }); if (!save.ok) throw new Error("Provider order could not be saved"); providerOrder = nextOrder; if (state.dashboard) renderQuotas(state.dashboard); await loadSettings(); showToast("Provider order saved"); } catch (error) { showToast(error instanceof Error ? error.message : "Provider order could not be saved"); await loadSettings(); } }));
