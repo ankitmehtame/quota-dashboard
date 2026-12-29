@@ -8,6 +8,8 @@ const publicDir = resolve(fileURLToPath(new URL('../src/dist/public/', import.me
 // The page offers a reload when the server's version is not its own. Without a build there is no version, and requests
 // answer with a hint to build first.
 const { version } = JSON.parse(await readFile(new URL('../src/dist/version.json', import.meta.url), 'utf8').catch(() => '{}'));
+// The copy that ships with the release. The demo never asks models.dev for a newer one.
+const { families: modelFamilies } = JSON.parse(await readFile(new URL('../src/model-families.json', import.meta.url), 'utf8'));
 const port = Number(process.env.DEMO_PORT || 4174);
 const host = process.env.DEMO_HOST || '127.0.0.1';
 const dayMs = 86_400_000;
@@ -47,7 +49,7 @@ const quotas = {
 // A quota as just read, including each Codex account's own reading time.
 const fresh = (quota) => ({ ...quota, fetchedAt: now(), ...(quota.codexAccounts ? { codexAccounts: quota.codexAccounts.map((account) => ({ ...account, fetchedAt: now(), ...(account.apiSpend ? { apiSpend: { ...account.apiSpend, fetchedAt: now() } } : {}) })) } : {}) });
 // [source, model, spend scale, used every N days]
-const models = [['codex', 'gpt-5.4'], ['opencode', 'claude-sonnet-4-6'], ['hermes', 'gemini-3.1-pro'], ['antigravity', 'gemini-4-neon', 1.4], ['antigravity', 'gemini-4-hydrogen-high', .6, 2], ['gemini', 'gemini-3.1-pro-preview', .15, 4], ['grok', 'grok-4.7-build-fast', 1.2, 3], ['grok', 'grok-4.7-build', .4, 3], ['cursor', 'gemini-4-neon-medium', .5, 2], ['cursor', 'grok-4.7-low', .3, 3]];
+const models = [['codex', 'gpt-5.4'], ['opencode', 'claude-sonnet-4-6'], ['opencode', 'openai/gpt-5.4-mini', .5], ['opencode', 'gpt-5.4', .7], ['opencode', 'kimi-k3.2-flash', .3], ['opencode', 'big-pickle', .1, 3], ['antigravity', 'gemma-4-31b', .5, 2], ['hermes', 'gemini-3.1-pro'], ['antigravity', 'gemini-4-neon', 1.4], ['antigravity', 'gemini-4-hydrogen-high', .6, 2], ['gemini', 'gemini-3.1-pro-preview', .15, 4], ['grok', 'grok-4.7-build-fast', 1.2, 3], ['grok', 'grok-4.7-build', .4, 3], ['cursor', 'gemini-4-neon-medium', .5, 2], ['cursor', 'grok-4.7-low', .3, 3]];
 
 function usage(url) {
   if (refreshReadyAt && Date.now() >= refreshReadyAt) {
@@ -74,7 +76,7 @@ function usage(url) {
   }
   const totalTokens = (record) => record.inputTokens + record.cachedInputTokens + record.outputTokens;
   return {
-    from: date(1 - days), to: date(), providers: Object.keys(usageSources).filter((id) => usageSources[id].enabled), records,
+    from: date(1 - days), to: date(), providers: Object.keys(usageSources).filter((id) => usageSources[id].enabled), records, modelFamilies,
     totalCostUsd: records.reduce((sum, record) => sum + record.costUsd, 0),
     totalTokens: records.reduce((sum, record) => sum + totalTokens(record), 0),
     hosts: [
@@ -106,7 +108,7 @@ const server = createServer(async (request, response) => {
         const data = await body(request);
         if (path === '/api/v1/appearance/colors') {
           const entries = Object.entries(data.colors && typeof data.colors === 'object' && !Array.isArray(data.colors) ? data.colors : { '': 0 });
-          if (entries.some(([key, value]) => !/^[a-z0-9_~][a-z0-9._~-]{0,127}$/i.test(key) || (value !== null && !/^#[0-9a-f]{6}$/i.test(String(value))))) return json({ error: 'Invalid colors' }, 400);
+          if (entries.some(([key, value]) => !/^(?:family:[a-z]{1,32}|[a-z0-9_~][a-z0-9._~-]{0,127})$/i.test(key) || (value !== null && !/^#[0-9a-f]{6}$/i.test(String(value))))) return json({ error: 'Invalid colors' }, 400);
           for (const [key, value] of entries) { if (value === null) delete toolColors[key]; else toolColors[key] = value.toLowerCase(); }
           return json({ colors: toolColors });
         }

@@ -28,6 +28,10 @@
   --gemini: #9fa8f5;
   --grok: #dfe3ea;
   --cursor: #c3e88d;
+  --coral: #f08a8a;
+  --indigo: #6f86dd;
+  --olive: #93ad4e;
+  --plum: #a97fd0;
   --danger: #f19b91;
   --sans: 'IBM Plex Sans', system-ui, sans-serif;
   --display: var(--sans);
@@ -339,6 +343,14 @@ dialog::backdrop { background: color-mix(in srgb, var(--bg) 72%, transparent); b
 .range-menu-items button:disabled:hover { color: var(--muted); background: transparent; }
 .chart-segment { min-height: 0; }
 .detail-days { margin-top: 8px; }
+.detail-family h4 { display: flex; justify-content: space-between; gap: 14px; margin: 0; padding: 7px 0; color: var(--text); font: 500 11px var(--sans); }
+.detail-family h4 span:last-child { flex-shrink: 0; font-size: 10px; }
+.detail-family .detail-model { padding-left: 14px; }
+.chart-group-picker button { white-space: nowrap; }
+.chart-group-picker button:focus-visible { outline: 2px solid var(--action); outline-offset: -2px; }
+/* Families of one company share a color, so a line keeps two of them in one bar apart. */
+.chart-segment.same-color { box-shadow: inset 0 -1px 0 var(--bg); }
+.more-families summary { padding: 12px 0; color: var(--muted); font-size: 13px; cursor: pointer; }
 .day-details-content { margin-top: 22px; max-height: min(70vh, 520px); overflow-y: auto; scrollbar-color: var(--line) transparent; }
 
 @media (max-width: 560px) {

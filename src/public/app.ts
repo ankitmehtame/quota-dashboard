@@ -13,15 +13,20 @@ type ChartRepresentation = "auto" | "day" | "week" | "month";
 type ConcreteRepresentation = Exclude<ChartRepresentation, "auto">;
 type UsageBucket = UsageDay & { from: string; to: string; days: UsageDay[] };
 type UsageRecord = PricingStatus & { hostId?: string; date: string; provider: string; model: string; inputTokens: number; cachedInputTokens: number; cacheCreationTokens: number; outputTokens: number; reasoningTokens: number; costUsd: number };
+type ModelFamilyInfo = { name: string; maker: string };
 type UsageHost = { hostId: string; generatedAt?: string | null; category?: string | null; status: string; severity?: "warning" | "error" | null; error?: string | null; warning?: string | null; stale?: boolean; local?: boolean; active?: boolean; included?: boolean; complete?: boolean; missingDates?: string[]; usable?: boolean; disabledReason?: string | null; unreachable?: boolean };
 type UsageSourceStatus = { provider: string; status?: string; severity?: string | null; error?: string | null; complete?: boolean; lastDateComplete?: boolean; snapshotCoverage?: boolean };
-type Usage = PricingStatus & { totalCostUsd: number; totalTokens?: number; from?: string; to?: string; providers?: string[]; sources?: UsageSourceStatus[]; sourceLabels?: Record<string, string>; analyticsRefreshing?: boolean; daily?: UsageDay[]; byModel?: UsageModel[]; byProvider?: Array<PricingStatus & { provider: string; costUsd: number; totalTokens: number }>; records?: UsageRecord[]; error?: string | null; hosts?: UsageHost[] };
+type Usage = PricingStatus & { totalCostUsd: number; totalTokens?: number; from?: string; to?: string; providers?: string[]; sources?: UsageSourceStatus[]; sourceLabels?: Record<string, string>; modelFamilies?: Record<string, ModelFamilyInfo>; analyticsRefreshing?: boolean; daily?: UsageDay[]; byModel?: UsageModel[]; byProvider?: Array<PricingStatus & { provider: string; costUsd: number; totalTokens: number }>; records?: UsageRecord[]; error?: string | null; hosts?: UsageHost[] };
 type Dashboard = { version: string; providerOrder: string[]; providers: Record<string, Provider>; quotas: Record<string, { windows?: QuotaWindow[]; openrouterKeys?: OpenRouterKeyResult[]; codexAccounts?: CodexAccountResult[]; openCodeAccountUnlisted?: boolean; accountBalanceUsd?: number; sharedMonthlyUsd?: number; sharedKeys?: number; sharedFetchedAt?: string; byokWindows?: QuotaWindow[]; effectiveBudget?: OpenRouterKeyResult["effectiveBudget"]; spendingLimit?: OpenRouterKeyResult["spendingLimit"]; creditBalance?: { includedUsd: number; purchasedUsd: number | null }; planType?: string; subscriptionActiveUntil?: string | null; resetCredits?: Array<{ id: string; title: string; description?: string | null; expiresAt?: string | null }>; apiSpend?: ApiSpend; apiCredit?: ApiCredit; fetchedAt?: string; error?: string | null; status?: string; errorKind?: string; cooldownUntil?: number; stale?: boolean; cached?: boolean }>; usage: Usage; serverNow: string; cache?: { fetchedAt?: string } };
 type UsageResponse = { version: string; apiVersion: number; serverNow: string; timezone: string; from: string; to: string; usage: Usage };
 type ProvidersResponse = { providerOrder: string[]; providers: Record<string, Provider>; usageSources: Record<string, UsageSourceConfig>; usageSourceLabels?: Record<string, string>; cursorLastEventTime?: string | null; remoteTriggerPort?: number };
-type AppState = { days: number; range: string; modelsRange: "today" | "selected"; representation: ChartRepresentation; dashboard: Dashboard | null; hostSelections: Map<string, boolean>; sourceSelections: Map<string, boolean>; chartScrollLeft: number; serverClock?: { time: number; monotonic: number; wall: number; resyncing?: boolean }; quotaRefreshing: Set<string>; quotaRefreshed: Set<string>; quotaGridRefreshing: boolean; quotaExpanded?: string | null };
+type AppState = { days: number; range: string; modelsRange: "today" | "selected"; representation: ChartRepresentation; dashboard: Dashboard | null; hostSelections: Map<string, boolean>; sourceSelections: Map<string, boolean>; chartGroup: "tool" | "family"; familySelections: Map<string, boolean>; chartScrollLeft: number; serverClock?: { time: number; monotonic: number; wall: number; resyncing?: boolean }; quotaRefreshing: Set<string>; quotaRefreshed: Set<string>; quotaGridRefreshing: boolean; quotaExpanded?: string | null };
 const timeFormatStorageKey = "quota-dashboard.time-format";
 const storedTimeFormat = localStorage.getItem(timeFormatStorageKey);
+const chartGroupStorageKey = "quota-dashboard.chart-group";
+function storedChartGroup(): "tool" | "family" {
+  try { return localStorage.getItem(chartGroupStorageKey) === "family" ? "family" : "tool"; } catch { return "tool"; }
+}
 const quotaExpandedStorageKey = "quota-dashboard.expanded-quota-row";
 // Set on the one device that also runs a remote agent, so a refresh here wakes it at once. Off by default: Chrome asks
 // for local network access the first time a page calls 127.0.0.1, and other devices should never see that prompt.
@@ -51,7 +56,7 @@ function storedQuotaExpanded(): string | null {
   try { return localStorage.getItem(quotaExpandedStorageKey); } catch { return null; }
 }
 const defaultHour12 = new Intl.DateTimeFormat([], { hour: "numeric" }).resolvedOptions().hour12 ?? true;
-const state: AppState & { hour12: boolean } = { days: 1, range: "today", modelsRange: "today", representation: "auto", dashboard: null, hostSelections: new Map(), sourceSelections: new Map(), chartScrollLeft: 0, quotaRefreshing: new Set(), quotaRefreshed: new Set(), quotaGridRefreshing: false, quotaExpanded: storedQuotaExpanded(), hour12: storedTimeFormat === "12" || (storedTimeFormat !== "24" && defaultHour12) };
+const state: AppState & { hour12: boolean } = { days: 1, range: "today", modelsRange: "today", representation: "auto", dashboard: null, hostSelections: new Map(), sourceSelections: new Map(), chartGroup: storedChartGroup(), familySelections: new Map(), chartScrollLeft: 0, quotaRefreshing: new Set(), quotaRefreshed: new Set(), quotaGridRefreshing: false, quotaExpanded: storedQuotaExpanded(), hour12: storedTimeFormat === "12" || (storedTimeFormat !== "24" && defaultHour12) };
 const $ = (selector: string): any => document.querySelector(selector);
 const element = (target: EventTarget | null): HTMLElement => target as HTMLElement;
 const escapeHtml = (value: unknown): string => String(value ?? "").replace(/[&<>"']/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[character] || character);
@@ -128,11 +133,89 @@ function mergeUsageSources(usage: Usage): Usage {
     daily: usage.daily?.map((day) => ({ ...day, ...(day.byProvider ? { byProvider: Object.fromEntries(mergeProviderTotals(Object.entries(day.byProvider))) } : {}), ...(day.byModel ? { byModel: mergeModelGroups(day.byModel) } : {}) })),
   };
 }
+// Model families have IDs such as "family:gpt", which no tool ID can equal, so names, colors and icons of tools and
+// families go through the same functions. The server sends the families, which it reads from models.dev.
+const familyPrefix = "family:";
+const otherFamily = "family:other";
+/** The tool whose color a company's families take. Companies without a tool here get a color of their own. */
+const makerTools: Record<string, string> = { anthropic: "claude", openai: "codex", google: "antigravity", xai: "grok" };
+const familyIcons: Record<string, string> = { "family:claude": "claude", "family:gpt": "openai", "family:o": "openai", "family:gemini": "gemini", "family:grok": "grok", "family:composer": "cursor" };
+const makerColorPalette = ["olive", "teal", "coral", "plum", "indigo", "rose", "yellow", "orange", "violet", "blue"] as const;
+const noFamilies: Record<string, ModelFamilyInfo> = {};
+let familyMatcher: { families: Record<string, ModelFamilyInfo>; pattern: RegExp | null; ids: Map<string, string> } | null = null;
+function modelFamilies(): Record<string, ModelFamilyInfo> {
+  return (typeof state !== "undefined" ? state.dashboard?.usage?.modelFamilies : undefined) ?? noFamilies;
+}
+function familyInfo(id: string): ModelFamilyInfo | undefined {
+  if (id === otherFamily) return { name: "Other", maker: "" };
+  const word = id.startsWith(familyPrefix) ? id.slice(familyPrefix.length) : "";
+  return word && Object.hasOwn(modelFamilies(), word) ? modelFamilies()[word] : undefined;
+}
+/**
+ * The family of a model name. A route such as "openai/" is ignored, and the first family named wins, so
+ * "deepseek-r1-distill-qwen" is DeepSeek. Names that hide the model, such as "auto", are Other.
+ */
+function modelFamily(model: string): string {
+  const families = modelFamilies();
+  if (familyMatcher?.families !== families) {
+    const words = Object.keys(families).filter((word) => /^[a-z]+$/.test(word)).sort((a, b) => b.length - a.length);
+    // One letter is too common to look for anywhere, so OpenAI's "o" has to start the name and precede a digit: "o3".
+    const letters = words.filter((word) => word.length === 1);
+    const longer = words.filter((word) => word.length > 1);
+    const parts = [...(longer.length ? [`(?:^|[^a-z0-9])(${longer.join("|")})(?![a-z])`] : []), ...(letters.length ? [`^([${letters.join("")}])(?=\\d)`] : [])];
+    familyMatcher = { families, pattern: parts.length ? new RegExp(parts.join("|")) : null, ids: new Map() };
+  }
+  let id = familyMatcher.ids.get(model);
+  if (id === undefined) {
+    const match = familyMatcher.pattern?.exec(model.toLowerCase().split("/").pop()!);
+    const word = match?.slice(1).find(Boolean);
+    id = word ? `${familyPrefix}${word}` : otherFamily;
+    familyMatcher.ids.set(model, id);
+  }
+  return id;
+}
+/** The tool whose color a family takes until it is given its own. */
+function familyTool(id: string): string | undefined {
+  const maker = familyInfo(id)?.maker;
+  return maker && Object.hasOwn(makerTools, maker) ? makerTools[maker] : undefined;
+}
+/** In alphabetical order, with Other last, so refreshes and new periods do not shuffle the legend and the bars. */
+function sortFamilies(ids: Iterable<string>): string[] {
+  return [...new Set(ids)].sort((a, b) => Number(a === otherFamily) - Number(b === otherFamily) || usageSourceName(a).localeCompare(usageSourceName(b), "en", { sensitivity: "base" }));
+}
+function chartByFamily(): boolean {
+  return typeof state !== "undefined" && state.chartGroup === "family";
+}
+function chartGroupSelections(): Map<string, boolean> {
+  return chartByFamily() ? state.familySelections : state.sourceSelections;
+}
+/** What the chart and its legend count a record under: its model's family or its tool. */
+function chartGroupOf(record: { provider: string; model: string }): string {
+  return chartByFamily() ? modelFamily(record.model) : record.provider;
+}
+function chartGroupTotals(bucket: UsageDay): Record<string, ProviderTotals> {
+  if (!chartByFamily()) return bucket.byProvider || {};
+  const totals: Record<string, ProviderTotals> = {};
+  for (const model of (bucket.byModel || []).flatMap((group) => group.models)) {
+    const total = totals[modelFamily(model.model)] ??= { costUsd: 0, totalTokens: 0, missingPricing: false };
+    total.costUsd += model.costUsd;
+    total.totalTokens += model.totalTokens || 0;
+    total.missingPricing = Boolean(total.missingPricing || model.missingPricing);
+  }
+  return totals;
+}
+function updateChartGroupControls(): void {
+  document.querySelectorAll<HTMLButtonElement>("[data-chart-group]").forEach((button) => {
+    const active = (button.dataset.chartGroup === "family") === chartByFamily();
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+  });
+}
 let settingsUsageSourceLabels: Record<string, string> = {};
 const usageSourceColors: Record<string, string> = { codex: "mint", opencode: "violet", hermes: "yellow", antigravity: "antigravity", claude: "claude", gemini: "gemini", "gemini-cli": "gemini", openrouter: "teal", ollama: "neutral", grok: "grok", cursor: "cursor", shared: "neutral" };
 const usageColorPalette = ["mint", "violet", "neutral", "rose", "yellow", "teal"] as const;
 // Mirrors the --<token> custom properties in styles.css so defaults can seed <input type="color">.
-const colorTokenHex: Record<string, string> = { mint: "#a8f2cf", violet: "#c7b8ff", neutral: "#aeb8b2", rose: "#ed9dcc", yellow: "#e6d477", teal: "#66c9bf", claude: "#e8a285", antigravity: "#8ab4f8", gemini: "#9fa8f5", grok: "#dfe3ea", cursor: "#c3e88d" };
+const colorTokenHex: Record<string, string> = { mint: "#a8f2cf", violet: "#c7b8ff", neutral: "#aeb8b2", rose: "#ed9dcc", yellow: "#e6d477", teal: "#66c9bf", claude: "#e8a285", antigravity: "#8ab4f8", gemini: "#9fa8f5", grok: "#dfe3ea", cursor: "#c3e88d", orange: "#f4b67e", blue: "#8ac9f7", coral: "#f08a8a", indigo: "#6f86dd", olive: "#93ad4e", plum: "#a97fd0" };
 // User color overrides by canonical tool id, previewed live and persisted separately.
 let toolColors: Record<string, string> = {};
 // Quota providers and usage sources of one tool share a canonical id and color.
@@ -140,25 +223,40 @@ function toolId(id: string): string {
   return id === "opencode-go" ? "opencode" : id === "gemini-cli" ? "gemini" : id;
 }
 function usageSourceName(id: string): string {
+  if (id.startsWith(familyPrefix)) return familyInfo(id)?.name ?? usageSourceName(id.slice(familyPrefix.length));
   return settingsUsageSourceLabels[id] || (typeof state !== "undefined" ? state.dashboard?.usage?.sourceLabels?.[id] : "") || (Object.hasOwn(usageSourceNames, id) ? usageSourceNames[id] : "") || id.split(/[-_.~\s]+/).filter(Boolean).map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join(" ") || id;
 }
 function usageSourceColor(id: string): string {
+  if (id.startsWith(familyPrefix)) {
+    const tool = familyTool(id);
+    if (tool) return usageSourceColor(tool);
+    if (id === otherFamily) return "neutral";
+    // By company, so its families match. The "20:" gives the nine companies with the most used families nine colors.
+    return makerColorPalette[stableHash(`20:${familyInfo(id)?.maker ?? id}`) % makerColorPalette.length];
+  }
   if (Object.hasOwn(usageSourceColors, id)) return usageSourceColors[id];
-  // FNV-1a keeps unknown IDs stable without depending on source list order.
+  return usageColorPalette[stableHash(id) % usageColorPalette.length];
+}
+/** FNV-1a keeps the color of an unknown ID stable without depending on source list order. */
+function stableHash(value: string): number {
   let hash = 2166136261;
-  for (let index = 0; index < id.length; index++) hash = Math.imul(hash ^ id.charCodeAt(index), 16777619);
-  return usageColorPalette[(hash >>> 0) % usageColorPalette.length];
+  for (let index = 0; index < value.length; index++) hash = Math.imul(hash ^ value.charCodeAt(index), 16777619);
+  return hash >>> 0;
 }
 function defaultToolHex(id: string): string {
+  const inherited = familyTool(id);
+  if (inherited) return toolColors[inherited] ?? defaultToolHex(inherited);
   return colorTokenHex[usageSourceColor(toolId(id))] || colorTokenHex.neutral;
 }
 function toolColorValue(id: string): string {
   const tool = toolId(id);
+  const inherited = familyTool(id);
+  if (inherited && !Object.hasOwn(toolColors, tool)) return toolColorValue(inherited);
   return Object.hasOwn(toolColors, tool) ? toolColors[tool] : `var(--${usageSourceColor(tool)})`;
 }
 function applyToolColors(ids?: Iterable<string>): void {
   const only = ids ? new Set(ids) : null;
-  document.querySelectorAll<HTMLElement>("[data-tool]").forEach((item) => { if (!only || only.has(item.dataset.tool!)) item.style.setProperty("--tool-color", toolColorValue(item.dataset.tool!)); });
+  document.querySelectorAll<HTMLElement>("[data-tool]").forEach((item) => { if (!only || only.has(item.dataset.tool!) || only.has(familyTool(item.dataset.tool!) ?? "")) item.style.setProperty("--tool-color", toolColorValue(item.dataset.tool!)); });
 }
 // Brand assets from https://selfh.st/icons/ and https://thesvg.org/.
 // Sources, licenses, and modifications are recorded in icons/ATTRIBUTION.md.
@@ -168,7 +266,7 @@ let configuredLabelNames: Record<string, string> = {};
 const builtInIconSources: Record<string, string> = { claude: "selfh.st: claude", openai: "selfh.st: openai-light", openrouter: "selfh.st: openrouter-light", ollama: "selfh.st: ollama", hermes: "theSVG: nousresearch-hermes/default", antigravity: "theSVG: google-antigravity/default", gemini: "theSVG: google-gemini/default", opencode: "theSVG: opencode/default", grok: "selfh.st: grok-light", cursor: "theSVG: cursor/default" };
 let iconRevisions: Record<string, string> = {};
 function hasSourceIcon(id: string): boolean {
-  return Object.hasOwn(sourceIcons, id) || Boolean(labelIcons[id] && iconRevisions[`selfhst-${labelIcons[id]}`]);
+  return Object.hasOwn(sourceIcons, id) || Object.hasOwn(familyIcons, id) || Boolean(labelIcons[id] && iconRevisions[`selfhst-${labelIcons[id]}`]);
 }
 function sourceIconUrl(icon: string): string {
   return `/icons/${icon}.svg${iconRevisions[icon] ? `?v=${iconRevisions[icon]}` : ""}`;
@@ -176,7 +274,7 @@ function sourceIconUrl(icon: string): string {
 function sourceIcon(id: string, size = 14, tooltip = false): string {
   const tool = `data-tool="${escapeHtml(toolId(id))}" style="--tool-color:${toolColorValue(id)}"`;
   const swatch = tooltip ? `<i class="tooltip-harness-dot" ${tool}></i>` : `<span class="legend-key" ${tool}></span>`;
-  const icon = Object.hasOwn(sourceIcons, id) ? sourceIcons[id] : labelIcons[id] && iconRevisions[`selfhst-${labelIcons[id]}`] ? `selfhst-${labelIcons[id]}` : undefined;
+  const icon = Object.hasOwn(sourceIcons, id) ? sourceIcons[id] : Object.hasOwn(familyIcons, id) ? familyIcons[id] : labelIcons[id] && iconRevisions[`selfhst-${labelIcons[id]}`] ? `selfhst-${labelIcons[id]}` : undefined;
   if (!icon) return swatch;
   return `<span class="source-icon${size === 20 ? " source-icon-large" : ""}" aria-hidden="true"><span class="icon-fallback">${swatch}</span><img data-icon="${icon}" src="${sourceIconUrl(icon)}" width="${size}" height="${size}" alt="" /></span>`;
 }
@@ -2205,6 +2303,12 @@ function recordsForHosts(usage: Usage, selectedHostIds: Set<string>): UsageRecor
 }
 
 function filterUsageBySources(usage: Usage, sources: Set<string>): Usage {
+  if (chartByFamily()) {
+    const records = usage.records?.filter((record) => sources.has(record.provider));
+    const selected = records?.filter((record) => state.familySelections.get(modelFamily(record.model)) !== false);
+    // With every family hidden, usage is a known zero, like with every tool hidden. No providers says so.
+    return { ...usage, providers: records?.length && !selected?.length ? [] : [...sources], records: selected };
+  }
   const providers = [...sources].filter((provider) => state.sourceSelections.get(provider) !== false);
   const selected = new Set(providers);
   return { ...usage, providers, records: usage.records?.filter((record) => selected.has(record.provider)) };
@@ -2431,7 +2535,7 @@ function renderTopModels(usage: Usage, hosts: UsageHost[], usableHosts: UsageHos
   const sourceNames = usageSourceName;
   const noHostsSelected = usableHosts.length > 0 && selectedHostIds.size === 0;
   let emptyMessage = "No model breakdown available.";
-  if (usage.providers?.length === 0) emptyMessage = "No agents selected.";
+  if (usage.providers?.length === 0) emptyMessage = chartByFamily() ? "No model families selected." : "No agents selected.";
   else if (noHostsSelected) emptyMessage = "No hosts selected.";
   else if (today) emptyMessage = !today.known ? "Today's usage is unavailable." : today.partial ? "No model breakdown available for today's incomplete usage." : "No model usage today.";
   // Missing model records establish zero only when the selected data is trustworthy.
@@ -2510,10 +2614,11 @@ function allHostsDeselected(usage: Usage, selectedHostIds: Set<string>): boolean
 
 function sourceUsageTooltip(usage: Usage, provider: string, selectedHostIds: Set<string>): string {
   const hosts = (usage.hosts || []).filter((host) => selectedHostIds.has(host.hostId));
-  const records = recordsForHosts(usage, selectedHostIds).filter((record) => record.provider === provider);
+  const records = recordsForHosts(usage, selectedHostIds).filter((record) => chartGroupOf(record) === provider);
   const currentRecords = records.filter((record) => record.date === usage.to);
   const emptySelection = allHostsDeselected(usage, selectedHostIds);
-  const sourceUsage = { ...usage, providers: [provider] };
+  // Any tool can have used a family, so a family is known to be unused only when every tool's usage is known.
+  const sourceUsage = chartByFamily() ? usage : { ...usage, providers: [provider] };
   const row = (label: string, items: UsageRecord[], known: boolean): string => {
     const total = summarizeSelectedRecords(items);
     const value = known ? `${spend(total.totalCostUsd, total.missingPricing)} · ${total.totalTokens?.toLocaleString("en-US")} tokens` : "Usage unavailable";
@@ -2528,10 +2633,10 @@ function sourceUsageTooltip(usage: Usage, provider: string, selectedHostIds: Set
 function sourceUsageIsZero(usage: Usage, provider: string, selectedHostIds: Set<string>): boolean {
   if (allHostsDeselected(usage, selectedHostIds)) return true;
   if (!usage.records) return false;
-  const records = recordsForHosts(usage, selectedHostIds).filter((record) => record.provider === provider);
+  const records = recordsForHosts(usage, selectedHostIds).filter((record) => chartGroupOf(record) === provider);
   if (records.some((record) => record.costUsd !== 0 || recordTokens(record) !== 0 || record.missingPricing)) return false;
   // Incomplete data cannot establish that an agent has no usage.
-  return emptyUsageKnown({ ...usage, providers: [provider] }, usage.hosts || [], selectedHostIds, { everyHost: true });
+  return emptyUsageKnown(chartByFamily() ? usage : { ...usage, providers: [provider] }, usage.hosts || [], selectedHostIds, { everyHost: true });
 }
 
 function bindSourceTooltips(usage: Usage, selectedHostIds: Set<string>): void {
@@ -2568,11 +2673,15 @@ function renderUsage(usage: Usage, scrollMode: "newest" | "preserve" = "preserve
   const noHostsSelected = usableHosts.length > 0 && selectedHostIds.size === 0;
   renderSpendMetrics(sourceUsage, hosts, usableHosts, selectedUsage, selectedHostIds);
   updateRepresentationControls();
+  updateChartGroupControls();
   const sourceNames = usageSourceName;
-  $(".chart-legend").innerHTML = [...enabledSources].map((provider) => `<button class="chart-legend-item" type="button" data-usage-source="${escapeHtml(provider)}" data-tool="${escapeHtml(toolId(provider))}" style="--tool-color:${toolColorValue(provider)}" aria-pressed="${state.sourceSelections.get(provider) !== false}">${hasSourceIcon(provider) ? sourceIcon(provider) : ""}${escapeHtml(sourceNames(provider))}</button>`).join("") || "No local usage sources enabled";
+  // Families come from the usage of every machine, so hiding a machine does not take away their buttons.
+  const chartGroups = chartByFamily() ? sortFamilies((usage.records || []).filter((record) => enabledSources.has(record.provider)).map((record) => modelFamily(record.model))) : [...enabledSources];
+  $(".chart-legend").innerHTML = chartGroups.map((provider) => `<button class="chart-legend-item" type="button" data-usage-source="${escapeHtml(provider)}" data-tool="${escapeHtml(toolId(provider))}" style="--tool-color:${toolColorValue(provider)}" aria-pressed="${chartGroupSelections().get(provider) !== false}">${hasSourceIcon(provider) ? sourceIcon(provider) : ""}${escapeHtml(sourceNames(provider))}</button>`).join("") || (enabledSources.size ? "No model usage in this period" : "No local usage sources enabled");
   document.querySelectorAll<HTMLButtonElement>("[data-usage-source]").forEach((button) => button.addEventListener("click", () => {
     const provider = button.dataset.usageSource!;
-    state.sourceSelections.set(provider, state.sourceSelections.get(provider) === false);
+    const selections = chartGroupSelections();
+    selections.set(provider, selections.get(provider) === false);
     renderUsage(usage, "preserve");
     Array.from(document.querySelectorAll<HTMLButtonElement>("[data-usage-source]")).find((item) => item.dataset.usageSource === provider)?.focus({ preventScroll: true });
   }));
@@ -2610,11 +2719,12 @@ function renderUsage(usage: Usage, scrollMode: "newest" | "preserve" = "preserve
   const representation = activeRepresentation();
   const hasUsage = Boolean(selectedUsage.records?.length || selectedUsage.daily?.length);
   const buckets = hasUsage ? usageBuckets(selectedUsage, representation) : [];
-  const providers = [...new Set([...enabledSources, ...(enabledSources.size > 0 ? ["shared"] : [])])];
+  const providers = chartByFamily() ? chartGroups : [...new Set([...enabledSources, ...(enabledSources.size > 0 ? ["shared"] : [])])];
   const todayOnly = selectedUsage.from === selectedUsage.to;
   // A single day draws one bar for each source; longer ranges stack the sources into one bar for each bucket.
   const barCosts = buckets.flatMap((bucket) => {
-    const sourceCosts = todayOnly ? providers.map((provider) => bucket.byProvider?.[provider]?.costUsd || 0).filter((cost) => cost > 0) : [];
+    const totals = chartGroupTotals(bucket);
+    const sourceCosts = todayOnly ? providers.map((provider) => totals[provider]?.costUsd || 0).filter((cost) => cost > 0) : [];
     return sourceCosts.length ? sourceCosts : [bucket.costUsd];
   });
   const axis = usageAxis(Math.max(...barCosts, 0));
@@ -2627,7 +2737,7 @@ function renderUsage(usage: Usage, scrollMode: "newest" | "preserve" = "preserve
     const harnesses = sortedSegments.map((segment) => `<span class="harness-row ${segment.provider === hoveredProvider ? "hovered" : ""}">${sourceIcon(segment.provider, 14, true)}<span class="harness-name">${escapeHtml(sourceNames(segment.provider))}</span><span class="harness-detail"> · ${spend(segment.costUsd, segment.missingPricing)} · ${formatTokens(segment.totalTokens)} tokens${segment.missingPricing ? " · Pricing unavailable" : ""}</span></span>`).join("");
     return `<span class="chart-tooltip"><strong>${spend(bucket.costUsd, bucket.missingPricing)} total · ${formatTokens(bucket.totalTokens)} tokens</strong><span>${escapeHtml(usageBucketLabel(bucket, representation))}</span><div class="tooltip-separator"></div>${harnesses}</span>`;
   };
-  const renderSegment = (bucket: UsageBucket, segment: PricingStatus & { provider: string; costUsd: number; totalTokens: number }, segments: Array<PricingStatus & { provider: string; costUsd: number; totalTokens: number }>, height: number) => { return `<div class="chart-segment" data-tool="${escapeHtml(toolId(segment.provider))}" style="--tool-color:${toolColorValue(segment.provider)};flex:${height} 1 0%">${usageTooltip(bucket, segment.provider, segments)}</div>`; };
+  const renderSegment = (bucket: UsageBucket, segment: PricingStatus & { provider: string; costUsd: number; totalTokens: number }, segments: Array<PricingStatus & { provider: string; costUsd: number; totalTokens: number }>, height: number) => { const below = segments[segments.indexOf(segment) - 1]; return `<div class="chart-segment${below && toolColorValue(below.provider) === toolColorValue(segment.provider) ? " same-color" : ""}" data-tool="${escapeHtml(toolId(segment.provider))}" style="--tool-color:${toolColorValue(segment.provider)};flex:${height} 1 0%">${usageTooltip(bucket, segment.provider, segments)}</div>`; };
   const dayCount = usageRangeDayCount(selectedUsage.from, selectedUsage.to);
   const rangeComplete = usageRangeCoverage(sourceUsage, hosts, selectedHostIds, noHostsSelected).complete;
   const showAverageLine = representation === "day" && dayCount > 1 && rangeComplete && max > 0 && Number.isFinite(selectedUsage.totalCostUsd);
@@ -2636,7 +2746,8 @@ function renderUsage(usage: Usage, scrollMode: "newest" | "preserve" = "preserve
     : "";
   const chartScroll = document.querySelector<HTMLElement>(".chart-scroll");
   chart.innerHTML = buckets.length ? buckets.map((bucket, bucketIndex) => {
-    const segments = providers.map((provider) => ({ provider, costUsd: bucket.byProvider?.[provider]?.costUsd || 0, totalTokens: bucket.byProvider?.[provider]?.totalTokens || 0, missingPricing: bucket.byProvider?.[provider]?.missingPricing })).filter((segment) => segment.costUsd > 0 || segment.totalTokens > 0 || segment.missingPricing);
+    const totals = chartGroupTotals(bucket);
+    const segments = providers.map((provider) => ({ provider, costUsd: totals[provider]?.costUsd || 0, totalTokens: totals[provider]?.totalTokens || 0, missingPricing: totals[provider]?.missingPricing })).filter((segment) => segment.costUsd > 0 || segment.totalTokens > 0 || segment.missingPricing);
     const fallback = segments.length ? segments : bucket.costUsd > 0 || bucket.totalTokens > 0 || bucket.missingPricing ? [{ provider: "other", costUsd: bucket.costUsd, totalTokens: bucket.totalTokens, missingPricing: bucket.missingPricing }] : [];
     const displayedTotal = fallback.reduce((total, segment) => total + segment.costUsd, 0);
     const label = usageBucketLabel(bucket, representation);
@@ -2691,9 +2802,18 @@ function openUsageDetails(bucket: UsageBucket | undefined, representation: Concr
   // or a half-cent total cannot order two providers against what their headings say.
   const centsFormat = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2, useGrouping: false });
   const cents = (value: number): number => Math.round(Number(centsFormat.format(value)) * 100);
-  const groups = (bucket.byModel || []).map((group) => ({ group, costUsd: group.models.reduce((total, model) => total + model.costUsd, 0), totalTokens: group.models.reduce((total, model) => total + (model.totalTokens || 0), 0), missingPricing: group.models.some((model) => model.missingPricing) }))
+  const withTotals = (entries: UsageModelGroup[]) => entries.map((group) => ({ group, costUsd: group.models.reduce((total, model) => total + model.costUsd, 0), totalTokens: group.models.reduce((total, model) => total + (model.totalTokens || 0), 0), missingPricing: group.models.some((model) => model.missingPricing) }))
     .sort((a, b) => cents(b.costUsd) - cents(a.costUsd) || b.totalTokens - a.totalTokens);
-  const modelDetails = groups.map(({ group, costUsd: groupCost, totalTokens: groupTokens, missingPricing: groupMissing }) => { const sortedModels = [...group.models].sort((a, b) => b.costUsd - a.costUsd); const providerName = usageSourceName(group.provider); return `<section class="detail-group"><h3><span class="detail-group-name">${sourceIcon(group.provider)}<span class="detail-group-label" title="${escapeHtml(providerName)}">${escapeHtml(providerName)}</span></span><span class="detail-group-total">${spend(groupCost, groupMissing)} · ${formatTokens(groupTokens)} tokens</span></h3>${sortedModels.map((model) => `<div class="detail-model"><span>${escapeHtml(model.model)}</span><span>${modelSpend(model)} · ${formatTokens(model.totalTokens)} tokens</span></div>`).join("")}</section>`; }).join("");
+  const groups = withTotals(bucket.byModel || []);
+  const modelRows = (models: ModelUsageItem[]): string => [...models].sort((a, b) => b.costUsd - a.costUsd).map((model) => `<div class="detail-model"><span>${escapeHtml(model.model)}</span><span>${modelSpend(model)} · ${formatTokens(model.totalTokens)} tokens</span></div>`).join("");
+  // Family headings help only when a tool used several families, and at least one of them has several models to group.
+  const familyRows = (models: ModelUsageItem[]): string => {
+    const families = new Map<string, ModelUsageItem[]>();
+    for (const model of models) families.set(modelFamily(model.model), [...(families.get(modelFamily(model.model)) || []), model]);
+    if (families.size < 2 || families.size === models.length) return modelRows(models);
+    return withTotals([...families].map(([provider, items]) => ({ provider, models: items }))).map(({ group, costUsd, totalTokens, missingPricing }) => `<div class="detail-family"><h4><span>${escapeHtml(usageSourceName(group.provider))}</span><span>${spend(costUsd, missingPricing)} · ${formatTokens(totalTokens)} tokens</span></h4>${modelRows(group.models)}</div>`).join("");
+  };
+  const modelDetails = groups.map(({ group, costUsd: groupCost, totalTokens: groupTokens, missingPricing: groupMissing }) => { const providerName = usageSourceName(group.provider); return `<section class="detail-group"><h3><span class="detail-group-name">${sourceIcon(group.provider)}<span class="detail-group-label" title="${escapeHtml(providerName)}">${escapeHtml(providerName)}</span></span><span class="detail-group-total">${spend(groupCost, groupMissing)} · ${formatTokens(groupTokens)} tokens</span></h3>${familyRows(group.models)}</section>`; }).join("");
   const dailyDetails = representation === "day" ? "" : `<section class="detail-group detail-days"><h3>By day</h3>${bucket.days.map((day) => `<div class="detail-model"><span>${escapeHtml(day.date)}</span><span>${spend(day.costUsd, day.missingPricing)} · ${formatTokens(day.totalTokens)} tokens</span></div>`).join("")}</section>`;
   $("#day-details-content").innerHTML = modelDetails + dailyDetails || `<p class="quota-empty">No usage details available.</p>`;
   $("#day-details-dialog").showModal();
@@ -3457,12 +3577,18 @@ function setToolColor(id: string, color: string | null): void {
 }
 
 function updateColorRow(id: string): void {
+  updateOneColorRow(id);
+  // Families without a color of their own follow this tool.
+  document.querySelectorAll<HTMLElement>("[data-tool-row]").forEach((row) => { if (familyTool(row.dataset.toolRow!) === id) updateOneColorRow(row.dataset.toolRow!); });
+}
+
+function updateOneColorRow(id: string): void {
   const row = Array.from(document.querySelectorAll<HTMLElement>("[data-tool-row]")).find((item) => item.dataset.toolRow === id);
   if (!row) return;
   const hex = toolColorHex(id);
   const input = row.querySelector<HTMLInputElement>("[data-tool-color]")!;
   if (input.value !== hex) input.value = hex;
-  row.querySelector<HTMLElement>("[data-color-reset]")!.hidden = hex === defaultToolHex(id);
+  row.querySelector<HTMLElement>("[data-color-reset]")!.hidden = hex === defaultToolHex(id) && !Object.hasOwn(toolColors, id);
   row.querySelector<HTMLElement>("[data-color-undo]")!.hidden = !colorUndo.has(id);
 }
 
@@ -3614,11 +3740,17 @@ function renderAppearanceSettings(data: ProvidersResponse, usageIds: string[]): 
   // Merged sources (Gemini, Cursor) are drawn with their display tool, so they get no color row of their own.
   for (const id of usageIds) { const tool = toolId(usageDisplaySource(id)); if (!tools.has(tool)) tools.set(tool, usageSourceName(tool)); }
   for (const [id, name] of Object.entries(configuredLabelNames)) tools.set(id, name);
-  const rows = [...tools].map(([id, name]) => `<div class="setting-row color-row" data-tool-row="${escapeHtml(id)}"><div class="setting-copy"><div class="provider-name">${sourceIcon(id)}${escapeHtml(name)}</div>${appearanceIconField(id, name)}</div><div class="color-actions"><button class="text-button color-action" type="button" data-color-undo="${escapeHtml(id)}" aria-label="Undo ${escapeHtml(name)} color change" hidden>Undo</button><button class="text-button color-action" type="button" data-color-reset="${escapeHtml(id)}" aria-label="Reset ${escapeHtml(name)} color to default" hidden>Reset</button><input class="color-input" type="color" data-tool-color="${escapeHtml(id)}" value="${toolColorHex(id)}" aria-label="${escapeHtml(name)} color" /></div></div>`).join("");
+  const colorRow = ([id, name]: [string, string]): string => `<div class="setting-row color-row" data-tool-row="${escapeHtml(id)}"><div class="setting-copy"><div class="provider-name">${sourceIcon(id)}${escapeHtml(name)}</div>${appearanceIconField(id, name)}${familyTool(id) ? `<div class="provider-sub">Same as ${escapeHtml(usageSourceName(familyTool(id)!))} unless changed</div>` : ""}</div><div class="color-actions"><button class="text-button color-action" type="button" data-color-undo="${escapeHtml(id)}" aria-label="Undo ${escapeHtml(name)} color change" hidden>Undo</button><button class="text-button color-action" type="button" data-color-reset="${escapeHtml(id)}" aria-label="Reset ${escapeHtml(name)} color to default" hidden>Reset</button><input class="color-input" type="color" data-tool-color="${escapeHtml(id)}" value="${toolColorHex(id)}" aria-label="${escapeHtml(name)} color" /></div></div>`;
+  const rows = [...tools].map(colorRow).join("");
+  // Most of the families models.dev knows are never used here, so only the used and changed ones are listed openly.
+  const listed = new Set([...(state.dashboard?.usage?.records || []).map((record) => modelFamily(record.model)), ...Object.keys(toolColors).filter((id) => familyInfo(id))]);
+  const families = new Map((Object.keys(modelFamilies()).length ? sortFamilies : () => [])([...Object.keys(modelFamilies()).map((word) => `${familyPrefix}${word}`), otherFamily]).map((id) => [id, `${usageSourceName(id)}${id === otherFamily ? " families" : " family"}`]));
+  const familyRows = (inUse: boolean): string => [...families].filter(([id]) => listed.has(id) === inUse).map(colorRow).join("");
+  const familyList = !Object.keys(modelFamilies()).length ? "" : `<p class="settings-group">Families</p><div class="color-list">${familyRows(true)}</div><details class="more-families"><summary>${listed.size ? "More families" : "All families"}</summary><div class="color-list">${familyRows(false)}</div></details>`;
   const container = $("#appearance-settings") as HTMLElement;
-  container.innerHTML = `<p class="settings-group">Display</p><label class="setting-row"><div class="setting-copy"><div class="provider-name">12-hour times</div><div class="provider-sub">Show times with AM and PM. Saved on this device.</div></div><input class="switch" type="checkbox" data-kind="time-format" ${state.hour12 ? "checked" : ""} aria-label="Use 12-hour clock" /></label><p class="settings-group">Colors</p><div class="color-list">${rows}</div>`;
+  container.innerHTML = `<p class="settings-group">Display</p><label class="setting-row"><div class="setting-copy"><div class="provider-name">12-hour times</div><div class="provider-sub">Show times with AM and PM. Saved on this device.</div></div><input class="switch" type="checkbox" data-kind="time-format" ${state.hour12 ? "checked" : ""} aria-label="Use 12-hour clock" /></label><p class="settings-group">Colors</p><div class="color-list">${rows}</div>${familyList}`;
   document.querySelectorAll<HTMLInputElement>("[data-label-icon]").forEach((input) => labelIconInputBaselines.set(input, input.value));
-  tools.forEach((_, id) => updateColorRow(id));
+  [...tools.keys(), ...families.keys()].forEach(updateOneColorRow);
   tools.forEach((_, id) => { if (/^openrouter-[a-f0-9]{24}$/.test(id)) updateLabelIconRow(id); });
   container.oninput = (event) => { const target = element(event.target) as HTMLInputElement; if (target.dataset.toolColor) previewToolColor(target.dataset.toolColor, target.value); };
   container.onchange = (event) => {
@@ -3817,6 +3949,12 @@ document.querySelectorAll<HTMLButtonElement>("[data-range]").forEach((button) =>
   await loadUsage();
 }));
 document.querySelectorAll<HTMLElement>("[data-representation]").forEach((button) => button.addEventListener("click", (event) => { const value = element(event.currentTarget).dataset.representation as ChartRepresentation | undefined; if (!value) return; state.representation = value; closeRangeMenus(true); updateRepresentationControls(); if (state.dashboard) renderUsage(state.dashboard.usage, "preserve"); }));
+document.querySelectorAll<HTMLButtonElement>("[data-chart-group]").forEach((button) => button.addEventListener("click", () => {
+  state.chartGroup = button.dataset.chartGroup === "family" ? "family" : "tool";
+  try { localStorage.setItem(chartGroupStorageKey, state.chartGroup); } catch { /* The choice then lasts until a reload. */ }
+  updateChartGroupControls();
+  if (state.dashboard) renderUsage(state.dashboard.usage, "preserve");
+}));
 function bindRangeMenus(root: ParentNode = document): void {
   root.querySelectorAll<HTMLElement>(".range-menu").forEach((container) => {
     const trigger = container.querySelector<HTMLButtonElement>(".range-menu-button");

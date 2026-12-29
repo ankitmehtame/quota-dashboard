@@ -253,6 +253,34 @@ below the quota windows shows total available credits with an included/purchased
 breakdown, including zero purchased credits. Purchased credits do not affect the monthly percentage.
 There is no fallback to `/api/usage` or its old limit response format.
 
+### Model families
+
+The `Tools | Families` switch above the usage chart sets what the bars, legend and hover text
+are split by. Families are groups of models such as GPT, Claude or Gemini, whichever tool used
+them. Totals stay the same. Each browser remembers its choice, and each view keeps its own
+legend filter. In both views, a bar's popup lists tools and splits a tool's models by family,
+with subtotals, when it used several families and at least one of them has several models.
+
+The families and the companies behind them come from [models.dev](https://models.dev). The
+page looks for a family's name in the model name, ignoring a route such as `openai/`. Names
+that hide the model, such as `auto`, are under Other. Composer is not in that catalog, so the
+dashboard adds it, under xAI.
+
+A family takes the first of these colors:
+
+1. The one chosen for it in Settings → Appearance → Families, saved for every device.
+2. The color of its company's tool: Claude for Anthropic, Codex for OpenAI, Antigravity for
+   Google, and Grok Build for xAI.
+3. A default color shared by all families of that company. Two companies can get the same one.
+
+The server checks `https://models.dev/models.json` once a day, starting a minute after it
+starts, and downloads it only if it changed. The request carries nothing about your usage, and
+browsers never contact models.dev. The last good copy is kept in `model-families.json` beside
+`USAGE_DATA_DIR`, and is used however old it is, so nothing changes without internet. A failed
+or incomplete download leaves it alone and is tried again after about an hour. Families that leave the
+catalog are kept. Each release also has a copy, used when there is no usable saved one or when
+the release's is newer. Run `npm run update-families` in `src/` to update that copy.
+
 ### Several Codex accounts
 
 To show the quota of more than one ChatGPT subscription, sign in to each extra account in
@@ -1099,7 +1127,8 @@ Remote agents use `POST /api/v1/remote/ingest` and `GET /api/v1/remote/commands`
 need `REMOTE_API_TOKEN` (see Remote usage).
 
 `GET /api/v1/usage` and the dashboard expose `usage.status`, `severity`, `error`,
-`sources`, `sourceLabels`, `analyticsRefreshing`, and normalized records. Analytics failures can make usage
+`sources`, `sourceLabels`, `modelFamilies`, `analyticsRefreshing`, and normalized records.
+`modelFamilies` maps the lowercase word that names a family to its display `name` and `maker`. Analytics failures can make usage
 partial even when quota rows and usage hosts are healthy; saved data may be stale.
 `GET /api/v1/providers` exposes `usageSourceLabels` for display names and `cursorLastEventTime`,
 the time of the newest imported Cursor row on any machine, or `null` when there is none or
