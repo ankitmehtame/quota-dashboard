@@ -20,6 +20,7 @@ type Reply = { ok: boolean; json: () => Promise<unknown> };
 /** Runs the whole page script at this address. The test answers its requests, and the first dashboard load fails. */
 function load(hash: string) {
   let settingsRequests = 0;
+  let deadline = new AbortController();
   const waiting = new Map<string, (reply: Reply) => void>();
   const listeners: Record<string, () => void> = {};
   const timers: Array<{ callback: () => void; ms: number }> = [];
@@ -39,16 +40,19 @@ function load(hash: string) {
   runInNewContext(app, {
     document: anything({ visibilityState: "visible", querySelectorAll: () => [], querySelector: (selector: string) => known[selector] ?? anything() }),
     window: anything({ addEventListener: (name: string, callback: () => void) => { listeners[name] = callback; } }),
-    console, URL, URLSearchParams, AbortController, AbortSignal, location, history, navigator: {},
+    console, URL, URLSearchParams, AbortController, AbortSignal: { timeout: () => { deadline = new AbortController(); return deadline.signal; } }, location, history, navigator: {},
     localStorage: { getItem: (key: string) => stored.get(key) ?? null, setItem: (key: string, value: string) => stored.set(key, value), removeItem() {} },
     matchMedia: () => anything({ matches: false }), getComputedStyle: () => anything(),
     HTMLElement: class {}, HTMLImageElement: class {}, Element: class {}, ResizeObserver: class { observe() {} disconnect() {} }, MutationObserver: class { observe() {} disconnect() {} },
     setTimeout: (callback: () => void, ms: number) => { timers.push({ callback, ms }); return 0; }, clearTimeout() {}, setInterval: () => 0, clearInterval() {}, requestAnimationFrame: () => 0,
-    fetch: (url: string) => {
+    fetch: (url: string, options?: { signal?: AbortSignal }) => {
       const path = String(url).split("?")[0];
       if (!["/api/v1/dashboard", "/api/v1/providers"].includes(path)) return Promise.resolve({ ok: false, json: async () => ({}) });
       if (path === "/api/v1/providers") settingsRequests++;
-      return new Promise((resolve) => { waiting.set(path, resolve); });
+      return new Promise((resolve, reject) => {
+        waiting.set(path, resolve);
+        options?.signal?.addEventListener("abort", () => { waiting.delete(path); reject(options.signal!.reason); });
+      });
     },
   });
   const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -60,6 +64,8 @@ function load(hash: string) {
     asked: () => waiting.has("/api/v1/providers"),
     failDashboard: () => answer("/api/v1/dashboard", { ok: false, json: async () => ({}) }),
     answerSettings: () => answer("/api/v1/providers", { ok: true, json: async () => ({ providers: {}, providerOrder: [], usageSources: {} }) }),
+    failSettings: () => answer("/api/v1/providers", { ok: false, json: async () => ({ error: "Internal error" }) }),
+    stallSettings: async () => { deadline.abort(); await settle(); },
     click: async () => { listeners.button(); await settle(); },
     navigate: async (next: string) => { location.hash = next; listeners.popstate(); await settle(); },
     timeOut: async () => { for (const { callback, ms } of timers.splice(0)) if (ms === 20_000) callback(); await settle(); },
@@ -98,7 +104,7 @@ test("a dashboard that does not answer holds a Settings address back for 20 seco
 });
 
 test("Settings follows an address that changes while it loads", async () => {
-  // Back while the dashboard loads, then Back while Settings itself loads: it stays closed.
+  // Back while the dashboard loads, or while Settings itself loads: it stays closed.
   const early = load("#settings/usage");
   await early.settle();
   await early.navigate("");
@@ -111,6 +117,33 @@ test("Settings follows an address that changes while it loads", async () => {
   await late.answerSettings();
   assert.deepEqual(late.shown(), [failed, false, null]);
   assert.deepEqual(late.pushed, []);
+  // Back also cancels a click on the button that joined the load.
+  const clicked = load("");
+  await clicked.settle();
+  await clicked.failDashboard();
+  await clicked.navigate("#settings/usage");
+  await clicked.click();
+  await clicked.navigate("");
+  await clicked.answerSettings();
+  assert.deepEqual(clicked.shown(), [failed, false, null]);
+  assert.deepEqual(clicked.pushed, []);
+});
+
+test("a Settings load that fails or stalls says so once, and the button can try again", async () => {
+  for (const [stalled, message] of [[false, "Settings could not be loaded"], [true, "Settings request timed out"]] as const) {
+    // The button starts the load and the address joins it.
+    const page = load("#settings/usage");
+    await page.settle();
+    await page.click();
+    await page.failDashboard();
+    assert.equal(page.settingsRequests(), 1);
+    await (stalled ? page.stallSettings() : page.failSettings());
+    assert.deepEqual(page.shown(), [message, false, null]);
+    await page.click();
+    await page.answerSettings();
+    assert.deepEqual(page.shown(), [message, true, "usage"]);
+    assert.equal(page.settingsRequests(), 2);
+  }
 });
 
 test("Back and Forward while a Settings address loads still open Settings once, from one load", async () => {

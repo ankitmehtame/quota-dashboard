@@ -3326,14 +3326,17 @@ function renderColdUsageSettings(usage: Usage | undefined): void {
   });
 }
 
-async function loadSettings(): Promise<void> {
+/** With a signal, the load ends with an error once that is aborted, and draws nothing. */
+async function loadSettings(signal?: AbortSignal): Promise<void> {
   const answerExportDate = askCursorExportDate();
   const noteVersion = askServerVersion();
   const redrawCursorImport = askCursorImportRedraw();
-  const response = await fetch("/api/v1/providers");
+  const response = await fetch("/api/v1/providers", signal ? { signal } : undefined);
   const data = await response.json() as ProvidersResponse & { version?: unknown };
   if (response.ok) { answerExportDate(data.cursorLastEventTime); noteVersion(data.version); }
-  await fetchLabelIcons();
+  await fetchLabelIcons(signal);
+  signal?.throwIfAborted();
+  if (!response.ok) throw new Error("Settings could not be loaded");
   settingsUsageSourceLabels = data.usageSourceLabels || {};
   remoteTriggerPort = data.remoteTriggerPort ?? null;
   providerOrder = data.providerOrder;
@@ -3667,37 +3670,41 @@ function showSettingsSection(section: SettingsSection, updateUrl = true): void {
   if (updateUrl && settingsHashSection() !== section) history.replaceState(null, "", `#settings/${section}`);
 }
 
-/** What last asked to open Settings, while Settings loads for it. */
-let settingsRequest: "address" | "button" | null = null;
+/** Settings is loading so that it can open. */
+let settingsOpening = false;
+/** Settings should still open once it has loaded. Going back to an address without a section cancels that. */
+let settingsWanted = false;
 /** Whether Back or Forward led to the current address. Closing Settings then goes back instead of changing the address. */
 let addressFromHistory = false;
 
 /** Opens Settings on the section in the address, or on the last used one if the address names none. */
-async function openSettings(from: "address" | "button"): Promise<void> {
-  const loading = settingsRequest !== null;
-  settingsRequest = from;
+async function openSettings(): Promise<void> {
+  settingsWanted = true;
   // One load serves every request made meanwhile: another would redraw Settings after it opened and undo edits.
-  if (loading) return;
+  if (settingsOpening) return;
+  settingsOpening = true;
+  // A load that never ended would leave the Settings button dead.
+  const deadline = AbortSignal.timeout(USAGE_REQUEST_TIMEOUT_MS);
   try {
-    await loadSettings();
+    await loadSettings(deadline);
+    if (!settingsWanted) return;
     const dialog = $("#settings-dialog") as HTMLDialogElement;
-    // Read only now: the address can change while Settings loads.
     const linked = settingsHashSection();
-    // Back was pressed meanwhile, so the address no longer asks for Settings.
-    if (settingsRequest === "address" && !linked) return;
     const target = linked ?? storedSettingsSection();
     showSettingsSection(target, false);
     dialog.showModal();
     if (linked) settingsHistoryPushed = addressFromHistory; else { history.pushState(null, "", `#settings/${target}`); settingsHistoryPushed = true; }
+  } catch (error) {
+    if (settingsWanted) showToast(deadline.aborted ? "Settings request timed out" : error instanceof Error ? error.message : "Settings could not be loaded");
   } finally {
-    settingsRequest = null;
+    settingsOpening = false;
   }
 }
 
 /** Opens Settings whenever the address names a section, but not before `ready` settles. */
 function bindSettingsDialog(ready: Promise<unknown>): void {
   const dialog = $("#settings-dialog") as HTMLDialogElement;
-  $("#settings-button").addEventListener("click", () => void openSettings("button"));
+  $("#settings-button").addEventListener("click", () => void openSettings());
   $("#close-settings").addEventListener("click", () => dialog.close());
   $("#appearance-settings").addEventListener("focusout", (event: Event) => { const input = element(event.target) as HTMLInputElement; if (input.dataset.toolColor) colorEditStart.delete(input.dataset.toolColor); if (input.dataset.labelIcon) void previewLabelIcon(input); });
   $("#appearance-settings").addEventListener("keydown", (event: KeyboardEvent) => { const input = element(event.target) as HTMLInputElement; if (event.key === "Enter" && input.dataset.labelIcon) { event.preventDefault(); void previewLabelIcon(input); } });
@@ -3721,9 +3728,9 @@ function bindSettingsDialog(ready: Promise<unknown>): void {
   const openFromUrl = () => {
     const section = settingsHashSection();
     if (dialog.open) { if (section) showSettingsSection(section, false); else dialog.close(); return; }
-    if (section) openSettings("address").catch((error) => showToast(error instanceof Error ? error.message : "Settings could not be loaded"));
+    if (section) void openSettings();
   };
-  window.addEventListener("popstate", () => { addressFromHistory = true; if (dialog.open) openFromUrl(); else void ready.then(openFromUrl); });
+  window.addEventListener("popstate", () => { addressFromHistory = true; if (!settingsHashSection()) settingsWanted = false; if (dialog.open) openFromUrl(); else void ready.then(openFromUrl); });
   window.addEventListener("pagehide", () => { void saveToolColors(true); void saveLabelIcons(true); });
   window.addEventListener("pageshow", (event) => {
     if (!event.persisted) return;
