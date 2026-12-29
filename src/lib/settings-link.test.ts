@@ -19,6 +19,7 @@ type Reply = { ok: boolean; json: () => Promise<unknown> };
 
 /** Runs the whole page script at this address. The test answers its requests, and the first dashboard load fails. */
 function load(hash: string) {
+  let settingsRequests = 0;
   const waiting = new Map<string, (reply: Reply) => void>();
   const listeners: Record<string, () => void> = {};
   const timers: Array<{ callback: () => void; ms: number }> = [];
@@ -33,7 +34,7 @@ function load(hash: string) {
   const history = {
     pushState: (_state: unknown, _title: string, url: string) => { pushed.push(url); location.hash = url; },
     replaceState: (_state: unknown, _title: string, url: string) => { location.hash = url.includes("#") ? url.slice(url.indexOf("#")) : ""; },
-    back: () => { throw new Error("left the page"); },
+    back: (): void => { throw new Error("left the page"); },
   };
   runInNewContext(app, {
     document: anything({ visibilityState: "visible", querySelectorAll: () => [], querySelector: (selector: string) => known[selector] ?? anything() }),
@@ -46,13 +47,15 @@ function load(hash: string) {
     fetch: (url: string) => {
       const path = String(url).split("?")[0];
       if (!["/api/v1/dashboard", "/api/v1/providers"].includes(path)) return Promise.resolve({ ok: false, json: async () => ({}) });
+      if (path === "/api/v1/providers") settingsRequests++;
       return new Promise((resolve) => { waiting.set(path, resolve); });
     },
   });
   const settle = () => new Promise((resolve) => setImmediate(resolve));
   const answer = async (path: string, reply: Reply) => { const resolve = waiting.get(path); assert.ok(resolve, `${path} was not requested`); waiting.delete(path); resolve(reply); await settle(); };
   return {
-    location, pushed, dialog,
+    location, pushed, dialog, history,
+    settingsRequests: () => settingsRequests,
     shown: () => [toast.textContent, dialog.open, dialog.open ? stored.get("quota-dashboard.settings-section") : null],
     asked: () => waiting.has("/api/v1/providers"),
     failDashboard: () => answer("/api/v1/dashboard", { ok: false, json: async () => ({}) }),
@@ -108,6 +111,43 @@ test("Settings follows an address that changes while it loads", async () => {
   await late.answerSettings();
   assert.deepEqual(late.shown(), [failed, false, null]);
   assert.deepEqual(late.pushed, []);
+});
+
+test("Back and Forward while a Settings address loads still open Settings once, from one load", async () => {
+  // Another load would redraw Settings after it opened and undo edits.
+  for (const during of ["dashboard", "settings"]) {
+    const page = load("#settings/usage");
+    await page.settle();
+    if (during === "settings") await page.failDashboard();
+    await page.navigate("");
+    await page.navigate("#settings/sources");
+    if (during === "dashboard") {
+      assert.equal(page.asked(), false);
+      await page.failDashboard();
+    }
+    await page.answerSettings();
+    assert.deepEqual(page.shown(), [failed, true, "sources"]);
+    assert.equal(page.settingsRequests(), 1);
+    assert.equal(page.asked(), false);
+    // Forward opened it, so closing goes back.
+    let back = 0;
+    page.history.back = () => { back++; };
+    page.dialog.close();
+    assert.equal(back, 1);
+  }
+});
+
+test("the Settings button opens Settings after Back cancelled the address, and a double click loads it once", async () => {
+  const page = load("#settings/usage");
+  await page.settle();
+  await page.failDashboard();
+  await page.navigate("");
+  await page.click();
+  await page.click();
+  await page.answerSettings();
+  assert.deepEqual(page.shown(), [failed, true, "sources"]);
+  assert.deepEqual(page.pushed, ["#settings/sources"]);
+  assert.equal(page.settingsRequests(), 1);
 });
 
 test("the Settings button works while a Settings address waits, without a second history entry", async () => {

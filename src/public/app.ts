@@ -3667,22 +3667,32 @@ function showSettingsSection(section: SettingsSection, updateUrl = true): void {
   if (updateUrl && settingsHashSection() !== section) history.replaceState(null, "", `#settings/${section}`);
 }
 
+/** The latest request to open Settings, while Settings loads for it. */
+let settingsRequest: { fromAddress: boolean; fromHistory: boolean } | null = null;
+
 /** Opens Settings on the section in the address, or on the last used one if the address names none. */
 async function openSettings(fromAddress: boolean, fromHistory = false): Promise<void> {
-  const dialog = $("#settings-dialog") as HTMLDialogElement;
-  await loadSettings();
-  // Read only now: the address can change while Settings loads.
-  const linked = settingsHashSection();
-  if (dialog.open) { if (fromAddress && linked) showSettingsSection(linked, false); return; }
-  // Back was pressed meanwhile, so the address no longer asks for Settings.
-  if (fromAddress && !linked) return;
-  const target = linked ?? storedSettingsSection();
-  showSettingsSection(target, false);
-  dialog.showModal();
-  if (linked) settingsHistoryPushed = fromHistory; else { history.pushState(null, "", `#settings/${target}`); settingsHistoryPushed = true; }
+  const loading = settingsRequest !== null;
+  settingsRequest = { fromAddress, fromHistory };
+  // One load serves every request made meanwhile: another would redraw Settings after it opened and undo edits.
+  if (loading) return;
+  try {
+    await loadSettings();
+    const dialog = $("#settings-dialog") as HTMLDialogElement;
+    // Read only now: the address can change while Settings loads.
+    const linked = settingsHashSection();
+    // Back was pressed meanwhile, so the address no longer asks for Settings.
+    if (settingsRequest.fromAddress && !linked) return;
+    const target = linked ?? storedSettingsSection();
+    showSettingsSection(target, false);
+    dialog.showModal();
+    if (linked) settingsHistoryPushed = settingsRequest.fromHistory; else { history.pushState(null, "", `#settings/${target}`); settingsHistoryPushed = true; }
+  } finally {
+    settingsRequest = null;
+  }
 }
 
-/** Once `ready` settles, opens Settings if the address names a section. */
+/** Opens Settings whenever the address names a section, but not before `ready` settles. */
 function bindSettingsDialog(ready: Promise<unknown>): void {
   const dialog = $("#settings-dialog") as HTMLDialogElement;
   $("#settings-button").addEventListener("click", () => void openSettings(false));
@@ -3711,7 +3721,7 @@ function bindSettingsDialog(ready: Promise<unknown>): void {
     if (dialog.open) { if (section) showSettingsSection(section, false); else dialog.close(); return; }
     if (section) openSettings(true, fromHistory).catch((error) => showToast(error instanceof Error ? error.message : "Settings could not be loaded"));
   };
-  window.addEventListener("popstate", () => openFromUrl(true));
+  window.addEventListener("popstate", () => { if (dialog.open) openFromUrl(true); else void ready.then(() => openFromUrl(true)); });
   window.addEventListener("pagehide", () => { void saveToolColors(true); void saveLabelIcons(true); });
   window.addEventListener("pageshow", (event) => {
     if (!event.persisted) return;
