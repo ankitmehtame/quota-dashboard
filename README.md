@@ -258,7 +258,7 @@ There is no fallback to `/api/usage` or its old limit response format.
 The `Tools | Families` switch above the usage chart sets what the bars, legend and hover text
 are split by. Families are groups of models such as GPT, Claude or Gemini, whichever tool used
 them. Totals stay the same. Each browser remembers its choice, and each view keeps its own
-legend filter. In both views, a bar's popup lists tools and splits a tool's models by family,
+legend filter. The hover text lists a bar's 12 largest parts and counts the rest. In both views, a bar's popup lists tools and splits a tool's models by family,
 with subtotals, when it used several families and at least one of them has several models.
 
 The families and the companies behind them come from [models.dev](https://models.dev). A model
@@ -278,9 +278,9 @@ The server checks `https://models.dev/models.json` once a day, starting a minute
 starts, and downloads it only if it changed. The request carries nothing about your usage, and
 browsers never contact models.dev. The last good copy is kept in `model-families.json` beside
 `USAGE_DATA_DIR`, and is used however old it is, so nothing changes without internet. A failed
-or incomplete download leaves it alone and is tried again after about an hour. Families and models that
-leave the catalog are kept. Each release also has a copy, used when there is no usable saved one or when
-the release's is newer. Run `npm run update-families` in `src/` to update that copy.
+or incomplete download leaves it alone and is tried again after about an hour. Families and
+models that leave the catalog are kept. Each release also has a copy, which fills in what the
+saved one lacks. Where they differ, the newer one counts. Run `npm run update-families` in `src/` to update that copy.
 
 ### Several Codex accounts
 

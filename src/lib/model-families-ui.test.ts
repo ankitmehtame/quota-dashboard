@@ -126,6 +126,16 @@ test("the chart, legend and hover group by family across tools with the same tot
   assert.deepEqual(heights(byTool.chart), heights(byFamily.chart));
 });
 
+test("the hover text lists the 12 largest families and the hovered one, and counts the rest", () => {
+  const words = Object.keys(bundled).slice(0, 20);
+  const { chart } = renderChart(words.map((word, index) => record("2026-12-01", "opencode", `${word}-1`, 20 - index)));
+  const tips = [...chart.matchAll(/data-tool="([^"]+)".*?<span class="chart-tooltip">(.*?)<\/span><\/div>/g)].map((match) => ({ id: match[1], rows: (match[2].match(/class="harness-row/g) || []).length, hovered: /harness-row hovered/.test(match[2]), more: match[2].match(/\+(\d+) more · (\$[\d.]+)/)?.slice(1) }));
+  assert.equal(tips.length, 20);
+  assert.ok(tips.every((tip) => tip.hovered));
+  assert.deepEqual(tips.find((tip) => tip.id === `family:${words[0]}`), { id: `family:${words[0]}`, rows: 12, hovered: true, more: ["8", "$36.00"] });
+  assert.deepEqual(tips.find((tip) => tip.id === `family:${words[19]}`), { id: `family:${words[19]}`, rows: 13, hovered: true, more: ["7", "$35.00"] });
+});
+
 test("a single day draws one bar for each family", () => {
   const { chart } = renderChart(records.filter((item) => item.date === "2026-12-01"), makeState(), "2026-12-01");
   assert.equal((chart.match(/class="chart-column today-harness"/g) || []).length, 4);

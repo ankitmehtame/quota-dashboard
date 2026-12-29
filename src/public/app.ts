@@ -140,6 +140,8 @@ const otherFamily = "family:other";
 /** The tool whose color a company's families take. Companies without a tool here get a color of their own. */
 const makerTools: Record<string, string> = { anthropic: "claude", openai: "codex", google: "antigravity", xai: "grok" };
 const familyIcons: Record<string, string> = { "family:claude": "claude", "family:gpt": "openai", "family:o": "openai", "family:gemini": "gemini", "family:grok": "grok", "family:composer": "cursor" };
+/** The most sources the chart's hover text lists. It cannot scroll, and a bar can have dozens of families. */
+const chartTooltipRows = 12;
 const makerColorPalette = ["olive", "teal", "coral", "plum", "indigo", "rose", "yellow", "orange", "violet", "blue"] as const;
 const noFamilies: Record<string, ModelFamilyInfo> = {};
 let familyMatcher: { families: Record<string, ModelFamilyInfo>; pattern: RegExp | null; ids: Map<string, string> } | null = null;
@@ -2735,8 +2737,11 @@ function renderUsage(usage: Usage, scrollMode: "newest" | "preserve" = "preserve
   $("#chart-dates").innerHTML = dateTicks.map((index) => `<span>${escapeHtml(formatCalendarDay(buckets[index].from, false))}</span>`).join("");
   const usageTooltip = (bucket: UsageBucket, hoveredProvider: string, segments: Array<PricingStatus & { provider: string; costUsd: number; totalTokens: number }>): string => {
     const sortedSegments = [...segments].sort((a, b) => b.costUsd - a.costUsd);
-    const harnesses = sortedSegments.map((segment) => `<span class="harness-row ${segment.provider === hoveredProvider ? "hovered" : ""}">${sourceIcon(segment.provider, 14, true)}<span class="harness-name">${escapeHtml(sourceNames(segment.provider))}</span><span class="harness-detail"> · ${spend(segment.costUsd, segment.missingPricing)} · ${formatTokens(segment.totalTokens)} tokens${segment.missingPricing ? " · Pricing unavailable" : ""}</span></span>`).join("");
-    return `<span class="chart-tooltip"><strong>${spend(bucket.costUsd, bucket.missingPricing)} total · ${formatTokens(bucket.totalTokens)} tokens</strong><span>${escapeHtml(usageBucketLabel(bucket, representation))}</span><div class="tooltip-separator"></div>${harnesses}</span>`;
+    const shown = sortedSegments.filter((segment, index) => index < chartTooltipRows || segment.provider === hoveredProvider);
+    const hidden = sortedSegments.filter((segment) => !shown.includes(segment));
+    const more = hidden.length ? `<span>+${hidden.length} more · ${spend(hidden.reduce((sum, segment) => sum + segment.costUsd, 0), hidden.some((segment) => segment.missingPricing))} · ${formatTokens(hidden.reduce((sum, segment) => sum + segment.totalTokens, 0))} tokens</span>` : "";
+    const harnesses = shown.map((segment) => `<span class="harness-row ${segment.provider === hoveredProvider ? "hovered" : ""}">${sourceIcon(segment.provider, 14, true)}<span class="harness-name">${escapeHtml(sourceNames(segment.provider))}</span><span class="harness-detail"> · ${spend(segment.costUsd, segment.missingPricing)} · ${formatTokens(segment.totalTokens)} tokens${segment.missingPricing ? " · Pricing unavailable" : ""}</span></span>`).join("");
+    return `<span class="chart-tooltip"><strong>${spend(bucket.costUsd, bucket.missingPricing)} total · ${formatTokens(bucket.totalTokens)} tokens</strong><span>${escapeHtml(usageBucketLabel(bucket, representation))}</span><div class="tooltip-separator"></div>${harnesses}${more}</span>`;
   };
   const renderSegment = (bucket: UsageBucket, segment: PricingStatus & { provider: string; costUsd: number; totalTokens: number }, segments: Array<PricingStatus & { provider: string; costUsd: number; totalTokens: number }>, height: number) => { const below = segments[segments.indexOf(segment) - 1]; return `<div class="chart-segment${below && toolColorValue(below.provider) === toolColorValue(segment.provider) ? " same-color" : ""}" data-tool="${escapeHtml(toolId(segment.provider))}" style="--tool-color:${toolColorValue(segment.provider)};flex:${height} 1 0%">${usageTooltip(bucket, segment.provider, segments)}</div>`; };
   const dayCount = usageRangeDayCount(selectedUsage.from, selectedUsage.to);
