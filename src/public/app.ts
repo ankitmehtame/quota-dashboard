@@ -418,6 +418,12 @@ function closeActiveQuotaTooltip(): void {
   activeQuotaTooltip = null;
 }
 
+/** What a mouse can point at to open a control's tooltip: the control, or for the Claude API credit's pill the amount
+ * beside it too, as that is the larger thing to point at. */
+function quotaHoverArea(anchor: HTMLElement): HTMLElement {
+  return anchor.closest<HTMLElement>(".quota-row-note.has-pace") ?? anchor;
+}
+
 /** `focusVisibleOnly`: focus opens the tooltip, and keeps it open after the pointer leaves, only when the browser shows
  * a focus ring (keyboard focus), so clicking a button that does something else does not leave its tooltip up. */
 function bindQuotaTooltipTrigger(anchor: HTMLElement, tooltip: HTMLElement, showOnClick = true, focusVisibleOnly = false): void {
@@ -452,8 +458,7 @@ function bindQuotaTooltipTrigger(anchor: HTMLElement, tooltip: HTMLElement, show
   };
   // A short grace period lets the pointer cross the gap and stay on the tooltip to read it (WCAG 1.4.13).
   const hideSoon = () => { cancelHide(); hideTimer = window.setTimeout(hide, 200); };
-  // The amount beside the Claude API credit's pill opens the pill's tooltip too, as it is the larger thing to point at.
-  const hoverArea = anchor.closest<HTMLElement>(".quota-row-note.has-pace") ?? anchor;
+  const hoverArea = quotaHoverArea(anchor);
   hoverArea.addEventListener("pointerenter", (event) => { if (event.pointerType !== "touch") { cancelHide(); show(); } });
   // While the anchor has focus (by Tab, a click or a tap) its tooltip stays when the pointer leaves; blurring, Escape or
   // a press elsewhere closes it.
@@ -1703,10 +1708,12 @@ function apiCreditWindow(credit: ApiCredit, now: number): (QuotaWindow & { usedP
     snapshotLines: [`About ${apiCreditLeft(credit)} of ${remainingMoney(credit.creditUsd)} left`, `Anthropic's data as of: ${formatDateTime(credit.dataAt ?? credit.fetchedAt, now)}`, ...apiCreditNextRead(credit, now)] };
 }
 
-/** When the costs are read next. The server reads them only when asked, so it is the first refresh from then on. */
+/** When the costs are read next. The server reads them only when asked, so it is the first refresh from then on.
+ * The time shown has no seconds, so it is rounded up: a refresh in the minute before would still get the old reading. */
 function apiCreditNextRead(credit: ApiCredit, now: number): string[] {
   if (!credit.nextReadAt) return [];
-  return [Date.parse(credit.nextReadAt) <= now ? "Next update: when you refresh" : `Next update: when you refresh after ${formatDateTime(credit.nextReadAt, now)}`];
+  const next = Date.parse(credit.nextReadAt);
+  return [next <= now ? "Next update: when you refresh" : `Next update: when you refresh after ${formatDateTime(Math.ceil(next / 60_000) * 60_000, now)}`];
 }
 
 /** What is left of the credit: an estimate, as Anthropic does not report the balance. Spend past the credit leaves nothing.
@@ -1935,7 +1942,7 @@ function renderQuotas(data: Dashboard): void {
   const tooltipWasOpen = Boolean(activeQuotaTooltip && activeQuotaTooltip.anchor === document.activeElement);
   // A tooltip opened by hover or a click (its chip not focused) comes back too while the pointer is on it or its chip.
   const open = activeQuotaTooltip;
-  const pointedKey = open && !tooltipWasOpen && (open.anchor.matches?.(":hover") || open.tooltip.matches?.(":hover")) ? open.anchor.dataset.focusKey : undefined;
+  const pointedKey = open && !tooltipWasOpen && (quotaHoverArea(open.anchor).matches?.(":hover") || open.tooltip.matches?.(":hover")) ? open.anchor.dataset.focusKey : undefined;
   if (activeQuotaTooltip?.anchor.closest("#quota-grid")) closeActiveQuotaTooltip();
   const grid = $("#quota-grid") as HTMLElement;
   // Re-rendering replaces the row buttons; keep keyboard focus on the same row's button and the list where it was.

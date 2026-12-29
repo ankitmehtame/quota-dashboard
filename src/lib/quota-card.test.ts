@@ -1501,9 +1501,13 @@ test("a Claude row shows what is left of the API credit under its name, and the 
   assert.doesNotMatch(summaryOf(html), /quota-window-name">API credit|\$23\.40/);
   const note = (text: string) => summaryOf(text).match(/class="quota-row-note is-wrapping[^]*?<span title="([^"]*)">([^<]*)</)?.slice(1);
   assert.deepEqual(note(html), ["", "$76.60 API credit"]);
-  // Both popups say when Anthropic's data is from and when a refresh reads it again; the page's time zone sets the hour.
+  // Both popups say when Anthropic's data is from and when a refresh reads it again; the page's time zone sets the time.
   assert.equal(html.match(/<span>About \$76\.60 of \$100\.00 left<\/span><span>Anthropic(?:'|&#39;|&#039;)s data as of: [^<]+<\/span><\/span><\/span><\/button>/g)?.length, 2);
-  assert.equal(render({ nextReadAt: "2026-12-25T05:00:00Z" }).match(/<span>Next update: when you refresh after [^<]*\d:00<\/span>/g)?.length, 2);
+  const nextUpdate = (nextReadAt: string) => render({ nextReadAt }).match(/<span>Next update: when you refresh after [^<]*\d:\d{2}[^<]*<\/span>/g);
+  assert.equal(nextUpdate("2026-12-25T05:05:00Z")?.length, 2);
+  // The time has no seconds, so it is rounded up: a refresh at 05:04:30 would be too early for 05:04:59.
+  assert.deepEqual(nextUpdate("2026-12-25T05:04:59Z"), nextUpdate("2026-12-25T05:05:00Z"));
+  assert.notDeepEqual(nextUpdate("2026-12-25T05:04:00Z"), nextUpdate("2026-12-25T05:05:00Z"));
   assert.equal(render({ nextReadAt: "2026-12-25T04:30:00Z" }).match(/<span>Next update: when you refresh<\/span>/g)?.length, 2);
   assert.equal(note(render({ spentUsd: 130 }))?.[1], "$0.00 API credit");
   assert.equal(note(render({ creditUsd: 200, spentUsd: 199.99 }))?.[1], "$0.01 API credit");
