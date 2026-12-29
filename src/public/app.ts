@@ -3141,13 +3141,38 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && ($("#settings-dialog") as HTMLDialogElement).open) void refreshCursorExport();
 });
 
+let cursorImportRunning = false;
+let cursorImportsStarted = 0;
+
+/**
+ * Call before Settings data is requested. The returned function redraws the import form, unless an import was running
+ * at the call or has started since: a redraw would drop its progress, its result, and the chosen file and machine.
+ */
+function askCursorImportRedraw(): (usage: Usage | undefined) => void {
+  const started = cursorImportRunning ? null : cursorImportsStarted;
+  return (usage) => {
+    if (started === cursorImportsStarted) renderCursorImportSettings(usage);
+    else showCursorExport?.();
+  };
+}
+
+/** Lock the import form and say what the import is doing. A null label unlocks it. */
+function showCursorImport(label: string | null, html: string): void {
+  const submit = $("#import-submit") as HTMLButtonElement;
+  submit.textContent = label ?? "Import usage";
+  for (const control of [submit, $("#import-file") as HTMLInputElement, $("#import-host-button") as HTMLButtonElement]) control.disabled = label !== null;
+  const output = $("#import-result") as HTMLElement;
+  output.innerHTML = html;
+  output.hidden = !html;
+}
+
 function renderCursorImportSettings(usage: Usage | undefined): void {
   const hosts = usage?.hosts || [];
   const localHost = hosts.find((host) => host.local)?.hostId || "";
   const options = (localHost ? hosts : [{ hostId: "", local: true } as UsageHost, ...hosts]).map((host) => ({ id: host.hostId, label: host.hostId ? `${host.hostId}${host.local ? " (local)" : ""}` : "Local machine" }));
   const selected = options.find((option) => option.id === localHost) ?? options[0];
   const hostOptions = options.map((host) => `<button type="button" role="menuitemradio" tabindex="-1" aria-checked="${host.id === selected.id}" class="${host.id === selected.id ? "active" : ""}" data-import-host="${escapeHtml(host.id)}">${escapeHtml(host.label)}</button>`).join("");
-  $("#usage-import-settings").innerHTML = `<p class="dialog-copy cold-copy">Upload the usage CSV exported from the xAI dashboard. Only Cursor rows are imported. Grok Build rows are skipped because ccusage already counts them. ccusage prices the rows with its own pricing and your pricingOverrides, and importing the same rows again is safe.</p><form id="cursor-import-form" class="cold-usage-form"><label class="cold-field"><span>File</span><span class="import-drop"><span class="import-drop-icon" aria-hidden="true">⇪</span><span class="import-drop-copy"><span class="import-file-name" id="import-file-name">Choose a CSV file</span><span class="import-file-meta" id="import-file-meta">xAI unified usage export, up to 10 MB</span></span><input id="import-file" type="file" accept=".csv,text/csv" required /></span></label><div class="cold-field"><span id="import-host-label">Machine</span><div class="range-menu cold-host-menu"><button class="range-menu-button" id="import-host-button" type="button" aria-labelledby="import-host-label import-host-button" aria-haspopup="menu" aria-expanded="false" aria-controls="import-host-options">${escapeHtml(selected.label)}</button><div class="range-menu-items" id="import-host-options" role="menu" aria-labelledby="import-host-label">${hostOptions}</div></div><span class="import-hint">Optional. Defaults to this machine. Rows imported before move to the machine you pick.</span></div><div class="import-actions"><span class="import-export"><a class="text-button" id="cursor-export-link" target="_blank" rel="noopener noreferrer" aria-describedby="cursor-export-range">Export CSV from Grok ↗</a><span class="import-hint" id="cursor-export-range"></span></span><button class="import-submit cold-submit" type="submit">Import usage</button></div></form><div id="import-result" class="import-result" role="status" aria-live="polite" hidden></div>`;
+  $("#usage-import-settings").innerHTML = `<p class="dialog-copy cold-copy">Upload the usage CSV exported from the xAI dashboard. Only Cursor rows are imported. Grok Build rows are skipped because ccusage already counts them. ccusage prices the rows with its own pricing and your pricingOverrides, and importing the same rows again is safe.</p><form id="cursor-import-form" class="cold-usage-form"><label class="cold-field"><span>File</span><span class="import-drop"><span class="import-drop-icon" aria-hidden="true">⇪</span><span class="import-drop-copy"><span class="import-file-name" id="import-file-name">Choose a CSV file</span><span class="import-file-meta" id="import-file-meta">xAI unified usage export, up to 10 MB</span></span><input id="import-file" type="file" accept=".csv,text/csv" required /></span></label><div class="cold-field"><span id="import-host-label">Machine</span><div class="range-menu cold-host-menu"><button class="range-menu-button" id="import-host-button" type="button" aria-labelledby="import-host-label import-host-button" aria-haspopup="menu" aria-expanded="false" aria-controls="import-host-options">${escapeHtml(selected.label)}</button><div class="range-menu-items" id="import-host-options" role="menu" aria-labelledby="import-host-label">${hostOptions}</div></div><span class="import-hint">Optional. Defaults to this machine. Rows imported before move to the machine you pick.</span></div><div class="import-actions"><span class="import-export"><a class="text-button" id="cursor-export-link" target="_blank" rel="noopener noreferrer" aria-describedby="cursor-export-range">Export CSV from Grok ↗</a><span class="import-hint" id="cursor-export-range"></span></span><button class="import-submit cold-submit" id="import-submit" type="submit">Import usage</button></div></form><div id="import-result" class="import-result" role="status" aria-live="polite" hidden></div>`;
   const settings = $("#usage-import-settings") as HTMLElement;
   let importHost = selected.id;
   const exportLink = $("#cursor-export-link") as HTMLAnchorElement;
@@ -3211,25 +3236,28 @@ function renderCursorImportSettings(usage: Usage | undefined): void {
     if (!file) { showToast("Choose a CSV file"); return; }
     if (file.size > 10 * 1024 * 1024) { showToast("CSV must be 10 MB or smaller"); return; }
     const hostId = importHost;
-    const submit = form.querySelector<HTMLButtonElement>(".cold-submit");
-    if (submit) submit.disabled = true;
+    let summary = "";
+    cursorImportRunning = true;
+    cursorImportsStarted++;
+    showCursorImport("Importing…", `<div class="import-progress">Importing ${escapeHtml(file.name)}. This can take a few seconds.</div>`);
     try {
       const response = await fetch(`/api/v1/usage/import${hostId ? `?hostId=${encodeURIComponent(hostId)}` : ""}`, { method: "POST", headers: { "Content-Type": "text/csv" }, body: file });
       const result = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(result.error || "Cursor usage could not be imported");
-      const summary = cursorImportSummary(result as CursorImportResult);
+      summary = cursorImportSummary(result as CursorImportResult);
       showToast("Cursor usage imported");
+      showCursorImport("Updating…", summary);
       // The rows are saved by now, so a failed reload must not keep the summary or the new export dates away.
       await loadDashboard(true).catch((error: unknown) => showToast(error instanceof Error ? error.message : "Dashboard request failed"));
-      // The first import adds the Cursor source toggle; reloading settings redraws this form, so show the summary after.
+      // The first import adds the Cursor source toggle.
       await loadSettings();
-      const output = $("#import-result") as HTMLElement;
-      output.innerHTML = summary;
-      output.hidden = false;
     } catch (error) {
       showToast(error instanceof Error ? error.message : "Cursor usage could not be imported");
     } finally {
-      if (submit) submit.disabled = false;
+      cursorImportRunning = false;
+      // A finished import starts the form afresh. A failed one keeps the file and machine for another try.
+      if (summary) renderCursorImportSettings(state.dashboard?.usage);
+      showCursorImport(null, summary);
     }
   });
 }
@@ -3301,6 +3329,7 @@ function renderColdUsageSettings(usage: Usage | undefined): void {
 async function loadSettings(): Promise<void> {
   const answerExportDate = askCursorExportDate();
   const noteVersion = askServerVersion();
+  const redrawCursorImport = askCursorImportRedraw();
   const response = await fetch("/api/v1/providers");
   const data = await response.json() as ProvidersResponse & { version?: unknown };
   if (response.ok) { answerExportDate(data.cursorLastEventTime); noteVersion(data.version); }
@@ -3320,7 +3349,7 @@ async function loadSettings(): Promise<void> {
   const usageSettings = usageIds.map((id) => `<label class="setting-row"><div class="setting-copy"><div class="provider-name">${sourceIcon(id)}${escapeHtml(usageNames(id))} usage</div><div class="provider-sub">${id === "cursor" ? "Imported from the xAI usage CSV" : "Provider group from shared ccusage output"}${usageDisplaySource(id) !== id ? ` · shown as ${escapeHtml(usageNames(usageDisplaySource(id)))}` : ""}</div></div><input class="switch" type="checkbox" data-kind="usage" data-provider="${escapeHtml(id)}" ${data.usageSources?.[id]?.enabled ? "checked" : ""} aria-label="Enable ${escapeHtml(usageNames(id))} usage" /></label>`).join("");
   $("#provider-settings").innerHTML = `<p class="settings-group">Quota providers</p>${quotaSettings}<p class="settings-group">Usage sources</p>${usageSettings}`;
   renderAppearanceSettings(data, usageIds);
-  renderCursorImportSettings(state.dashboard?.usage);
+  redrawCursorImport(state.dashboard?.usage);
   renderColdUsageSettings(state.dashboard?.usage);
   renderDeviceSettings();
   document.querySelectorAll<HTMLButtonElement>(".order-button").forEach((button) => button.addEventListener("click", async () => { const id = button.dataset.provider || ""; const index = providerOrder.indexOf(id); const nextIndex = index + (button.dataset.orderDirection === "up" ? -1 : 1); if (index < 0 || nextIndex < 0 || nextIndex >= providerOrder.length) return; const nextOrder = [...providerOrder]; [nextOrder[index], nextOrder[nextIndex]] = [nextOrder[nextIndex], nextOrder[index]]; document.querySelectorAll<HTMLButtonElement>(".order-button").forEach((item) => { item.disabled = true; }); try { const save = await fetch("/api/v1/providers/order", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ order: nextOrder }) }); if (!save.ok) throw new Error("Provider order could not be saved"); providerOrder = nextOrder; if (state.dashboard) renderQuotas(state.dashboard); await loadSettings(); showToast("Provider order saved"); } catch (error) { showToast(error instanceof Error ? error.message : "Provider order could not be saved"); await loadSettings(); } }));
