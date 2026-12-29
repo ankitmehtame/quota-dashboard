@@ -3141,13 +3141,30 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && ($("#settings-dialog") as HTMLDialogElement).open) void refreshCursorExport();
 });
 
+/** The Cursor import that is running, or null: the import button's label and what the box under the form shows. */
+let cursorImport: { label: string; html: string } | null = null;
+
+/** Show `cursorImport` in the form, which may have been redrawn since the import started. */
+function showCursorImport(): void {
+  const submit = $("#import-submit") as HTMLButtonElement;
+  submit.textContent = cursorImport?.label ?? "Import usage";
+  for (const control of [submit, $("#import-file") as HTMLInputElement, $("#import-host-button") as HTMLButtonElement]) control.disabled = cursorImport !== null;
+  if (cursorImport) showCursorImportResult(cursorImport.html);
+}
+
+function showCursorImportResult(html: string): void {
+  const output = $("#import-result") as HTMLElement;
+  output.innerHTML = html;
+  output.hidden = !html;
+}
+
 function renderCursorImportSettings(usage: Usage | undefined): void {
   const hosts = usage?.hosts || [];
   const localHost = hosts.find((host) => host.local)?.hostId || "";
   const options = (localHost ? hosts : [{ hostId: "", local: true } as UsageHost, ...hosts]).map((host) => ({ id: host.hostId, label: host.hostId ? `${host.hostId}${host.local ? " (local)" : ""}` : "Local machine" }));
   const selected = options.find((option) => option.id === localHost) ?? options[0];
   const hostOptions = options.map((host) => `<button type="button" role="menuitemradio" tabindex="-1" aria-checked="${host.id === selected.id}" class="${host.id === selected.id ? "active" : ""}" data-import-host="${escapeHtml(host.id)}">${escapeHtml(host.label)}</button>`).join("");
-  $("#usage-import-settings").innerHTML = `<p class="dialog-copy cold-copy">Upload the usage CSV exported from the xAI dashboard. Only Cursor rows are imported. Grok Build rows are skipped because ccusage already counts them. ccusage prices the rows with its own pricing and your pricingOverrides, and importing the same rows again is safe.</p><form id="cursor-import-form" class="cold-usage-form"><label class="cold-field"><span>File</span><span class="import-drop"><span class="import-drop-icon" aria-hidden="true">⇪</span><span class="import-drop-copy"><span class="import-file-name" id="import-file-name">Choose a CSV file</span><span class="import-file-meta" id="import-file-meta">xAI unified usage export, up to 10 MB</span></span><input id="import-file" type="file" accept=".csv,text/csv" required /></span></label><div class="cold-field"><span id="import-host-label">Machine</span><div class="range-menu cold-host-menu"><button class="range-menu-button" id="import-host-button" type="button" aria-labelledby="import-host-label import-host-button" aria-haspopup="menu" aria-expanded="false" aria-controls="import-host-options">${escapeHtml(selected.label)}</button><div class="range-menu-items" id="import-host-options" role="menu" aria-labelledby="import-host-label">${hostOptions}</div></div><span class="import-hint">Optional. Defaults to this machine. Rows imported before move to the machine you pick.</span></div><div class="import-actions"><span class="import-export"><a class="text-button" id="cursor-export-link" target="_blank" rel="noopener noreferrer" aria-describedby="cursor-export-range">Export CSV from Grok ↗</a><span class="import-hint" id="cursor-export-range"></span></span><button class="import-submit cold-submit" type="submit">Import usage</button></div></form><div id="import-result" class="import-result" role="status" aria-live="polite" hidden></div>`;
+  $("#usage-import-settings").innerHTML = `<p class="dialog-copy cold-copy">Upload the usage CSV exported from the xAI dashboard. Only Cursor rows are imported. Grok Build rows are skipped because ccusage already counts them. ccusage prices the rows with its own pricing and your pricingOverrides, and importing the same rows again is safe.</p><form id="cursor-import-form" class="cold-usage-form"><label class="cold-field"><span>File</span><span class="import-drop"><span class="import-drop-icon" aria-hidden="true">⇪</span><span class="import-drop-copy"><span class="import-file-name" id="import-file-name">Choose a CSV file</span><span class="import-file-meta" id="import-file-meta">xAI unified usage export, up to 10 MB</span></span><input id="import-file" type="file" accept=".csv,text/csv" required /></span></label><div class="cold-field"><span id="import-host-label">Machine</span><div class="range-menu cold-host-menu"><button class="range-menu-button" id="import-host-button" type="button" aria-labelledby="import-host-label import-host-button" aria-haspopup="menu" aria-expanded="false" aria-controls="import-host-options">${escapeHtml(selected.label)}</button><div class="range-menu-items" id="import-host-options" role="menu" aria-labelledby="import-host-label">${hostOptions}</div></div><span class="import-hint">Optional. Defaults to this machine. Rows imported before move to the machine you pick.</span></div><div class="import-actions"><span class="import-export"><a class="text-button" id="cursor-export-link" target="_blank" rel="noopener noreferrer" aria-describedby="cursor-export-range">Export CSV from Grok ↗</a><span class="import-hint" id="cursor-export-range"></span></span><button class="import-submit cold-submit" id="import-submit" type="submit">Import usage</button></div></form><div id="import-result" class="import-result" role="status" aria-live="polite" hidden></div>`;
   const settings = $("#usage-import-settings") as HTMLElement;
   let importHost = selected.id;
   const exportLink = $("#cursor-export-link") as HTMLAnchorElement;
@@ -3211,27 +3228,31 @@ function renderCursorImportSettings(usage: Usage | undefined): void {
     if (!file) { showToast("Choose a CSV file"); return; }
     if (file.size > 10 * 1024 * 1024) { showToast("CSV must be 10 MB or smaller"); return; }
     const hostId = importHost;
-    const submit = form.querySelector<HTMLButtonElement>(".cold-submit");
-    if (submit) submit.disabled = true;
+    let summary = "";
+    cursorImport = { label: "Importing…", html: `<div class="import-progress">Importing ${escapeHtml(file.name)}. This can take a few seconds.</div>` };
+    showCursorImport();
     try {
       const response = await fetch(`/api/v1/usage/import${hostId ? `?hostId=${encodeURIComponent(hostId)}` : ""}`, { method: "POST", headers: { "Content-Type": "text/csv" }, body: file });
       const result = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(result.error || "Cursor usage could not be imported");
-      const summary = cursorImportSummary(result as CursorImportResult);
+      summary = cursorImportSummary(result as CursorImportResult);
       showToast("Cursor usage imported");
+      cursorImport = { label: "Updating…", html: summary };
+      showCursorImport();
       // The rows are saved by now, so a failed reload must not keep the summary or the new export dates away.
       await loadDashboard(true).catch((error: unknown) => showToast(error instanceof Error ? error.message : "Dashboard request failed"));
-      // The first import adds the Cursor source toggle; reloading settings redraws this form, so show the summary after.
+      // The first import adds the Cursor source toggle. Reloading settings redraws this form, which keeps the summary.
       await loadSettings();
-      const output = $("#import-result") as HTMLElement;
-      output.innerHTML = summary;
-      output.hidden = false;
     } catch (error) {
       showToast(error instanceof Error ? error.message : "Cursor usage could not be imported");
     } finally {
-      if (submit) submit.disabled = false;
+      cursorImport = null;
+      showCursorImport();
+      showCursorImportResult(summary);
     }
   });
+  // Settings can be reopened or reloaded while an import runs.
+  showCursorImport();
 }
 
 function renderDeviceSettings(): void {
