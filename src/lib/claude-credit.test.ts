@@ -160,12 +160,14 @@ test("the credit is read hourly, and a failure keeps the period's amount and is 
   const { clock, calls, read } = clockedReader("2026-12-25T04:30:00Z");
   const [first, second] = await Promise.all([read(), read()]);
   assert.deepEqual([first, first?.spentUsd, calls()], [second, 5, 2]);
+  assert.equal(first?.nextReadAt, "2026-12-25T05:30:00.000Z");
   clock.minutes(59); await read();
   assert.equal(calls(), 2);
   clock.respond = () => new Response(null, { status: 500 });
   clock.minutes(1);
   const failed = await read();
   assert.deepEqual([failed?.spentUsd, failed?.fetchedAt, failed?.error, calls()], [5, first?.fetchedAt, "Anthropic costs returned HTTP 500", 4]);
+  assert.equal(failed?.nextReadAt, "2026-12-25T05:35:00.000Z");
   clock.minutes(4); await read();
   assert.equal(calls(), 4);
   clock.minutes(1); await read();
@@ -176,7 +178,8 @@ test("the credit is read hourly, and a failure keeps the period's amount and is 
 test("a reset ends the hour early, and its unknown spend is read again after 15 minutes without keeping the old amount", async (t) => {
   t.after(() => mock.restoreAll());
   const { clock, calls, read } = clockedReader("2027-01-01T03:05:00Z");
-  assert.equal((await read())?.spentUsd, 5);
+  const before = await read();
+  assert.deepEqual([before?.spentUsd, before?.nextReadAt], [5, "2027-01-01T03:07:00.000Z"]);
   clock.minutes(2);
   const next = await read();
   assert.deepEqual([next?.spentUsd, next?.periodStart, next?.error], [null, "2027-01-01T03:07:00.000Z", null]);

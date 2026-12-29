@@ -1,8 +1,8 @@
-type QuotaWindow = { name?: string; usedPercent?: number | null; usedValue?: number | null; limitValue?: number | null; requestCount?: number | null; windowStart?: string | null; windowEnd?: string | null; unit?: string | null; resetAt?: string | null; windowSeconds?: number | null; valueLabel?: string | null; balanceLabel?: string | null; spentLabel?: string | null; group?: string; limitName?: "budget" | "credit" };
+type QuotaWindow = { name?: string; usedPercent?: number | null; usedValue?: number | null; limitValue?: number | null; requestCount?: number | null; windowStart?: string | null; windowEnd?: string | null; unit?: string | null; resetAt?: string | null; windowSeconds?: number | null; valueLabel?: string | null; balanceLabel?: string | null; spentLabel?: string | null; group?: string; limitName?: "budget" | "credit"; snapshotLines?: string[] };
 type Provider = { id: string; name: string; shortName: string; accent: string; description: string; enabled: boolean; configured: boolean; status: string };
 type OpenRouterKeyResult = { id: string; label: string; configured: boolean; status: string; error: string | null; fetchedAt: string; windows: QuotaWindow[]; accountBalanceUsd?: number; creditAccount?: true; duplicateOf?: string; byokWindows?: QuotaWindow[]; effectiveBudget?: { scope: string; limitUsd: number; remainingUsd: number | null }; spendingLimit?: { limitUsd: number; remainingUsd: number | null; reset: "daily" | "weekly" | "monthly" | "unknown" | null; includesByok: boolean | null } };
 type ApiSpend = { budgetUsd: number | null; monthUsd: number | null; pastYearUsd: number | null; fetchedAt: string; error: string | null };
-type ApiCredit = { creditUsd: number | null; spentUsd: number | null; periodStart: string | null; resetsAt: string | null; dataAt: string | null; fetchedAt: string; error: string | null };
+type ApiCredit = { creditUsd: number | null; spentUsd: number | null; periodStart: string | null; resetsAt: string | null; dataAt: string | null; fetchedAt: string; nextReadAt?: string; error: string | null };
 type CodexAccountResult = { id: string; label: string; inUseByOpenCode?: boolean; configured: boolean; status: string; error: string | null; fetchedAt: string; windows: QuotaWindow[]; planType?: string; subscriptionActiveUntil?: string | null; resetCredits?: Array<{ id: string; title: string; description?: string | null; expiresAt?: string | null }>; apiSpend?: ApiSpend };
 type PricingStatus = { missingPricing?: boolean };
 type ModelUsageItem = PricingStatus & { model: string; costUsd: number; totalTokens?: number };
@@ -452,10 +452,12 @@ function bindQuotaTooltipTrigger(anchor: HTMLElement, tooltip: HTMLElement, show
   };
   // A short grace period lets the pointer cross the gap and stay on the tooltip to read it (WCAG 1.4.13).
   const hideSoon = () => { cancelHide(); hideTimer = window.setTimeout(hide, 200); };
-  anchor.addEventListener("pointerenter", (event) => { if (event.pointerType !== "touch") { cancelHide(); show(); } });
+  // The amount beside the Claude API credit's pill opens the pill's tooltip too, as it is the larger thing to point at.
+  const hoverArea = anchor.closest<HTMLElement>(".quota-row-note.has-pace") ?? anchor;
+  hoverArea.addEventListener("pointerenter", (event) => { if (event.pointerType !== "touch") { cancelHide(); show(); } });
   // While the anchor has focus (by Tab, a click or a tap) its tooltip stays when the pointer leaves; blurring, Escape or
   // a press elsewhere closes it.
-  anchor.addEventListener("pointerleave", (event) => { if (event.pointerType !== "touch" && !holdsOpen()) hideSoon(); });
+  hoverArea.addEventListener("pointerleave", (event) => { if (event.pointerType !== "touch" && !holdsOpen()) hideSoon(); });
   tooltip.addEventListener("pointerenter", (event) => { if (event.pointerType !== "touch") cancelHide(); });
   tooltip.addEventListener("pointerleave", (event) => { if (event.pointerType !== "touch" && !holdsOpen()) hideSoon(); });
   // A press on the text beside a ring counts as a press on the ring: a hover's pending close does not cut in, and focus
@@ -1292,7 +1294,8 @@ function quotaPacePill(percent: number, window: QuotaWindow, now: number, refres
   const projection = quotaPaceProjection(pace, used, elapsed, position, span.start, span.end, now, balance, window.limitName ?? "limit");
   const tipId = quotaTipId(meter === "bar" ? "bar-pace" : "pace", id);
   const icon = `<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${PACE_ICON_PATHS[pace]}</svg>`;
-  const snapshot = refreshedAt ? `<span>Snapshot: ${escapeHtml(formatDateTime(refreshedAt, now))}</span>` : "";
+  // The Claude API credit words these lines itself, as its data is older than the read that brought it.
+  const snapshot = (window.snapshotLines ?? (refreshedAt ? [`Snapshot: ${formatDateTime(refreshedAt, now)}`] : [])).map((line) => `<span>${escapeHtml(line)}</span>`).join("");
   // The tooltip repeats the pill's icon and colour beside its title, so it reads as the key to the pill. It carries the
   // pace class itself because it moves to <body> while shown. The pill's name is the window and the title, and its
   // description the tooltip's other lines, so a screen reader hears each once.
@@ -1696,7 +1699,14 @@ function apiCreditExpired(credit: ApiCredit, now: number): boolean {
 function apiCreditWindow(credit: ApiCredit, now: number): (QuotaWindow & { usedPercent: number }) | null {
   if (credit.error !== null || credit.spentUsd === null || credit.creditUsd === null || credit.periodStart === null || credit.resetsAt === null || apiCreditExpired(credit, now)) return null;
   return { name: "API credit", limitName: "credit", usedPercent: Math.max(0, credit.spentUsd / credit.creditUsd) * 100, valueLabel: `${remainingMoney(credit.spentUsd)} of ${remainingMoney(credit.creditUsd)} used`,
-    windowStart: credit.periodStart, resetAt: credit.resetsAt, windowSeconds: (Date.parse(credit.resetsAt) - Date.parse(credit.periodStart)) / 1000 };
+    windowStart: credit.periodStart, resetAt: credit.resetsAt, windowSeconds: (Date.parse(credit.resetsAt) - Date.parse(credit.periodStart)) / 1000,
+    snapshotLines: [`About ${apiCreditLeft(credit)} of ${remainingMoney(credit.creditUsd)} left`, `Anthropic's data as of: ${formatDateTime(credit.dataAt ?? credit.fetchedAt, now)}`, ...apiCreditNextRead(credit, now)] };
+}
+
+/** When the costs are read next. The server reads them only when asked, so it is the first refresh from then on. */
+function apiCreditNextRead(credit: ApiCredit, now: number): string[] {
+  if (!credit.nextReadAt) return [];
+  return [Date.parse(credit.nextReadAt) <= now ? "Next update: when you refresh" : `Next update: when you refresh after ${formatDateTime(credit.nextReadAt, now)}`];
 }
 
 /** What is left of the credit: an estimate, as Anthropic does not report the balance. Spend past the credit leaves nothing.
@@ -1811,7 +1821,8 @@ function quotaRow(key: string, id: string, provider: Provider, quota: Quota, pro
   // The note's empty title keeps the name's own title from showing over the pill's tooltip.
   const creditPill = creditWindow ? quotaPacePill(creditWindow.usedPercent, creditWindow, now, quota!.apiCredit!.dataAt ?? quota!.apiCredit!.fetchedAt, `${key}:api-credit`, "API credit", undefined, "bar") : "";
   const balanceNote = id === "openrouter" && quota?.accountBalanceUsd !== undefined ? `${remainingMoney(quota.accountBalanceUsd)} balance` : creditLeft ? `${creditLeft} API credit` : "";
-  const balanceTitle = creditLeft ? `About ${creditLeft} of the ${remainingMoney(quota!.apiCredit!.creditUsd!)} monthly API credit left` : "";
+  // Hovering the amount opens the pill's tooltip, so it has a title only without a pill.
+  const balanceTitle = creditLeft && !creditPill ? `About ${creditLeft} of the ${remainingMoney(quota!.apiCredit!.creditUsd!)} monthly API credit left` : "";
   // The title gives the full name, which a narrow column can cut (OpenRouter key labels in particular).
   const nameTitle = [provider.shortName, provider.description].filter(Boolean).join(" · ");
   const name = `<div class="quota-row-name" title="${escapeHtml(nameTitle)}">${sourceIcon(id, 20)}<span class="quota-row-titles"><span class="quota-row-heading"><span class="quota-row-title">${escapeHtml(provider.shortName)}</span>${inUseByOpenCode ? openCodeMark(key) : ""}</span>${creditLeft ? `<span class="quota-row-note is-wrapping${creditPill ? " has-pace" : ""}" title="">${creditPill}<span title="${escapeHtml(balanceTitle)}">${escapeHtml(balanceNote)}</span></span>` : balanceNote ? `<span class="quota-row-note">${escapeHtml(balanceNote)}</span>` : ""}${statusNote}</span></div>`;
