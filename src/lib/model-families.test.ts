@@ -247,3 +247,18 @@ test("a saved copy with a time in the future is not replaced by an older bundled
     assert.equal(requests[0].headers["If-None-Match"], '"v1"');
   });
 });
+
+test("a newer saved copy from before models were kept takes them from the bundled copy", async () => {
+  const saved = { format: 1, checkedAt: start - 1000, etag: '"v1"', families: { ...families(["saved"]), gpt: { name: "Saved", maker: "openai" } } };
+  const bundled = { format: 2, checkedAt: start - 5000, families: families(["gpt", "nemotron"]), models: { "llama-3.1-nemotron-70b": "nemotron" } };
+  await harness(saved, bundled, async ({ store, requests }) => {
+    const current = store();
+    // Offline, so nothing else can supply the models.
+    await current.refresh();
+    assert.equal(requests[0].headers["If-None-Match"], undefined);
+    assert.deepEqual(await current.familyByModel(["nvidia/llama-3.1-nemotron-70b"]), { "nvidia/llama-3.1-nemotron-70b": "nemotron" });
+    const result = await current.families();
+    assert.ok(result.saved && result.nemotron);
+    assert.equal(result.gpt.name, "Saved");
+  });
+});

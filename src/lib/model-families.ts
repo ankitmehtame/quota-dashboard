@@ -135,7 +135,9 @@ export function createModelFamilyStore(options: ModelFamilyStoreOptions) {
         // ETag the next check downloads the catalog, whatever version the saved copy came from.
         return { format: MODEL_FAMILIES_FORMAT, checkedAt, ...mergeModelCatalogs(saved, bundled) };
       }
-      return saved.format === MODEL_FAMILIES_FORMAT ? { ...saved, checkedAt } : { ...saved, format: MODEL_FAMILIES_FORMAT, checkedAt: 0, etag: undefined };
+      if (saved.format === MODEL_FAMILIES_FORMAT) return { ...saved, checkedAt };
+      // A copy in another format can lack what this one has, such as models, so the bundled copy fills the gaps.
+      return { format: MODEL_FAMILIES_FORMAT, checkedAt: 0, ...(bundled ? mergeModelCatalogs(bundled, saved) : { families: saved.families, models: saved.models }) };
     })();
   }
 
