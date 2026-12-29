@@ -15,34 +15,116 @@ function anything(overrides: Record<PropertyKey, unknown> = {}): any {
   });
 }
 
-/** Runs the whole page script at this address and returns what it requested and the toast it showed. */
-async function load(hash: string): Promise<{ requests: string[]; toast: string }> {
-  const requests: string[] = [];
+type Reply = { ok: boolean; json: () => Promise<unknown> };
+
+/** Runs the whole page script at this address. The test answers its requests, and the first dashboard load fails. */
+function load(hash: string) {
+  const waiting = new Map<string, (reply: Reply) => void>();
+  const listeners: Record<string, () => void> = {};
+  const timers: Array<{ callback: () => void; ms: number }> = [];
+  const stored = new Map<string, string>();
+  const pushed: string[] = [];
+  const location = { hash, pathname: "/", search: "", hostname: "localhost" };
   const toast = anything({ textContent: "" });
-  const dialog = anything({ open: false });
-  const document = anything({
-    visibilityState: "visible",
-    querySelectorAll: () => [],
-    querySelector: (selector: string) => (selector === "#toast" ? toast : selector === "#settings-dialog" ? dialog : anything()),
-  });
-  const window = anything();
+  const dialogEvents: Record<string, () => void> = {};
+  const dialog = anything({ open: false, showModal: () => { dialog.open = true; }, close: () => { dialog.open = false; dialogEvents.close(); }, addEventListener: (name: string, callback: () => void) => { dialogEvents[name] = callback; } });
+  const button = anything({ addEventListener: (_name: string, callback: () => void) => { listeners.button = callback; } });
+  const known: Record<string, unknown> = { "#toast": toast, "#settings-dialog": dialog, "#settings-button": button };
+  const history = {
+    pushState: (_state: unknown, _title: string, url: string) => { pushed.push(url); location.hash = url; },
+    replaceState: (_state: unknown, _title: string, url: string) => { location.hash = url.includes("#") ? url.slice(url.indexOf("#")) : ""; },
+    back: () => { throw new Error("left the page"); },
+  };
   runInNewContext(app, {
-    document, window, console, URL, URLSearchParams, AbortController, AbortSignal,
-    location: { hash, pathname: "/", search: "", hostname: "localhost" }, history: anything(), navigator: {}, localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    document: anything({ visibilityState: "visible", querySelectorAll: () => [], querySelector: (selector: string) => known[selector] ?? anything() }),
+    window: anything({ addEventListener: (name: string, callback: () => void) => { listeners[name] = callback; } }),
+    console, URL, URLSearchParams, AbortController, AbortSignal, location, history, navigator: {},
+    localStorage: { getItem: (key: string) => stored.get(key) ?? null, setItem: (key: string, value: string) => stored.set(key, value), removeItem() {} },
     matchMedia: () => anything({ matches: false }), getComputedStyle: () => anything(),
     HTMLElement: class {}, HTMLImageElement: class {}, Element: class {}, ResizeObserver: class { observe() {} disconnect() {} }, MutationObserver: class { observe() {} disconnect() {} },
-    setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {}, requestAnimationFrame: () => 0,
-    fetch: (url: string) => { requests.push(String(url)); return new Promise(() => {}); },
+    setTimeout: (callback: () => void, ms: number) => { timers.push({ callback, ms }); return 0; }, clearTimeout() {}, setInterval: () => 0, clearInterval() {}, requestAnimationFrame: () => 0,
+    fetch: (url: string) => {
+      const path = String(url).split("?")[0];
+      if (!["/api/v1/dashboard", "/api/v1/providers"].includes(path)) return Promise.resolve({ ok: false, json: async () => ({}) });
+      return new Promise((resolve) => { waiting.set(path, resolve); });
+    },
   });
-  await new Promise((resolve) => setImmediate(resolve));
-  return { requests, toast: toast.textContent };
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const answer = async (path: string, reply: Reply) => { const resolve = waiting.get(path); assert.ok(resolve, `${path} was not requested`); waiting.delete(path); resolve(reply); await settle(); };
+  return {
+    location, pushed, dialog,
+    shown: () => [toast.textContent, dialog.open, dialog.open ? stored.get("quota-dashboard.settings-section") : null],
+    asked: () => waiting.has("/api/v1/providers"),
+    failDashboard: () => answer("/api/v1/dashboard", { ok: false, json: async () => ({}) }),
+    answerSettings: () => answer("/api/v1/providers", { ok: true, json: async () => ({ providers: {}, providerOrder: [], usageSources: {} }) }),
+    click: async () => { listeners.button(); await settle(); },
+    navigate: async (next: string) => { location.hash = next; listeners.popstate(); await settle(); },
+    timeOut: async () => { for (const { callback, ms } of timers.splice(0)) if (ms === 20_000) callback(); await settle(); },
+    settle,
+  };
 }
+const failed = "Dashboard request failed";
 
-test("a page loaded at a Settings address starts opening Settings", async () => {
+test("a page loaded at a Settings address opens that section after the first dashboard load", async () => {
   for (const section of ["appearance", "sources", "usage"]) {
-    const { requests, toast } = await load(`#settings/${section}`);
-    assert.equal(toast, "");
-    assert.ok(requests.includes("/api/v1/providers"), section);
+    const page = load(`#settings/${section}`);
+    await page.settle();
+    // Settings shows data from the dashboard, so it is not even requested yet.
+    assert.equal(page.asked(), false);
+    assert.deepEqual(page.shown(), ["", false, null]);
+    await page.failDashboard();
+    await page.answerSettings();
+    assert.deepEqual(page.shown(), [failed, true, section]);
+    // Closing stays on the page and takes the section out of the address.
+    page.dialog.close();
+    assert.equal(page.location.hash, "");
+    assert.deepEqual(page.pushed, []);
   }
-  assert.ok(!(await load("")).requests.includes("/api/v1/providers"));
+  const plain = load("");
+  await plain.settle();
+  await plain.failDashboard();
+  assert.equal(plain.asked(), false);
+});
+
+test("a dashboard that does not answer holds a Settings address back for 20 seconds only", async () => {
+  const page = load("#settings/usage");
+  await page.settle();
+  await page.timeOut();
+  await page.answerSettings();
+  assert.deepEqual(page.shown(), ["", true, "usage"]);
+});
+
+test("Settings follows an address that changes while it loads", async () => {
+  // Back while the dashboard loads, then Back while Settings itself loads: it stays closed.
+  const early = load("#settings/usage");
+  await early.settle();
+  await early.navigate("");
+  await early.failDashboard();
+  assert.equal(early.asked(), false);
+  const late = load("#settings/usage");
+  await late.settle();
+  await late.failDashboard();
+  await late.navigate("");
+  await late.answerSettings();
+  assert.deepEqual(late.shown(), [failed, false, null]);
+  assert.deepEqual(late.pushed, []);
+});
+
+test("the Settings button works while a Settings address waits, without a second history entry", async () => {
+  const page = load("#settings/usage");
+  await page.settle();
+  await page.click();
+  await page.answerSettings();
+  assert.deepEqual(page.shown(), ["", true, "usage"]);
+  assert.deepEqual(page.pushed, []);
+  page.dialog.close();
+  assert.equal(page.location.hash, "");
+  // Closed by the time the dashboard answers: it does not open again.
+  await page.failDashboard();
+  assert.equal(page.asked(), false);
+  assert.equal(page.dialog.open, false);
+  // From a plain address the button still adds one entry.
+  await page.click();
+  await page.answerSettings();
+  assert.deepEqual(page.pushed, ["#settings/usage"]);
 });

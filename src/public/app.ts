@@ -3667,19 +3667,25 @@ function showSettingsSection(section: SettingsSection, updateUrl = true): void {
   if (updateUrl && settingsHashSection() !== section) history.replaceState(null, "", `#settings/${section}`);
 }
 
-async function openSettings(section: SettingsSection | null, fromHistory = false): Promise<void> {
+/** Opens Settings on the section in the address, or on the last used one if the address names none. */
+async function openSettings(fromAddress: boolean, fromHistory = false): Promise<void> {
   const dialog = $("#settings-dialog") as HTMLDialogElement;
   await loadSettings();
-  if (dialog.open) { if (section) showSettingsSection(section, false); return; }
-  const target = section ?? storedSettingsSection();
+  // Read only now: the address can change while Settings loads.
+  const linked = settingsHashSection();
+  if (dialog.open) { if (fromAddress && linked) showSettingsSection(linked, false); return; }
+  // Back was pressed meanwhile, so the address no longer asks for Settings.
+  if (fromAddress && !linked) return;
+  const target = linked ?? storedSettingsSection();
   showSettingsSection(target, false);
   dialog.showModal();
-  if (section === null) { history.pushState(null, "", `#settings/${target}`); settingsHistoryPushed = true; } else settingsHistoryPushed = fromHistory;
+  if (linked) settingsHistoryPushed = fromHistory; else { history.pushState(null, "", `#settings/${target}`); settingsHistoryPushed = true; }
 }
 
-function bindSettingsDialog(): void {
+/** Once `ready` settles, opens Settings if the address names a section. */
+function bindSettingsDialog(ready: Promise<unknown>): void {
   const dialog = $("#settings-dialog") as HTMLDialogElement;
-  $("#settings-button").addEventListener("click", () => void openSettings(null));
+  $("#settings-button").addEventListener("click", () => void openSettings(false));
   $("#close-settings").addEventListener("click", () => dialog.close());
   $("#appearance-settings").addEventListener("focusout", (event: Event) => { const input = element(event.target) as HTMLInputElement; if (input.dataset.toolColor) colorEditStart.delete(input.dataset.toolColor); if (input.dataset.labelIcon) void previewLabelIcon(input); });
   $("#appearance-settings").addEventListener("keydown", (event: KeyboardEvent) => { const input = element(event.target) as HTMLInputElement; if (event.key === "Enter" && input.dataset.labelIcon) { event.preventDefault(); void previewLabelIcon(input); } });
@@ -3703,7 +3709,7 @@ function bindSettingsDialog(): void {
   const openFromUrl = (fromHistory: boolean) => {
     const section = settingsHashSection();
     if (dialog.open) { if (section) showSettingsSection(section, false); else dialog.close(); return; }
-    if (section) openSettings(section, fromHistory).catch((error) => showToast(error instanceof Error ? error.message : "Settings could not be loaded"));
+    if (section) openSettings(true, fromHistory).catch((error) => showToast(error instanceof Error ? error.message : "Settings could not be loaded"));
   };
   window.addEventListener("popstate", () => openFromUrl(true));
   window.addEventListener("pagehide", () => { void saveToolColors(true); void saveLabelIcons(true); });
@@ -3712,7 +3718,7 @@ function bindSettingsDialog(): void {
     void fetchToolColors().then(() => { applyToolColors(); document.querySelectorAll<HTMLElement>("[data-tool-row]").forEach((row) => updateColorRow(row.dataset.toolRow || "")); });
     void fetchLabelIcons().then(() => { if (state.dashboard) renderUsage(state.dashboard.usage, "preserve"); document.querySelectorAll<HTMLElement>("[data-tool-row]").forEach((row) => updateLabelIconRow(row.dataset.toolRow || "")); });
   });
-  openFromUrl(false);
+  void ready.then(() => openFromUrl(false));
 }
 
 $("#refresh-button").addEventListener("click", async () => {
@@ -3964,12 +3970,13 @@ bindRefreshTooltip("refresh-button", "refresh-freshness");
 bindRefreshTooltip("usage-refresh-button", "usage-refresh-freshness");
 bindQuotaTooltipDismissal();
 bindUpdateNotice();
-// Opens Settings at once if the address names a section, so everything Settings uses must be declared above.
-bindSettingsDialog();
 updateRangeControls();
 updateRepresentationControls(); renderClock(); setInterval(renderClock, 30_000); setInterval(() => { if (state.dashboard) renderQuotas(state.dashboard); }, 60_000);
-loadDashboard().catch((error) => { const message = error instanceof Error ? error.message : "Dashboard request failed"; $("#status-copy").textContent = message; showToast(message); })
+const firstDashboardLoad = loadDashboard().catch((error) => { const message = error instanceof Error ? error.message : "Dashboard request failed"; $("#status-copy").textContent = message; showToast(message); })
   .finally(() => { firstDashboardLoadPending = false; });
+// Settings shows machines, dates, colors and the provider order from the first load, so an address that names a section
+// waits for it, but not forever.
+bindSettingsDialog(Promise.race([firstDashboardLoad, new Promise((resolve) => setTimeout(resolve, USAGE_REQUEST_TIMEOUT_MS))]));
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
 
 function repositionActiveChartTooltip(): void {
