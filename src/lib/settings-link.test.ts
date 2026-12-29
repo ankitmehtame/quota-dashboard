@@ -21,6 +21,8 @@ type Reply = { ok: boolean; json: () => Promise<unknown> };
 function load(hash: string) {
   let settingsRequests = 0;
   let deadline = new AbortController();
+  let hung: (() => void) | undefined;
+  let hangIcons = false;
   const waiting = new Map<string, (reply: Reply) => void>();
   const listeners: Record<string, () => void> = {};
   const timers: Array<{ callback: () => void; ms: number }> = [];
@@ -47,6 +49,7 @@ function load(hash: string) {
     setTimeout: (callback: () => void, ms: number) => { timers.push({ callback, ms }); return 0; }, clearTimeout() {}, setInterval: () => 0, clearInterval() {}, requestAnimationFrame: () => 0,
     fetch: (url: string, options?: { signal?: AbortSignal }) => {
       const path = String(url).split("?")[0];
+      if (hangIcons && path === "/api/v1/appearance/icons") return new Promise((resolve) => { hung = () => resolve({ ok: false, json: async () => ({}) }); });
       if (!["/api/v1/dashboard", "/api/v1/providers"].includes(path)) return Promise.resolve({ ok: false, json: async () => ({}) });
       if (path === "/api/v1/providers") settingsRequests++;
       return new Promise((resolve, reject) => {
@@ -65,6 +68,8 @@ function load(hash: string) {
     failDashboard: () => answer("/api/v1/dashboard", { ok: false, json: async () => ({}) }),
     answerSettings: () => answer("/api/v1/providers", { ok: true, json: async () => ({ providers: {}, providerOrder: [], usageSources: {} }) }),
     failSettings: () => answer("/api/v1/providers", { ok: false, json: async () => ({ error: "Internal error" }) }),
+    hangIcons: (hang: boolean) => { hangIcons = hang; },
+    releaseIcons: async () => { assert.ok(hung); hung(); await settle(); },
     stallSettings: async () => { deadline.abort(); await settle(); },
     click: async () => { listeners.button(); await settle(); },
     navigate: async (next: string) => { location.hash = next; listeners.popstate(); await settle(); },
@@ -144,6 +149,21 @@ test("a Settings load that fails or stalls says so once, and the button can try 
     assert.deepEqual(page.shown(), [message, true, "usage"]);
     assert.equal(page.settingsRequests(), 2);
   }
+  // Part of the load can outlast the deadline, such as a pending icon save. It then neither holds the button nor draws.
+  const page = load("");
+  await page.settle();
+  await page.failDashboard();
+  page.hangIcons(true);
+  await page.click();
+  await page.answerSettings();
+  await page.stallSettings();
+  assert.deepEqual(page.shown(), ["Settings request timed out", false, null]);
+  page.hangIcons(false);
+  await page.click();
+  await page.answerSettings();
+  assert.deepEqual(page.shown(), ["Settings request timed out", true, "sources"]);
+  await page.releaseIcons();
+  assert.deepEqual(page.pushed, ["#settings/sources"]);
 });
 
 test("Back and Forward while a Settings address loads still open Settings once, from one load", async () => {

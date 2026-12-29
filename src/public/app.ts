@@ -3686,7 +3686,8 @@ async function openSettings(): Promise<void> {
   // A load that never ended would leave the Settings button dead.
   const deadline = AbortSignal.timeout(USAGE_REQUEST_TIMEOUT_MS);
   try {
-    await loadSettings(deadline);
+    // The load can also wait on a pending icon save, which the signal does not end.
+    await Promise.race([loadSettings(deadline), new Promise<never>((_resolve, reject) => deadline.addEventListener("abort", () => reject(deadline.reason), { once: true }))]);
     if (!settingsWanted) return;
     const dialog = $("#settings-dialog") as HTMLDialogElement;
     const linked = settingsHashSection();
