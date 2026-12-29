@@ -331,7 +331,7 @@ test("the deadline also ends a dashboard load stalled on its appearance requests
 
 test("the Refresh usage button waits for the page's first load, and retries it once it has failed", async () => {
   const start = app.indexOf('$("#usage-refresh-button").addEventListener(');
-  const source = app.slice(start, app.indexOf("bindSettingsDialog();", start));
+  const source = app.slice(start, app.indexOf('$("#close-day-details")', start));
   const run = async (firstDashboardLoadPending: boolean) => {
     let click: () => Promise<void> = async () => {};
     const posts: string[] = [];
