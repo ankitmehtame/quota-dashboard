@@ -3765,7 +3765,6 @@ $("#usage-refresh-button").addEventListener("click", async () => {
     endRefresh();
   }
 });
-bindSettingsDialog();
 $("#close-day-details").addEventListener("click", () => $("#day-details-dialog").close());
 closeOnBackdropClick($("#day-details-dialog") as HTMLDialogElement);
 // A tooltip that opened before this event had no size yet while tooltips were suppressed, so it is placed again.
@@ -3965,6 +3964,8 @@ bindRefreshTooltip("refresh-button", "refresh-freshness");
 bindRefreshTooltip("usage-refresh-button", "usage-refresh-freshness");
 bindQuotaTooltipDismissal();
 bindUpdateNotice();
+// Opens Settings at once if the address names a section, so everything Settings uses must be declared above.
+bindSettingsDialog();
 updateRangeControls();
 updateRepresentationControls(); renderClock(); setInterval(renderClock, 30_000); setInterval(() => { if (state.dashboard) renderQuotas(state.dashboard); }, 60_000);
 loadDashboard().catch((error) => { const message = error instanceof Error ? error.message : "Dashboard request failed"; $("#status-copy").textContent = message; showToast(message); })
