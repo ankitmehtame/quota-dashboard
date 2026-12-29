@@ -3332,11 +3332,12 @@ async function loadSettings(signal?: AbortSignal): Promise<void> {
   const noteVersion = askServerVersion();
   const redrawCursorImport = askCursorImportRedraw();
   const response = await fetch("/api/v1/providers", signal ? { signal } : undefined);
+  if (!response.ok) throw new Error("Settings could not be loaded");
   const data = await response.json() as ProvidersResponse & { version?: unknown };
-  if (response.ok) { answerExportDate(data.cursorLastEventTime); noteVersion(data.version); }
+  answerExportDate(data.cursorLastEventTime);
+  noteVersion(data.version);
   await fetchLabelIcons(signal);
   signal?.throwIfAborted();
-  if (!response.ok) throw new Error("Settings could not be loaded");
   settingsUsageSourceLabels = data.usageSourceLabels || {};
   remoteTriggerPort = data.remoteTriggerPort ?? null;
   providerOrder = data.providerOrder;

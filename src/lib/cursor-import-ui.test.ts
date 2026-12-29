@@ -319,14 +319,14 @@ test("Settings takes the export date and the server's version from a good reply 
   for (const ok of [true, false]) {
     const answers: unknown[] = [];
     const versions: unknown[] = [];
-    // Stops right after the reply is read; the rest of Settings has its own tests.
+    // A good reply stops right after it is read; the rest of Settings has its own tests. A failed one stops at once.
     await assert.rejects(runInNewContext(`${loader}\nloadSettings();`, {
       askCursorExportDate: () => (last: unknown) => { answers.push(last); },
       askCursorImportRedraw: () => () => {},
       askServerVersion: () => (version: unknown) => { versions.push(version); },
       fetch: async () => ({ ok, json: async () => (ok ? { version: "1.3.0", cursorLastEventTime: "2026-12-21T08:00:00.000Z" } : { error: "Internal error" }) }),
       fetchLabelIcons: async () => { throw new Error("stop"); },
-    }), /stop/);
+    }), ok ? /stop/ : /Settings could not be loaded/);
     assert.deepEqual(answers, ok ? ["2026-12-21T08:00:00.000Z"] : []);
     assert.deepEqual(versions, ok ? ["1.3.0"] : []);
   }

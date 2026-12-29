@@ -67,7 +67,7 @@ function load(hash: string) {
     asked: () => waiting.has("/api/v1/providers"),
     failDashboard: () => answer("/api/v1/dashboard", { ok: false, json: async () => ({}) }),
     answerSettings: () => answer("/api/v1/providers", { ok: true, json: async () => ({ providers: {}, providerOrder: [], usageSources: {} }) }),
-    failSettings: () => answer("/api/v1/providers", { ok: false, json: async () => ({ error: "Internal error" }) }),
+    failSettings: () => answer("/api/v1/providers", { ok: false, json: async () => { throw new SyntaxError("Unexpected token '<'"); } }),
     hangIcons: (hang: boolean) => { hangIcons = hang; },
     releaseIcons: async () => { assert.ok(hung); hung(); await settle(); },
     stallSettings: async () => { deadline.abort(); await settle(); },
@@ -142,8 +142,11 @@ test("a Settings load that fails or stalls says so once, and the button can try 
     await page.click();
     await page.failDashboard();
     assert.equal(page.settingsRequests(), 1);
+    // A failure is reported at once, without waiting for icons or reading a proxy's HTML error page as JSON.
+    page.hangIcons(true);
     await (stalled ? page.stallSettings() : page.failSettings());
     assert.deepEqual(page.shown(), [message, false, null]);
+    page.hangIcons(false);
     await page.click();
     await page.answerSettings();
     assert.deepEqual(page.shown(), [message, true, "usage"]);
