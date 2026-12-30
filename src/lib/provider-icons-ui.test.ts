@@ -53,8 +53,8 @@ test("a company logo is loaded once, has the square until then, and is tried aga
     const classes = new Set(["icon-failed"]);
     return { dataset: { logo: "maker-moonshotai" }, style: { maskImage: "" }, classes, closest: () => ({ classList: { remove: (name: string) => classes.delete(name) } }) };
   });
-  const svg = { ok: true, text: async () => "<svg fill='#fff'/>" };
-  const answers = [{ ok: false, text: async () => "busy" }, { ok: true, text: async () => "<html>Sign in</html>" }, svg];
+  const svg = { ok: true, headers: new Headers(), text: async () => "<svg fill='#fff'/>" };
+  const answers = [{ ...svg, ok: false }, { ...svg, text: async () => "<html>Sign in</html>" }, svg];
   const makerLogos = { moonshotai: "abc123" };
   const requests: string[] = [];
   const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -99,6 +99,16 @@ test("a company logo is loaded once, has the square until then, and is tried aga
   await settle();
   assert.equal(requests.length, 5);
   assert.ok(places.every((place) => place.style.maskImage === "newer"));
+  // The offline copy can answer with an older logo. It is shown, and asked for again until the right one comes.
+  makerLogos.moonshotai = "newest";
+  answers.push({ ...svg, headers: new Headers({ etag: '"older000"' }) }, { ...svg, headers: new Headers({ etag: '"newest000"' }) });
+  api.draw();
+  await settle();
+  assert.match(api.draw(), /mask-image/);
+  await settle();
+  api.draw();
+  await settle();
+  assert.equal(requests.length, 7);
 });
 
 test("offline opening and invalid revision data leave local fallbacks available without UI errors", async () => {

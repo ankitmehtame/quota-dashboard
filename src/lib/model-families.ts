@@ -130,7 +130,7 @@ type ModelFamilyStoreOptions = {
 export function createModelFamilyStore(options: ModelFamilyStoreOptions) {
   const now = options.now ?? Date.now;
   let loading: Promise<ModelFamilySnapshot> | undefined;
-  let refreshing: Promise<boolean> | undefined;
+  let refreshing: Promise<number> | undefined;
   let failedAt: number | undefined;
 
   function load(): Promise<ModelFamilySnapshot> {
@@ -211,10 +211,10 @@ export function createModelFamilyStore(options: ModelFamilyStoreOptions) {
     },
     /**
      * Checks models.dev if the last check is over a day old. A failed check is tried again after an hour. Never rejects.
-     * Returns whether the families are now from a check of the last day.
+     * Returns the time of the last check that worked.
      */
-    refresh(): Promise<boolean> {
-      return refreshing ??= check().then(async () => now() - (await load()).checkedAt < MODEL_FAMILIES_REFRESH_MS).finally(() => { refreshing = undefined; });
+    refresh(): Promise<number> {
+      return refreshing ??= check().then(async () => (await load()).checkedAt).finally(() => { refreshing = undefined; });
     },
   };
 }

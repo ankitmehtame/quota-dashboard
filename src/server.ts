@@ -1776,9 +1776,9 @@ server.listen(port, process.env.HOST || "127.0.0.1", () => {
 void usageStore.replayReverts();
 
 // The page shows the saved families at once, so the check for newer ones can wait until startup's own work is done.
-// The stores decide whether one is due. The logos wait for a current catalog, so a new company gets its logo right after it.
+// The stores decide whether one is due. The logos follow each check of the catalog.
 async function refreshModelFamilies(): Promise<void> {
-  if (await modelFamilies.refresh()) await makerLogos.refresh(async () => Object.values(await modelFamilies.families()).map((family) => family.maker));
+  await makerLogos.refresh(await modelFamilies.refresh(), async () => Object.values(await modelFamilies.families()).map((family) => family.maker));
 }
 const modelFamiliesStartTimer = setTimeout(() => void refreshModelFamilies(), 60_000);
 const modelFamiliesTimer = setInterval(() => void refreshModelFamilies(), 15 * 60 * 1000);

@@ -296,14 +296,17 @@ function sourceIconUrl(icon: string): string {
 /** The company logos loaded so far, as CSS images by address. */
 const makerLogoMasks = new Map<string, string>();
 const makerLogoLoads = new Set<string>();
+/** Addresses whose logo is an older one from the offline copy. It is shown, and asked for again. */
+const oldMakerLogos = new Set<string>();
 /**
  * Loads a company logo once for all the places that show it. A company logo is a shape filled with the family's color,
  * and a page is not told when such a shape fails to load, so each place has the square until the logo is here.
  */
 function loadMakerLogo(icon: string): void {
   const url = sourceIconUrl(icon);
-  if (makerLogoMasks.has(url) || makerLogoLoads.has(url)) return;
+  if (makerLogoMasks.has(url) && !oldMakerLogos.has(url) || makerLogoLoads.has(url)) return;
   makerLogoLoads.add(url);
+  const revision = makerLogos()[icon.slice(makerLogoPrefix.length)];
   void (async () => {
     try {
       const response = await fetch(url);
@@ -314,6 +317,8 @@ function loadMakerLogo(icon: string): void {
       await image.decode();
       const mask = `url("${image.src}")`;
       makerLogoMasks.set(url, mask);
+      const etag = response.headers.get("etag");
+      if (etag && !etag.includes(revision)) oldMakerLogos.add(url); else oldMakerLogos.delete(url);
       // A newer logo can have come in meanwhile.
       if (sourceIconUrl(icon) !== url) return;
       document.querySelectorAll<HTMLElement>("[data-logo]").forEach((logo) => {

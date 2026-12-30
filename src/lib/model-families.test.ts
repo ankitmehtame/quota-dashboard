@@ -162,7 +162,7 @@ test("a failed or broken download leaves the saved copy alone and is tried again
     await harness(saved, undefined, async ({ store, replies, requests, clock, logs, readSaved }) => {
       const current = store();
       replies.push(failure, ok(catalog({ "new/new-1": { name: "New 1", family: "new" } })));
-      assert.equal(await current.refresh(), false);
+      assert.equal(await current.refresh(), saved.checkedAt);
       assert.deepEqual(await readSaved(), saved);
       assert.ok((await current.families()).saved);
       assert.match(logs[0], /^\[models\] family refresh failed/);
@@ -170,9 +170,9 @@ test("a failed or broken download leaves the saved copy alone and is tried again
       await current.refresh();
       assert.equal(requests.length, 1);
       clock.now++;
-      // True once the families are current. The server downloads logos only then.
-      assert.equal(await current.refresh(), true);
-      assert.equal(await current.refresh(), true);
+      // The server downloads logos when this time moves on.
+      assert.equal(await current.refresh(), clock.now);
+      assert.equal(await current.refresh(), clock.now);
       assert.equal(requests.length, 2);
       assert.ok((await current.families()).new);
     });

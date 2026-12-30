@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { isMaker, MODEL_FAMILIES_REFRESH_MS, MODEL_FAMILIES_RETRY_MS, readBody, savePrivateFile } from "./model-families.js";
+import { isMaker, MODEL_FAMILIES_RETRY_MS, readBody, savePrivateFile } from "./model-families.js";
 import { iconRevision, ICON_TIMEOUT_MS, MAX_ICON_BYTES, validateIconSvg } from "./provider-icons.js";
 
 /** models.dev answers with a generic picture for a company it has no logo of. No company has this name. */
@@ -8,10 +8,11 @@ const PARALLEL_DOWNLOADS = 6;
 // In December 2026 the catalog's families had 98 makers. A damaged catalog must not start thousands of requests.
 const MAX_MAKERS = 400;
 
-/** models.dev keeps the logos of the companies that make models under "labs", and those of API providers beside it. */
+/**
+ * models.dev keeps the logos of the companies that make models under "labs". Those beside it are of API providers, and a
+ * provider can have the ID of another company: "liquid" is Architect Inference there, not Liquid AI.
+ */
 export const makerLogoUrl = (maker: string): string => `https://models.dev/logos/labs/${maker}.svg`;
-/** Some companies have a logo only as a provider, under the same ID. */
-export const providerLogoUrl = (maker: string): string => `https://models.dev/logos/${maker}.svg`;
 /** Checked SVG code by the models.dev ID of the company, such as "deepseek". */
 export type MakerLogos = Record<string, string>;
 /** `dates` has the time each logo was downloaded, which is before `checkedAt` if a later download failed. */
@@ -55,7 +56,6 @@ export async function downloadMakerLogos(makers: Iterable<string>, fetchLogo: ty
       let svg: string;
       try {
         svg = await download(makerLogoUrl(maker), fetchLogo);
-        if (svg === generic) svg = await download(providerLogoUrl(maker), fetchLogo);
       } catch { failed.push(maker); continue; }
       if (svg === generic) continue;
       try { logos[maker] = validateIconSvg(svg); } catch { rejected.push(maker); }
@@ -105,9 +105,9 @@ export function createMakerLogoStore(options: MakerLogoStoreOptions) {
     })();
   }
 
-  async function check(makers: () => Promise<Iterable<string>>): Promise<void> {
+  async function check(catalogCheckedAt: number, makers: () => Promise<Iterable<string>>): Promise<void> {
     const current = await load();
-    if (now() - current.checkedAt < MODEL_FAMILIES_REFRESH_MS || (failedAt !== undefined && now() - failedAt < MODEL_FAMILIES_RETRY_MS)) return;
+    if (current.checkedAt >= catalogCheckedAt || (failedAt !== undefined && now() - failedAt < MODEL_FAMILIES_RETRY_MS)) return;
     try {
       const { logos, failed, rejected } = await downloadMakerLogos(await makers(), options.fetch);
       if (failed.length + rejected.length) options.log?.(`[models] company logos keep their last copy failed=${failed.join(",")} rejected=${rejected.join(",")}`);
@@ -136,11 +136,12 @@ export function createMakerLogoStore(options: MakerLogoStoreOptions) {
       return Object.fromEntries(Object.entries((await load()).logos).map(([maker, svg]) => [maker, iconRevision(svg).slice(0, 16)]));
     },
     /**
-     * Checks models.dev if the last check is over a day old. Never rejects. `makers` has to give every company of the
-     * catalog, not those of the models in use, so the requests say nothing about usage.
+     * Checks models.dev once after each check of the catalog, which is once a day, so a new company's logo comes with it.
+     * A failed check is tried again after an hour. Never rejects. `makers` has to give every company of the catalog, not
+     * those of the models in use, so the requests say nothing about usage.
      */
-    refresh(makers: () => Promise<Iterable<string>>): Promise<void> {
-      return refreshing ??= check(makers).finally(() => { refreshing = undefined; });
+    refresh(catalogCheckedAt: number, makers: () => Promise<Iterable<string>>): Promise<void> {
+      return refreshing ??= check(catalogCheckedAt, makers).finally(() => { refreshing = undefined; });
     },
   };
 }
