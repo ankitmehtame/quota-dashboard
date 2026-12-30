@@ -15,6 +15,7 @@ import { createRenewingGrokResolver, renewGrokLogin } from "./lib/grok.js";
 import { createQuotaCache } from "./lib/quota-cache.js";
 import { apiCreditReadings, QuotaHistory, quotaReadings } from "./lib/quota-history.js";
 import { createModelFamilyStore } from "./lib/model-families.js";
+import { createMakerLogoStore } from "./lib/maker-logos.js";
 import { createIconCache, isIconId, isIconSlug } from "./lib/provider-icons.js";
 import { resolveOpenRouterKeys, resolveOpenRouterUsageSelection } from "./lib/openrouter.js";
 import { filterUsageRecords, summarizeUsage } from "./lib/usage.js";
@@ -207,6 +208,12 @@ const iconCache = createIconCache({
 const modelFamilies = createModelFamilyStore({
   path: join(dirname(usageDataRoot), "model-families.json"),
   bundledPath: fileURLToPath(new URL("./model-families.json", import.meta.url)),
+  log: (message) => dailyLogger.log(message),
+  onChange: () => dashboardCache.clear(),
+});
+const makerLogos = createMakerLogoStore({
+  path: join(dirname(usageDataRoot), "maker-logos.json"),
+  bundledPath: fileURLToPath(new URL("./maker-logos.json", import.meta.url)),
   log: (message) => dailyLogger.log(message),
   onChange: () => dashboardCache.clear(),
 });
@@ -966,6 +973,7 @@ async function buildUsage(url: URL, config: AppConfig) {
     ...usageResult,
     sourceLabels,
     modelFamilies: await modelFamilies.families(),
+    makerLogos: await makerLogos.revisions(),
     familyByModel: await modelFamilies.familyByModel(usageResult.records.map((record) => record.model)),
     analyticsRefreshing: Boolean(openRouterHotPromise),
     hosts: usageSources.length ? hosts : [],
@@ -1733,12 +1741,13 @@ const server = createServer(async (request, response) => {
   try {
     const url = new URL(request.url || "/", `http://${request.headers.host || "localhost"}`);
     if (url.pathname.startsWith("/icons/")) {
-      const match = url.pathname.match(/^\/icons\/([a-z0-9-]+)\.svg$/);
-      if (!match || !isIconId(match[1]) && !(match[1].startsWith("selfhst-") && isIconSlug(match[1].slice(8)))) return json(response, 404, { error: "Unknown icon" });
+      const match = url.pathname.match(/^\/icons\/([a-z0-9._-]+)\.svg$/);
+      const maker = match?.[1].startsWith("maker-") ? match[1].slice(6) : undefined;
+      if (!match || maker === undefined && !isIconId(match[1]) && !(match[1].startsWith("selfhst-") && isIconSlug(match[1].slice(8)))) return json(response, 404, { error: "Unknown icon" });
       if (request.method !== "GET" && request.method !== "HEAD") return json(response, 405, { error: "Method not allowed" });
-      if (!iconCache.has(match[1])) return json(response, 404, { error: "Unknown icon" });
-      const icon = await iconCache.get(match[1]);
-      if (!icon.svg) return json(response, 404, { error: "Icon unavailable" });
+      if (maker === undefined && !iconCache.has(match[1])) return json(response, 404, { error: "Unknown icon" });
+      const icon = maker === undefined ? await iconCache.get(match[1]) : await makerLogos.get(maker);
+      if (!icon?.svg) return json(response, 404, { error: "Icon unavailable" });
       const etag = `"${icon.revision}"`;
       response.setHeader("Content-Type", "image/svg+xml");
       response.setHeader("Cache-Control", "no-cache");
@@ -1767,9 +1776,13 @@ server.listen(port, process.env.HOST || "127.0.0.1", () => {
 void usageStore.replayReverts();
 
 // The page shows the saved families at once, so the check for newer ones can wait until startup's own work is done.
-// The store decides whether one is due.
-const modelFamiliesStartTimer = setTimeout(() => void modelFamilies.refresh(), 60_000);
-const modelFamiliesTimer = setInterval(() => void modelFamilies.refresh(), 15 * 60 * 1000);
+// The stores decide whether one is due. The logos come second, so a new company gets its logo on the same day.
+async function refreshModelFamilies(): Promise<void> {
+  await modelFamilies.refresh();
+  await makerLogos.refresh(async () => Object.values(await modelFamilies.families()).map((family) => family.maker));
+}
+const modelFamiliesStartTimer = setTimeout(() => void refreshModelFamilies(), 60_000);
+const modelFamiliesTimer = setInterval(() => void refreshModelFamilies(), 15 * 60 * 1000);
 
 let shuttingDown = false;
 async function shutdown(): Promise<void> {

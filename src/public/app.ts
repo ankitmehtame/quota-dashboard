@@ -16,7 +16,7 @@ type UsageRecord = PricingStatus & { hostId?: string; date: string; provider: st
 type ModelFamilyInfo = { name: string; maker: string };
 type UsageHost = { hostId: string; generatedAt?: string | null; category?: string | null; status: string; severity?: "warning" | "error" | null; error?: string | null; warning?: string | null; stale?: boolean; local?: boolean; active?: boolean; included?: boolean; complete?: boolean; missingDates?: string[]; usable?: boolean; disabledReason?: string | null; unreachable?: boolean };
 type UsageSourceStatus = { provider: string; status?: string; severity?: string | null; error?: string | null; complete?: boolean; lastDateComplete?: boolean; snapshotCoverage?: boolean };
-type Usage = PricingStatus & { totalCostUsd: number; totalTokens?: number; from?: string; to?: string; providers?: string[]; sources?: UsageSourceStatus[]; sourceLabels?: Record<string, string>; modelFamilies?: Record<string, ModelFamilyInfo>; familyByModel?: Record<string, string>; analyticsRefreshing?: boolean; daily?: UsageDay[]; byModel?: UsageModel[]; byProvider?: Array<PricingStatus & { provider: string; costUsd: number; totalTokens: number }>; records?: UsageRecord[]; error?: string | null; hosts?: UsageHost[] };
+type Usage = PricingStatus & { totalCostUsd: number; totalTokens?: number; from?: string; to?: string; providers?: string[]; sources?: UsageSourceStatus[]; sourceLabels?: Record<string, string>; makerLogos?: Record<string, string>; modelFamilies?: Record<string, ModelFamilyInfo>; familyByModel?: Record<string, string>; analyticsRefreshing?: boolean; daily?: UsageDay[]; byModel?: UsageModel[]; byProvider?: Array<PricingStatus & { provider: string; costUsd: number; totalTokens: number }>; records?: UsageRecord[]; error?: string | null; hosts?: UsageHost[] };
 type Dashboard = { version: string; providerOrder: string[]; providers: Record<string, Provider>; quotas: Record<string, { windows?: QuotaWindow[]; openrouterKeys?: OpenRouterKeyResult[]; codexAccounts?: CodexAccountResult[]; openCodeAccountUnlisted?: boolean; accountBalanceUsd?: number; sharedMonthlyUsd?: number; sharedKeys?: number; sharedFetchedAt?: string; byokWindows?: QuotaWindow[]; effectiveBudget?: OpenRouterKeyResult["effectiveBudget"]; spendingLimit?: OpenRouterKeyResult["spendingLimit"]; creditBalance?: { includedUsd: number; purchasedUsd: number | null }; planType?: string; subscriptionActiveUntil?: string | null; resetCredits?: Array<{ id: string; title: string; description?: string | null; expiresAt?: string | null }>; apiSpend?: ApiSpend; apiCredit?: ApiCredit; fetchedAt?: string; error?: string | null; status?: string; errorKind?: string; cooldownUntil?: number; stale?: boolean; cached?: boolean }>; usage: Usage; serverNow: string; cache?: { fetchedAt?: string } };
 type UsageResponse = { version: string; apiVersion: number; serverNow: string; timezone: string; from: string; to: string; usage: Usage };
 type ProvidersResponse = { providerOrder: string[]; providers: Record<string, Provider>; usageSources: Record<string, UsageSourceConfig>; usageSourceLabels?: Record<string, string>; cursorLastEventTime?: string | null; remoteTriggerPort?: number };
@@ -139,9 +139,11 @@ const familyPrefix = "family:";
 const otherFamily = "family:other";
 /** The tool whose color a company's families take. Companies without a tool here get a color of their own. */
 const makerTools: Record<string, string> = { anthropic: "claude", openai: "codex", google: "antigravity", xai: "grok" };
-/** The logo of a company's families. Families of other companies have a colored square. */
+/** Logos the dashboard also has for tools. Other companies have the one from models.dev in the family's color, or else a square. */
 const makerIcons: Record<string, string> = { anthropic: "claude", openai: "openai", google: "gemini", xai: "grok" };
 const familyIcons: Record<string, string> = { "family:composer": "cursor" };
+/** Hermes Agent records these names of its own settings in place of a model, so they are not Nous Research's Hermes. */
+const settingsNames = new Set(["hermes-agent", "hermes-default"]);
 /** The most sources the chart's hover text lists. It cannot scroll, and a bar can have dozens of families. */
 const chartTooltipRows = 12;
 const makerColorPalette = ["olive", "teal", "coral", "plum", "indigo", "rose", "yellow", "orange", "violet", "blue"] as const;
@@ -157,7 +159,7 @@ function familyInfo(id: string): ModelFamilyInfo | undefined {
 }
 /**
  * The family of a model: the one models.dev lists for it, or else the first one its name has, so "deepseek-r1-distill-qwen"
- * is DeepSeek. A route such as "openai/" is ignored. Names that hide the model, such as "auto", are Other.
+ * is DeepSeek. A route such as "openai/" is ignored. Names that hide the model, such as "auto" and "hermes-default", are Other.
  */
 function modelFamily(model: string): string {
   const families = modelFamilies();
@@ -173,7 +175,8 @@ function modelFamily(model: string): string {
   if (id === undefined) {
     const listed = typeof state !== "undefined" ? state.dashboard?.usage?.familyByModel : undefined;
     const known = listed && Object.hasOwn(listed, model) && Object.hasOwn(families, listed[model]) ? listed[model] : undefined;
-    const word = known ?? familyMatcher.pattern?.exec(model.toLowerCase().split("/").pop()!)?.slice(1).find(Boolean);
+    const name = model.toLowerCase().split("/").pop()!;
+    const word = known ?? (settingsNames.has(name) ? undefined : familyMatcher.pattern?.exec(name)?.slice(1).find(Boolean));
     id = word ? `${familyPrefix}${word}` : otherFamily;
     familyMatcher.ids.set(model, id);
   }
@@ -270,23 +273,35 @@ let labelIcons: Record<string, string> = {};
 let configuredLabelNames: Record<string, string> = {};
 const builtInIconSources: Record<string, string> = { claude: "selfh.st: claude", openai: "selfh.st: openai-light", openrouter: "selfh.st: openrouter-light", ollama: "selfh.st: ollama", hermes: "theSVG: nousresearch-hermes/default", antigravity: "theSVG: google-antigravity/default", gemini: "theSVG: google-gemini/default", opencode: "theSVG: opencode/default", grok: "selfh.st: grok-light", cursor: "theSVG: cursor/default" };
 let iconRevisions: Record<string, string> = {};
+const makerLogoPrefix = "maker-";
+const noLogos: Record<string, string> = {};
+/** The companies the server has a models.dev logo of, with the logo's revision. */
+function makerLogos(): Record<string, string> {
+  return (typeof state !== "undefined" ? state.dashboard?.usage?.makerLogos : undefined) ?? noLogos;
+}
 function familyIcon(id: string): string | undefined {
   if (Object.hasOwn(familyIcons, id)) return familyIcons[id];
   const maker = familyInfo(id)?.maker;
-  return maker && Object.hasOwn(makerIcons, maker) ? makerIcons[maker] : undefined;
+  if (!maker) return undefined;
+  if (Object.hasOwn(makerIcons, maker)) return makerIcons[maker];
+  return Object.hasOwn(makerLogos(), maker) ? `${makerLogoPrefix}${maker}` : undefined;
 }
 function hasSourceIcon(id: string): boolean {
   return Object.hasOwn(sourceIcons, id) || Boolean(familyIcon(id)) || Boolean(labelIcons[id] && iconRevisions[`selfhst-${labelIcons[id]}`]);
 }
 function sourceIconUrl(icon: string): string {
-  return `/icons/${icon}.svg${iconRevisions[icon] ? `?v=${iconRevisions[icon]}` : ""}`;
+  const revision = icon.startsWith(makerLogoPrefix) ? makerLogos()[icon.slice(makerLogoPrefix.length)] : iconRevisions[icon];
+  return `/icons/${icon}.svg${revision ? `?v=${revision}` : ""}`;
 }
 function sourceIcon(id: string, size = 14, tooltip = false): string {
   const tool = `data-tool="${escapeHtml(toolId(id))}" style="--tool-color:${toolColorValue(id)}"`;
   const swatch = tooltip ? `<i class="tooltip-harness-dot" ${tool}></i>` : `<span class="legend-key" ${tool}></span>`;
   const icon = Object.hasOwn(sourceIcons, id) ? sourceIcons[id] : familyIcon(id) ?? (labelIcons[id] && iconRevisions[`selfhst-${labelIcons[id]}`] ? `selfhst-${labelIcons[id]}` : undefined);
   if (!icon) return swatch;
-  return `<span class="source-icon${size === 20 ? " source-icon-large" : ""}" aria-hidden="true"><span class="icon-fallback">${swatch}</span><img data-icon="${icon}" src="${sourceIconUrl(icon)}" width="${size}" height="${size}" alt="" /></span>`;
+  const url = escapeHtml(sourceIconUrl(icon));
+  // Drawn as a shape filled with the family's color. It is still an image, so a failed load brings back the square.
+  const tint = icon.startsWith(makerLogoPrefix) ? ` class="icon-tinted" data-tool="${escapeHtml(toolId(id))}" style="--tool-color:${toolColorValue(id)};mask-image:url('${url}')"` : "";
+  return `<span class="source-icon${size === 20 ? " source-icon-large" : ""}" aria-hidden="true"><span class="icon-fallback">${swatch}</span><img data-icon="${escapeHtml(icon)}" src="${url}"${tint} width="${size}" height="${size}" alt="" /></span>`;
 }
 // Quota rows (see quotaRow): kept outside the renderer so the renderer can be evaluated more than once in tests.
 const QUOTA_COLUMNS: QuotaColumn[] = ["short", "weekly", "other"];
@@ -2836,16 +2851,20 @@ function openUsageDetails(bucket: UsageBucket | undefined, representation: Concr
   const toolName = (id: string): string => `${sourceIcon(id)}<span class="detail-group-label" title="${escapeHtml(usageSourceName(id))}">${escapeHtml(usageSourceName(id))}</span>`;
   const familyContent = (tools: UsageModelGroup[]): string => {
     const models = new Map<string, Map<string, ModelUsageItem[]>>();
+    // Tools also differ in the case of a name. The spelling with capitals, such as "MiniMax-M3", sorts first and is shown.
+    const spellings = new Map<string, string>();
     for (const tool of tools) for (const model of tool.models) {
-      const name = model.model.split("/").pop() || model.model;
+      const spelling = model.model.split("/").pop() || model.model;
+      const name = spelling.toLowerCase();
+      if (!spellings.has(name) || spelling < spellings.get(name)!) spellings.set(name, spelling);
       const byTool = models.get(name) || new Map<string, ModelUsageItem[]>();
       byTool.set(tool.provider, [...(byTool.get(tool.provider) || []), model]);
       models.set(name, byTool);
     }
     const amount = (entry: { costUsd: number; totalTokens: number; missingPricing: boolean }): string => `${modelSpend({ model: "", ...entry })} · ${formatTokens(entry.totalTokens)} tokens`;
     return withTotals([...models].map(([provider, byTool]) => ({ provider, models: [...byTool.values()].flat() }))).map((entry) => {
-      const name = entry.group.provider;
-      const users = withTotals([...models.get(name)!].map(([provider, items]) => ({ provider, models: items })));
+      const name = spellings.get(entry.group.provider)!;
+      const users = withTotals([...models.get(entry.group.provider)!].map(([provider, items]) => ({ provider, models: items })));
       const only = users.length === 1 ? `<span class="detail-only-tool">${toolName(users[0].group.provider)}</span>` : "";
       const rows = only ? "" : users.map((user) => `<div class="detail-tool-row"><span class="detail-group-name">${toolName(user.group.provider)}</span><span class="detail-subgroup-total">${amount(user)}</span></div>`).join("");
       return `<div class="detail-subgroup detail-family-model"><h4><span class="detail-model-name"><span class="detail-group-label" title="${escapeHtml(name)}">${escapeHtml(name)}</span>${only}</span><span class="detail-subgroup-total">${amount(entry)}</span></h4>${rows}</div>`;

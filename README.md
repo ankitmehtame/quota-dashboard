@@ -173,7 +173,7 @@ Known providers and usage tools display locally served SVG icons. Unknown tools 
 their palette squares, and chart bars keep their existing colors. Bundled icons work
 without upstream connectivity. Opening the dashboard or returning to its tab asks the
 server to check for updates, at most once per 24 hours across all clients. The server
-contacts only the approved selfh.st and theSVG asset URLs; browsers never contact those
+contacts only the approved selfh.st and theSVG asset URLs for these icons; browsers never contact those
 sites directly. Updates run in the background and appear on a subsequent opening.
 
 In Settings, Appearance, each configured OpenRouter label has a selfh.st icon slug
@@ -263,13 +263,14 @@ legend filter. The hover text lists a bar's 12 largest parts and counts the rest
 Click a bar for its models, with subtotals. In Tools they are listed by tool, and a tool's
 models are split by family when it used several families and at least one of them has several
 models. In Families they are listed by family, then by model, then by the tools that used it. If
-only one tool used a model, it is named beside the model, not in a row below. A route such as `openai/` is dropped there, so
-`openai/gpt-5.4` and `gpt-5.4` count as one model.
+only one tool used a model, it is named beside the model, not in a row below. A route such as `openai/` is dropped there,
+and case is ignored, so `openai/gpt-5.4` and `gpt-5.4` count as one model, and so do `MiniMax-M3` and `minimax-m3`.
 
 The families and the companies behind them come from [models.dev](https://models.dev). A model
 listed there has the family it is listed with, so Gemini's image models are under Nano. For
 other models, the page looks for a family's name in the model name. A route such as `openai/`
-is ignored. Names that hide the model, such as `auto`, are under Other. Composer is not in that
+is ignored. Names that hide the model, such as `auto`, are under Other. So are `hermes-agent` and
+`hermes-default`, which are settings of the Hermes tool and not Nous Research's models. Composer is not in that
 catalog, so the dashboard adds it, under xAI.
 
 A family takes the first of these colors:
@@ -280,7 +281,8 @@ A family takes the first of these colors:
 3. A default color shared by all families of that company. Two companies can get the same one.
 
 Families from Anthropic, OpenAI, Google and xAI have the Claude, OpenAI, Gemini and Grok logos.
-Composer has Cursor's. Other families have a square in their color.
+Composer has Cursor's. Other families have their company's logo from models.dev, in the family's
+color. If models.dev has no logo of the company, they have a square in that color.
 
 The server checks `https://models.dev/models.json` once a day, starting a minute after it
 starts, and downloads it only if it changed. The request carries nothing about your usage, and
@@ -288,7 +290,16 @@ browsers never contact models.dev. The last good copy is kept in `model-families
 `USAGE_DATA_DIR`, and is used however old it is, so nothing changes without internet. A failed
 or incomplete download leaves it alone and is tried again after about an hour. Families and
 models that leave the catalog are kept. Each release also has a copy, which fills in what the
-saved one lacks. Where they differ, the newer one counts. Run `npm run update-families` in `src/` to update that copy.
+saved one lacks. Where they differ, the newer one counts.
+
+After that check the server downloads the companies' logos from `https://models.dev/logos/`, also
+once a day. It asks for the logo of every company in the catalog, whichever models you use, so
+the requests carry nothing about your usage. Each logo passes the same check as the other icons.
+The last good copies are in `maker-logos.json`, beside `model-families.json`. A logo that fails
+keeps its last copy until the next day. If models.dev cannot be reached, the server tries again
+after about an hour. Each release also has a copy of the logos.
+
+Run `npm run update-families` in `src/` to update both copies that ship with a release.
 
 ### Several Codex accounts
 
@@ -1136,8 +1147,9 @@ Remote agents use `POST /api/v1/remote/ingest` and `GET /api/v1/remote/commands`
 need `REMOTE_API_TOKEN` (see Remote usage).
 
 `GET /api/v1/usage` and the dashboard expose `usage.status`, `severity`, `error`,
-`sources`, `sourceLabels`, `modelFamilies`, `familyByModel`, `analyticsRefreshing`, and normalized records.
+`sources`, `sourceLabels`, `modelFamilies`, `makerLogos`, `familyByModel`, `analyticsRefreshing`, and normalized records.
 `modelFamilies` maps the lowercase word that names a family to its display `name` and `maker`.
+`makerLogos` has the revision of the logo at `/icons/maker-<maker>.svg` for each company with one.
 `familyByModel` has that word for each model in the records that models.dev lists. Analytics failures can make usage
 partial even when quota rows and usage hosts are healthy; saved data may be stale.
 `GET /api/v1/providers` exposes `usageSourceLabels` for display names and `cursorLastEventTime`,
