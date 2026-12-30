@@ -211,7 +211,8 @@ dialog::backdrop { background: color-mix(in srgb, var(--bg) 72%, transparent); b
 .source-icon.source-icon-large { width: 20px; height: 20px; flex-basis: 20px; }
 .source-icon img { display: block; width: 100%; height: 100%; object-fit: contain; }
 .source-icon .icon-fallback, .chart-topline .source-icon .icon-fallback, .chart-tooltip .source-icon .icon-fallback { display: none; margin: 0; }
-.source-icon .icon-tinted { display: block; width: 100%; height: 100%; background: var(--tool-color, var(--neutral)); mask-position: center; mask-size: contain; mask-repeat: no-repeat; }
+/* Square by its own rule. The legend's hover box gives the wrapper no fixed height, so a height of 100% was 0 there. */
+.source-icon .icon-tinted { display: block; width: 100%; aspect-ratio: 1; background: var(--tool-color, var(--neutral)); mask-position: center; mask-size: contain; mask-repeat: no-repeat; }
 .source-icon.icon-failed :is(img, .icon-tinted) { display: none; }
 .source-icon.icon-failed .icon-fallback, .chart-topline .source-icon.icon-failed .icon-fallback, .chart-tooltip .source-icon.icon-failed .icon-fallback { display: inline-flex; align-items: center; justify-content: center; }
 .source-icon .legend-key, .source-icon .tooltip-harness-dot, .detail-group h3 .source-icon .legend-key { margin: 0; }
@@ -260,6 +261,7 @@ dialog::backdrop { background: color-mix(in srgb, var(--bg) 72%, transparent); b
 .quota-tip-bar-tick { position: absolute; top: -3px; bottom: -3px; display: block; width: 2px; margin-left: -1px; border-radius: 2px; background: var(--text); box-shadow: 0 0 0 1px var(--surface-raised); }
 .agent-usage-tooltip.is-positioned { width: min(340px, calc(100vw - 16px)); padding: 12px; pointer-events: none; font: 13px var(--sans); text-align: left; }
 .agent-usage-tooltip .agent-tooltip-heading { display: flex; align-items: center; gap: 6px; margin: 0 0 10px; }
+.agent-usage-tooltip .agent-tooltip-heading .tooltip-harness-dot { margin: 0; }
 .agent-usage-tooltip .agent-tooltip-heading strong { font: 500 13px var(--sans); color: var(--text); }
 .agent-usage-tooltip .agent-tooltip-row { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 3px 12px; margin-top: 6px; }
 .agent-usage-tooltip .agent-tooltip-label { font: 12px var(--sans); margin: 0; }

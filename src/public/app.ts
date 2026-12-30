@@ -2692,7 +2692,7 @@ function sourceUsageTooltip(usage: Usage, provider: string, selectedHostIds: Set
   const periodKnown = emptySelection || Boolean(usage.records && (records.length || emptyUsageKnown(sourceUsage, usage.hosts || [], selectedHostIds)));
   const todayKnown = emptySelection || Boolean(usage.records && usage.to && (currentRecords.length || emptyUsageKnown(sourceUsage, usage.hosts || [], selectedHostIds, { lastDateOnly: true })));
   const partial = hosts.some((host) => !hostHealthy(host));
-  return `<span class="agent-tooltip-heading">${hasSourceIcon(provider) ? sourceIcon(provider) : ""}<strong>${escapeHtml(usageSourceName(provider))}</strong></span>${state.range === "today" ? "" : row(usagePresetLabel(state.range), records, periodKnown)}${row("Today so far", currentRecords, todayKnown)}${partial ? '<span class="agent-tooltip-note">Selected machines have incomplete usage.</span>' : ""}${records.some((record) => record.missingPricing) ? '<span class="agent-tooltip-note">+ Pricing unavailable for some usage.</span>' : ""}`;
+  return `<span class="agent-tooltip-heading">${chartByFamily() || hasSourceIcon(provider) ? sourceIcon(provider, 14, true) : ""}<strong>${escapeHtml(usageSourceName(provider))}</strong></span>${state.range === "today" ? "" : row(usagePresetLabel(state.range), records, periodKnown)}${row("Today so far", currentRecords, todayKnown)}${partial ? '<span class="agent-tooltip-note">Selected machines have incomplete usage.</span>' : ""}${records.some((record) => record.missingPricing) ? '<span class="agent-tooltip-note">+ Pricing unavailable for some usage.</span>' : ""}`;
 }
 
 function sourceUsageIsZero(usage: Usage, provider: string, selectedHostIds: Set<string>): boolean {
