@@ -139,7 +139,9 @@ const familyPrefix = "family:";
 const otherFamily = "family:other";
 /** The tool whose color a company's families take. Companies without a tool here get a color of their own. */
 const makerTools: Record<string, string> = { anthropic: "claude", openai: "codex", google: "antigravity", xai: "grok" };
-const familyIcons: Record<string, string> = { "family:claude": "claude", "family:gpt": "openai", "family:o": "openai", "family:gemini": "gemini", "family:grok": "grok", "family:composer": "cursor" };
+/** The logo of a company's families. Families of other companies have a colored square. */
+const makerIcons: Record<string, string> = { anthropic: "claude", openai: "openai", google: "gemini", xai: "grok" };
+const familyIcons: Record<string, string> = { "family:composer": "cursor" };
 /** The most sources the chart's hover text lists. It cannot scroll, and a bar can have dozens of families. */
 const chartTooltipRows = 12;
 const makerColorPalette = ["olive", "teal", "coral", "plum", "indigo", "rose", "yellow", "orange", "violet", "blue"] as const;
@@ -268,8 +270,13 @@ let labelIcons: Record<string, string> = {};
 let configuredLabelNames: Record<string, string> = {};
 const builtInIconSources: Record<string, string> = { claude: "selfh.st: claude", openai: "selfh.st: openai-light", openrouter: "selfh.st: openrouter-light", ollama: "selfh.st: ollama", hermes: "theSVG: nousresearch-hermes/default", antigravity: "theSVG: google-antigravity/default", gemini: "theSVG: google-gemini/default", opencode: "theSVG: opencode/default", grok: "selfh.st: grok-light", cursor: "theSVG: cursor/default" };
 let iconRevisions: Record<string, string> = {};
+function familyIcon(id: string): string | undefined {
+  if (Object.hasOwn(familyIcons, id)) return familyIcons[id];
+  const maker = familyInfo(id)?.maker;
+  return maker && Object.hasOwn(makerIcons, maker) ? makerIcons[maker] : undefined;
+}
 function hasSourceIcon(id: string): boolean {
-  return Object.hasOwn(sourceIcons, id) || Object.hasOwn(familyIcons, id) || Boolean(labelIcons[id] && iconRevisions[`selfhst-${labelIcons[id]}`]);
+  return Object.hasOwn(sourceIcons, id) || Boolean(familyIcon(id)) || Boolean(labelIcons[id] && iconRevisions[`selfhst-${labelIcons[id]}`]);
 }
 function sourceIconUrl(icon: string): string {
   return `/icons/${icon}.svg${iconRevisions[icon] ? `?v=${iconRevisions[icon]}` : ""}`;
@@ -277,7 +284,7 @@ function sourceIconUrl(icon: string): string {
 function sourceIcon(id: string, size = 14, tooltip = false): string {
   const tool = `data-tool="${escapeHtml(toolId(id))}" style="--tool-color:${toolColorValue(id)}"`;
   const swatch = tooltip ? `<i class="tooltip-harness-dot" ${tool}></i>` : `<span class="legend-key" ${tool}></span>`;
-  const icon = Object.hasOwn(sourceIcons, id) ? sourceIcons[id] : Object.hasOwn(familyIcons, id) ? familyIcons[id] : labelIcons[id] && iconRevisions[`selfhst-${labelIcons[id]}`] ? `selfhst-${labelIcons[id]}` : undefined;
+  const icon = Object.hasOwn(sourceIcons, id) ? sourceIcons[id] : familyIcon(id) ?? (labelIcons[id] && iconRevisions[`selfhst-${labelIcons[id]}`] ? `selfhst-${labelIcons[id]}` : undefined);
   if (!icon) return swatch;
   return `<span class="source-icon${size === 20 ? " source-icon-large" : ""}" aria-hidden="true"><span class="icon-fallback">${swatch}</span><img data-icon="${icon}" src="${sourceIconUrl(icon)}" width="${size}" height="${size}" alt="" /></span>`;
 }
@@ -2810,16 +2817,29 @@ function openUsageDetails(bucket: UsageBucket | undefined, representation: Concr
   const cents = (value: number): number => Math.round(Number(centsFormat.format(value)) * 100);
   const withTotals = (entries: UsageModelGroup[]) => entries.map((group) => ({ group, costUsd: group.models.reduce((total, model) => total + model.costUsd, 0), totalTokens: group.models.reduce((total, model) => total + (model.totalTokens || 0), 0), missingPricing: group.models.some((model) => model.missingPricing) }))
     .sort((a, b) => cents(b.costUsd) - cents(a.costUsd) || b.totalTokens - a.totalTokens);
-  const groups = withTotals(bucket.byModel || []);
   const modelRows = (models: ModelUsageItem[]): string => [...models].sort((a, b) => b.costUsd - a.costUsd).map((model) => `<div class="detail-model"><span>${escapeHtml(model.model)}</span><span>${modelSpend(model)} · ${formatTokens(model.totalTokens)} tokens</span></div>`).join("");
-  // Family headings help only when a tool used several families, and at least one of them has several models to group.
-  const familyRows = (models: ModelUsageItem[]): string => {
+  const total = (entry: { costUsd: number; totalTokens: number; missingPricing: boolean }): string => `${spend(entry.costUsd, entry.missingPricing)} · ${formatTokens(entry.totalTokens)} tokens`;
+  const byFamily = (models: ModelUsageItem[]): Map<string, ModelUsageItem[]> => {
     const families = new Map<string, ModelUsageItem[]>();
     for (const model of models) families.set(modelFamily(model.model), [...(families.get(modelFamily(model.model)) || []), model]);
-    if (families.size < 2 || families.size === models.length) return modelRows(models);
-    return withTotals([...families].map(([provider, items]) => ({ provider, models: items }))).map(({ group, costUsd, totalTokens, missingPricing }) => `<div class="detail-family"><h4><span>${escapeHtml(usageSourceName(group.provider))}</span><span>${spend(costUsd, missingPricing)} · ${formatTokens(totalTokens)} tokens</span></h4>${modelRows(group.models)}</div>`).join("");
+    return families;
   };
-  const modelDetails = groups.map(({ group, costUsd: groupCost, totalTokens: groupTokens, missingPricing: groupMissing }) => { const providerName = usageSourceName(group.provider); return `<section class="detail-group"><h3><span class="detail-group-name">${sourceIcon(group.provider)}<span class="detail-group-label" title="${escapeHtml(providerName)}">${escapeHtml(providerName)}</span></span><span class="detail-group-total">${spend(groupCost, groupMissing)} · ${formatTokens(groupTokens)} tokens</span></h3>${familyRows(group.models)}</section>`; }).join("");
+  const subgroups = (entries: UsageModelGroup[], tools: boolean): string => withTotals(entries).map((entry) => `<div class="detail-subgroup${tools ? " detail-tool" : ""}"><h4><span class="detail-group-name">${tools ? sourceIcon(entry.group.provider) : ""}<span class="detail-group-label">${escapeHtml(usageSourceName(entry.group.provider))}</span></span><span class="detail-subgroup-total">${total(entry)}</span></h4>${modelRows(entry.group.models)}</div>`).join("");
+  // Family headings help only when a tool used several families, and at least one of them has several models to group.
+  const toolContent = (group: UsageModelGroup): string => {
+    const families = byFamily(group.models);
+    if (families.size < 2 || families.size === group.models.length) return modelRows(group.models);
+    return subgroups([...families].map(([provider, models]) => ({ provider, models })), false);
+  };
+  // By family, the tools are always named: nothing else here says which one used a model.
+  const toolsByFamily = new Map<string, UsageModelGroup[]>();
+  if (chartByFamily()) {
+    for (const group of bucket.byModel || []) {
+      for (const [family, models] of byFamily(group.models)) toolsByFamily.set(family, [...(toolsByFamily.get(family) || []), { provider: group.provider, models }]);
+    }
+  }
+  const groups = withTotals(chartByFamily() ? [...toolsByFamily].map(([provider, tools]) => ({ provider, models: tools.flatMap((tool) => tool.models) })) : bucket.byModel || []);
+  const modelDetails = groups.map((entry) => { const id = entry.group.provider; const name = usageSourceName(id); return `<section class="detail-group"><h3><span class="detail-group-name">${sourceIcon(id)}<span class="detail-group-label" title="${escapeHtml(name)}">${escapeHtml(name)}</span></span><span class="detail-group-total">${total(entry)}</span></h3>${chartByFamily() ? subgroups(toolsByFamily.get(id) || [], true) : toolContent(entry.group)}</section>`; }).join("");
   const dailyDetails = representation === "day" ? "" : `<section class="detail-group detail-days"><h3>By day</h3>${bucket.days.map((day) => `<div class="detail-model"><span>${escapeHtml(day.date)}</span><span>${spend(day.costUsd, day.missingPricing)} · ${formatTokens(day.totalTokens)} tokens</span></div>`).join("")}</section>`;
   $("#day-details-content").innerHTML = modelDetails + dailyDetails || `<p class="quota-empty">No usage details available.</p>`;
   $("#day-details-dialog").showModal();

@@ -167,27 +167,54 @@ test("a family's legend tooltip counts it across tools", () => {
   assert.match(html, /\$5\.00 · 50 tokens/);
 });
 
-function details(models: Array<[string, number]>, chartGroup = "tool"): string {
+type Entry = [model: string, costUsd: number, provider?: string];
+function details(models: Entry[], chartGroup = "tool"): string {
   const detail = app.slice(app.indexOf("function openUsageDetails("), app.indexOf("function renderStatus("));
   const elements = new Map<string, any>();
+  const tool = (entry: Entry) => entry[2] ?? "opencode";
+  const byModel = [...new Set(models.map(tool))].map((provider) => ({ provider, models: models.filter((entry) => tool(entry) === provider).map(([model, costUsd]) => ({ model, costUsd, totalTokens: costUsd * 10 })) }));
   runInNewContext(`${escape}\n${presentation}\n${detail}\nopenUsageDetails(bucket, "day");`, {
-    bucket: { date: "2026-12-01", costUsd: 1, totalTokens: 1, days: [], byModel: [{ provider: "opencode", models: models.map(([model, costUsd]) => ({ model, costUsd, totalTokens: costUsd * 10 })) }] },
+    bucket: { date: "2026-12-01", costUsd: 1, totalTokens: 1, days: [], byModel },
     state: makeState({ chartGroup }), usageBucketLabel: () => "", formatTokens: String, spend: (value: number) => `$${value}`, modelSpend: (model: { costUsd: number }) => `$${model.costUsd}`,
     $: (selector: string) => { if (!elements.has(selector)) elements.set(selector, { classList: { add() {} }, showModal() {} }); return elements.get(selector); },
   });
   return elements.get("#day-details-content").innerHTML;
 }
 
-test("the popup splits a tool's models by family, with subtotals, highest spend first", () => {
-  for (const chartGroup of ["tool", "family"]) {
-    const html = details([["kimi-k3.2-flash", 2], ["gpt-6-luna", 1], ["gpt-6.2-sol", 14], ["claude-opus-5-6", 3]], chartGroup);
-    assert.deepEqual([...html.matchAll(/<h4><span>([^<]+)<\/span><span>([^<]+)<\/span>/g)].map((match) => [match[1], match[2]]), [["GPT", "$15 · 150 tokens"], ["Claude", "$3 · 30 tokens"], ["Kimi", "$2 · 20 tokens"]]);
-    assert.ok(html.indexOf("gpt-6.2-sol") < html.indexOf("gpt-6-luna") && html.indexOf("gpt-6-luna") < html.indexOf("claude-opus-5-6"));
-  }
+/** The popup as indented lines: headings with their totals, then models. */
+const outline = (html: string) => [...html.matchAll(/<h([34])>.*?detail-group-label"[^>]*>([^<]+)<.*?total">([^<]+)<|class="detail-model"><span>([^<]+)</g)].map((match) => match[4] ? `    ${match[4]}` : `${match[1] === "3" ? "" : "  "}${match[2]}: ${match[3]}`);
+
+test("in Tools, the popup splits a tool's models by family, with subtotals, highest spend first", () => {
+  assert.deepEqual(outline(details([["kimi-k3.2-flash", 2], ["gpt-6-luna", 1], ["gpt-6.2-sol", 14], ["claude-opus-5-6", 3]])), [
+    "OpenCode: $20 · 200 tokens",
+    "  GPT: $15 · 150 tokens", "    gpt-6.2-sol", "    gpt-6-luna",
+    "  Claude: $3 · 30 tokens", "    claude-opus-5-6",
+    "  Kimi: $2 · 20 tokens", "    kimi-k3.2-flash",
+  ]);
+});
+
+test("in Families, the popup lists families, then the tools that used them, then models", () => {
+  const html = details([["gpt-6.2-sol", 4], ["claude-opus-5-6", 3], ["gpt-6-luna", 1], ["gpt-6.2-sol", 9, "codex"], ["claude-opus-5-6", 20, "antigravity"]], "family");
+  assert.deepEqual(outline(html), [
+    "Claude: $23 · 230 tokens",
+    "  Antigravity: $20 · 200 tokens", "    claude-opus-5-6",
+    "  OpenCode: $3 · 30 tokens", "    claude-opus-5-6",
+    "GPT: $14 · 140 tokens",
+    "  Codex: $9 · 90 tokens", "    gpt-6.2-sol",
+    "  OpenCode: $5 · 50 tokens", "    gpt-6.2-sol", "    gpt-6-luna",
+  ]);
+  // A family used by one tool still says which.
+  assert.deepEqual(outline(details([["kimi-k3.2-flash", 2]], "family")), ["Kimi: $2 · 20 tokens", "  OpenCode: $2 · 20 tokens", "    kimi-k3.2-flash"]);
+});
+
+test("families have their company's logo, and those without one a colored square", () => {
+  const ids = ["gemini", "gemma", "nano", "veo", "gpt", "o", "whisper", "claude", "grok", "composer", "kimi", "other"];
+  const icons = runInNewContext(`${escape}\n${presentation}\nids.map((id) => sourceIcon("family:" + id).match(/data-icon="([^"]+)"/)?.[1] ?? "square")`, { state: makeState(), ids });
+  assert.deepEqual(Array.from(icons as string[]), ["gemini", "gemini", "gemini", "gemini", "openai", "openai", "openai", "claude", "grok", "cursor", "square", "square"]);
 });
 
 test("the popup keeps a plain list when headings would group nothing", () => {
-  for (const models of [[["gpt-6-luna", 1], ["gpt-6.2-sol", 14]], [["gpt-6-luna", 1], ["kimi-k3.2-flash", 2]], [["gpt-6-luna", 1]]] as Array<Array<[string, number]>>) {
+  for (const models of [[["gpt-6-luna", 1], ["gpt-6.2-sol", 14]], [["gpt-6-luna", 1], ["kimi-k3.2-flash", 2]], [["gpt-6-luna", 1]]] as Entry[][]) {
     const html = details(models);
     assert.doesNotMatch(html, /<h4>/);
     assert.equal((html.match(/class="detail-model"/g) || []).length, models.length);
