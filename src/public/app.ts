@@ -2824,14 +2824,33 @@ function openUsageDetails(bucket: UsageBucket | undefined, representation: Concr
     for (const model of models) families.set(modelFamily(model.model), [...(families.get(modelFamily(model.model)) || []), model]);
     return families;
   };
-  const subgroups = (entries: UsageModelGroup[], tools: boolean): string => withTotals(entries).map((entry) => `<div class="detail-subgroup${tools ? " detail-tool" : ""}"><h4><span class="detail-group-name">${tools ? sourceIcon(entry.group.provider) : ""}<span class="detail-group-label">${escapeHtml(usageSourceName(entry.group.provider))}</span></span><span class="detail-subgroup-total">${total(entry)}</span></h4>${modelRows(entry.group.models)}</div>`).join("");
+  const subgroups = (entries: UsageModelGroup[]): string => withTotals(entries).map((entry) => `<div class="detail-subgroup"><h4><span class="detail-group-name"><span class="detail-group-label">${escapeHtml(usageSourceName(entry.group.provider))}</span></span><span class="detail-subgroup-total">${total(entry)}</span></h4>${modelRows(entry.group.models)}</div>`).join("");
   // Family headings help only when a tool used several families, and at least one of them has several models to group.
   const toolContent = (group: UsageModelGroup): string => {
     const families = byFamily(group.models);
     if (families.size < 2 || families.size === group.models.length) return modelRows(group.models);
-    return subgroups([...families].map(([provider, models]) => ({ provider, models })), false);
+    return subgroups([...families].map(([provider, models]) => ({ provider, models })));
   };
-  // By family, the tools are always named: nothing else here says which one used a model.
+  // By family, a model has one entry for all tools, whatever route such as "openai/" each of them recorded.
+  // One tool is named beside the model, since a row of its own would only repeat the numbers. Several get a row each.
+  const toolName = (id: string): string => `${sourceIcon(id)}<span class="detail-group-label">${escapeHtml(usageSourceName(id))}</span>`;
+  const familyContent = (tools: UsageModelGroup[]): string => {
+    const models = new Map<string, Map<string, ModelUsageItem[]>>();
+    for (const tool of tools) for (const model of tool.models) {
+      const name = model.model.split("/").pop() || model.model;
+      const byTool = models.get(name) || new Map<string, ModelUsageItem[]>();
+      byTool.set(tool.provider, [...(byTool.get(tool.provider) || []), model]);
+      models.set(name, byTool);
+    }
+    const amount = (entry: { costUsd: number; totalTokens: number; missingPricing: boolean }): string => `${modelSpend({ model: "", ...entry })} · ${formatTokens(entry.totalTokens)} tokens`;
+    return withTotals([...models].map(([provider, byTool]) => ({ provider, models: [...byTool.values()].flat() }))).map((entry) => {
+      const name = entry.group.provider;
+      const users = withTotals([...models.get(name)!].map(([provider, items]) => ({ provider, models: items })));
+      const only = users.length === 1 ? `<span class="detail-only-tool">${toolName(users[0].group.provider)}</span>` : "";
+      const rows = only ? "" : users.map((user) => `<div class="detail-tool-row"><span class="detail-group-name">${toolName(user.group.provider)}</span><span class="detail-subgroup-total">${amount(user)}</span></div>`).join("");
+      return `<div class="detail-subgroup detail-family-model"><h4><span class="detail-model-name"><span class="detail-group-label" title="${escapeHtml(name)}">${escapeHtml(name)}</span>${only}</span><span class="detail-subgroup-total">${amount(entry)}</span></h4>${rows}</div>`;
+    }).join("");
+  };
   const toolsByFamily = new Map<string, UsageModelGroup[]>();
   if (chartByFamily()) {
     for (const group of bucket.byModel || []) {
@@ -2839,7 +2858,7 @@ function openUsageDetails(bucket: UsageBucket | undefined, representation: Concr
     }
   }
   const groups = withTotals(chartByFamily() ? [...toolsByFamily].map(([provider, tools]) => ({ provider, models: tools.flatMap((tool) => tool.models) })) : bucket.byModel || []);
-  const modelDetails = groups.map((entry) => { const id = entry.group.provider; const name = usageSourceName(id); return `<section class="detail-group"><h3><span class="detail-group-name">${sourceIcon(id)}<span class="detail-group-label" title="${escapeHtml(name)}">${escapeHtml(name)}</span></span><span class="detail-group-total">${total(entry)}</span></h3>${chartByFamily() ? subgroups(toolsByFamily.get(id) || [], true) : toolContent(entry.group)}</section>`; }).join("");
+  const modelDetails = groups.map((entry) => { const id = entry.group.provider; const name = usageSourceName(id); return `<section class="detail-group"><h3><span class="detail-group-name">${sourceIcon(id)}<span class="detail-group-label" title="${escapeHtml(name)}">${escapeHtml(name)}</span></span><span class="detail-group-total">${total(entry)}</span></h3>${chartByFamily() ? familyContent(toolsByFamily.get(id) || []) : toolContent(entry.group)}</section>`; }).join("");
   const dailyDetails = representation === "day" ? "" : `<section class="detail-group detail-days"><h3>By day</h3>${bucket.days.map((day) => `<div class="detail-model"><span>${escapeHtml(day.date)}</span><span>${spend(day.costUsd, day.missingPricing)} · ${formatTokens(day.totalTokens)} tokens</span></div>`).join("")}</section>`;
   $("#day-details-content").innerHTML = modelDetails + dailyDetails || `<p class="quota-empty">No usage details available.</p>`;
   $("#day-details-dialog").showModal();

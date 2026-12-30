@@ -193,18 +193,32 @@ test("in Tools, the popup splits a tool's models by family, with subtotals, high
   ]);
 });
 
-test("in Families, the popup lists families, then the tools that used them, then models", () => {
+/** The Families popup as indented lines: families, models with their only tool in brackets, then the tools of the others. */
+const familyOutline = (html: string) => [...html.matchAll(/<(h3|h4|div class="detail-tool-row")>(.*?)<\/(?:h3|h4|div)>/g)].map(([, tag, row]) => {
+  const [name, tool] = [...row.matchAll(/detail-group-label"[^>]*>([^<]+)</g)].map((match) => match[1]);
+  return `${tag === "h3" ? "" : tag === "h4" ? "  " : "    "}${name}${tool ? ` [${tool}]` : ""}: ${row.match(/total">([^<]+)</)![1]}`;
+});
+
+test("in Families, the popup lists families, then models, then the tools that used them", () => {
   const html = details([["gpt-6.2-sol", 4], ["claude-opus-5-6", 3], ["gpt-6-luna", 1], ["gpt-6.2-sol", 9, "codex"], ["claude-opus-5-6", 20, "antigravity"]], "family");
-  assert.deepEqual(outline(html), [
+  assert.deepEqual(familyOutline(html), [
     "Claude: $23 · 230 tokens",
-    "  Antigravity: $20 · 200 tokens", "    claude-opus-5-6",
-    "  OpenCode: $3 · 30 tokens", "    claude-opus-5-6",
+    "  claude-opus-5-6: $23 · 230 tokens", "    Antigravity: $20 · 200 tokens", "    OpenCode: $3 · 30 tokens",
     "GPT: $14 · 140 tokens",
-    "  Codex: $9 · 90 tokens", "    gpt-6.2-sol",
-    "  OpenCode: $5 · 50 tokens", "    gpt-6.2-sol", "    gpt-6-luna",
+    "  gpt-6.2-sol: $13 · 130 tokens", "    Codex: $9 · 90 tokens", "    OpenCode: $4 · 40 tokens",
+    "  gpt-6-luna [OpenCode]: $1 · 10 tokens",
   ]);
-  // A family used by one tool still says which.
-  assert.deepEqual(outline(details([["kimi-k3.2-flash", 2]], "family")), ["Kimi: $2 · 20 tokens", "  OpenCode: $2 · 20 tokens", "    kimi-k3.2-flash"]);
+});
+
+test("in Families, the popup counts a model once whatever route a tool recorded, and keeps versions and sizes apart", () => {
+  const models: Entry[] = [["openai/gpt-5.4", 2], ["gpt-5.4", 5, "codex"], ["gpt-5.4", 1], ["openai/gpt-5.4-mini", 3], ["gpt-5.4-mini", 1]];
+  assert.deepEqual(familyOutline(details(models, "family")), [
+    "GPT: $12 · 120 tokens",
+    "  gpt-5.4: $8 · 80 tokens", "    Codex: $5 · 50 tokens", "    OpenCode: $3 · 30 tokens",
+    "  gpt-5.4-mini [OpenCode]: $4 · 40 tokens",
+  ]);
+  // Tools shows the names as recorded.
+  assert.match(details(models), />openai\/gpt-5\.4</);
 });
 
 test("families have their company's logo, and those without one a colored square", () => {

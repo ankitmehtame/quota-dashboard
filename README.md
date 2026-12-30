@@ -262,7 +262,9 @@ legend filter. The hover text lists a bar's 12 largest parts and counts the rest
 
 Click a bar for its models, with subtotals. In Tools they are listed by tool, and a tool's
 models are split by family when it used several families and at least one of them has several
-models. In Families they are listed by family, then by the tool that used them.
+models. In Families they are listed by family, then by model, then by the tools that used it. A
+model used by one tool has that tool on its own line. A route such as `openai/` is dropped there, so
+`openai/gpt-5.4` and `gpt-5.4` count as one model.
 
 The families and the companies behind them come from [models.dev](https://models.dev). A model
 listed there has the family it is listed with, so Gemini's image models are under Nano. For
