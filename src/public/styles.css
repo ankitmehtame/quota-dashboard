@@ -356,7 +356,13 @@ dialog::backdrop { background: color-mix(in srgb, var(--bg) 72%, transparent); b
 /* The only tool that used a model follows its name, or goes below it when the line is too narrow. */
 .detail-model-name { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; min-width: 0; }
 .detail-only-tool { display: inline-flex; align-items: center; min-width: 0; color: var(--muted); font-weight: 400; }
-/* On phones a model's only tool is always below its name, which leaves more room for the amount. */
+/* On wide screens that tool goes below before the amount wraps. A name of 300px leaves the amount its longest word. */
+@media (min-width: 561px) {
+  #day-details-content .detail-model-name { flex-shrink: 100000; min-width: min-content; }
+  #day-details-content .detail-model-name > span { max-width: 300px; }
+  #day-details-content h4 > .detail-model-name + span:last-child { flex-shrink: 1; }
+}
+/* On phones it is always below the name, which leaves more room for the amount. */
 @media (max-width: 560px) {
   .detail-model-name { flex-direction: column; align-items: flex-start; }
   .detail-model-name > span { max-width: 100%; }
