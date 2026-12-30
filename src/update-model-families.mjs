@@ -14,7 +14,11 @@ await writeFile(file, `{\n  "format": ${MODEL_FAMILIES_FORMAT},\n  "checkedAt": 
 
 const logoFile = new URL("maker-logos.json", import.meta.url);
 const downloaded = await downloadMakerLogos(Object.values(families).map((family) => family.maker));
-if (downloaded.failed) throw new Error(`${downloaded.failed} logos could not be downloaded`);
-const logos = { ...parseMakerLogos(JSON.parse(await readFile(logoFile, "utf8"))).logos, ...downloaded.logos };
-await writeFile(logoFile, `{\n  "checkedAt": ${Date.now()},\n  "logos": {\n${lines(logos)}\n  }\n}\n`);
+if (downloaded.failed.length) throw new Error(`Logos could not be downloaded: ${downloaded.failed.join(", ")}`);
+if (downloaded.rejected.length) console.warn(`Logos that failed the check and keep their last copy: ${downloaded.rejected.join(", ")}`);
+const kept = parseMakerLogos(JSON.parse(await readFile(logoFile, "utf8")));
+const logos = { ...kept.logos, ...downloaded.logos };
+// The others have the date of the file.
+const dates = Object.fromEntries(Object.entries(kept.dates).filter(([maker]) => !Object.hasOwn(downloaded.logos, maker)));
+await writeFile(logoFile, `{\n  "checkedAt": ${Date.now()},\n  "logos": {\n${lines(logos)}\n  },\n  "dates": {${Object.keys(dates).length ? `\n${lines(dates)}\n  ` : ""}}\n}\n`);
 console.log(`Saved ${Object.keys(families).length} model families and ${Object.keys(models).length} models, and ${Object.keys(logos).length} logos`);

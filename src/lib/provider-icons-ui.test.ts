@@ -48,6 +48,22 @@ test("opening and visibility checks use only the server and update icons from th
   assert.equal(resyncs, 1);
 });
 
+test("a company logo that failed to load is tried again on the next check, and one that loaded is left alone", async () => {
+  const logo = (failed: boolean) => {
+    const classes = new Set(failed ? ["icon-failed"] : []);
+    return { dataset: { icon: "maker-moonshotai" }, src: "old", style: { maskImage: "old" }, classes, closest: () => ({ classList: { contains: (name: string) => classes.has(name), remove: (name: string) => classes.delete(name) } }) };
+  };
+  const [failed, loaded] = [logo(true), logo(false)];
+  await runInNewContext(`${presentation}\n${behavior}\ncheckProviderIcons();`, {
+    document: { querySelectorAll: () => [failed, loaded], addEventListener() {} }, HTMLImageElement: class {},
+    state: { dashboard: { usage: { makerLogos: { moonshotai: "abc123" } } } }, fetch: async () => ({ ok: true, json: async () => ({ icons: {} }) }),
+  });
+  assert.match(failed.src, /^\/icons\/maker-moonshotai\.svg\?v=abc123&retry=\d+$/);
+  assert.equal(failed.style.maskImage, `url("${failed.src}")`);
+  assert.equal(failed.classes.size, 0);
+  assert.equal(loaded.src, "old");
+});
+
 test("offline opening and invalid revision data leave local fallbacks available without UI errors", async () => {
   const images: unknown[] = [];
   const document = { querySelectorAll: () => images, addEventListener() {} };

@@ -176,7 +176,7 @@ function modelFamily(model: string): string {
     const listed = typeof state !== "undefined" ? state.dashboard?.usage?.familyByModel : undefined;
     const known = listed && Object.hasOwn(listed, model) && Object.hasOwn(families, listed[model]) ? listed[model] : undefined;
     const name = model.toLowerCase().split("/").pop()!;
-    const word = known ?? (settingsNames.has(name) ? undefined : familyMatcher.pattern?.exec(name)?.slice(1).find(Boolean));
+    const word = settingsNames.has(name) ? undefined : known ?? familyMatcher.pattern?.exec(name)?.slice(1).find(Boolean);
     id = word ? `${familyPrefix}${word}` : otherFamily;
     familyMatcher.ids.set(model, id);
   }
@@ -300,7 +300,8 @@ function sourceIcon(id: string, size = 14, tooltip = false): string {
   if (!icon) return swatch;
   const url = escapeHtml(sourceIconUrl(icon));
   // Drawn as a shape filled with the family's color. It is still an image, so a failed load brings back the square.
-  const tint = icon.startsWith(makerLogoPrefix) ? ` class="icon-tinted" data-tool="${escapeHtml(toolId(id))}" style="--tool-color:${toolColorValue(id)};mask-image:url('${url}')"` : "";
+  // "crossorigin" makes the browser load it as it loads a mask, so both use one download and cannot differ.
+  const tint = icon.startsWith(makerLogoPrefix) ? ` crossorigin="anonymous" class="icon-tinted" data-tool="${escapeHtml(toolId(id))}" style="--tool-color:${toolColorValue(id)};mask-image:url('${url}')"` : "";
   return `<span class="source-icon${size === 20 ? " source-icon-large" : ""}" aria-hidden="true"><span class="icon-fallback">${swatch}</span><img data-icon="${escapeHtml(icon)}" src="${url}"${tint} width="${size}" height="${size}" alt="" /></span>`;
 }
 // Quota rows (see quotaRow): kept outside the renderer so the renderer can be evaluated more than once in tests.
@@ -4177,6 +4178,15 @@ async function checkProviderIcons(): Promise<void> {
     iconRevisions = { ...iconRevisions, ...next };
     document.querySelectorAll<HTMLImageElement>("img[data-icon]").forEach((image) => {
       const icon = image.dataset.icon!;
+      if (icon.startsWith(makerLogoPrefix)) {
+        if (!image.closest(".source-icon")?.classList.contains("icon-failed")) return;
+        // A new address, since the browser remembers that the old one failed.
+        const url = `${sourceIconUrl(icon)}&retry=${Date.now()}`;
+        image.closest(".source-icon")!.classList.remove("icon-failed");
+        image.style.maskImage = `url("${url}")`;
+        image.src = url;
+        return;
+      }
       if (!Object.hasOwn(iconRevisions, icon)) return;
       const url = sourceIconUrl(icon);
       if (image.getAttribute("src") !== url || !icon.startsWith("selfhst-") && image.closest(".source-icon")?.classList.contains("icon-failed")) {

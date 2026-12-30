@@ -292,12 +292,12 @@ or incomplete download leaves it alone and is tried again after about an hour. F
 models that leave the catalog are kept. Each release also has a copy, which fills in what the
 saved one lacks. Where they differ, the newer one counts.
 
-After that check the server downloads the companies' logos from `https://models.dev/logos/`, also
-once a day. It asks for the logo of every company in the catalog, whichever models you use, so
+After that check the server downloads the companies' logos from `https://models.dev/logos/labs/`, also
+once a day. For a company without one there, it takes the logo models.dev has of it as a provider. It asks for the logo of every company in the catalog, whichever models you use, so
 the requests carry nothing about your usage. Each logo passes the same check as the other icons.
 The last good copies are in `maker-logos.json`, beside `model-families.json`. A logo that fails
-keeps its last copy until the next day. If models.dev cannot be reached, the server tries again
-after about an hour. Each release also has a copy of the logos.
+keeps its last copy until the next day. If no logo can be downloaded, the server tries again
+after about an hour. Each release also has a copy, and the newer copy of each logo counts.
 
 Run `npm run update-families` in `src/` to update both copies that ship with a release.
 

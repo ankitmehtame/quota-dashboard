@@ -8,25 +8,30 @@ const PARALLEL_DOWNLOADS = 6;
 // In December 2026 the catalog's families had 98 makers. A damaged catalog must not start thousands of requests.
 const MAX_MAKERS = 400;
 
-export const makerLogoUrl = (maker: string): string => `https://models.dev/logos/${maker}.svg`;
+/** models.dev keeps the logos of the companies that make models under "labs", and those of API providers beside it. */
+export const makerLogoUrl = (maker: string): string => `https://models.dev/logos/labs/${maker}.svg`;
+/** Some companies have a logo only as a provider, under the same ID. */
+export const providerLogoUrl = (maker: string): string => `https://models.dev/logos/${maker}.svg`;
 /** Checked SVG code by the models.dev ID of the company, such as "deepseek". */
 export type MakerLogos = Record<string, string>;
-export type MakerLogoSnapshot = { checkedAt: number; logos: MakerLogos };
+/** `dates` has the time each logo was downloaded, which is before `checkedAt` if a later download failed. */
+export type MakerLogoSnapshot = { checkedAt: number; logos: MakerLogos; dates: Record<string, number> };
 
 /** Reads a saved or bundled copy, without the logos that fail the check. Throws if it is not such a copy. */
 export function parseMakerLogos(value: unknown): MakerLogoSnapshot {
-  const { checkedAt, logos } = (value ?? {}) as { checkedAt?: unknown; logos?: unknown };
+  const { checkedAt, logos, dates } = (value ?? {}) as { checkedAt?: unknown; logos?: unknown; dates?: Record<string, unknown> };
   if (typeof checkedAt !== "number" || !Number.isFinite(checkedAt) || !logos || typeof logos !== "object") throw new Error("Invalid company logos");
   const valid: MakerLogos = {};
   for (const [maker, svg] of Object.entries(logos)) {
     if (!isMaker(maker) || typeof svg !== "string") continue;
     try { valid[maker] = validateIconSvg(svg); } catch { /* The family has a square instead. */ }
   }
-  return { checkedAt, logos: valid };
+  const date = (maker: string): number => { const saved = dates?.[maker]; return typeof saved === "number" && Number.isFinite(saved) ? saved : checkedAt; };
+  return { checkedAt, logos: valid, dates: Object.fromEntries(Object.keys(valid).map((maker) => [maker, date(maker)])) };
 }
 
-async function download(maker: string, fetchLogo: typeof fetch): Promise<string> {
-  const response = await fetchLogo(makerLogoUrl(maker), { redirect: "error", signal: AbortSignal.timeout(ICON_TIMEOUT_MS), headers: { Accept: "image/svg+xml" } });
+async function download(url: string, fetchLogo: typeof fetch): Promise<string> {
+  const response = await fetchLogo(url, { redirect: "error", signal: AbortSignal.timeout(ICON_TIMEOUT_MS), headers: { Accept: "image/svg+xml" } });
   if (response.status !== 200 || response.headers.get("content-type")?.split(";")[0].trim() !== "image/svg+xml") {
     await response.body?.cancel();
     throw new Error(`Invalid logo response, HTTP ${response.status}`);
@@ -35,23 +40,30 @@ async function download(maker: string, fetchLogo: typeof fetch): Promise<string>
 }
 
 /**
- * The logos models.dev has of the given makers, and how many could not be downloaded or failed the check. Throws if models.dev cannot be reached,
- * or if its generic picture is not known, since that would then count as a logo.
+ * The logos models.dev has of the given makers, those it could not give, and those that failed the check. Throws if
+ * models.dev cannot be reached, or if its generic picture is not known, since that would then count as a logo.
  */
-export async function downloadMakerLogos(makers: Iterable<string>, fetchLogo: typeof fetch = fetch): Promise<{ logos: MakerLogos; failed: number }> {
-  const generic = await download(NO_SUCH_MAKER, fetchLogo);
-  const waiting = [...new Set(makers)].filter(isMaker).sort().slice(0, MAX_MAKERS);
+export async function downloadMakerLogos(makers: Iterable<string>, fetchLogo: typeof fetch = fetch): Promise<{ logos: MakerLogos; failed: string[]; rejected: string[] }> {
+  const generic = await download(makerLogoUrl(NO_SUCH_MAKER), fetchLogo);
+  const all = [...new Set(makers)].filter(isMaker).sort().slice(0, MAX_MAKERS);
+  const waiting = [...all];
   const logos: MakerLogos = {};
-  let failed = 0;
+  const failed: string[] = [];
+  const rejected: string[] = [];
   await Promise.all(Array.from({ length: PARALLEL_DOWNLOADS }, async () => {
     for (let maker = waiting.shift(); maker !== undefined; maker = waiting.shift()) {
+      let svg: string;
       try {
-        const svg = await download(maker, fetchLogo);
-        if (svg !== generic) logos[maker] = validateIconSvg(svg);
-      } catch { failed++; }
+        svg = await download(makerLogoUrl(maker), fetchLogo);
+        if (svg === generic) svg = await download(providerLogoUrl(maker), fetchLogo);
+      } catch { failed.push(maker); continue; }
+      if (svg === generic) continue;
+      try { logos[maker] = validateIconSvg(svg); } catch { rejected.push(maker); }
     }
   }));
-  return { logos, failed };
+  // The generic picture can come from a cache in front of a site that is down.
+  if (all.length && failed.length === all.length) throw new Error("No logo could be downloaded");
+  return { logos, failed: failed.sort(), rejected: rejected.sort() };
 }
 
 type MakerLogoStoreOptions = {
@@ -79,10 +91,17 @@ export function createMakerLogoStore(options: MakerLogoStoreOptions) {
   function load(): Promise<MakerLogoSnapshot> {
     return loading ??= (async () => {
       const [saved, bundled] = await Promise.all([read(options.path), read(options.bundledPath)]);
-      const [older, newer] = saved && bundled && bundled.checkedAt > saved.checkedAt ? [saved, bundled] : [bundled, saved];
+      const logos: MakerLogos = {};
+      const dates: Record<string, number> = {};
+      // The newer copy of each logo counts. The saved one can be older than the release if its last downloads failed.
+      for (const copy of [bundled, saved]) for (const [maker, svg] of Object.entries(copy?.logos ?? {})) {
+        if (Object.hasOwn(dates, maker) && dates[maker] > copy!.dates[maker]) continue;
+        logos[maker] = svg;
+        dates[maker] = copy!.dates[maker];
+      }
       // A time in the future comes from a wrong clock and would block every check until then.
       const checkedAt = saved && saved.checkedAt <= now() ? saved.checkedAt : 0;
-      return { checkedAt, logos: { ...older?.logos, ...newer?.logos } };
+      return { checkedAt, logos, dates };
     })();
   }
 
@@ -90,9 +109,10 @@ export function createMakerLogoStore(options: MakerLogoStoreOptions) {
     const current = await load();
     if (now() - current.checkedAt < MODEL_FAMILIES_REFRESH_MS || (failedAt !== undefined && now() - failedAt < MODEL_FAMILIES_RETRY_MS)) return;
     try {
-      const { logos, failed } = await downloadMakerLogos(await makers(), options.fetch);
-      if (failed) options.log?.(`[models] ${failed} company logos could not be downloaded or failed the check, and keep their last copy`);
-      const next = { checkedAt: now(), logos: { ...current.logos, ...logos } };
+      const { logos, failed, rejected } = await downloadMakerLogos(await makers(), options.fetch);
+      if (failed.length + rejected.length) options.log?.(`[models] company logos keep their last copy failed=${failed.join(",")} rejected=${rejected.join(",")}`);
+      const checkedAt = now();
+      const next = { checkedAt, logos: { ...current.logos, ...logos }, dates: { ...current.dates, ...Object.fromEntries(Object.keys(logos).map((maker) => [maker, checkedAt])) } };
       // Used at once, but the check counts as done only when the copy is saved, so a failed save is tried again.
       loading = Promise.resolve({ ...next, checkedAt: current.checkedAt });
       if (Object.entries(logos).some(([maker, svg]) => current.logos[maker] !== svg)) options.onChange?.();

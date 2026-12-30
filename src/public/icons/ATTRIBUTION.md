@@ -38,7 +38,7 @@ The collection advertises free personal and commercial use without required attr
 
 Source collection: https://models.dev/, whose code is under the [MIT License](https://github.com/anomalyco/models.dev/blob/dev/LICENSE).
 
-The logos of companies that make models, such as DeepSeek and NVIDIA, are in `src/maker-logos.json` by the company's models.dev ID. Each comes from `https://models.dev/logos/<company>.svg`. The dashboard shows only their shape, filled with the color of the model family. The marks remain the property of their owners.
+The logos of companies that make models, such as DeepSeek and NVIDIA, are in `src/maker-logos.json` by the company's models.dev ID. Each comes from `https://models.dev/logos/labs/<company>.svg`, or from `https://models.dev/logos/<company>.svg` if there is none. The dashboard shows only their shape, filled with the color of the model family. The marks remain the property of their owners.
 
 ## Modifications and updates
 

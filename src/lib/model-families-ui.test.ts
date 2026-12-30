@@ -39,8 +39,8 @@ test("model names map to families despite routes, prefixes, suffixes and unknown
     assert.equal(runInNewContext(`${presentation}\nmodelFamily(model)`, { state: makeState(), model }), id, model);
   }
   // models.dev's own family for a model comes before the name.
-  const usage = { modelFamilies, familyByModel: { "nvidia/llama-3.1-nemotron-70b": "nemotron", "gpt-5": "missing" } };
-  for (const [model, id] of [["nvidia/llama-3.1-nemotron-70b", "family:nemotron"], ["llama-4", "family:llama"], ["gpt-5", "family:gpt"]]) assert.equal(runInNewContext(`${presentation}\nmodelFamily(model)`, { state: makeState({ dashboard: { usage } }), model }), id, model);
+  const usage = { modelFamilies, familyByModel: { "nvidia/llama-3.1-nemotron-70b": "nemotron", "gpt-5": "missing", "hermes-agent": "hermes" } };
+  for (const [model, id] of [["nvidia/llama-3.1-nemotron-70b", "family:nemotron"], ["llama-4", "family:llama"], ["gpt-5", "family:gpt"], ["hermes-agent", "family:other"]]) assert.equal(runInNewContext(`${presentation}\nmodelFamily(model)`, { state: makeState({ dashboard: { usage } }), model }), id, model);
   // A server without families, or an old offline copy, puts everything under Other.
   assert.equal(runInNewContext(`${presentation}\nmodelFamily("gpt-5")`, { state: makeState({ dashboard: null }) }), "family:other");
 });
@@ -249,7 +249,7 @@ test("families have their company's logo, and those without one a colored square
   // With models.dev's logos, only companies without one are left with a square. The dashboard's own logos come first.
   const usage = { modelFamilies, makerLogos: { moonshotai: "abc123", openai: "def456" } };
   const [kimi, gpt, hermes] = Array.from(runInNewContext(`${escape}\n${presentation}\n["kimi", "gpt", "hermes"].map((id) => sourceIcon("family:" + id))`, { state: makeState({ dashboard: { usage } }) }) as string[]);
-  assert.match(kimi, /<img data-icon="maker-moonshotai" src="\/icons\/maker-moonshotai\.svg\?v=abc123" class="icon-tinted" data-tool="family:kimi" style="--tool-color:var\(--[a-z]+\);mask-image:url\('\/icons\/maker-moonshotai\.svg\?v=abc123'\)"/);
+  assert.match(kimi, /<img data-icon="maker-moonshotai" src="\/icons\/maker-moonshotai\.svg\?v=abc123" crossorigin="anonymous" class="icon-tinted" data-tool="family:kimi" style="--tool-color:var\(--[a-z]+\);mask-image:url\('\/icons\/maker-moonshotai\.svg\?v=abc123'\)"/);
   // The square is still there for when the logo does not load.
   assert.match(kimi, /icon-fallback"><span class="legend-key" data-tool="family:kimi"/);
   assert.match(gpt, /data-icon="openai"/);
