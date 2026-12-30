@@ -163,11 +163,16 @@ test("tools and families keep separate filters, and hiding every family is a kno
 });
 
 test("a family's legend tooltip counts it across tools", () => {
-  const html = runInNewContext(`${escape}\n${helpers}\n${presentation}\n${coverage}\n${pricing}\n${tooltips}\nsourceUsageTooltip(usage, "family:gpt", new Set(["one"]));`, {
+  const tooltip = (id: string): string => runInNewContext(`${escape}\n${helpers}\n${presentation}\n${coverage}\n${pricing}\n${tooltips}\nsourceUsageTooltip(usage, id, new Set(["one"]));`, {
+    id,
     state: { ...makeState(), range: "relative-7" }, usage: { providers: ["codex", "opencode"], to: "2026-12-02", hosts: [{ hostId: "one", status: "ok" }], records },
     hostHealthy: () => true, money: (value: number) => `$${value.toFixed(2)}`, usagePresetLabel: () => "Last 7 days",
   });
+  const html = tooltip("family:gpt");
   assert.match(html, /<strong>GPT<\/strong>/);
+  assert.match(html, /data-icon="openai"/);
+  // The square is an <i>, as in the chart's hover text. The box's own styles make a <span> invisible.
+  assert.match(tooltip("family:other"), /agent-tooltip-heading"><i class="tooltip-harness-dot"/);
   assert.match(html, /\$5\.00 · 50 tokens/);
 });
 
