@@ -32,14 +32,15 @@ test("model names map to families despite routes, prefixes, suffixes and unknown
     "family:minimax": ["MiniMaxAI/MiniMax-M3"],
     "family:qwen": ["qwen2_5-7b-instruct-1m", "Qwen/Qwen3.6-Plus"],
     "family:kimi": ["kimi-k3.2-flash"], "family:mimo": ["mimo-v2.6-pro"], "family:glm": ["z-ai/glm-4.5-air:free"], "family:composer": ["composer-2.5"],
-    "family:other": ["auto", "my-low", "opencode-go/my-low", "openrouter/free", "model_placeholder_m50", "unknown", "big-pickle", "constructor", "gptish"],
+    "family:hermes": ["hermes-4-405b", "nousresearch/Hermes-4-70B"],
+    "family:other": ["hermes-agent", "hermes-default", "nous/Hermes-Agent", "auto", "my-low", "opencode-go/my-low", "openrouter/free", "model_placeholder_m50", "unknown", "big-pickle", "constructor", "gptish"],
   };
   for (const [id, models] of Object.entries(expected)) for (const model of models) {
     assert.equal(runInNewContext(`${presentation}\nmodelFamily(model)`, { state: makeState(), model }), id, model);
   }
   // models.dev's own family for a model comes before the name.
-  const usage = { modelFamilies, familyByModel: { "nvidia/llama-3.1-nemotron-70b": "nemotron", "gpt-5": "missing" } };
-  for (const [model, id] of [["nvidia/llama-3.1-nemotron-70b", "family:nemotron"], ["llama-4", "family:llama"], ["gpt-5", "family:gpt"]]) assert.equal(runInNewContext(`${presentation}\nmodelFamily(model)`, { state: makeState({ dashboard: { usage } }), model }), id, model);
+  const usage = { modelFamilies, familyByModel: { "nvidia/llama-3.1-nemotron-70b": "nemotron", "gpt-5": "missing", "hermes-agent": "hermes" } };
+  for (const [model, id] of [["nvidia/llama-3.1-nemotron-70b", "family:nemotron"], ["llama-4", "family:llama"], ["gpt-5", "family:gpt"], ["hermes-agent", "family:other"]]) assert.equal(runInNewContext(`${presentation}\nmodelFamily(model)`, { state: makeState({ dashboard: { usage } }), model }), id, model);
   // A server without families, or an old offline copy, puts everything under Other.
   assert.equal(runInNewContext(`${presentation}\nmodelFamily("gpt-5")`, { state: makeState({ dashboard: null }) }), "family:other");
 });
@@ -225,6 +226,13 @@ test("in Families, the popup counts a model once whatever route a tool recorded,
   assert.match(details(models), />openai\/gpt-5\.4</);
 });
 
+test("in Families, names that differ only in case are one model, shown with its capitals", () => {
+  const expected = ["MiniMax: $8 · 80 tokens", "  MiniMax-M3: $8 · 80 tokens", "    Codex: $5 · 50 tokens", "    OpenCode: $3 · 30 tokens"];
+  const models: Entry[] = [["minimax-m3", 2], ["MiniMaxAI/MiniMax-M3", 1], ["minimax-m3", 5, "codex"]];
+  assert.deepEqual(familyOutline(details(models, "family")), expected);
+  assert.deepEqual(familyOutline(details([...models].reverse(), "family")), expected);
+});
+
 test("in Families, a model without a price says so on its line and tool rows", () => {
   const html = details([["gpt-5.4", 5, "codex"], ["openai/gpt-5.4", 0, "opencode", true], ["kimi-k3.2-flash", 0, "opencode", true]], "family");
   assert.deepEqual(familyOutline(html), [
@@ -238,6 +246,15 @@ test("families have their company's logo, and those without one a colored square
   const ids = ["gemini", "gemma", "nano", "veo", "gpt", "o", "whisper", "claude", "grok", "composer", "kimi", "other"];
   const icons = runInNewContext(`${escape}\n${presentation}\nids.map((id) => sourceIcon("family:" + id).match(/data-icon="([^"]+)"/)?.[1] ?? "square")`, { state: makeState(), ids });
   assert.deepEqual(Array.from(icons as string[]), ["gemini", "gemini", "gemini", "gemini", "openai", "openai", "openai", "claude", "grok", "cursor", "square", "square"]);
+  // With models.dev's logos, only companies without one are left with a square. The dashboard's own logos come first.
+  const usage = { modelFamilies, makerLogos: { moonshotai: "abc123", openai: "def456" } };
+  const [kimi, gpt, hermes] = Array.from(runInNewContext(`${escape}\n${presentation}\n["kimi", "gpt", "hermes"].map((id) => sourceIcon("family:" + id))`, { state: makeState({ dashboard: { usage } }), fetch: async () => ({ ok: false }) }) as string[]);
+  assert.match(kimi, /<i class="icon-tinted" data-logo="maker-moonshotai" data-tool="family:kimi" style="--tool-color:var\(--[a-z]+\)"><\/i>/);
+  // The square is still there until the logo has loaded, and if it does not.
+  assert.match(kimi, /icon-fallback"><span class="legend-key" data-tool="family:kimi"/);
+  assert.match(gpt, /data-icon="openai"/);
+  assert.doesNotMatch(gpt, /icon-tinted/);
+  assert.doesNotMatch(hermes, /source-icon/);
 });
 
 test("the popup keeps a plain list when headings would group nothing", () => {

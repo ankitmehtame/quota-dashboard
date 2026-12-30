@@ -21,7 +21,7 @@ test("opening and visibility checks use only the server and update icons from th
     closest() { return { classList: { add: (name: string) => classes.add(name), remove: (name: string) => classes.delete(name), contains: (name: string) => classes.has(name) } }; }
   }
   const image = new Image();
-  const document = { visibilityState: "visible", querySelectorAll: () => [image], addEventListener: (name: string, listener: (event?: unknown) => void, capture?: boolean) => {
+  const document = { visibilityState: "visible", querySelectorAll: (selector: string) => selector === "[data-logo]" ? [] : [image], addEventListener: (name: string, listener: (event?: unknown) => void, capture?: boolean) => {
     listeners.set(name, listener);
     if (name === "error") assert.equal(capture, true);
   } };
@@ -46,6 +46,69 @@ test("opening and visibility checks use only the server and update icons from th
   assert.equal(calls.length, count + 1);
   // Coming back into view also checks whether a sleep left the server clock estimate behind.
   assert.equal(resyncs, 1);
+});
+
+test("a company logo is loaded once, has the square until then, and is tried again after a failure", async () => {
+  const places = [1, 2].map(() => {
+    const classes = new Set(["icon-failed"]);
+    return { dataset: { logo: "maker-moonshotai" }, style: { maskImage: "" }, classes, closest: () => ({ classList: { remove: (name: string) => classes.delete(name) } }) };
+  });
+  const svg = { ok: true, headers: new Headers(), text: async () => "<svg fill='#fff'/>" };
+  const answers = [{ ...svg, ok: false }, { ...svg, text: async () => "<html>Sign in</html>" }, svg];
+  const makerLogos = { moonshotai: "abc123" };
+  const requests: string[] = [];
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const api = runInNewContext(`${presentation}\n${behavior}\n({ draw: () => sourceIcon("family:kimi"), check: checkProviderIcons })`, {
+    escapeHtml: (value: string) => value.replaceAll('"', "&quot;"),
+    document: { querySelectorAll: (selector: string) => selector === "[data-logo]" ? places : [], addEventListener() {} }, HTMLImageElement: class {},
+    state: { dashboard: { usage: { modelFamilies: { kimi: { name: "Kimi", maker: "moonshotai" } }, makerLogos } } },
+    Image: class { src = ""; async decode() { if (!this.src.startsWith("data:image/svg+xml,%3Csvg")) throw new Error("Not an image"); } },
+    fetch: async (url: string) => { if (url.startsWith("/api/")) return { ok: false }; requests.push(url); return answers.shift(); },
+  });
+  const square = api.draw() as string;
+  api.draw();
+  assert.match(square, /^<span class="source-icon icon-failed"/);
+  assert.doesNotMatch(square, /<img|mask-image/);
+  await settle();
+  // One request for both, and its failure leaves the squares.
+  assert.deepEqual(requests, ["/icons/maker-moonshotai.svg?v=abc123"]);
+  assert.ok(places.every((place) => place.classes.has("icon-failed")));
+  // Neither does an answer that is not an image.
+  await api.check();
+  await settle();
+  assert.equal(requests.length, 2);
+  assert.ok(places.every((place) => place.classes.has("icon-failed")));
+  await api.check();
+  await settle();
+  assert.equal(requests.length, 3);
+  assert.ok(places.every((place) => place.classes.size === 0 && place.style.maskImage.startsWith('url("data:image/svg+xml,%3Csvg')));
+  assert.match(api.draw(), /^<span class="source-icon" .*;mask-image:url\(&quot;data:image\/svg\+xml,%3Csvg/);
+  await api.check();
+  assert.equal(requests.length, 3);
+  // A slow answer for an older logo does not replace the newer one.
+  let finish = (_answer: typeof svg) => {};
+  answers.push(new Promise<typeof svg>((resolve) => { finish = resolve; }) as unknown as typeof svg);
+  makerLogos.moonshotai = "older";
+  api.draw();
+  makerLogos.moonshotai = "newer";
+  answers.push(svg);
+  api.draw();
+  await settle();
+  places.forEach((place) => { place.style.maskImage = "newer"; });
+  finish(svg);
+  await settle();
+  assert.equal(requests.length, 5);
+  assert.ok(places.every((place) => place.style.maskImage === "newer"));
+  // The offline copy can answer with an older logo. It is shown, and asked for again until the right one comes.
+  makerLogos.moonshotai = "newest";
+  answers.push({ ...svg, headers: new Headers({ etag: '"older000"' }) }, { ...svg, headers: new Headers({ etag: '"newest000"' }) });
+  api.draw();
+  await settle();
+  assert.match(api.draw(), /mask-image/);
+  await settle();
+  api.draw();
+  await settle();
+  assert.equal(requests.length, 7);
 });
 
 test("offline opening and invalid revision data leave local fallbacks available without UI errors", async () => {

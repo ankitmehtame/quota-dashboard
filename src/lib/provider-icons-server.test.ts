@@ -87,6 +87,16 @@ globalThis.fetch = async (url, init) => {
     const etag = first.headers.get("etag")!;
     assert.equal((await request("/icons/openai.svg", { headers: { "if-none-match": etag } })).status, 304);
     assert.equal((await request("/icons/not-known.svg")).status, 404);
+    // Company logos have the same protections, and only known companies have one.
+    const logo = await request("/icons/maker-deepseek.svg");
+    assert.equal(logo.status, 200);
+    assert.match(logo.headers.get("content-security-policy")!, /sandbox/);
+    assert.match(await logo.text(), /^<svg /);
+    const logoEtag = logo.headers.get("etag")!;
+    assert.equal((await request("/icons/maker-deepseek.svg", { headers: { "if-none-match": logoEtag } })).status, 304);
+    const { usage } = await (await request("/api/v1/usage?days=1")).json() as { usage: { makerLogos: Record<string, string> } };
+    assert.ok(logoEtag.startsWith(`"${usage.makerLogos.deepseek}`));
+    for (const unknown of ["maker-", "maker-nousresearch", "maker-constructor", "maker-..%2fpackage"]) assert.equal((await request(`/icons/${unknown}.svg`)).status, 404, unknown);
     assert.equal((await request("/icons/openai.svg", { method: "POST" })).status, 405);
     const crossSite = await request("/api/v1/icons/refresh", { method: "POST", headers: { origin: "https://evil.test" } });
     assert.equal(crossSite.status, 403);

@@ -72,8 +72,10 @@ test("service worker precaches icons, stores refreshed responses, and uses them 
   assert.equal([...shell.keys()].filter((url) => /\/icon-(192|512)-[a-f0-9]+\.png$/.test(url)).length, 2);
   assert.equal(await (await request("/icons/openai.svg?v=first"))!.text(), "updated");
   assert.equal(stores.get("quota-dashboard-icons-v1")!.size, 1);
+  assert.equal(await (await request("/icons/maker-deepseek.svg?v=first"))!.text(), "updated");
   server.respond = async () => { throw new Error("Offline"); };
   assert.equal(await (await request("/icons/openai.svg?v=second"))!.text(), "updated");
+  assert.equal(await (await request("/icons/maker-deepseek.svg?v=second"))!.text(), "updated");
   assert.equal(await (await request("/icons/hermes.svg?v=second"))!.text(), "bundled /icons/hermes.svg");
   assert.equal(await (await request("/icons/gemini.svg?v=second"))!.text(), "bundled /icons/gemini.svg");
   const assets = [...page.matchAll(/(?:href|src)="(\/(?:styles\.css|app\.js)[^"]*)"/g)].map((match) => match[1]);

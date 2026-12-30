@@ -9,6 +9,8 @@ const publicDir = resolve(fileURLToPath(new URL('../src/dist/public/', import.me
 // answer with a hint to build first.
 const { version } = JSON.parse(await readFile(new URL('../src/dist/version.json', import.meta.url), 'utf8').catch(() => '{}'));
 // The copy that ships with the release. The demo never asks models.dev for a newer one.
+const { logos } = JSON.parse(await readFile(new URL('../src/maker-logos.json', import.meta.url), 'utf8'));
+const makerLogos = Object.fromEntries(Object.keys(logos).map((maker) => [maker, 'demo']));
 const { families: modelFamilies } = JSON.parse(await readFile(new URL('../src/model-families.json', import.meta.url), 'utf8'));
 const port = Number(process.env.DEMO_PORT || 4174);
 const host = process.env.DEMO_HOST || '127.0.0.1';
@@ -76,7 +78,7 @@ function usage(url) {
   }
   const totalTokens = (record) => record.inputTokens + record.cachedInputTokens + record.outputTokens;
   return {
-    from: date(1 - days), to: date(), providers: Object.keys(usageSources).filter((id) => usageSources[id].enabled), records, modelFamilies,
+    from: date(1 - days), to: date(), providers: Object.keys(usageSources).filter((id) => usageSources[id].enabled), records, modelFamilies, makerLogos,
     totalCostUsd: records.reduce((sum, record) => sum + record.costUsd, 0),
     totalTokens: records.reduce((sum, record) => sum + totalTokens(record), 0),
     hosts: [
@@ -150,6 +152,11 @@ const server = createServer(async (request, response) => {
     if (path === '/sw.js') {
       response.writeHead(200, { 'Content-Type': 'text/javascript', 'Cache-Control': 'no-store' });
       return response.end('// Demo: no offline caching.');
+    }
+    const logo = path.match(/^\/icons\/maker-(.+)\.svg$/)?.[1];
+    if (logo && Object.hasOwn(logos, logo)) {
+      response.writeHead(200, { 'Content-Type': 'image/svg+xml', 'Cache-Control': 'no-store' });
+      return response.end(logos[logo]);
     }
     const file = resolve(publicDir, path === '/' ? 'index.html' : `.${decodeURIComponent(path)}`);
     if (!file.startsWith(publicDir + sep)) return json({ error: 'Not found' }, 404);

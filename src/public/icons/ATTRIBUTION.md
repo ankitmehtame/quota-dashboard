@@ -34,6 +34,12 @@ The collection advertises free personal and commercial use without required attr
 | `opencode.svg` | OpenCode | https://thesvg.org/icon/opencode | https://thesvg.org/icons/opencode/default.svg |
 | `cursor.svg` | Anysphere / Cursor | https://thesvg.org/icon/cursor | https://thesvg.org/icons/cursor/default.svg |
 
+## models.dev
+
+Source collection: https://models.dev/, whose code is under the [MIT License](https://github.com/anomalyco/models.dev/blob/dev/LICENSE).
+
+The logos of companies that make models, such as DeepSeek and NVIDIA, are in `src/maker-logos.json` by the company's models.dev ID. Each comes from `https://models.dev/logos/labs/<company>.svg`. The dashboard shows only their shape, filled with the color of the model family. The marks remain the property of their owners.
+
 ## Modifications and updates
 
 All bundled and runtime-downloaded SVGs pass through the same static-SVG validation and serialization. Comments and unnecessary namespace declarations are removed. Internal XLink references become SVG `href` attributes. `currentColor` becomes the dashboard's light icon color, `#f0f5f1`. Explicit colors, including multicolor artwork, and implicit SVG black fills are preserved. The OpenAI, OpenRouter, and Grok light variants are used for contrast on the dark dashboard.
@@ -42,4 +48,4 @@ The Gemini asset's root `role="img"` attribute is omitted to match the static-SV
 
 The selfh.st root `data-selfhst` metadata attribute is discarded without changing artwork. The Home Assistant asset from https://cdn.jsdelivr.net/gh/selfhst/icons@main/svg/home-assistant.svg is also included unchanged as a regression fixture in `src/lib/provider-icons.test.ts` under the collection's CC BY 4.0 license.
 
-The server refreshes only these listed sources, at most daily when the dashboard opens. The same modifications apply to accepted updates. Browser clients never contact the source collections directly.
+The server refreshes only these listed sources, at most daily when the dashboard opens. The models.dev logos are checked once a day while the server runs. The same modifications apply to accepted updates. Browser clients never contact the source collections directly.

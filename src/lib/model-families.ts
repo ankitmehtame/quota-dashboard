@@ -31,7 +31,7 @@ const isObject = (value: unknown): value is Record<string, unknown> => value !==
 const isFamilyWord = (value: string): boolean => /^[a-z]{1,32}$/.test(value) && !NOT_FAMILIES.has(value);
 const isModelId = (value: string): boolean => /^[!-~]{1,200}$/.test(value) && value.includes("/");
 const modelName = (id: string): string => id.toLowerCase().split("/").pop()!;
-const isMaker = (value: unknown): value is string => typeof value === "string" && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(value);
+export const isMaker = (value: unknown): value is string => typeof value === "string" && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(value);
 
 function mostCommon(counts: Map<string, number>): string | undefined {
   // Alphabetical on a tie, so the order of the catalog does not matter.
@@ -90,16 +90,29 @@ async function readSnapshot(path: string): Promise<ModelFamilySnapshot | null> {
   try { return parseSnapshot(JSON.parse(await readFile(path, "utf8"))); } catch { return null; }
 }
 
-async function readBody(response: Response): Promise<string> {
+/** The text of a response, which may not be longer than `maxBytes`. */
+export async function readBody(response: Response, maxBytes: number): Promise<string> {
   if (!response.body) throw new Error("Empty response");
   const chunks: Uint8Array[] = [];
   let size = 0;
   for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
     size += chunk.byteLength;
-    if (size > MAX_BYTES) throw new Error("Model catalog exceeds size limit");
+    if (size > maxBytes) throw new Error("Response exceeds size limit");
     chunks.push(chunk);
   }
   return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
+}
+
+/** Replaces a file of the data folder in one step, so a stop halfway leaves the old one. */
+export async function savePrivateFile(path: string, text: string): Promise<void> {
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temporary, text, { mode: 0o600 });
+    await rename(temporary, path);
+  } finally {
+    await unlink(temporary).catch(() => {});
+  }
 }
 
 type ModelFamilyStoreOptions = {
@@ -117,7 +130,7 @@ type ModelFamilyStoreOptions = {
 export function createModelFamilyStore(options: ModelFamilyStoreOptions) {
   const now = options.now ?? Date.now;
   let loading: Promise<ModelFamilySnapshot> | undefined;
-  let refreshing: Promise<void> | undefined;
+  let refreshing: Promise<number> | undefined;
   let failedAt: number | undefined;
 
   function load(): Promise<ModelFamilySnapshot> {
@@ -140,17 +153,6 @@ export function createModelFamilyStore(options: ModelFamilyStoreOptions) {
     })();
   }
 
-  async function save(snapshot: ModelFamilySnapshot): Promise<void> {
-    await mkdir(dirname(options.path), { recursive: true, mode: 0o700 });
-    const temporary = `${options.path}.${randomUUID()}.tmp`;
-    try {
-      await writeFile(temporary, JSON.stringify(snapshot), { mode: 0o600 });
-      await rename(temporary, options.path);
-    } finally {
-      await unlink(temporary).catch(() => {});
-    }
-  }
-
   async function check(): Promise<void> {
     const current = await load();
     if (now() - current.checkedAt < MODEL_FAMILIES_REFRESH_MS || (failedAt !== undefined && now() - failedAt < MODEL_FAMILIES_RETRY_MS)) return;
@@ -168,14 +170,14 @@ export function createModelFamilyStore(options: ModelFamilyStoreOptions) {
           await response.body?.cancel();
           throw new Error(`HTTP ${response.status}`);
         }
-        const catalog = parseModelCatalog(JSON.parse(await readBody(response)));
+        const catalog = parseModelCatalog(JSON.parse(await readBody(response, MAX_BYTES)));
         const etag = response.headers.get("etag");
         next = { format: MODEL_FAMILIES_FORMAT, checkedAt: now(), ...(etag ? { etag } : {}), ...mergeModelCatalogs(current, catalog) };
       }
       // Used at once, but the check counts as done only when the copy is saved, so a failed save is tried again.
       loading = Promise.resolve({ ...next, checkedAt: current.checkedAt });
       if (JSON.stringify([next.families, next.models]) !== JSON.stringify([current.families, current.models])) options.onChange?.();
-      await save(next);
+      await savePrivateFile(options.path, JSON.stringify(next));
       loading = Promise.resolve(next);
       failedAt = undefined;
     } catch (error) {
@@ -207,9 +209,12 @@ export function createModelFamilyStore(options: ModelFamilyStoreOptions) {
       }
       return Object.fromEntries(found);
     },
-    /** Checks models.dev if the last check is over a day old. A failed check is tried again after an hour. Never rejects. */
-    refresh(): Promise<void> {
-      return refreshing ??= check().finally(() => { refreshing = undefined; });
+    /**
+     * Checks models.dev if the last check is over a day old. A failed check is tried again after an hour. Never rejects.
+     * Returns the time of the last check that worked.
+     */
+    refresh(): Promise<number> {
+      return refreshing ??= check().then(async () => (await load()).checkedAt).finally(() => { refreshing = undefined; });
     },
   };
 }
