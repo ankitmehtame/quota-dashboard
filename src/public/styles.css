@@ -349,8 +349,17 @@ dialog::backdrop { background: color-mix(in srgb, var(--bg) 72%, transparent); b
 .detail-subgroup-total { flex-shrink: 0; font-size: 10px; }
 .detail-group span.detail-unpriced:last-child { flex-shrink: 1; max-width: 60%; text-align: right; }
 @media (max-width: 560px) { .detail-group span.detail-unpriced:last-child { max-width: 50%; } }
-/* The narrowest screens, with a scrollbar, have no room for a name beside any amount on one line. */
-@media (max-width: 360px) { .detail-group h3 > .detail-group-total, .detail-group h4 > span:last-child, .detail-group div > span:last-child { flex-shrink: 1; max-width: 50%; text-align: right; } }
+/* When a row is too narrow, its amount wraps before its name is cut, and a name takes at most 60% of the row.
+   The large shrink factor leaves the name whole: losing a fraction of a pixel already adds an ellipsis. */
+#day-details-content .detail-model > span:first-child, #day-details-content .detail-tool-row > span:first-child { max-width: 60%; }
+#day-details-content .detail-model > span:last-child, #day-details-content .detail-tool-row > span:last-child { flex-shrink: 100000; text-align: right; }
+/* On phones the headings do the same, with a model's only tool always below its name. */
+@media (max-width: 560px) {
+  #day-details-content .detail-model-name { flex-direction: column; align-items: flex-start; }
+  #day-details-content .detail-model-name > span { max-width: 100%; }
+  #day-details-content h3 > span:first-child, #day-details-content .detail-model-name { max-width: 60%; }
+  #day-details-content h3 > .detail-group-total, #day-details-content h4 > span:last-child { flex-shrink: 100000; text-align: right; }
+}
 .detail-subgroup .detail-model { padding-left: 14px; }
 /* In Families, each level starts under the name above it, past that name's 14px logo and 6px gap. */
 .detail-family-model h4 { padding-left: 20px; }
