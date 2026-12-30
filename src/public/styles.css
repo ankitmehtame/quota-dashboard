@@ -347,6 +347,8 @@ dialog::backdrop { background: color-mix(in srgb, var(--bg) 72%, transparent); b
 .detail-subgroup h4 .legend-key { flex-shrink: 0; margin: 0 6px 0 0; }
 .detail-subgroup h4 .source-icon .legend-key { margin: 0; }
 .detail-subgroup-total { flex-shrink: 0; font-size: 10px; }
+.detail-group span.detail-unpriced:last-child { flex-shrink: 1; max-width: 60%; text-align: right; }
+@media (max-width: 560px) { .detail-group span.detail-unpriced:last-child { max-width: 50%; } }
 .detail-subgroup .detail-model { padding-left: 14px; }
 /* In Families, each level starts under the name above it, past that name's 14px logo and 6px gap. */
 .detail-family-model h4 { padding-left: 20px; }
@@ -355,7 +357,8 @@ dialog::backdrop { background: color-mix(in srgb, var(--bg) 72%, transparent); b
 .detail-only-tool { display: inline-flex; align-items: center; min-width: 0; color: var(--muted); font-weight: 400; }
 .detail-only-tool .source-icon, .detail-tool-row .source-icon { flex-shrink: 0; margin-right: 6px; }
 .detail-tool-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 7px 0 7px 40px; color: var(--muted); font: 11px var(--sans); }
-.detail-tool-row .detail-group-name > .legend-key { flex-shrink: 0; margin: 0 6px 0 0; }
+/* A 7px square takes the room of a 14px logo, so the names after them line up. */
+.detail-group .detail-group-name > .legend-key { flex-shrink: 0; margin: 0 10px 0 3px; }
 .chart-group-picker button { white-space: nowrap; }
 .chart-group-picker button:focus-visible { outline: 2px solid var(--action); outline-offset: -2px; }
 /* Families of one company share a color, so a line keeps two of them in one bar apart. */

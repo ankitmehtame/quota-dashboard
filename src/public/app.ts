@@ -2817,7 +2817,9 @@ function openUsageDetails(bucket: UsageBucket | undefined, representation: Concr
   const cents = (value: number): number => Math.round(Number(centsFormat.format(value)) * 100);
   const withTotals = (entries: UsageModelGroup[]) => entries.map((group) => ({ group, costUsd: group.models.reduce((total, model) => total + model.costUsd, 0), totalTokens: group.models.reduce((total, model) => total + (model.totalTokens || 0), 0), missingPricing: group.models.some((model) => model.missingPricing) }))
     .sort((a, b) => cents(b.costUsd) - cents(a.costUsd) || b.totalTokens - a.totalTokens);
-  const modelRows = (models: ModelUsageItem[]): string => [...models].sort((a, b) => b.costUsd - a.costUsd).map((model) => `<div class="detail-model"><span>${escapeHtml(model.model)}</span><span>${modelSpend(model)} · ${formatTokens(model.totalTokens)} tokens</span></div>`).join("");
+  // "Pricing unavailable" makes an amount too long for a narrow line, so it may wrap instead of hiding the name.
+  const unpriced = (entry: { missingPricing?: boolean }, className = ""): string => className || entry.missingPricing ? ` class="${[className, entry.missingPricing ? "detail-unpriced" : ""].filter(Boolean).join(" ")}"` : "";
+  const modelRows = (models: ModelUsageItem[]): string => [...models].sort((a, b) => b.costUsd - a.costUsd).map((model) => `<div class="detail-model"><span>${escapeHtml(model.model)}</span><span${unpriced(model)}>${modelSpend(model)} · ${formatTokens(model.totalTokens)} tokens</span></div>`).join("");
   const total = (entry: { costUsd: number; totalTokens: number; missingPricing: boolean }): string => `${spend(entry.costUsd, entry.missingPricing)} · ${formatTokens(entry.totalTokens)} tokens`;
   const byFamily = (models: ModelUsageItem[]): Map<string, ModelUsageItem[]> => {
     const families = new Map<string, ModelUsageItem[]>();
@@ -2833,7 +2835,7 @@ function openUsageDetails(bucket: UsageBucket | undefined, representation: Concr
   };
   // By family, a model has one entry for all tools, whatever route such as "openai/" each of them recorded.
   // One tool is named beside the model, since a row of its own would only repeat the numbers. Several get a row each.
-  const toolName = (id: string): string => `${sourceIcon(id)}<span class="detail-group-label">${escapeHtml(usageSourceName(id))}</span>`;
+  const toolName = (id: string): string => `${sourceIcon(id)}<span class="detail-group-label" title="${escapeHtml(usageSourceName(id))}">${escapeHtml(usageSourceName(id))}</span>`;
   const familyContent = (tools: UsageModelGroup[]): string => {
     const models = new Map<string, Map<string, ModelUsageItem[]>>();
     for (const tool of tools) for (const model of tool.models) {
@@ -2847,8 +2849,8 @@ function openUsageDetails(bucket: UsageBucket | undefined, representation: Concr
       const name = entry.group.provider;
       const users = withTotals([...models.get(name)!].map(([provider, items]) => ({ provider, models: items })));
       const only = users.length === 1 ? `<span class="detail-only-tool">${toolName(users[0].group.provider)}</span>` : "";
-      const rows = only ? "" : users.map((user) => `<div class="detail-tool-row"><span class="detail-group-name">${toolName(user.group.provider)}</span><span class="detail-subgroup-total">${amount(user)}</span></div>`).join("");
-      return `<div class="detail-subgroup detail-family-model"><h4><span class="detail-model-name"><span class="detail-group-label" title="${escapeHtml(name)}">${escapeHtml(name)}</span>${only}</span><span class="detail-subgroup-total">${amount(entry)}</span></h4>${rows}</div>`;
+      const rows = only ? "" : users.map((user) => `<div class="detail-tool-row"><span class="detail-group-name">${toolName(user.group.provider)}</span><span${unpriced(user, "detail-subgroup-total")}>${amount(user)}</span></div>`).join("");
+      return `<div class="detail-subgroup detail-family-model"><h4><span class="detail-model-name"><span class="detail-group-label" title="${escapeHtml(name)}">${escapeHtml(name)}</span>${only}</span><span${unpriced(entry, "detail-subgroup-total")}>${amount(entry)}</span></h4>${rows}</div>`;
     }).join("");
   };
   const toolsByFamily = new Map<string, UsageModelGroup[]>();

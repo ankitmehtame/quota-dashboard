@@ -167,15 +167,16 @@ test("a family's legend tooltip counts it across tools", () => {
   assert.match(html, /\$5\.00 · 50 tokens/);
 });
 
-type Entry = [model: string, costUsd: number, provider?: string];
+const spending = between("function spend(", "function usagePresetLabel(");
+type Entry = [model: string, costUsd: number, provider?: string, missingPricing?: boolean];
 function details(models: Entry[], chartGroup = "tool"): string {
   const detail = app.slice(app.indexOf("function openUsageDetails("), app.indexOf("function renderStatus("));
   const elements = new Map<string, any>();
   const tool = (entry: Entry) => entry[2] ?? "opencode";
-  const byModel = [...new Set(models.map(tool))].map((provider) => ({ provider, models: models.filter((entry) => tool(entry) === provider).map(([model, costUsd]) => ({ model, costUsd, totalTokens: costUsd * 10 })) }));
-  runInNewContext(`${escape}\n${presentation}\n${detail}\nopenUsageDetails(bucket, "day");`, {
+  const byModel = [...new Set(models.map(tool))].map((provider) => ({ provider, models: models.filter((entry) => tool(entry) === provider).map(([model, costUsd, , missingPricing]) => ({ model, costUsd, totalTokens: costUsd * 10, missingPricing })) }));
+  runInNewContext(`${escape}\n${presentation}\n${spending}\n${detail}\nopenUsageDetails(bucket, "day");`, {
     bucket: { date: "2026-12-01", costUsd: 1, totalTokens: 1, days: [], byModel },
-    state: makeState({ chartGroup }), usageBucketLabel: () => "", formatTokens: String, spend: (value: number) => `$${value}`, modelSpend: (model: { costUsd: number }) => `$${model.costUsd}`,
+    state: makeState({ chartGroup }), usageBucketLabel: () => "", formatTokens: String, money: (value: number) => `$${value}`,
     $: (selector: string) => { if (!elements.has(selector)) elements.set(selector, { classList: { add() {} }, showModal() {} }); return elements.get(selector); },
   });
   return elements.get("#day-details-content").innerHTML;
@@ -196,7 +197,7 @@ test("in Tools, the popup splits a tool's models by family, with subtotals, high
 /** The Families popup as indented lines: families, models with their only tool in brackets, then the tools of the others. */
 const familyOutline = (html: string) => [...html.matchAll(/<(h3|h4|div class="detail-tool-row")>(.*?)<\/(?:h3|h4|div)>/g)].map(([, tag, row]) => {
   const [name, tool] = [...row.matchAll(/detail-group-label"[^>]*>([^<]+)</g)].map((match) => match[1]);
-  return `${tag === "h3" ? "" : tag === "h4" ? "  " : "    "}${name}${tool ? ` [${tool}]` : ""}: ${row.match(/total">([^<]+)</)![1]}`;
+  return `${tag === "h3" ? "" : tag === "h4" ? "  " : "    "}${name}${tool ? ` [${tool}]` : ""}: ${row.match(/total[^"]*">([^<]+)</)![1]}`;
 });
 
 test("in Families, the popup lists families, then models, then the tools that used them", () => {
@@ -219,6 +220,17 @@ test("in Families, the popup counts a model once whatever route a tool recorded,
   ]);
   // Tools shows the names as recorded.
   assert.match(details(models), />openai\/gpt-5\.4</);
+});
+
+test("in Families, a model without a price says so on its line and tool rows, and those amounts may wrap", () => {
+  const html = details([["gpt-5.4", 5, "codex"], ["openai/gpt-5.4", 0, "opencode", true], ["kimi-k3.2-flash", 0, "opencode", true]], "family");
+  assert.deepEqual(familyOutline(html), [
+    "GPT: $5+ · 50 tokens",
+    "  gpt-5.4: $5+ · Pricing unavailable · 50 tokens", "    Codex: $5 · 50 tokens", "    OpenCode: Pricing unavailable · 0 tokens",
+    "Kimi: $0+ · 0 tokens", "  kimi-k3.2-flash [OpenCode]: Pricing unavailable · 0 tokens",
+  ]);
+  const wrapping = [...html.matchAll(/detail-unpriced">([^<]+)</g)].map((match) => match[1]);
+  assert.deepEqual(wrapping, ["$5+ · Pricing unavailable · 50 tokens", "Pricing unavailable · 0 tokens", "Pricing unavailable · 0 tokens"]);
 });
 
 test("families have their company's logo, and those without one a colored square", () => {
