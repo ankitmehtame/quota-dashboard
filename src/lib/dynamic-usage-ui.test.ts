@@ -86,7 +86,7 @@ test("chart legend groups each dynamic badge with its escaped label", () => {
   const element = { innerHTML: "" };
   const render = (providers: string[]) => runInNewContext(`${escape}\n${presentation}\n${legend}`, {
     $: () => element,
-    enabledSources: new Set(providers),
+    enabledSources: new Set(providers), chartGroups: providers,
     state: { sourceSelections: new Map() },
     sourceColors: () => "mint",
     sourceNames: (provider: string) => provider,

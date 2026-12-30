@@ -226,11 +226,13 @@ export const DEFAULT_CONFIG: AppConfig = {
 };
 
 const TOOL_COLOR_KEY = /^[a-z0-9][a-z0-9._~-]{0,63}$/i;
+// A model family's color. No tool ID can hold a colon, so the Claude family and the Claude tool never share a key.
+const FAMILY_COLOR_KEY = /^family:[a-z]{1,32}$/;
 const TOOL_COLOR_VALUE = /^#[0-9a-f]{6}$/i;
 
 export function isToolColorKey(key: unknown): boolean {
-  // Accept every ID a usage source can have, plus provider IDs.
-  return typeof key === "string" && (TOOL_COLOR_KEY.test(key) || isUsageSourceId(key));
+  // Accept every ID a usage source can have, plus provider IDs and model families.
+  return typeof key === "string" && (TOOL_COLOR_KEY.test(key) || FAMILY_COLOR_KEY.test(key) || isUsageSourceId(key));
 }
 
 export function isToolColorValue(value: unknown): boolean {

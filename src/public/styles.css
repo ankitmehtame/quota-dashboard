@@ -28,6 +28,10 @@
   --gemini: #9fa8f5;
   --grok: #dfe3ea;
   --cursor: #c3e88d;
+  --coral: #f08a8a;
+  --indigo: #6f86dd;
+  --olive: #93ad4e;
+  --plum: #a97fd0;
   --danger: #f19b91;
   --sans: 'IBM Plex Sans', system-ui, sans-serif;
   --display: var(--sans);
@@ -339,6 +343,39 @@ dialog::backdrop { background: color-mix(in srgb, var(--bg) 72%, transparent); b
 .range-menu-items button:disabled:hover { color: var(--muted); background: transparent; }
 .chart-segment { min-height: 0; }
 .detail-days { margin-top: 8px; }
+.detail-subgroup h4 { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin: 0; padding: 7px 0; color: var(--text); font: 500 11px var(--sans); }
+.detail-subgroup h4 .legend-key { flex-shrink: 0; margin: 0 6px 0 0; }
+.detail-subgroup h4 .source-icon .legend-key { margin: 0; }
+.detail-subgroup-total { flex-shrink: 0; font-size: 10px; }
+/* When a popup row is too narrow, its amount wraps down to its longest word before its name is cut. The large shrink
+   factor leaves the name whole until then: losing a fraction of a pixel already adds an ellipsis. */
+#day-details-content :is(h3, h4, .detail-model, .detail-tool-row) > span:last-child { flex-shrink: 100000; text-align: right; }
+.detail-subgroup .detail-model { padding-left: 14px; }
+/* In Families, each level starts under the name above it, past that name's 14px logo and 6px gap. */
+.detail-family-model h4 { padding-left: 20px; }
+/* The only tool that used a model follows its name, or goes below it when the line is too narrow. */
+.detail-model-name { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; min-width: 0; }
+.detail-only-tool { display: inline-flex; align-items: center; min-width: 0; color: var(--muted); font-weight: 400; }
+/* On wide screens that tool goes below before the amount wraps. A name of 300px leaves the amount its longest word. */
+@media (min-width: 561px) {
+  #day-details-content .detail-model-name { flex-shrink: 100000; min-width: min-content; }
+  #day-details-content .detail-model-name > span { max-width: 300px; }
+  #day-details-content h4 > .detail-model-name + span:last-child { flex-shrink: 1; }
+}
+/* On phones it is always below the name, which leaves more room for the amount. */
+@media (max-width: 560px) {
+  .detail-model-name { flex-direction: column; align-items: flex-start; }
+  .detail-model-name > span { max-width: 100%; }
+}
+.detail-only-tool .source-icon, .detail-tool-row .source-icon { flex-shrink: 0; margin-right: 6px; }
+.detail-tool-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 7px 0 7px 40px; color: var(--muted); font: 11px var(--sans); }
+/* A 7px square takes the room of a 14px logo, so the names after them line up. */
+.detail-group .detail-group-name > .legend-key, .detail-group .detail-only-tool > .legend-key { flex-shrink: 0; margin: 0 10px 0 3px; }
+.chart-group-picker button { white-space: nowrap; }
+.chart-group-picker button:focus-visible { outline: 2px solid var(--action); outline-offset: -2px; }
+/* Families of one company share a color, so a line keeps two of them in one bar apart. */
+.chart-segment.same-color { box-shadow: inset 0 -1px 0 var(--bg); }
+.more-families summary { padding: 12px 0; color: var(--muted); font-size: 13px; cursor: pointer; }
 .day-details-content { margin-top: 22px; max-height: min(70vh, 520px); overflow-y: auto; scrollbar-color: var(--line) transparent; }
 
 @media (max-width: 560px) {

@@ -38,7 +38,7 @@ test("Today selection shows only the Today so far row", () => {
 });
 
 test("zero-usage underlines follow the range and machines, not the toggle state", () => {
-  const check = (records: unknown[] | undefined, hosts: Array<{ hostId: string; status: string; usable?: boolean }> = [{ hostId: "one", status: "ok" }], selected = ["one"]) => runInNewContext(`${helpers}\n${coverage}\n${tooltip}\nsourceUsageIsZero(usage, 'codex', selected);`, {
+  const check = (records: unknown[] | undefined, hosts: Array<{ hostId: string; status: string; usable?: boolean }> = [{ hostId: "one", status: "ok" }], selected = ["one"]) => runInNewContext(`${helpers}\n${presentation}\n${coverage}\n${tooltip}\nsourceUsageIsZero(usage, 'codex', selected);`, {
     usage: { providers: ["codex"], hosts, records }, selected: new Set(selected),
   });
   assert.equal(check([]), true);
@@ -68,7 +68,7 @@ test("tooltips distinguish healthy zero, deselection, unavailable records, and i
 
 test("tooltips and zero underlines use each source's own coverage", () => {
   const openRouterId = `openrouter-${"a".repeat(24)}`;
-  const isZero = (usage: unknown, provider: string) => runInNewContext(`${helpers}\n${coverage}\n${tooltip}\nsourceUsageIsZero(usage, provider, selected);`, { usage, provider, selected: new Set(["one"]) });
+  const isZero = (usage: unknown, provider: string) => runInNewContext(`${helpers}\n${presentation}\n${coverage}\n${tooltip}\nsourceUsageIsZero(usage, provider, selected);`, { usage, provider, selected: new Set(["one"]) });
   const zeroRows = (html: string) => (html.match(/\$0\.00 · 0 tokens/g) || []).length;
   const unavailableRows = (html: string) => (html.match(/Usage unavailable/g) || []).length;
   for (const provider of [openRouterId, "cursor"]) {
@@ -93,7 +93,7 @@ test("tooltips and zero underlines use each source's own coverage", () => {
 
 test("tooltips match the headline without usable machines and when the local machine is deselected", () => {
   const openRouterId = `openrouter-${"a".repeat(24)}`;
-  const isZero = (usage: unknown, provider: string, selected: string[], state: unknown) => runInNewContext(`${helpers}\n${coverage}\n${tooltip}\nsourceUsageIsZero(usage, provider, selected);`, { usage, provider, selected: new Set(selected), state });
+  const isZero = (usage: unknown, provider: string, selected: string[], state: unknown) => runInNewContext(`${helpers}\n${presentation}\n${coverage}\n${tooltip}\nsourceUsageIsZero(usage, provider, selected);`, { usage, provider, selected: new Set(selected), state });
   const usageWith = (complete: boolean, localUsable: boolean) => ({ records: [], providers: ["codex", openRouterId],
     hosts: [{ hostId: "local", status: localUsable ? "ok" : "error", usable: localUsable, local: true }, { hostId: "remote", status: "ok", usable: localUsable, local: false }],
     sources: [{ provider: "codex", complete: true, snapshotCoverage: true }, { provider: openRouterId, complete, lastDateComplete: complete, snapshotCoverage: false }] });

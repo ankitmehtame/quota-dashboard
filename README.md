@@ -253,6 +253,43 @@ below the quota windows shows total available credits with an included/purchased
 breakdown, including zero purchased credits. Purchased credits do not affect the monthly percentage.
 There is no fallback to `/api/usage` or its old limit response format.
 
+### Model families
+
+The `Tools | Families` switch above the usage chart sets what the bars, legend and hover text
+are split by. Families are groups of models such as GPT, Claude or Gemini, whichever tool used
+them. Totals stay the same. Each browser remembers its choice, and each view keeps its own
+legend filter. The hover text lists a bar's 12 largest parts and counts the rest.
+
+Click a bar for its models, with subtotals. In Tools they are listed by tool, and a tool's
+models are split by family when it used several families and at least one of them has several
+models. In Families they are listed by family, then by model, then by the tools that used it. If
+only one tool used a model, it is named beside the model, not in a row below. A route such as `openai/` is dropped there, so
+`openai/gpt-5.4` and `gpt-5.4` count as one model.
+
+The families and the companies behind them come from [models.dev](https://models.dev). A model
+listed there has the family it is listed with, so Gemini's image models are under Nano. For
+other models, the page looks for a family's name in the model name. A route such as `openai/`
+is ignored. Names that hide the model, such as `auto`, are under Other. Composer is not in that
+catalog, so the dashboard adds it, under xAI.
+
+A family takes the first of these colors:
+
+1. The one chosen for it in Settings → Appearance → Families, saved for every device.
+2. The color of its company's tool: Claude for Anthropic, Codex for OpenAI, Antigravity for
+   Google, and Grok Build for xAI.
+3. A default color shared by all families of that company. Two companies can get the same one.
+
+Families from Anthropic, OpenAI, Google and xAI have the Claude, OpenAI, Gemini and Grok logos.
+Composer has Cursor's. Other families have a square in their color.
+
+The server checks `https://models.dev/models.json` once a day, starting a minute after it
+starts, and downloads it only if it changed. The request carries nothing about your usage, and
+browsers never contact models.dev. The last good copy is kept in `model-families.json` beside
+`USAGE_DATA_DIR`, and is used however old it is, so nothing changes without internet. A failed
+or incomplete download leaves it alone and is tried again after about an hour. Families and
+models that leave the catalog are kept. Each release also has a copy, which fills in what the
+saved one lacks. Where they differ, the newer one counts. Run `npm run update-families` in `src/` to update that copy.
+
 ### Several Codex accounts
 
 To show the quota of more than one ChatGPT subscription, sign in to each extra account in
@@ -1099,7 +1136,9 @@ Remote agents use `POST /api/v1/remote/ingest` and `GET /api/v1/remote/commands`
 need `REMOTE_API_TOKEN` (see Remote usage).
 
 `GET /api/v1/usage` and the dashboard expose `usage.status`, `severity`, `error`,
-`sources`, `sourceLabels`, `analyticsRefreshing`, and normalized records. Analytics failures can make usage
+`sources`, `sourceLabels`, `modelFamilies`, `familyByModel`, `analyticsRefreshing`, and normalized records.
+`modelFamilies` maps the lowercase word that names a family to its display `name` and `maker`.
+`familyByModel` has that word for each model in the records that models.dev lists. Analytics failures can make usage
 partial even when quota rows and usage hosts are healthy; saved data may be stale.
 `GET /api/v1/providers` exposes `usageSourceLabels` for display names and `cursorLastEventTime`,
 the time of the newest imported Cursor row on any machine, or `null` when there is none or

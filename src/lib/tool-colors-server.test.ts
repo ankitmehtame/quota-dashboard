@@ -27,6 +27,8 @@ test("server persists tool colors with merge, reset, and whole-request validatio
   for (const provider of Object.values(config.providers)) provider.enabled = false;
   for (const source of Object.values(config.usageSources)) source.enabled = false;
   await writeFile(configPath, JSON.stringify(config));
+  // The last good copy of the model families, older than the one that ships with the release.
+  await writeFile(join(root, "model-families.json"), JSON.stringify({ format: 1, checkedAt: 1, families: Object.fromEntries("abcdefghijklmnopqrstuvwxyz".split("").map((letter) => [`saved${letter}`, { name: "Saved", maker: "maker" }])) }));
   const socket = createServer();
   await new Promise<void>((resolve) => socket.listen(0, "127.0.0.1", resolve));
   const address = socket.address();
@@ -76,10 +78,16 @@ test("server persists tool colors with merge, reset, and whole-request validatio
     const set = await put({ claude: "#AABBCC", opencode: "#112233" });
     assert.equal(set.status, 200);
     assert.deepEqual((await set.json() as { colors: unknown }).colors, { claude: "#aabbcc", opencode: "#112233" });
+    const usage = await (await fetch(`http://127.0.0.1:${port}/api/v1/usage?days=1`)).json() as { usage: { modelFamilies: Record<string, { name: string; maker: string }> } };
+    assert.deepEqual(["gpt", "composer", "saveda"].map((word) => usage.usage.modelFamilies[word]), [{ name: "GPT", maker: "openai" }, { name: "Composer", maker: "xai" }, { name: "Saved", maker: "maker" }]);
+    // The Claude family and the Claude tool have separate colors.
+    const family = await put({ "family:claude": "#445566" });
+    assert.deepEqual((await family.json() as { colors: unknown }).colors, { claude: "#aabbcc", opencode: "#112233", "family:claude": "#445566" });
+    assert.equal((await put({ "family:claude": null })).status, 200);
     const merged = await put({ codex: "#010203", claude: null });
     assert.equal(merged.status, 200);
     assert.deepEqual((await merged.json() as { colors: unknown }).colors, { opencode: "#112233", codex: "#010203" });
-    for (const bad of [{ codex: "red" }, { codex: "#fff" }, { codex: 5 }, { "__proto__x": "#000000", "-bad": "#000000" }, { "a/b": "#000000" }, { hermes: "#000000", codex: "nope" }]) {
+    for (const bad of [{ codex: "red" }, { codex: "#fff" }, { codex: 5 }, { "__proto__x": "#000000", "-bad": "#000000" }, { "a/b": "#000000" }, { "family:": "#000000" }, { "family:a:b": "#000000" }, { "tool:claude": "#000000" }, { hermes: "#000000", codex: "nope" }]) {
       const response = await put(bad);
       assert.equal(response.status, 400, JSON.stringify(bad));
       assert.equal(typeof (await response.json() as { error: unknown }).error, "string");

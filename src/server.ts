@@ -14,6 +14,7 @@ import { fetchClaude, resolveClaudeCredentials, fetchGrok, resolveGrokCredential
 import { createRenewingGrokResolver, renewGrokLogin } from "./lib/grok.js";
 import { createQuotaCache } from "./lib/quota-cache.js";
 import { apiCreditReadings, QuotaHistory, quotaReadings } from "./lib/quota-history.js";
+import { createModelFamilyStore } from "./lib/model-families.js";
 import { createIconCache, isIconId, isIconSlug } from "./lib/provider-icons.js";
 import { resolveOpenRouterKeys, resolveOpenRouterUsageSelection } from "./lib/openrouter.js";
 import { filterUsageRecords, summarizeUsage } from "./lib/usage.js";
@@ -202,6 +203,12 @@ const iconCache = createIconCache({
   directory: join(dirname(usageDataRoot), "icons"),
   bundledDirectory: join(publicRoot, "icons"),
   log: (message) => dailyLogger.log(message),
+});
+const modelFamilies = createModelFamilyStore({
+  path: join(dirname(usageDataRoot), "model-families.json"),
+  bundledPath: fileURLToPath(new URL("./model-families.json", import.meta.url)),
+  log: (message) => dailyLogger.log(message),
+  onChange: () => dashboardCache.clear(),
 });
 const remoteUsagePersistence = createRemoteUsagePersistence<UsageSnapshot>({
   ingest: async (message, options) => {
@@ -958,6 +965,8 @@ async function buildUsage(url: URL, config: AppConfig) {
   const usage = {
     ...usageResult,
     sourceLabels,
+    modelFamilies: await modelFamilies.families(),
+    familyByModel: await modelFamilies.familyByModel(usageResult.records.map((record) => record.model)),
     analyticsRefreshing: Boolean(openRouterHotPromise),
     hosts: usageSources.length ? hosts : [],
   };
@@ -1757,12 +1766,19 @@ server.listen(port, process.env.HOST || "127.0.0.1", () => {
 // Finish any revert a stop of the process cut off. Its failures are logged and retried by the store.
 void usageStore.replayReverts();
 
+// The page shows the saved families at once, so the check for newer ones can wait until startup's own work is done.
+// The store decides whether one is due.
+const modelFamiliesStartTimer = setTimeout(() => void modelFamilies.refresh(), 60_000);
+const modelFamiliesTimer = setInterval(() => void modelFamilies.refresh(), 15 * 60 * 1000);
+
 let shuttingDown = false;
 async function shutdown(): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
   if (localHotTimer) clearInterval(localHotTimer);
   if (localColdTimer) clearInterval(localColdTimer);
+  clearTimeout(modelFamiliesStartTimer);
+  clearInterval(modelFamiliesTimer);
   localHotTimer = null;
   localColdTimer = null;
   usageStore.close();

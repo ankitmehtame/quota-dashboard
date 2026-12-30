@@ -5,11 +5,12 @@ import { runInNewContext } from "node:vm";
 
 const app = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
 const dates = app.slice(app.indexOf("function calendarDate("), app.indexOf("function formatTokens("));
+const presentation = app.slice(app.indexOf("const usageSourceNames ="), app.indexOf("const HOT_USAGE_POLL_INTERVAL_MS"));
 const axes = app.slice(app.indexOf("const todayOnly = selectedUsage.from"), app.indexOf("const usageTooltip ="));
 
 function renderAxes(buckets: Array<{ from: string; costUsd: number }>) {
   const elements = new Map<string, { innerHTML: string }>();
-  runInNewContext(`${dates}\n${axes}`, {
+  runInNewContext(`${dates}\n${presentation}\n${axes}`, {
     buckets, providers: [], selectedUsage: { from: buckets[0]?.from, to: buckets.at(-1)?.from }, escapeHtml: String, money: (value: number) => `$${value.toFixed(2)}`,
     $: (selector: string) => {
       if (!elements.has(selector)) elements.set(selector, { innerHTML: "" });
