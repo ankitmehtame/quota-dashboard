@@ -293,16 +293,44 @@ function sourceIconUrl(icon: string): string {
   const revision = icon.startsWith(makerLogoPrefix) ? makerLogos()[icon.slice(makerLogoPrefix.length)] : iconRevisions[icon];
   return `/icons/${icon}.svg${revision ? `?v=${revision}` : ""}`;
 }
+/** The company logos loaded so far, as CSS images by address. */
+const makerLogoMasks = new Map<string, string>();
+const makerLogoLoads = new Set<string>();
+/**
+ * Loads a company logo once for all the places that show it. A company logo is a shape filled with the family's color,
+ * and a page is not told when such a shape fails to load, so each place has the square until the logo is here.
+ */
+function loadMakerLogo(icon: string): void {
+  const url = sourceIconUrl(icon);
+  if (makerLogoMasks.has(url) || makerLogoLoads.has(url)) return;
+  makerLogoLoads.add(url);
+  void (async () => {
+    try {
+      const response = await fetch(url);
+      if (!response.ok) return;
+      const mask = `url("data:image/svg+xml,${encodeURIComponent(await response.text())}")`;
+      makerLogoMasks.set(url, mask);
+      document.querySelectorAll<HTMLElement>("[data-logo]").forEach((logo) => {
+        if (logo.dataset.logo !== icon) return;
+        logo.style.maskImage = mask;
+        logo.closest(".source-icon")?.classList.remove("icon-failed");
+      });
+    } catch { /* The square stays. The next time the logo is drawn, or the page comes back into view, it is tried again. */
+    } finally { makerLogoLoads.delete(url); }
+  })();
+}
 function sourceIcon(id: string, size = 14, tooltip = false): string {
   const tool = `data-tool="${escapeHtml(toolId(id))}" style="--tool-color:${toolColorValue(id)}"`;
   const swatch = tooltip ? `<i class="tooltip-harness-dot" ${tool}></i>` : `<span class="legend-key" ${tool}></span>`;
   const icon = Object.hasOwn(sourceIcons, id) ? sourceIcons[id] : familyIcon(id) ?? (labelIcons[id] && iconRevisions[`selfhst-${labelIcons[id]}`] ? `selfhst-${labelIcons[id]}` : undefined);
   if (!icon) return swatch;
-  const url = escapeHtml(sourceIconUrl(icon));
-  // Drawn as a shape filled with the family's color. It is still an image, so a failed load brings back the square.
-  // "crossorigin" makes the browser load it as it loads a mask, so both use one download and cannot differ.
-  const tint = icon.startsWith(makerLogoPrefix) ? ` crossorigin="anonymous" class="icon-tinted" data-tool="${escapeHtml(toolId(id))}" style="--tool-color:${toolColorValue(id)};mask-image:url('${url}')"` : "";
-  return `<span class="source-icon${size === 20 ? " source-icon-large" : ""}" aria-hidden="true"><span class="icon-fallback">${swatch}</span><img data-icon="${escapeHtml(icon)}" src="${url}"${tint} width="${size}" height="${size}" alt="" /></span>`;
+  const open = (failed: boolean): string => `<span class="source-icon${size === 20 ? " source-icon-large" : ""}${failed ? " icon-failed" : ""}" aria-hidden="true"><span class="icon-fallback">${swatch}</span>`;
+  if (icon.startsWith(makerLogoPrefix)) {
+    loadMakerLogo(icon);
+    const mask = makerLogoMasks.get(sourceIconUrl(icon));
+    return `${open(!mask)}<i class="icon-tinted" data-logo="${escapeHtml(icon)}" ${tool.slice(0, -1)}${mask ? `;mask-image:${escapeHtml(mask)}` : ""}"></i></span>`;
+  }
+  return `${open(false)}<img data-icon="${icon}" src="${sourceIconUrl(icon)}" width="${size}" height="${size}" alt="" /></span>`;
 }
 // Quota rows (see quotaRow): kept outside the renderer so the renderer can be evaluated more than once in tests.
 const QUOTA_COLUMNS: QuotaColumn[] = ["short", "weekly", "other"];
@@ -4166,6 +4194,7 @@ function bindUpdateNotice(): void {
 }
 
 async function checkProviderIcons(): Promise<void> {
+  new Set(Array.from(document.querySelectorAll<HTMLElement>("[data-logo]"), (logo) => logo.dataset.logo!)).forEach(loadMakerLogo);
   try {
     const response = await fetch("/api/v1/icons/refresh", { method: "POST" });
     if (!response.ok) return;
@@ -4178,15 +4207,6 @@ async function checkProviderIcons(): Promise<void> {
     iconRevisions = { ...iconRevisions, ...next };
     document.querySelectorAll<HTMLImageElement>("img[data-icon]").forEach((image) => {
       const icon = image.dataset.icon!;
-      if (icon.startsWith(makerLogoPrefix)) {
-        if (!image.closest(".source-icon")?.classList.contains("icon-failed")) return;
-        // A new address, since the browser remembers that the old one failed.
-        const url = `${sourceIconUrl(icon)}&retry=${Date.now()}`;
-        image.closest(".source-icon")!.classList.remove("icon-failed");
-        image.style.maskImage = `url("${url}")`;
-        image.src = url;
-        return;
-      }
       if (!Object.hasOwn(iconRevisions, icon)) return;
       const url = sourceIconUrl(icon);
       if (image.getAttribute("src") !== url || !icon.startsWith("selfhst-") && image.closest(".source-icon")?.classList.contains("icon-failed")) {

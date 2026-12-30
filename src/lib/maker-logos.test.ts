@@ -68,15 +68,18 @@ test("a company's logo comes before its provider logo, the generic picture is no
   assert.ok(requests.every(({ init }) => init.redirect === "error" && Object.keys(init.headers!).join() === "Accept"));
 });
 
-test("if every download fails, the check fails and is tried again after an hour", async () => {
-  await harness({ checkedAt: 1, logos: {} }, undefined, { acme: 503, beta: 503, plain: 503 }, async ({ store, requests, clock }) => {
-    const logos = store();
-    await logos.refresh(makers);
-    assert.equal(requests.length, 4);
-    clock.now += MODEL_FAMILIES_RETRY_MS;
-    await logos.refresh(makers);
-    assert.equal(requests.length, 8);
-  });
+test("if no logo comes back, the check fails and is tried again after an hour", async () => {
+  // Every download fails, or every company has the generic picture.
+  for (const [site, count] of [[{ acme: 503, beta: 503, plain: 503 }, 4], [{}, 7]] as Array<[Site, number]>) {
+    await harness({ checkedAt: 1, logos: {} }, undefined, site, async ({ store, requests, clock }) => {
+      const logos = store();
+      await logos.refresh(makers);
+      assert.equal(requests.length, count);
+      clock.now += MODEL_FAMILIES_RETRY_MS;
+      await logos.refresh(makers);
+      assert.equal(requests.length, 2 * count);
+    });
+  }
 });
 
 test("a failed download does not make an old logo count as newer than the release's", async () => {

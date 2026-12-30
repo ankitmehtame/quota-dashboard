@@ -21,7 +21,7 @@ test("opening and visibility checks use only the server and update icons from th
     closest() { return { classList: { add: (name: string) => classes.add(name), remove: (name: string) => classes.delete(name), contains: (name: string) => classes.has(name) } }; }
   }
   const image = new Image();
-  const document = { visibilityState: "visible", querySelectorAll: () => [image], addEventListener: (name: string, listener: (event?: unknown) => void, capture?: boolean) => {
+  const document = { visibilityState: "visible", querySelectorAll: (selector: string) => selector === "[data-logo]" ? [] : [image], addEventListener: (name: string, listener: (event?: unknown) => void, capture?: boolean) => {
     listeners.set(name, listener);
     if (name === "error") assert.equal(capture, true);
   } };
@@ -48,20 +48,35 @@ test("opening and visibility checks use only the server and update icons from th
   assert.equal(resyncs, 1);
 });
 
-test("a company logo that failed to load is tried again on the next check, and one that loaded is left alone", async () => {
-  const logo = (failed: boolean) => {
-    const classes = new Set(failed ? ["icon-failed"] : []);
-    return { dataset: { icon: "maker-moonshotai" }, src: "old", style: { maskImage: "old" }, classes, closest: () => ({ classList: { contains: (name: string) => classes.has(name), remove: (name: string) => classes.delete(name) } }) };
-  };
-  const [failed, loaded] = [logo(true), logo(false)];
-  await runInNewContext(`${presentation}\n${behavior}\ncheckProviderIcons();`, {
-    document: { querySelectorAll: () => [failed, loaded], addEventListener() {} }, HTMLImageElement: class {},
-    state: { dashboard: { usage: { makerLogos: { moonshotai: "abc123" } } } }, fetch: async () => ({ ok: true, json: async () => ({ icons: {} }) }),
+test("a company logo is loaded once, has the square until then, and is tried again after a failure", async () => {
+  const places = [1, 2].map(() => {
+    const classes = new Set(["icon-failed"]);
+    return { dataset: { logo: "maker-moonshotai" }, style: { maskImage: "" }, classes, closest: () => ({ classList: { remove: (name: string) => classes.delete(name) } }) };
   });
-  assert.match(failed.src, /^\/icons\/maker-moonshotai\.svg\?v=abc123&retry=\d+$/);
-  assert.equal(failed.style.maskImage, `url("${failed.src}")`);
-  assert.equal(failed.classes.size, 0);
-  assert.equal(loaded.src, "old");
+  const answers = [{ ok: false, text: async () => "busy" }, { ok: true, text: async () => "<svg fill='#fff'/>" }];
+  const requests: string[] = [];
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const api = runInNewContext(`${presentation}\n${behavior}\n({ draw: () => sourceIcon("family:kimi"), check: checkProviderIcons })`, {
+    escapeHtml: (value: string) => value.replaceAll('"', "&quot;"),
+    document: { querySelectorAll: (selector: string) => selector === "[data-logo]" ? places : [], addEventListener() {} }, HTMLImageElement: class {},
+    state: { dashboard: { usage: { modelFamilies: { kimi: { name: "Kimi", maker: "moonshotai" } }, makerLogos: { moonshotai: "abc123" } } } },
+    fetch: async (url: string) => { if (url.startsWith("/api/")) return { ok: false }; requests.push(url); return answers.shift(); },
+  });
+  const square = api.draw() as string;
+  api.draw();
+  assert.match(square, /^<span class="source-icon icon-failed"/);
+  assert.doesNotMatch(square, /<img|mask-image/);
+  await settle();
+  // One request for both, and its failure leaves the squares.
+  assert.deepEqual(requests, ["/icons/maker-moonshotai.svg?v=abc123"]);
+  assert.ok(places.every((place) => place.classes.has("icon-failed")));
+  await api.check();
+  await settle();
+  assert.equal(requests.length, 2);
+  assert.ok(places.every((place) => place.classes.size === 0 && place.style.maskImage.startsWith('url("data:image/svg+xml,%3Csvg')));
+  assert.match(api.draw(), /^<span class="source-icon" .*;mask-image:url\(&quot;data:image\/svg\+xml,%3Csvg/);
+  await api.check();
+  assert.equal(requests.length, 2);
 });
 
 test("offline opening and invalid revision data leave local fallbacks available without UI errors", async () => {

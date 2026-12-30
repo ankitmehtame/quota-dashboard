@@ -61,8 +61,8 @@ export async function downloadMakerLogos(makers: Iterable<string>, fetchLogo: ty
       try { logos[maker] = validateIconSvg(svg); } catch { rejected.push(maker); }
     }
   }));
-  // The generic picture can come from a cache in front of a site that is down.
-  if (all.length && failed.length === all.length) throw new Error("No logo could be downloaded");
+  // The generic picture can come from a cache in front of a site that is down, for one company or for all.
+  if (all.length && !Object.keys(logos).length) throw new Error("No logo could be downloaded");
   return { logos, failed: failed.sort(), rejected: rejected.sort() };
 }
 

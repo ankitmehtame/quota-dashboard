@@ -248,13 +248,13 @@ test("families have their company's logo, and those without one a colored square
   assert.deepEqual(Array.from(icons as string[]), ["gemini", "gemini", "gemini", "gemini", "openai", "openai", "openai", "claude", "grok", "cursor", "square", "square"]);
   // With models.dev's logos, only companies without one are left with a square. The dashboard's own logos come first.
   const usage = { modelFamilies, makerLogos: { moonshotai: "abc123", openai: "def456" } };
-  const [kimi, gpt, hermes] = Array.from(runInNewContext(`${escape}\n${presentation}\n["kimi", "gpt", "hermes"].map((id) => sourceIcon("family:" + id))`, { state: makeState({ dashboard: { usage } }) }) as string[]);
-  assert.match(kimi, /<img data-icon="maker-moonshotai" src="\/icons\/maker-moonshotai\.svg\?v=abc123" crossorigin="anonymous" class="icon-tinted" data-tool="family:kimi" style="--tool-color:var\(--[a-z]+\);mask-image:url\('\/icons\/maker-moonshotai\.svg\?v=abc123'\)"/);
-  // The square is still there for when the logo does not load.
+  const [kimi, gpt, hermes] = Array.from(runInNewContext(`${escape}\n${presentation}\n["kimi", "gpt", "hermes"].map((id) => sourceIcon("family:" + id))`, { state: makeState({ dashboard: { usage } }), fetch: async () => ({ ok: false }) }) as string[]);
+  assert.match(kimi, /<i class="icon-tinted" data-logo="maker-moonshotai" data-tool="family:kimi" style="--tool-color:var\(--[a-z]+\)"><\/i>/);
+  // The square is still there until the logo has loaded, and if it does not.
   assert.match(kimi, /icon-fallback"><span class="legend-key" data-tool="family:kimi"/);
   assert.match(gpt, /data-icon="openai"/);
-  assert.doesNotMatch(gpt, /mask-image/);
-  assert.doesNotMatch(hermes, /<img/);
+  assert.doesNotMatch(gpt, /icon-tinted/);
+  assert.doesNotMatch(hermes, /source-icon/);
 });
 
 test("the popup keeps a plain list when headings would group nothing", () => {
