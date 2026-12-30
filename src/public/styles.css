@@ -347,25 +347,20 @@ dialog::backdrop { background: color-mix(in srgb, var(--bg) 72%, transparent); b
 .detail-subgroup h4 .legend-key { flex-shrink: 0; margin: 0 6px 0 0; }
 .detail-subgroup h4 .source-icon .legend-key { margin: 0; }
 .detail-subgroup-total { flex-shrink: 0; font-size: 10px; }
-.detail-group span.detail-unpriced:last-child { flex-shrink: 1; max-width: 60%; text-align: right; }
-@media (max-width: 560px) { .detail-group span.detail-unpriced:last-child { max-width: 50%; } }
-/* When a row is too narrow, its amount wraps before its name is cut, and a name takes at most 60% of the row.
-   The large shrink factor leaves the name whole: losing a fraction of a pixel already adds an ellipsis. */
-#day-details-content .detail-model > span:first-child, #day-details-content .detail-tool-row > span:first-child { max-width: 60%; }
-#day-details-content .detail-model > span:last-child, #day-details-content .detail-tool-row > span:last-child { flex-shrink: 100000; text-align: right; }
-/* On phones the headings do the same, with a model's only tool always below its name. */
-@media (max-width: 560px) {
-  #day-details-content .detail-model-name { flex-direction: column; align-items: flex-start; }
-  #day-details-content .detail-model-name > span { max-width: 100%; }
-  #day-details-content h3 > span:first-child, #day-details-content .detail-model-name { max-width: 60%; }
-  #day-details-content h3 > .detail-group-total, #day-details-content h4 > span:last-child { flex-shrink: 100000; text-align: right; }
-}
+/* When a popup row is too narrow, its amount wraps down to its longest word before its name is cut. The large shrink
+   factor leaves the name whole until then: losing a fraction of a pixel already adds an ellipsis. */
+#day-details-content :is(h3, h4, .detail-model, .detail-tool-row) > span:last-child { flex-shrink: 100000; text-align: right; }
 .detail-subgroup .detail-model { padding-left: 14px; }
 /* In Families, each level starts under the name above it, past that name's 14px logo and 6px gap. */
 .detail-family-model h4 { padding-left: 20px; }
 /* The only tool that used a model follows its name, or goes below it when the line is too narrow. */
 .detail-model-name { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; min-width: 0; }
 .detail-only-tool { display: inline-flex; align-items: center; min-width: 0; color: var(--muted); font-weight: 400; }
+/* On phones a model's only tool is always below its name, which leaves more room for the amount. */
+@media (max-width: 560px) {
+  .detail-model-name { flex-direction: column; align-items: flex-start; }
+  .detail-model-name > span { max-width: 100%; }
+}
 .detail-only-tool .source-icon, .detail-tool-row .source-icon { flex-shrink: 0; margin-right: 6px; }
 .detail-tool-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 7px 0 7px 40px; color: var(--muted); font: 11px var(--sans); }
 /* A 7px square takes the room of a 14px logo, so the names after them line up. */

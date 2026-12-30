@@ -200,7 +200,7 @@ test("in Tools, the popup splits a tool's models by family, with subtotals, high
 /** The Families popup as indented lines: families, models with their only tool in brackets, then the tools of the others. */
 const familyOutline = (html: string) => [...html.matchAll(/<(h3|h4|div class="detail-tool-row")>(.*?)<\/(?:h3|h4|div)>/g)].map(([, tag, row]) => {
   const [name, tool] = [...row.matchAll(/detail-group-label"[^>]*>([^<]+)</g)].map((match) => match[1]);
-  return `${tag === "h3" ? "" : tag === "h4" ? "  " : "    "}${name}${tool ? ` [${tool}]` : ""}: ${row.match(/total[^"]*">([^<]+)</)![1]}`;
+  return `${tag === "h3" ? "" : tag === "h4" ? "  " : "    "}${name}${tool ? ` [${tool}]` : ""}: ${row.match(/total">([^<]+)</)![1]}`;
 });
 
 test("in Families, the popup lists families, then models, then the tools that used them", () => {
@@ -225,15 +225,13 @@ test("in Families, the popup counts a model once whatever route a tool recorded,
   assert.match(details(models), />openai\/gpt-5\.4</);
 });
 
-test("in Families, a model without a price says so on its line and tool rows, and those amounts may wrap", () => {
+test("in Families, a model without a price says so on its line and tool rows", () => {
   const html = details([["gpt-5.4", 5, "codex"], ["openai/gpt-5.4", 0, "opencode", true], ["kimi-k3.2-flash", 0, "opencode", true]], "family");
   assert.deepEqual(familyOutline(html), [
     "GPT: $5+ · 50 tokens",
     "  gpt-5.4: $5+ · Pricing unavailable · 50 tokens", "    Codex: $5 · 50 tokens", "    OpenCode: Pricing unavailable · 0 tokens",
     "Kimi: $0+ · 0 tokens", "  kimi-k3.2-flash [OpenCode]: Pricing unavailable · 0 tokens",
   ]);
-  const wrapping = [...html.matchAll(/detail-unpriced">([^<]+)</g)].map((match) => match[1]);
-  assert.deepEqual(wrapping, ["$5+ · Pricing unavailable · 50 tokens", "Pricing unavailable · 0 tokens", "Pricing unavailable · 0 tokens"]);
 });
 
 test("families have their company's logo, and those without one a colored square", () => {
