@@ -173,6 +173,12 @@ test("a family's legend tooltip counts it across tools", () => {
   assert.match(html, /data-icon="openai"/);
   // The square is an <i>, as in the chart's hover text. The box's own styles make a <span> invisible.
   assert.match(tooltip("family:other"), /agent-tooltip-heading"><i class="tooltip-harness-dot"/);
+  // Those styles also give every <span> an automatic height, so a logo with a height in percent would be 0 pixels high.
+  const styles = readFileSync(new URL("../public/styles.css", import.meta.url), "utf8");
+  assert.match(styles, /\.quota-now-tooltip span \{ height: auto !important;/);
+  const logo = styles.match(/\.source-icon \.icon-tinted \{([^}]*)\}/)![1];
+  assert.match(logo, /width: 100%; aspect-ratio: 1;/);
+  assert.doesNotMatch(logo, /[ ;]height:/);
   assert.match(html, /\$5\.00 · 50 tokens/);
 });
 
