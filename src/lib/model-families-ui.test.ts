@@ -113,6 +113,9 @@ test("the chart, legend and hover group by family across tools with the same tot
   const byFamily = renderChart(records);
   assert.deepEqual(legendIds(byFamily.legend), ["family:claude", "family:gemini", "family:gemma", "family:gpt", "family:other"]);
   assert.deepEqual(segmentIds(byFamily.chart), ["family:gemini", "family:gemma", "family:gpt", "family:other", "family:claude"]);
+  // Every family has a logo or a square in the legend.
+  const marks = [...byFamily.legend.matchAll(/<button.*?<\/button>/g)].map(([button]) => button.match(/data-icon="([^"]+)"/)?.[1] ?? (button.includes("legend-key") ? "square" : "nothing"));
+  assert.deepEqual(marks, ["claude", "gemini", "gemini", "openai", "square"]);
   assert.match(byFamily.chart, /<span class="harness-name">GPT<\/span><span class="harness-detail"> · \$5\.00/);
   assert.match(byFamily.chart, /<strong>\$11\.00 total/);
   assert.deepEqual(byFamily.groupButtons.map((button) => button.pressed), ["false", "true"]);

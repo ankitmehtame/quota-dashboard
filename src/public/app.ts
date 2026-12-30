@@ -2687,7 +2687,7 @@ function renderUsage(usage: Usage, scrollMode: "newest" | "preserve" = "preserve
   const sourceNames = usageSourceName;
   // Families come from the usage of every machine, so hiding a machine does not take away their buttons.
   const chartGroups = chartByFamily() ? sortFamilies((usage.records || []).filter((record) => enabledSources.has(record.provider)).map((record) => modelFamily(record.model))) : [...enabledSources];
-  $(".chart-legend").innerHTML = chartGroups.map((provider) => `<button class="chart-legend-item" type="button" data-usage-source="${escapeHtml(provider)}" data-tool="${escapeHtml(toolId(provider))}" style="--tool-color:${toolColorValue(provider)}" aria-pressed="${chartGroupSelections().get(provider) !== false}">${hasSourceIcon(provider) ? sourceIcon(provider) : ""}${escapeHtml(sourceNames(provider))}</button>`).join("") || (enabledSources.size ? "No model usage in this period" : "No local usage sources enabled");
+  $(".chart-legend").innerHTML = chartGroups.map((provider) => `<button class="chart-legend-item" type="button" data-usage-source="${escapeHtml(provider)}" data-tool="${escapeHtml(toolId(provider))}" style="--tool-color:${toolColorValue(provider)}" aria-pressed="${chartGroupSelections().get(provider) !== false}">${chartByFamily() || hasSourceIcon(provider) ? sourceIcon(provider) : ""}${escapeHtml(sourceNames(provider))}</button>`).join("") || (enabledSources.size ? "No model usage in this period" : "No local usage sources enabled");
   document.querySelectorAll<HTMLButtonElement>("[data-usage-source]").forEach((button) => button.addEventListener("click", () => {
     const provider = button.dataset.usageSource!;
     const selections = chartGroupSelections();
