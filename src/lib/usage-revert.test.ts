@@ -1786,6 +1786,8 @@ test("an abandon that could not read a date's marker is finished by the replay o
         assert.ok(wait < 300, logs.join("\n"));
         await new Promise((resolve) => setTimeout(resolve, 10));
       }
+      // The replay removes the journal before it logs that it is done, so wait for its end too.
+      await fresh.replayReverts();
       assert.deepEqual(await readJsonFile(marker), ABANDONED);
       assert.equal((await readJsonFile(entryPath(root, "run"))).revertPhase, "abandoned");
       assert.ok(logs.some((line) => line.startsWith("Finished the abandon of the revert of run run")), logs.join("\n"));
