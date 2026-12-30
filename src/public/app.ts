@@ -308,8 +308,14 @@ function loadMakerLogo(icon: string): void {
     try {
       const response = await fetch(url);
       if (!response.ok) return;
-      const mask = `url("data:image/svg+xml,${encodeURIComponent(await response.text())}")`;
+      const image = new Image();
+      image.src = `data:image/svg+xml,${encodeURIComponent(await response.text())}`;
+      // Rejects what the browser cannot draw, such as the sign-in page of a proxy.
+      await image.decode();
+      const mask = `url("${image.src}")`;
       makerLogoMasks.set(url, mask);
+      // A newer logo can have come in meanwhile.
+      if (sourceIconUrl(icon) !== url) return;
       document.querySelectorAll<HTMLElement>("[data-logo]").forEach((logo) => {
         if (logo.dataset.logo !== icon) return;
         logo.style.maskImage = mask;
