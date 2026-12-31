@@ -138,7 +138,6 @@ export class OpenRouterUsageCollector {
       let startKnown = true;
       let firstDate = await this.store.firstDate(hash, timezone).catch(() => {
         startKnown = false;
-        error = "OpenRouter usage data could not be fully read";
         return null;
       });
       const missing: string[] = [];
@@ -169,6 +168,8 @@ export class OpenRouterUsageCollector {
         lastDateComplete = dateComplete;
       }
       const start = firstDate;
+      // The unknown start matters only when a day is missing.
+      if (!startKnown && missing.length) error = "OpenRouter usage data could not be fully read";
       const completeSinceStart = !failedAny && missing.every((date) => startKnown && start !== null && date < start);
       const retained = records.length > 0 || (selection.managed && active) || firstDate !== null;
       if (retained) {

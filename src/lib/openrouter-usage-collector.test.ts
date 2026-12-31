@@ -269,7 +269,9 @@ test("a history that cannot be listed leaves its start unknown, so a missing day
     assert.equal(gap.entries[0].completeSinceStart, false);
     assert.equal(gap.error, "OpenRouter usage data could not be fully read");
     // With no day missing, the start does not matter.
-    assert.equal((await f.collector.read(["2026-11-04"], "UTC")).entries[0].completeSinceStart, true);
+    const whole = await f.collector.read(["2026-11-04"], "UTC");
+    assert.equal(whole.entries[0].completeSinceStart, true);
+    assert.equal(whole.error, null);
   } finally { await f.cleanup(); }
 });
 
