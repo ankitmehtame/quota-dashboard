@@ -11,7 +11,7 @@ const axes = app.slice(app.indexOf("const todayOnly = selectedUsage.from"), app.
 function renderAxes(buckets: Array<{ from: string; costUsd: number }>) {
   const elements = new Map<string, { innerHTML: string }>();
   runInNewContext(`${dates}\n${presentation}\n${axes}`, {
-    buckets, providers: [], selectedUsage: { from: buckets[0]?.from, to: buckets.at(-1)?.from }, escapeHtml: String, money: (value: number) => `$${value.toFixed(2)}`,
+    buckets, runningAverages: [], providers: [], selectedUsage: { from: buckets[0]?.from, to: buckets.at(-1)?.from }, escapeHtml: String, money: (value: number) => `$${value.toFixed(2)}`,
     $: (selector: string) => {
       if (!elements.has(selector)) elements.set(selector, { innerHTML: "" });
       return elements.get(selector);

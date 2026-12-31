@@ -6,7 +6,7 @@ import { runInNewContext } from "node:vm";
 // Exercise the compiled renderer without running the dashboard's startup requests.
 const app = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
 const renderer = app.slice(app.indexOf("function renderUsage("), app.indexOf("function openUsageDetails("));
-const dates = app.slice(app.indexOf("function calendarDate("), app.indexOf("function formatTokens("));
+const dates = app.slice(app.indexOf("function localApiDate("), app.indexOf("function formatTokens("));
 const presentation = app.slice(app.indexOf("const usageSourceNames ="), app.indexOf("const HOT_USAGE_POLL_INTERVAL_MS"));
 const pricing = app.slice(app.indexOf("function spend("), app.indexOf("function modelSpend("));
 const sourceFilter = app.slice(app.indexOf("function filterUsageBySources("), app.indexOf("function summarizeSelectedRecords("));
@@ -127,7 +127,7 @@ test("Hermes and Antigravity share a continuous flex stack with OpenCode", () =>
   assert.ok(Math.abs(stack.segments.reduce((total, segment) => total + segment.height, 0) - 100) < 1e-10);
   assert.match(html, /chart-segment" data-tool="hermes" style="--tool-color:var\(--yellow\)/);
   assert.match(html, /chart-segment" data-tool="antigravity" style="--tool-color:var\(--antigravity\)/);
-  assert.doesNotMatch(html, /bottom:/);
+  assert.doesNotMatch(html.split(`<div class="chart-average"`)[0], /bottom:/);
 
   const styles = readFileSync(new URL("../public/styles.css", import.meta.url), "utf8");
   assert.match(styles, /\.chart-stack \{ position: relative; display: flex; flex-direction: column-reverse; justify-content: flex-start; gap: 0; \}/);
@@ -169,29 +169,52 @@ test("today-only bars align to the bottom of reversed flex stacks", () => {
   assert.equal(alignment, "flex-start");
 });
 
-test("daily average line spans calendar days and stays hidden for single-day, grouped, and zero charts", () => {
+/** The average line's points: where each is drawn and what its tooltip says. */
+function averagePoints(html: string): Array<{ x: number; y: number; amount: string; label: string; range: string }> {
+  return [...html.matchAll(/chart-average-point" style="left:([\d.]+)%;bottom:([\d.]+)%"><span class="chart-tooltip"><strong>([^<]+)<\/strong><span>([^<]+)<\/span><span>([^<]+)</g)]
+    .map(([, x, y, amount, label, range]) => ({ x: Number(x), y: Number(y), amount, label, range }));
+}
+
+test("average line spans calendar days and stays hidden for charts of one period or less and zero charts", () => {
   const gapSpan = renderChart([
     { date: "2026-10-01", costs: [10] },
     { date: "2026-10-04", costs: [2] },
   ]);
-  assert.match(gapSpan, /<div class="chart-average-line" style="--average-y:30%" aria-hidden="true"><\/div>/);
-  // Its tooltip gives the amount: $12 over four calendar days.
-  assert.match(gapSpan, /chart-average-tooltip" aria-hidden="true"><strong>\$3\.00\/day<\/strong><span>Daily average<\/span>/);
+  // The line starts at the first bar and ends at the whole range's average: $12 over four calendar days.
+  const points = averagePoints(gapSpan);
+  assert.deepEqual(points.map(({ x, y, amount }) => [x, y, amount]), [[25, 100, "$10.00/day"], [75, 30, "$3.00/day"]]);
+  assert.equal(points[1].label, "Daily average");
+  assert.match(points[1].range, /^1 – 4 Oct/);
+  assert.equal([...gapSpan.matchAll(/<polyline[^>]* points="25,0 75,70"\/>/g)].length, 2);
   // The latest bar is drawn like the others.
   assert.equal([...gapSpan.matchAll(/class="chart-column"/g)].length, 2);
   assert.doesNotMatch(renderChart([{ date: "2026-10-04", costs: [10] }]), /chart-average-/);
   assert.doesNotMatch(renderChart([{ date: "2026-10-01", costs: [10] }, { date: "2026-10-04", costs: [2] }], "week"), /chart-average-line/);
   assert.doesNotMatch(renderChart([{ date: "2026-10-01", costs: [10] }, { date: "2026-10-04", costs: [2] }], "month"), /chart-average-line/);
+  // $84 over 14 days is $42 a week, and over exactly two months also $42 a month.
+  const weekly = renderChart([{ date: "2026-10-05", costs: [34] }, { date: "2026-10-18", costs: [50] }], "week");
+  // The stubbed first bucket holds one day, less than a whole week, so its point is the spend so far, not a rate.
+  assert.deepEqual(averagePoints(weekly).map(({ y, amount, label }) => [y, amount, label]), [[68, "$34.00", "Spend so far"], [84, "$42.00/week", "Weekly average"]]);
+  const monthly = renderChart([{ date: "2026-10-01", costs: [34] }, { date: "2026-11-30", costs: [50] }], "month");
+  assert.deepEqual(averagePoints(monthly).map(({ y, amount, label }) => [y, amount, label]), [[68, "$34.00", "Spend so far"], [84, "$42.00/month", "Monthly average"]]);
+  // One day of October, all of November and one day of December: the scale grows to hold a line above every bar.
+  const page: { scale?: string } = {};
+  const above = renderChart([{ date: "2026-10-31", costs: [10] }, { date: "2026-12-01", costs: [10] }], "month", undefined, [], page);
+  assert.equal(averagePoints(above)[1].amount, "$18.79/month");
+  assert.ok(Math.abs(averagePoints(above)[1].y - 93.94) < .01);
+  assert.match(page.scale!, /\$20/);
   assert.doesNotMatch(renderChart([{ date: "2026-10-04", costs: [0] }, { date: "2026-10-05", costs: [0] }]), /chart-average-line/);
   assert.doesNotMatch(renderChart([{ date: "2026-10-01", costs: [10] }, { date: "2026-10-04", costs: [2] }], "day", ["codex"], [{ hostId: "local", status: "ok", usable: true, complete: false }]), /chart-average-line/);
 
   const styles = readFileSync(new URL("../public/styles.css", import.meta.url), "utf8");
-  const rule = styles.match(/\.chart-average-line\s*\{([^}]+)\}/)?.[1] ?? "";
-  assert.match(rule, /bottom:\s*var\(--average-y\)/);
-  assert.match(rule, /pointer-events:\s*none/);
-  assert.match(rule, /z-index:\s*2/);
-  assert.match(rule, /repeating-linear-gradient\(to right,\s*var\(--text\)[^,]*,\s*var\(--bg\)/);
-  assert.match(rule, /box-shadow:[^;]*var\(--bg\)/);
+  // Half the column gap on each side centers the points on the bars, and the overlay stays inside the chart, which
+  // would otherwise scroll sideways.
+  assert.match(styles, /^\.chart \{[^}]*gap: 5px;[^}]*padding: 0 2\.5px;/m);
+  assert.match(styles, /\.chart-average \{ position: absolute; inset: 0;/);
+  assert.match(styles, /\.chart-average \{[^}]*pointer-events:\s*none;[^}]*z-index:\s*2/);
+  assert.match(styles, /\.chart-average-line polyline \{[^}]*stroke: var\(--text\);[^}]*stroke-dasharray:[^}]*vector-effect: non-scaling-stroke/);
+  assert.match(styles, /\.chart-average-outline \{[^}]*stroke: var\(--bg\)/);
+  assert.doesNotMatch(styles.match(/\.chart-average-point \{([^}]+)\}/)![1], /transform/);
 });
 
 test("the chart draws one gridline interval for each step of its scale", () => {
@@ -210,11 +233,19 @@ const tooltips = app.slice(app.indexOf("const AVERAGE_LINE_HOVER_PX"), app.index
 
 /** A chart 100px tall with one bar and an average line, and a mouse to point at it. The bar is one segment, unless
  * `part` gives the segment under the mouse its own bounds. */
-function hoverChart(bar: { top: number; bottom: number }, lineY: number, part = bar) {
+function hoverChart(bar: { top: number; bottom: number }, lineY: number, part = bar, slope = 0) {
   const box = (top: number, bottom: number) => ({ getBoundingClientRect: () => ({ top, bottom, height: bottom - top }) });
-  const line = { y: lineY, getBoundingClientRect() { return { top: this.y - 1, bottom: this.y + 1, height: 2 }; } };
+  // The line's two ends, `slope` pixels lower at the right end.
+  const line = { y: lineY };
+  const point = (x: number, name: string, offset: number) => {
+    const active = new Set<string>();
+    return {
+      active, querySelector: () => ({ name }), getBoundingClientRect: () => ({ left: x - 4, width: 8, top: line.y + offset - 4, height: 8 }),
+      classList: { add: (value: string) => active.add(value), remove: (value: string) => active.delete(value) },
+    };
+  };
+  const points = [point(0, "average", 0), point(100, slope ? "average end" : "average", slope)];
   const classes = new Set<string>();
-  const averageTooltip = { name: "average" };
   const barTooltip = { name: "bar" };
   const enters: Array<() => void> = [];
   const segment = {
@@ -225,8 +256,8 @@ function hoverChart(bar: { top: number; bottom: number }, lineY: number, part = 
   };
   const chart: Record<string, any> = {
     classList: { add: (name: string) => classes.add(name), remove: (name: string) => classes.delete(name), contains: (name: string) => classes.has(name) },
-    querySelector: (selector: string) => selector === ".chart-average-line" ? line : averageTooltip,
-    querySelectorAll: () => [segment],
+    querySelector: () => points.find((item) => item.active.has("active")) ?? null,
+    querySelectorAll: (selector: string) => selector === ".chart-average-point" ? points : [segment],
     contains: (element: unknown) => element === chart || element === segment,
     closest: () => null,
   };
@@ -246,6 +277,7 @@ function hoverChart(bar: { top: number; bottom: number }, lineY: number, part = 
     update: () => runInNewContext("updateAverageLineTooltip(chart)", context),
     redraw: () => { context.activeChartTooltip = null; runInNewContext("bindChartTooltips(chart)", context); },
     average: () => classes.has("average-hover"),
+    activePoints: () => points.map((item) => item.active.has("active")),
     active: () => context.activeChartTooltip?.tooltip.name ?? null,
   };
 }
@@ -265,6 +297,19 @@ test("the average line's tooltip opens on the line and gives way to the bar's of
   assert.equal(chart.average(), true);
   chart.leave();
   assert.deepEqual([chart.average(), chart.active()], [false, null]);
+});
+
+test("a sloping average line answers at its own height and opens its nearest point", () => {
+  const chart = hoverChart({ top: 90, bottom: 100 }, 20, undefined, 40);
+  chart.move(25, 30);
+  assert.deepEqual([chart.active(), chart.activePoints()], ["average", [true, false]]);
+  chart.move(75, 50);
+  assert.deepEqual([chart.active(), chart.activePoints()], ["average end", [false, true]]);
+  chart.move(75, 30);
+  assert.deepEqual([chart.average(), chart.activePoints()], [false, [false, false]]);
+  // Beside the line's end.
+  chart.move(107, 60);
+  assert.equal(chart.average(), false);
 });
 
 test("only a mouse opens the average line's tooltip", () => {

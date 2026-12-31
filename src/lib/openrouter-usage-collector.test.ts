@@ -55,7 +55,7 @@ test("a failed or inconsistent refresh preserves the last successful snapshot, w
     f.behaviour.fail.clear();
     f.behaviour.rows.set("id-of-secret-one", []);
     assert.equal((await f.collector.refresh(DATE, "UTC")).error, null);
-    assert.deepEqual((await f.collector.read([DATE], "UTC")).entries, [{ label: "Home", records: [], complete: true, lastDateComplete: true }]);
+    assert.deepEqual((await f.collector.read([DATE], "UTC")).entries, [{ label: "Home", records: [], complete: true, completeSinceStart: true, lastDateComplete: true }]);
   } finally { await f.cleanup(); }
 });
 
@@ -224,6 +224,9 @@ test("OpenRouter entry completeness tracks fetched snapshots, empty zeros, corru
     assert.equal(partial.error, null);
     assert.equal(partial.entries[0].complete, false);
     assert.equal(partial.entries[0].lastDateComplete, true);
+    // The missing days all come before the first snapshot; a missing day after it is a gap.
+    assert.equal(partial.entries[0].completeSinceStart, true);
+    assert.equal((await f.collector.read([...dates, "2026-11-08"], "UTC")).entries[0].completeSinceStart, false);
 
     // Mark the second key inactive; remaining active key needs all seven days, including empty-record zeros.
     f.env.OPENROUTER_INACTIVE_KEYS = "2";
@@ -238,6 +241,37 @@ test("OpenRouter entry completeness tracks fetched snapshots, empty zeros, corru
     assert.equal(missingOne.error, null);
     assert.equal(missingOne.entries[0].complete, false);
     assert.equal(missingOne.entries[0].lastDateComplete, false);
+  } finally { await f.cleanup(); }
+});
+
+test("a snapshot that a backfill writes during a read moves the start of the history back", async () => {
+  const f = await fixture({ OPENROUTER_KEY_1: "one", OPENROUTER_KEY_1_LABEL: "Home" });
+  try {
+    await f.collector.refresh("2026-11-09", "UTC");
+    const firstDate = f.store.firstDate.bind(f.store);
+    f.store.firstDate = async (hash, timezone) => {
+      const first = await firstDate(hash, timezone);
+      await f.store.write(hash, "2026-11-07", timezone, []);
+      return first;
+    };
+    const [entry] = (await f.collector.read(["2026-11-06", "2026-11-07", "2026-11-08", "2026-11-09"], "UTC")).entries;
+    assert.equal(entry.completeSinceStart, false);
+  } finally { await f.cleanup(); }
+});
+
+test("a history that cannot be listed leaves its start unknown, so a missing day counts as a gap", async () => {
+  const f = await fixture({ OPENROUTER_KEY_1: "one", OPENROUTER_KEY_1_LABEL: "Home" });
+  try {
+    await f.collector.refresh("2026-11-01", "UTC");
+    await f.collector.refresh("2026-11-04", "UTC");
+    f.store.firstDate = async () => { throw new Error("EACCES"); };
+    const gap = await f.collector.read(["2026-11-02", "2026-11-03", "2026-11-04"], "UTC");
+    assert.equal(gap.entries[0].completeSinceStart, false);
+    assert.equal(gap.error, "OpenRouter usage data could not be fully read");
+    // With no day missing, the start does not matter.
+    const whole = await f.collector.read(["2026-11-04"], "UTC");
+    assert.equal(whole.entries[0].completeSinceStart, true);
+    assert.equal(whole.error, null);
   } finally { await f.cleanup(); }
 });
 

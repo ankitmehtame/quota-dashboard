@@ -141,8 +141,9 @@ for (const representation of ["day", "week", "month"]) {
     };
     runInNewContext(`${presentation}\n${formatting}\n${dates}\n${rendering}\nrenderUsage(usage);`, context);
     assert.equal(get("#usage-total").textContent, "$1.75+");
-    assert.equal(get("#usage-average").hidden, false);
-    assert.equal(get("#usage-average-value").textContent, "$0.88+");
+    // Two days are less than a week or a month, so only the daily view has an average.
+    assert.equal(get("#usage-average").hidden, representation !== "day");
+    if (representation === "day") assert.equal(get("#usage-average-value").textContent, "$0.88+");
     assert.equal(get("#today-total").textContent, "$0.00+");
     assert.equal(get("#pricing-status").hidden, false);
     assert.match(get("#pricing-status").textContent, /reported costs only/);
@@ -150,7 +151,7 @@ for (const representation of ["day", "week", "month"]) {
     assert.match(get("#models-list").innerHTML, /free.*\$0\.00/);
     assert.match(get("#usage-chart").innerHTML, /aria-label="[^"]*\+, Pricing unavailable/);
     assert.match(get("#usage-chart").innerHTML, representation === "day" ? /\$0\.00\+.*Pricing unavailable/ : /\$1\.75\+.*Pricing unavailable/);
-    if (representation === "day") assert.match(get("#usage-chart").innerHTML, /class="chart-average-line" style="--average-y:43\.75%"/);
+    if (representation === "day") assert.match(get("#usage-chart").innerHTML, /class="chart-average-point" style="left:75%;bottom:43\.75%"/);
     else assert.doesNotMatch(get("#usage-chart").innerHTML, /chart-average-line/);
     runInNewContext(`openUsageDetails(usageBuckets(filterUsageByHosts(usage, new Set(["priced", "unpriced"])), "${representation}").at(-1), "${representation}");`, context);
     assert.match(get("#day-details-summary").innerHTML, representation === "day" ? /\$0\.00\+/ : /\$1\.75\+/);
@@ -161,13 +162,13 @@ for (const representation of ["day", "week", "month"]) {
     runInNewContext("renderUsage(usage);", context);
     assert.equal(get("#pricing-status").hidden, true);
     assert.equal(get("#usage-total").textContent, "$1.75");
-    assert.equal(get("#usage-average-value").textContent, "$0.88");
+    if (representation === "day") assert.equal(get("#usage-average-value").textContent, "$0.88");
     assert.equal(get("#today-total").textContent, "$0.00");
     assert.doesNotMatch(get("#models-list").innerHTML, /Pricing unavailable/);
     state.hostSelections.set("priced", false);
     runInNewContext("renderUsage(usage);", context);
     assert.equal(get("#usage-total").textContent, "$0.00");
-    assert.equal(get("#usage-average-value").textContent, "$0.00");
+    if (representation === "day") assert.equal(get("#usage-average-value").textContent, "$0.00");
     assert.doesNotMatch(get("#usage-chart").innerHTML, /chart-average-line/);
     assert.equal(get("#pricing-status").hidden, true);
   });
@@ -194,6 +195,23 @@ test("usage details list providers by shown spend, highest first, with token cou
   // 0.1 + 0.2 sums just above 0.3, but both show $0.30, so tokens decide.
   // 0.145 shows as $0.15, so it sorts above $0.14 despite fewer tokens.
   assert.deepEqual(totals, ["$6.00 · 20 tokens", "$1.00 · 50 tokens", "$1.00 · 10 tokens", "$1.00 · 5 tokens", "$0.30 · 9 tokens", "$0.30 · 2 tokens", "$0.15 · 5 tokens", "$0.14 · 10 tokens"]);
+});
+
+test("the average is per day, week or month, counting partial periods by their share", () => {
+  const calendar = app.slice(app.indexOf("function calendarDate("), app.indexOf("function isOpenRouterUsageSource("));
+  const periods = (from: string, to: string, representation: string) => runInNewContext(`${calendar}\nusageRangePeriodCount(from, to, representation)`, { from, to, representation }) as number;
+  assert.equal(periods("2026-01-01", "2026-12-31", "month"), 12);
+  assert.equal(periods("2026-01-01", "2026-12-31", "day"), 365);
+  assert.equal(periods("2026-10-01", "2026-10-31", "month"), 1);
+  assert.equal(periods("2026-10-03", "2026-10-09", "week"), 1);
+  assert.equal(periods("2028-01-01", "2028-02-29", "month"), 2);
+  assert.ok(Math.abs(periods("2026-01-01", "2026-02-14", "month") - 1.5) < 1e-9);
+  assert.equal(periods("2026-10-09", "2026-10-03", "month"), 0);
+  // Exact, or $3.28 over it would round to $1.02 instead of $1.03.
+  assert.equal(periods("2027-01-01", "2027-04-06", "month"), 3.2);
+  // The last point takes the header's average, whatever its own sum would round to.
+  const points = runInNewContext(`${calendar}\nusageRunningAverages(from, buckets, "day", .025)`, { from: "2026-10-01", buckets: [{ to: "2026-10-01", costUsd: .039 }, { to: "2026-10-02", costUsd: .011 }] }) as Array<{ amount: number; soFar: boolean }>;
+  assert.deepEqual(points.map(({ amount, soFar }) => [amount, soFar]), [[.039, false], [.025, false]]);
 });
 
 test("daily average hides for single-day calendar presets and unknown multi-day totals", () => {
@@ -373,6 +391,15 @@ test("OpenRouter-only ranges keep daily average and chart line when ccusage snap
     }
   }
 
+  // Missing dates from before OpenRouter's stored history starts do not hide the average.
+  const sinceStart = render({
+    ...partialOpenRouterBase, sources: [{ provider: openRouterId, complete: false, completeSinceStart: true, snapshotCoverage: false }],
+    hosts: [{ hostId: "local", status: "ok", usable: true, complete: true }],
+  });
+  assert.equal(sinceStart("#usage-average").hidden, false);
+  assert.equal(sinceStart("#usage-average-value").textContent, "$6.00");
+  assert.match(sinceStart("#usage-chart").innerHTML, /chart-average-line/);
+
   // Mixed selection with healthy ccusage host still hides average when OpenRouter is partial, and toggling OpenRouter off restores Codex.
   const mixedPartialOpenRouter = {
     records: [...sevenDayRecords("codex", 1), ...sevenDayRecords(openRouterId, 21).slice(5)],
@@ -422,6 +449,17 @@ test("OpenRouter-only ranges keep daily average and chart line when ccusage snap
   assert.equal(coveredZero("#today-total").textContent, "$0.00");
   assert.equal(coveredZero("#today-caption").textContent, "Today so far");
   assert.doesNotMatch(coveredZero("#usage-chart").innerHTML, /chart-average-line/);
+
+  // Missing dates from before the stored history starts leave a zero known too.
+  const zeroSinceStart = render({
+    records: [], from: "2026-10-03", to: "2026-10-09", providers: [openRouterId],
+    sources: [{ provider: openRouterId, complete: false, completeSinceStart: true, lastDateComplete: true, snapshotCoverage: false }],
+    sourceLabels: { [openRouterId]: "Home" },
+    hosts: [{ hostId: "local", status: "ok", usable: true, complete: false, missingDates: ["2026-10-03"] }],
+  });
+  assert.equal(zeroSinceStart("#usage-total").textContent, "$0.00");
+  assert.equal(zeroSinceStart("#usage-average-value").textContent, "$0.00");
+  assert.equal(zeroSinceStart("#usage-average").hidden, false);
 
   const coveredZeroNoUsableHost = render({
     records: [],

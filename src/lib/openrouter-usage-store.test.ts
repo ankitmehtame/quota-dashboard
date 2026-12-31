@@ -40,6 +40,10 @@ test("reports retained history per timezone, rejects corrupt snapshots and leave
     const [timezoneDirectory] = await readdir(join(root, "data", key));
     assert.deepEqual((await readdir(join(root, "data", key, timezoneDirectory))).sort(), ["2026-11-12.json"]);
     const path = join(root, "data", key, timezoneDirectory, "2026-11-12.json");
+    // Only date snapshots count as history.
+    await writeFile(join(root, "data", key, timezoneDirectory, "0-notes.json"), "{}");
+    assert.equal(await store.firstDate(key, "UTC"), "2026-11-12");
+    assert.equal(await store.firstDate(key, "Asia/Singapore"), null);
     assert.equal((await stat(path)).mode & 0o777, 0o600);
     assert.doesNotMatch(await readFile(path, "utf8"), new RegExp(key));
     await writeFile(path, "{not json");

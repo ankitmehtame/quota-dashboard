@@ -11,7 +11,7 @@ const escape = between("const escapeHtml =", "const usageSourceNames =");
 const presentation = between("const usageSourceNames =", "const HOT_USAGE_POLL_INTERVAL_MS");
 const shift = app.slice(app.indexOf("function shiftDate("), app.indexOf("\n}", app.indexOf("function shiftDate(")) + 2);
 const helpers = between("function recordTokens(", "function emptyUsageDay(");
-const dates = between("function calendarDate(", "function formatTokens(");
+const dates = between("function localApiDate(", "function formatTokens(");
 const buckets = between("function emptyUsageDay(", "function usageBucketLabel(");
 const pricing = between("function spend(", "function modelSpend(");
 const coverage = between("function isOpenRouterUsageSource(", "function compactUsageDateRange(");
