@@ -3,7 +3,8 @@ import { resolveOpenRouterKeys, resolveOpenRouterUsageSelection, type KeyConfig 
 import { OpenRouterUsageStore } from "./openrouter-usage-store.js";
 import type { UsageRecord } from "./usage.js";
 
-/** `completeSinceStart` ignores the dates before a key's first snapshot, when nothing was collected for it yet. */
+/** `completeSinceStart` ignores the dates before a key's first snapshot. They stay missing for long: the backfill of
+ * the rolling window, over a year by default, goes back one date a day. */
 export type OpenRouterUsageEntry = { label: string; records: UsageRecord[]; complete: boolean; completeSinceStart: boolean; lastDateComplete: boolean };
 export type OpenRouterRefreshResult = { attempted: number; succeeded: number; failed: number; error: string | null };
 export type OpenRouterReadResult = { entries: OpenRouterUsageEntry[]; error: string | null };
@@ -117,9 +118,8 @@ export class OpenRouterUsageCollector {
   /**
    * Relabel stored per-key records at read time and group them by exact current label,
    * including selected inactive keys. A corrupt snapshot is skipped and reported.
-   * Missing dates from `backfillFrom` on are still to be fetched, so they are gaps even before a key's first snapshot.
    */
-  async read(dates: string[], timezone: string, backfillFrom?: string): Promise<OpenRouterReadResult> {
+  async read(dates: string[], timezone: string): Promise<OpenRouterReadResult> {
     let selection: Selection;
     try { selection = await this.selection(); }
     catch (error) {
@@ -164,8 +164,7 @@ export class OpenRouterUsageCollector {
         lastDateComplete = dateComplete;
       }
       const start = firstDate;
-      const completeSinceStart = !failedAny && missing.every((date) => start !== null && date < start
-        && !(selection.managed && backfillFrom !== undefined && date >= backfillFrom));
+      const completeSinceStart = !failedAny && missing.every((date) => start !== null && date < start);
       const retained = records.length > 0 || (selection.managed && active) || firstDate !== null;
       if (retained) {
         const current = groups.get(entry.label);

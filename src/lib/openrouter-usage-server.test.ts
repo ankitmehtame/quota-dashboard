@@ -427,12 +427,13 @@ test("a successful hot refresh clears a cold failure for the same hot date", { t
 
 test("usage sources say whether OpenRouter usage is complete since its history starts", { timeout: 25_000 }, async () => {
   const key = keyIdOf("TEST_KEY");
-  const h = await harness({ USAGE_TIMEZONE: "UTC", CCUSAGE_DAYS: "3", OPENROUTER_KEY_1: "TEST_KEY", OPENROUTER_KEY_1_LABEL: "Test" }, ["codex"]);
+  const h = await harness({ USAGE_TIMEZONE: "UTC", OPENROUTER_KEY_1: "TEST_KEY", OPENROUTER_KEY_1_LABEL: "Test" }, ["codex"]);
   const sourceOf = async (days: number, openRouter = true) => (await h.api(`usage?days=${days}`) as UsageBody).usage.sources?.find((source) => source.provider.startsWith("openrouter-") === openRouter);
   try {
     await h.start;
-    // Startup fills the three days of the rolling window, where the history then starts.
-    await h.waitFor(async () => (await sourceOf(3))?.complete === true, "covered rolling window");
+    // Startup fetches today, yesterday and the day before, where the history then starts. The rolling window keeps its
+    // default length, over a year, so the earlier days are still to be backfilled.
+    await h.waitFor(async () => (await sourceOf(3))?.complete === true, "startup days");
     const longer = await sourceOf(10);
     assert.deepEqual([longer?.complete, longer?.completeSinceStart], [false, true]);
     const codex = await sourceOf(10, false);
