@@ -37,7 +37,7 @@ export class OpenRouterUsageStore {
     if (!/^[a-f0-9]{64}$/.test(hash)) throw new Error("Invalid OpenRouter snapshot identifier");
     try {
       const names = await readdir(join(this.root, hash, createHash("sha256").update(timezone).digest("hex")));
-      return names.filter((name) => name.endsWith(".json")).sort()[0]?.slice(0, -".json".length) ?? null;
+      return names.filter((name) => /^\d{4}-\d{2}-\d{2}\.json$/.test(name)).sort()[0]?.slice(0, -".json".length) ?? null;
     } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
   }
 

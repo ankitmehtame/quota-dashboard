@@ -228,6 +228,10 @@ test("OpenRouter entry completeness tracks fetched snapshots, empty zeros, corru
     assert.equal(partial.entries[0].completeSinceStart, true);
     assert.equal((await f.collector.read([...dates, "2026-11-08"], "UTC")).entries[0].completeSinceStart, false);
 
+    // Missing days that the server is still to backfill are gaps, even before the first snapshot.
+    assert.equal((await f.collector.read(dates, "UTC", dates[3])).entries[0].completeSinceStart, false);
+    assert.equal((await f.collector.read(dates, "UTC", dates[5])).entries[0].completeSinceStart, true);
+
     // Mark the second key inactive; remaining active key needs all seven days, including empty-record zeros.
     f.env.OPENROUTER_INACTIVE_KEYS = "2";
     f.behaviour.rows.set("id-of-one", []);
@@ -241,6 +245,21 @@ test("OpenRouter entry completeness tracks fetched snapshots, empty zeros, corru
     assert.equal(missingOne.error, null);
     assert.equal(missingOne.entries[0].complete, false);
     assert.equal(missingOne.entries[0].lastDateComplete, false);
+  } finally { await f.cleanup(); }
+});
+
+test("a snapshot that a backfill writes during a read moves the start of the history back", async () => {
+  const f = await fixture({ OPENROUTER_KEY_1: "one", OPENROUTER_KEY_1_LABEL: "Home" });
+  try {
+    await f.collector.refresh("2026-11-09", "UTC");
+    const firstDate = f.store.firstDate.bind(f.store);
+    f.store.firstDate = async (hash, timezone) => {
+      const first = await firstDate(hash, timezone);
+      await f.store.write(hash, "2026-11-07", timezone, []);
+      return first;
+    };
+    const [entry] = (await f.collector.read(["2026-11-06", "2026-11-07", "2026-11-08", "2026-11-09"], "UTC")).entries;
+    assert.equal(entry.completeSinceStart, false);
   } finally { await f.cleanup(); }
 });
 

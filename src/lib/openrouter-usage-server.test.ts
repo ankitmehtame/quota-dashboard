@@ -14,7 +14,7 @@ import type { UsageRecord } from "./usage.js";
 const keyIdOf = (secret: string) => createHash("sha256").update(secret).digest("hex");
 type Call = { path: string; authorization: string; body: any };
 type UsageBody = { usageSources?: Record<string, { enabled: boolean }>; usageSourceLabels?: Record<string, string>;
-  timezone: string; usage: { status: string; error: string | null; records: Array<UsageRecord & { hostId?: string }>; sources?: Array<{ provider: string; complete?: boolean; lastDateComplete?: boolean; snapshotCoverage?: boolean; error?: string | null }>; sourceLabels: Record<string, string>; byProvider: Array<{ provider: string; costUsd: number }> } };
+  timezone: string; usage: { status: string; error: string | null; records: Array<UsageRecord & { hostId?: string }>; sources?: Array<{ provider: string; complete?: boolean; completeSinceStart?: boolean; lastDateComplete?: boolean; snapshotCoverage?: boolean; error?: string | null }>; sourceLabels: Record<string, string>; byProvider: Array<{ provider: string; costUsd: number }> } };
 
 async function freePort(): Promise<number> {
   const socket = createServer();
@@ -422,6 +422,38 @@ test("a successful hot refresh clears a cold failure for the same hot date", { t
     await h.setRows({});
     await h.api("usage/refresh", "POST");
     await h.waitFor(async () => !/OpenRouter/.test((await h.api("usage?days=3") as UsageBody).usage.error ?? ""), "hot recovery of today");
+  } finally { await h.cleanup(); }
+});
+
+test("usage sources say whether OpenRouter usage is complete since its history starts", { timeout: 25_000 }, async () => {
+  const key = keyIdOf("TEST_KEY");
+  const h = await harness({ USAGE_TIMEZONE: "UTC", CCUSAGE_DAYS: "3", OPENROUTER_KEY_1: "TEST_KEY", OPENROUTER_KEY_1_LABEL: "Test" }, ["codex"]);
+  const sourceOf = async (days: number, openRouter = true) => (await h.api(`usage?days=${days}`) as UsageBody).usage.sources?.find((source) => source.provider.startsWith("openrouter-") === openRouter);
+  try {
+    await h.start;
+    // Startup fills the three days of the rolling window, where the history then starts.
+    await h.waitFor(async () => (await sourceOf(3))?.complete === true, "covered rolling window");
+    const longer = await sourceOf(10);
+    assert.deepEqual([longer?.complete, longer?.completeSinceStart], [false, true]);
+    const codex = await sourceOf(10, false);
+    assert.equal(codex?.provider, "codex");
+    assert.equal("completeSinceStart" in codex!, false);
+
+    await h.setRows({ [key]: { status: 500 } });
+    await h.api("usage/refresh", "POST");
+    await h.waitFor(async () => /could not be refreshed/.test((await h.api("usage?days=10") as UsageBody).usage.error ?? ""), "failed refresh");
+    assert.equal((await sourceOf(10))?.completeSinceStart, false);
+    await h.setRows({});
+    // The error shows once one date has failed. A request that comes while the other still runs starts no new refresh.
+    await h.waitFor(async () => {
+      await h.api("usage/refresh", "POST");
+      return (await sourceOf(10))?.completeSinceStart === true;
+    }, "recovered refresh");
+
+    // Another day a week back starts the history there, and leaves a gap after it.
+    const older = localDate(7, "UTC");
+    await h.api("usage/cold", "POST", { from: older, to: older });
+    await h.waitFor(async () => (await sourceOf(10))?.completeSinceStart === false, "gap after the start");
   } finally { await h.cleanup(); }
 });
 

@@ -193,10 +193,10 @@ test("average line spans calendar days and stays hidden for charts of one period
   assert.doesNotMatch(renderChart([{ date: "2026-10-01", costs: [10] }, { date: "2026-10-04", costs: [2] }], "month"), /chart-average-line/);
   // $84 over 14 days is $42 a week, and over exactly two months also $42 a month.
   const weekly = renderChart([{ date: "2026-10-05", costs: [34] }, { date: "2026-10-18", costs: [50] }], "week");
-  // The stubbed first bucket holds one day, less than a whole week, so its point is the spend so far.
-  assert.deepEqual(averagePoints(weekly).map(({ y, amount, label }) => [y, amount, label]), [[68, "$34.00/week", "Weekly average"], [84, "$42.00/week", "Weekly average"]]);
+  // The stubbed first bucket holds one day, less than a whole week, so its point is the spend so far, not a rate.
+  assert.deepEqual(averagePoints(weekly).map(({ y, amount, label }) => [y, amount, label]), [[68, "$34.00", "Spend so far"], [84, "$42.00/week", "Weekly average"]]);
   const monthly = renderChart([{ date: "2026-10-01", costs: [34] }, { date: "2026-11-30", costs: [50] }], "month");
-  assert.deepEqual(averagePoints(monthly).map(({ y, amount, label }) => [y, amount, label]), [[68, "$34.00/month", "Monthly average"], [84, "$42.00/month", "Monthly average"]]);
+  assert.deepEqual(averagePoints(monthly).map(({ y, amount, label }) => [y, amount, label]), [[68, "$34.00", "Spend so far"], [84, "$42.00/month", "Monthly average"]]);
   // One day of October, all of November and one day of December: the scale grows to hold a line above every bar.
   const page: { scale?: string } = {};
   const above = renderChart([{ date: "2026-10-31", costs: [10] }, { date: "2026-12-01", costs: [10] }], "month", undefined, [], page);
@@ -207,6 +207,10 @@ test("average line spans calendar days and stays hidden for charts of one period
   assert.doesNotMatch(renderChart([{ date: "2026-10-01", costs: [10] }, { date: "2026-10-04", costs: [2] }], "day", ["codex"], [{ hostId: "local", status: "ok", usable: true, complete: false }]), /chart-average-line/);
 
   const styles = readFileSync(new URL("../public/styles.css", import.meta.url), "utf8");
+  // Half the column gap on each side centers the points on the bars, and the overlay stays inside the chart, which
+  // would otherwise scroll sideways.
+  assert.match(styles, /^\.chart \{[^}]*gap: 5px;[^}]*padding: 0 2\.5px;/m);
+  assert.match(styles, /\.chart-average \{ position: absolute; inset: 0;/);
   assert.match(styles, /\.chart-average \{[^}]*pointer-events:\s*none;[^}]*z-index:\s*2/);
   assert.match(styles, /\.chart-average-line polyline \{[^}]*stroke: var\(--text\);[^}]*stroke-dasharray:[^}]*vector-effect: non-scaling-stroke/);
   assert.match(styles, /\.chart-average-outline \{[^}]*stroke: var\(--bg\)/);

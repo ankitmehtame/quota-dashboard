@@ -117,8 +117,9 @@ export class OpenRouterUsageCollector {
   /**
    * Relabel stored per-key records at read time and group them by exact current label,
    * including selected inactive keys. A corrupt snapshot is skipped and reported.
+   * Missing dates from `backfillFrom` on are still to be fetched, so they are gaps even before a key's first snapshot.
    */
-  async read(dates: string[], timezone: string): Promise<OpenRouterReadResult> {
+  async read(dates: string[], timezone: string, backfillFrom?: string): Promise<OpenRouterReadResult> {
     let selection: Selection;
     try { selection = await this.selection(); }
     catch (error) {
@@ -134,30 +135,37 @@ export class OpenRouterUsageCollector {
       const hash = openRouterKeyHash(entry.key!);
       const active = selection.active.includes(entry);
       const records: UsageRecord[] = [];
-      const firstDate = await this.store.firstDate(hash, timezone).catch(() => null);
+      let firstDate = await this.store.firstDate(hash, timezone).catch(() => null);
+      const missing: string[] = [];
       let complete = true;
-      let completeSinceStart = true;
+      let failedAny = false;
       let lastDateComplete = true;
       for (const date of dates) {
         let dateComplete = true;
-        let beforeStart = false;
         const failed = this.refreshFailures.get(`${timezone}:${date}`);
         if (failed === null || (active && failed?.has(hash))) dateComplete = false;
         try {
           const snapshot = await this.store.read(hash, date, timezone);
-          if (snapshot) records.push(...snapshot.records);
-          else if (active) {
-            beforeStart = dateComplete && firstDate !== null && date < firstDate;
+          failedAny ||= !dateComplete;
+          if (snapshot) {
+            records.push(...snapshot.records);
+            // A backfill can write an earlier snapshot while this reads.
+            if (firstDate === null || date < firstDate) firstDate = date;
+          } else if (active) {
+            missing.push(date);
             dateComplete = false;
           }
         } catch {
           dateComplete = false;
+          failedAny = true;
           error = "OpenRouter usage data could not be fully read";
         }
         complete &&= dateComplete;
-        completeSinceStart &&= dateComplete || beforeStart;
         lastDateComplete = dateComplete;
       }
+      const start = firstDate;
+      const completeSinceStart = !failedAny && missing.every((date) => start !== null && date < start
+        && !(selection.managed && backfillFrom !== undefined && date >= backfillFrom));
       const retained = records.length > 0 || (selection.managed && active) || firstDate !== null;
       if (retained) {
         const current = groups.get(entry.label);

@@ -207,6 +207,11 @@ test("the average is per day, week or month, counting partial periods by their s
   assert.equal(periods("2028-01-01", "2028-02-29", "month"), 2);
   assert.ok(Math.abs(periods("2026-01-01", "2026-02-14", "month") - 1.5) < 1e-9);
   assert.equal(periods("2026-10-09", "2026-10-03", "month"), 0);
+  // Exact, or $3.28 over it would round to $1.02 instead of $1.03.
+  assert.equal(periods("2027-01-01", "2027-04-06", "month"), 3.2);
+  // The last point takes the header's average, whatever its own sum would round to.
+  const points = runInNewContext(`${calendar}\nusageRunningAverages(from, buckets, "day", .025)`, { from: "2026-10-01", buckets: [{ to: "2026-10-01", costUsd: .039 }, { to: "2026-10-02", costUsd: .011 }] }) as Array<{ amount: number; soFar: boolean }>;
+  assert.deepEqual(points.map(({ amount, soFar }) => [amount, soFar]), [[.039, false], [.025, false]]);
 });
 
 test("daily average hides for single-day calendar presets and unknown multi-day totals", () => {
@@ -444,6 +449,17 @@ test("OpenRouter-only ranges keep daily average and chart line when ccusage snap
   assert.equal(coveredZero("#today-total").textContent, "$0.00");
   assert.equal(coveredZero("#today-caption").textContent, "Today so far");
   assert.doesNotMatch(coveredZero("#usage-chart").innerHTML, /chart-average-line/);
+
+  // Missing dates from before the stored history starts leave a zero known too.
+  const zeroSinceStart = render({
+    records: [], from: "2026-10-03", to: "2026-10-09", providers: [openRouterId],
+    sources: [{ provider: openRouterId, complete: false, completeSinceStart: true, lastDateComplete: true, snapshotCoverage: false }],
+    sourceLabels: { [openRouterId]: "Home" },
+    hosts: [{ hostId: "local", status: "ok", usable: true, complete: false, missingDates: ["2026-10-03"] }],
+  });
+  assert.equal(zeroSinceStart("#usage-total").textContent, "$0.00");
+  assert.equal(zeroSinceStart("#usage-average-value").textContent, "$0.00");
+  assert.equal(zeroSinceStart("#usage-average").hidden, false);
 
   const coveredZeroNoUsableHost = render({
     records: [],

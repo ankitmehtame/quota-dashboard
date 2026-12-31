@@ -840,7 +840,8 @@ async function buildUsage(url: URL, config: AppConfig) {
   let openRouterReadFailed = false;
   let openRouterUsageError: string | null = openRouterRefreshErrors.hot ?? [...openRouterRefreshErrors.cold].find(([date]) => date >= range.from && date <= range.to)?.[1] ?? null;
   try {
-    const { entries, error } = await openRouterUsageCollector.read(dateList(range.from, range.to), usageTimezone);
+    const { entries, error } = await openRouterUsageCollector.read(dateList(range.from, range.to), usageTimezone,
+      rollingDateRange(usageTimezone, new Date(), localRollingDays).from);
     sourceLabels = Object.fromEntries(entries.map((entry) => [openRouterSourceId(entry.label), entry.label]));
     openRouterUsageError ??= error;
     const openRouterGlobalFailure = openRouterGlobalRefreshFailed || [...openRouterGlobalColdFailedDates].some((date) => date >= range.from && date <= range.to);

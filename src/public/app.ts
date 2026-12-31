@@ -832,13 +832,12 @@ function usageRangePeriodCount(from: string | undefined, to: string | undefined,
   const days = usageRangeDayCount(from, to);
   if (representation === "day" || !days) return days;
   if (representation === "week") return days / 7;
-  const monthsUntil = (date: Date): number => {
-    const [year, month] = [date.getUTCFullYear(), date.getUTCMonth()];
-    return year * 12 + month + (date.getUTCDate() - 1) / new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
-  };
+  const monthIndex = (date: Date): number => date.getUTCFullYear() * 12 + date.getUTCMonth();
+  const monthFraction = (date: Date): number => (date.getUTCDate() - 1) / new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0)).getUTCDate();
   const start = calendarDate(from)!;
   const end = new Date(start.getTime() + days * 86_400_000);
-  return monthsUntil(end) - monthsUntil(start);
+  // Whole months apart from the fractions: added to a large month number, a fraction loses digits that decide a cent.
+  return monthIndex(end) - monthIndex(start) + (monthFraction(end) - monthFraction(start));
 }
 
 /** The spend per day, week or month of the selected usage, or null when there is none to show: the range has to be
@@ -846,18 +845,20 @@ function usageRangePeriodCount(from: string | undefined, to: string | undefined,
 function usageAverage(usage: Usage, hosts: UsageHost[], selectedUsage: Usage, selectedHostIds: Set<string>, noHostsSelected: boolean, representation: ConcreteRepresentation): number | null {
   const periods = usageRangePeriodCount(usage.from, usage.to, representation);
   if (periods <= 1 || !Number.isFinite(selectedUsage.totalCostUsd)) return null;
-  if (!usageRangeCoverage(usage, hosts, selectedHostIds, noHostsSelected, "sinceStart").complete) return null;
+  if (!usageRangeCoverage(usage, hosts, selectedHostIds, noHostsSelected).complete) return null;
   return selectedUsage.totalCostUsd / periods;
 }
 
-/** The average from the start of the range up to the end of each bucket, so the last is the whole range's average.
- * Until the range covers one whole week or month, this is the spend so far: a day's spend projected to a full month
- * would tower over the chart. */
-function usageRunningAverages(from: string | undefined, buckets: UsageBucket[], representation: ConcreteRepresentation): number[] {
+/** The average from the start of the range up to the end of each bucket. The last is `average`, the whole range's, as
+ * summing in another order could round to another cent. Until the range covers one whole week or month, a point is the
+ * spend so far: a day's spend projected to a full month would tower over the chart. */
+function usageRunningAverages(from: string | undefined, buckets: UsageBucket[], representation: ConcreteRepresentation, average: number): Array<{ amount: number; soFar: boolean }> {
   let spent = 0;
-  return buckets.map((bucket) => {
+  return buckets.map((bucket, index) => {
     spent += bucket.costUsd;
-    return spent / Math.max(1, usageRangePeriodCount(from, bucket.to, representation));
+    const periods = usageRangePeriodCount(from, bucket.to, representation);
+    if (index === buckets.length - 1) return { amount: average, soFar: false };
+    return { amount: spent / Math.max(1, periods), soFar: periods < 1 };
   });
 }
 
@@ -869,9 +870,8 @@ function isOpenRouterUsageSource(provider: string, usage: Usage): boolean {
   return /^openrouter-[a-f0-9]{24}$/.test(provider) || Boolean(usage.sourceLabels && Object.hasOwn(usage.sourceLabels, provider));
 }
 
-// Source completeness covers the whole range, just usage.to ("lastDate"), or the range from where a source's stored
-// history starts ("sinceStart").
-function usageRangeCoverage(usage: Usage, hosts: UsageHost[], selectedHostIds: Set<string>, noHostsSelected: boolean, scope: "range" | "lastDate" | "sinceStart" = "range"): { complete: boolean; sourcesComplete: boolean; usesSnapshotCoverage: boolean } {
+// Source completeness covers the range from where each source's stored history starts or, with lastDateOnly, just usage.to.
+function usageRangeCoverage(usage: Usage, hosts: UsageHost[], selectedHostIds: Set<string>, noHostsSelected: boolean, lastDateOnly = false): { complete: boolean; sourcesComplete: boolean; usesSnapshotCoverage: boolean } {
   if (usage.providers?.length === 0 || noHostsSelected) return { complete: true, sourcesComplete: true, usesSnapshotCoverage: false };
   const selectedProviders = usage.providers;
   if (!selectedProviders) return { complete: !hosts.some((host) => selectedHostIds.has(host.hostId) && host.complete === false), sourcesComplete: true, usesSnapshotCoverage: true };
@@ -885,7 +885,7 @@ function usageRangeCoverage(usage: Usage, hosts: UsageHost[], selectedHostIds: S
     const source = sourceById.get(provider);
     const openRouter = isOpenRouterUsageSource(provider, usage);
     if (openRouter && localHostDeselected) continue;
-    const sourceComplete = (scope === "lastDate" ? source?.lastDateComplete : scope === "sinceStart" ? source?.completeSinceStart : undefined) ?? source?.complete;
+    const sourceComplete = (lastDateOnly ? source?.lastDateComplete : source?.completeSinceStart) ?? source?.complete;
     if (openRouter ? sourceComplete !== true : sourceComplete === false) return { complete: false, sourcesComplete: false, usesSnapshotCoverage };
     const needsSnapshots = source?.snapshotCoverage ?? (!openRouter && provider !== "cursor");
     if (needsSnapshots) usesSnapshotCoverage = true;
@@ -897,7 +897,7 @@ function usageRangeCoverage(usage: Usage, hosts: UsageHost[], selectedHostIds: S
 // Whether missing records establish zero usage. A healthy host vouches only for
 // the ccusage snapshots it publishes, not for an OpenRouter or Cursor source.
 function emptyUsageKnown(usage: Usage, hosts: UsageHost[], selectedHostIds: Set<string>, { lastDateOnly = false, everyHost = false } = {}): boolean {
-  const { sourcesComplete, usesSnapshotCoverage } = usageRangeCoverage(usage, hosts, selectedHostIds, false, lastDateOnly ? "lastDate" : "range");
+  const { sourcesComplete, usesSnapshotCoverage } = usageRangeCoverage(usage, hosts, selectedHostIds, false, lastDateOnly);
   if (!sourcesComplete) return false;
   if (!usesSnapshotCoverage) return true;
   const selectedHosts = hosts.filter((host) => selectedHostIds.has(host.hostId));
@@ -2596,7 +2596,7 @@ function todaySpend(
 ): PricingStatus & { amount: number; known: boolean; partial: boolean } {
   if (usage.providers?.length === 0) return { amount: 0, known: true, partial: false };
   const noHostsSelected = usableHosts.length > 0 && selectedHostIds.size === 0;
-  const coverage = usageRangeCoverage(usage, hosts, selectedHostIds, noHostsSelected, "lastDate");
+  const coverage = usageRangeCoverage(usage, hosts, selectedHostIds, noHostsSelected, true);
   const nonSnapshotComplete = !coverage.usesSnapshotCoverage && coverage.complete;
   // An explicit empty selection is a valid zero. No usable hosts means there
   // is no trustworthy source from which to infer a zero, unless the selected
@@ -2850,7 +2850,7 @@ function renderUsage(usage: Usage, scrollMode: "newest" | "preserve" = "preserve
   const buckets = hasUsage ? usageBuckets(selectedUsage, representation) : [];
   const providers = chartByFamily() ? chartGroups : [...new Set([...enabledSources, ...(enabledSources.size > 0 ? ["shared"] : [])])];
   const average = usageAverage(sourceUsage, hosts, selectedUsage, selectedHostIds, noHostsSelected, representation);
-  const runningAverages = average === null ? [] : usageRunningAverages(selectedUsage.from, buckets, representation);
+  const runningAverages = average === null ? [] : usageRunningAverages(selectedUsage.from, buckets, representation, average);
   const todayOnly = selectedUsage.from === selectedUsage.to;
   // A single day draws one bar for each source; longer ranges stack the sources into one bar for each bucket.
   const barCosts = buckets.flatMap((bucket) => {
@@ -2859,7 +2859,7 @@ function renderUsage(usage: Usage, scrollMode: "newest" | "preserve" = "preserve
     return sourceCosts.length ? sourceCosts : [bucket.costUsd];
   });
   // The average can top every bar when most of the spend is in partial weeks or months.
-  const axis = usageAxis(Math.max(...barCosts, ...runningAverages, 0));
+  const axis = usageAxis(Math.max(...barCosts, ...runningAverages.map((point) => point.amount), 0));
   const max = axis.max;
   $("#chart-scale").innerHTML = axis.labels.map((label) => `<span>${label}</span>`).join("");
   const dateTicks = [...new Set([0, Math.floor((buckets.length - 1) / 2), buckets.length - 1])].filter((index) => index >= 0 && index < buckets.length);
@@ -2873,10 +2873,10 @@ function renderUsage(usage: Usage, scrollMode: "newest" | "preserve" = "preserve
     return `<span class="chart-tooltip"><strong>${spend(bucket.costUsd, bucket.missingPricing)} total · ${formatTokens(bucket.totalTokens)} tokens</strong><span>${escapeHtml(usageBucketLabel(bucket, representation))}</span><div class="tooltip-separator"></div>${harnesses}${more}</span>`;
   };
   const renderSegment = (bucket: UsageBucket, segment: PricingStatus & { provider: string; costUsd: number; totalTokens: number }, segments: Array<PricingStatus & { provider: string; costUsd: number; totalTokens: number }>, height: number) => { const below = segments[segments.indexOf(segment) - 1]; return `<div class="chart-segment${below && toolColorValue(below.provider) === toolColorValue(segment.provider) ? " same-color" : ""}" data-tool="${escapeHtml(toolId(segment.provider))}" style="--tool-color:${toolColorValue(segment.provider)};flex:${height} 1 0%">${usageTooltip(bucket, segment.provider, segments)}</div>`; };
-  const averagePoints = max > 0 ? runningAverages.map((amount, index) => ({ amount, x: ((index + .5) / buckets.length) * 100, y: Math.min(100, Math.max(0, (amount / max) * 100)) })) : [];
+  const averagePoints = max > 0 ? runningAverages.map(({ amount, soFar }, index) => ({ amount, soFar, x: ((index + .5) / buckets.length) * 100, y: Math.min(100, Math.max(0, (amount / max) * 100)) })) : [];
   const averagePath = averagePoints.map((point) => `${point.x},${100 - point.y}`).join(" ");
   const averageLine = averagePoints.length > 1
-    ? `<div class="chart-average" aria-hidden="true"><svg class="chart-average-line" viewBox="0 0 100 100" preserveAspectRatio="none"><polyline class="chart-average-outline" points="${averagePath}"/><polyline points="${averagePath}"/></svg>${averagePoints.map((point, index) => `<span class="chart-average-point" style="left:${point.x}%;bottom:${point.y}%"><span class="chart-tooltip"><strong>${spend(point.amount, buckets.slice(0, index + 1).some((bucket) => bucket.missingPricing))}/${representation}</strong><span>${usageAverageLabel(representation)}</span><span>${escapeHtml(compactUsageDateRange(selectedUsage.from, buckets[index].to))}</span></span></span>`).join("")}</div>`
+    ? `<div class="chart-average" aria-hidden="true"><svg class="chart-average-line" viewBox="0 0 100 100" preserveAspectRatio="none"><polyline class="chart-average-outline" points="${averagePath}"/><polyline points="${averagePath}"/></svg>${averagePoints.map((point, index) => `<span class="chart-average-point" style="left:${point.x}%;bottom:${point.y}%"><span class="chart-tooltip"><strong>${spend(point.amount, buckets.slice(0, index + 1).some((bucket) => bucket.missingPricing))}${point.soFar ? "" : `/${representation}`}</strong><span>${point.soFar ? "Spend so far" : usageAverageLabel(representation)}</span><span>${escapeHtml(compactUsageDateRange(selectedUsage.from, buckets[index].to))}</span></span></span>`).join("")}</div>`
     : "";
   const chartScroll = document.querySelector<HTMLElement>(".chart-scroll");
   chart.innerHTML = buckets.length ? buckets.map((bucket, bucketIndex) => {

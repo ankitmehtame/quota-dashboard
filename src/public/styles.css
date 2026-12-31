@@ -88,7 +88,7 @@ h1, h2 { margin: 0; }
 .legend-key, .tooltip-harness-dot, .chart-segment { background: var(--tool-color, var(--neutral)); }
 .chart-legend button.chart-legend-item { --source-color: var(--tool-color); }
 .legend-key, .today-key i { display: inline-block; width: 7px; height: 7px; border-radius: 1px; margin-left: 6px; }
-.chart { height: 175px; margin-top: 26px; position: relative; display: flex; align-items: end; gap: 5px; border-bottom: 1px solid var(--line); background: repeating-linear-gradient(to bottom, transparent 0, transparent 43px, var(--line) 44px); padding: 0 2px; }
+.chart { height: 175px; margin-top: 26px; position: relative; display: flex; align-items: end; gap: 5px; border-bottom: 1px solid var(--line); background: repeating-linear-gradient(to bottom, transparent 0, transparent 43px, var(--line) 44px); padding: 0 2.5px; }
 .chart-bar { flex: 1; min-width: 3px; max-width: 19px; background: linear-gradient(to top, var(--mint-dark), var(--mint)); border-radius: 2px 2px 0 0; opacity: .82; position: relative; }
 .chart-bar.today { box-shadow: 0 0 0 1px var(--action); }
 .chart-bar:hover { opacity: 1; }
@@ -536,8 +536,9 @@ h2 { font-size: 22px; line-height: 1.3; letter-spacing: -.025em; font-weight: 50
 .chart-scale { flex: 0 0 48px; display: flex; flex-direction: column; justify-content: space-between; height: 193px; padding-top: 2px; color: var(--muted); font-size: 12px; line-height: 16px; text-align: right; }
 .chart-scroll { flex: 1; }
 .chart { height: 175px; background: repeating-linear-gradient(to top, transparent 0, transparent calc(100% / var(--chart-intervals, 4) - 1px), var(--line) calc(100% / var(--chart-intervals, 4) - 1px), var(--line) calc(100% / var(--chart-intervals, 4))); }
-/* Half a column gap (2.5px) wider than the columns on each side, so equal shares of its width center on the columns. */
-.chart-average { position: absolute; inset: 0 -.5px; pointer-events: none; z-index: 2; }
+/* The chart's side padding is half its column gap, so equal shares of its width center on the columns. Reaching past
+   the chart would make a chart that fits scroll. */
+.chart-average { position: absolute; inset: 0; pointer-events: none; z-index: 2; }
 .chart-average-line { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
 .chart-average-line polyline { fill: none; stroke: var(--text); stroke-width: 2px; stroke-dasharray: 5 4; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
 .chart-average-line .chart-average-outline { stroke: var(--bg); stroke-width: 4px; stroke-dasharray: none; }
