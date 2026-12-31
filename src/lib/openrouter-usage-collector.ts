@@ -3,7 +3,8 @@ import { resolveOpenRouterKeys, resolveOpenRouterUsageSelection, type KeyConfig 
 import { OpenRouterUsageStore } from "./openrouter-usage-store.js";
 import type { UsageRecord } from "./usage.js";
 
-export type OpenRouterUsageEntry = { label: string; records: UsageRecord[]; complete: boolean; lastDateComplete: boolean };
+/** `completeSinceStart` ignores the dates before a key's first snapshot, when nothing was collected for it yet. */
+export type OpenRouterUsageEntry = { label: string; records: UsageRecord[]; complete: boolean; completeSinceStart: boolean; lastDateComplete: boolean };
 export type OpenRouterRefreshResult = { attempted: number; succeeded: number; failed: number; error: string | null };
 export type OpenRouterReadResult = { entries: OpenRouterUsageEntry[]; error: string | null };
 
@@ -128,32 +129,40 @@ export class OpenRouterUsageCollector {
       return { entries: [], error: null };
     }
     let error: string | null = selection.managed && selection.incomplete ? "One or more OpenRouter usage keys are incomplete" : null;
-    const groups = new Map<string, { records: UsageRecord[]; complete: boolean; lastDateComplete: boolean }>();
+    const groups = new Map<string, { records: UsageRecord[]; complete: boolean; completeSinceStart: boolean; lastDateComplete: boolean }>();
     await Promise.all(selection.visible.map(async (entry) => {
       const hash = openRouterKeyHash(entry.key!);
       const active = selection.active.includes(entry);
       const records: UsageRecord[] = [];
+      const firstDate = await this.store.firstDate(hash, timezone).catch(() => null);
       let complete = true;
+      let completeSinceStart = true;
       let lastDateComplete = true;
       for (const date of dates) {
         let dateComplete = true;
+        let beforeStart = false;
         const failed = this.refreshFailures.get(`${timezone}:${date}`);
         if (failed === null || (active && failed?.has(hash))) dateComplete = false;
         try {
           const snapshot = await this.store.read(hash, date, timezone);
           if (snapshot) records.push(...snapshot.records);
-          else if (active) dateComplete = false;
+          else if (active) {
+            beforeStart = dateComplete && firstDate !== null && date < firstDate;
+            dateComplete = false;
+          }
         } catch {
           dateComplete = false;
           error = "OpenRouter usage data could not be fully read";
         }
         complete &&= dateComplete;
+        completeSinceStart &&= dateComplete || beforeStart;
         lastDateComplete = dateComplete;
       }
-      const retained = records.length > 0 || (selection.managed && active) || await this.store.has(hash, timezone).catch(() => false);
+      const retained = records.length > 0 || (selection.managed && active) || firstDate !== null;
       if (retained) {
         const current = groups.get(entry.label);
         groups.set(entry.label, { records: [...(current?.records ?? []), ...records], complete: (current?.complete ?? true) && complete,
+          completeSinceStart: (current?.completeSinceStart ?? true) && completeSinceStart,
           lastDateComplete: (current?.lastDateComplete ?? true) && lastDateComplete });
       }
     }));
@@ -161,6 +170,7 @@ export class OpenRouterUsageCollector {
     const order = selection.visible.map((entry) => entry.label);
     const incompleteConfig = selection.incomplete > 0 && (selection.managed || groups.size > 0);
     const entries = [...groups].sort((a, b) => order.indexOf(a[0]) - order.indexOf(b[0])).map(([label, group]) => ({ label, records: combine(group.records), complete: group.complete && !incompleteConfig,
+      completeSinceStart: group.completeSinceStart && !incompleteConfig,
       lastDateComplete: group.lastDateComplete && !incompleteConfig }));
     if (!error && selection.incomplete && entries.length) error = "One or more OpenRouter usage keys are incomplete";
     return { entries, error };

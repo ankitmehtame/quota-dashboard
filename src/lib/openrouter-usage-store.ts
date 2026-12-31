@@ -29,9 +29,16 @@ export class OpenRouterUsageStore {
 
   /** Whether any snapshot exists for this key and timezone. Used to retain history for keys no longer polled. */
   async has(hash: string, timezone: string): Promise<boolean> {
+    return await this.firstDate(hash, timezone) !== null;
+  }
+
+  /** The earliest date with a snapshot for this key and timezone, where its stored history starts. */
+  async firstDate(hash: string, timezone: string): Promise<string | null> {
     if (!/^[a-f0-9]{64}$/.test(hash)) throw new Error("Invalid OpenRouter snapshot identifier");
-    try { return (await readdir(join(this.root, hash, createHash("sha256").update(timezone).digest("hex")))).some((name) => name.endsWith(".json")); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+    try {
+      const names = await readdir(join(this.root, hash, createHash("sha256").update(timezone).digest("hex")));
+      return names.filter((name) => name.endsWith(".json")).sort()[0]?.slice(0, -".json".length) ?? null;
+    } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
   }
 
   async write(hash: string, date: string, timezone: string, records: UsageRecord[], fetchedAt = new Date().toISOString()): Promise<void> {

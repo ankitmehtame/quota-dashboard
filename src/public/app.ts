@@ -15,7 +15,7 @@ type UsageBucket = UsageDay & { from: string; to: string; days: UsageDay[] };
 type UsageRecord = PricingStatus & { hostId?: string; date: string; provider: string; model: string; inputTokens: number; cachedInputTokens: number; cacheCreationTokens: number; outputTokens: number; reasoningTokens: number; costUsd: number };
 type ModelFamilyInfo = { name: string; maker: string };
 type UsageHost = { hostId: string; generatedAt?: string | null; category?: string | null; status: string; severity?: "warning" | "error" | null; error?: string | null; warning?: string | null; stale?: boolean; local?: boolean; active?: boolean; included?: boolean; complete?: boolean; missingDates?: string[]; usable?: boolean; disabledReason?: string | null; unreachable?: boolean };
-type UsageSourceStatus = { provider: string; status?: string; severity?: string | null; error?: string | null; complete?: boolean; lastDateComplete?: boolean; snapshotCoverage?: boolean };
+type UsageSourceStatus = { provider: string; status?: string; severity?: string | null; error?: string | null; complete?: boolean; completeSinceStart?: boolean; lastDateComplete?: boolean; snapshotCoverage?: boolean };
 type Usage = PricingStatus & { totalCostUsd: number; totalTokens?: number; from?: string; to?: string; providers?: string[]; sources?: UsageSourceStatus[]; sourceLabels?: Record<string, string>; makerLogos?: Record<string, string>; modelFamilies?: Record<string, ModelFamilyInfo>; familyByModel?: Record<string, string>; analyticsRefreshing?: boolean; daily?: UsageDay[]; byModel?: UsageModel[]; byProvider?: Array<PricingStatus & { provider: string; costUsd: number; totalTokens: number }>; records?: UsageRecord[]; error?: string | null; hosts?: UsageHost[] };
 type Dashboard = { version: string; providerOrder: string[]; providers: Record<string, Provider>; quotas: Record<string, { windows?: QuotaWindow[]; openrouterKeys?: OpenRouterKeyResult[]; codexAccounts?: CodexAccountResult[]; openCodeAccountUnlisted?: boolean; accountBalanceUsd?: number; sharedMonthlyUsd?: number; sharedKeys?: number; sharedFetchedAt?: string; byokWindows?: QuotaWindow[]; effectiveBudget?: OpenRouterKeyResult["effectiveBudget"]; spendingLimit?: OpenRouterKeyResult["spendingLimit"]; creditBalance?: { includedUsd: number; purchasedUsd: number | null }; planType?: string; subscriptionActiveUntil?: string | null; resetCredits?: Array<{ id: string; title: string; description?: string | null; expiresAt?: string | null }>; apiSpend?: ApiSpend; apiCredit?: ApiCredit; fetchedAt?: string; error?: string | null; status?: string; errorKind?: string; cooldownUntil?: number; stale?: boolean; cached?: boolean }>; usage: Usage; serverNow: string; cache?: { fetchedAt?: string } };
 type UsageResponse = { version: string; apiVersion: number; serverNow: string; timezone: string; from: string; to: string; usage: Usage };
@@ -375,7 +375,7 @@ const HOT_USAGE_RETRY_GRACE_PERIOD_MS = 15_000;
 const HOT_USAGE_POLL_TIMEOUT_MS = 4 * 60 * 1000;
 /** A usage request of a refresh that gets no answer in this time is abandoned, so a hung request cannot stall it. */
 const USAGE_REQUEST_TIMEOUT_MS = 20_000;
-let activeChartTooltip: { anchor: HTMLElement; tooltip: HTMLElement; centerX?: number } | null = null;
+let activeChartTooltip: { anchor: HTMLElement; tooltip: HTMLElement } | null = null;
 /** `seen`: the control has been in the window while its tooltip was open. Keyboard focus can open one before the page has
  * scrolled to its control. */
 let activeQuotaTooltip: { anchor: HTMLElement; tooltip: HTMLElement; seen?: boolean } | null = null;
@@ -403,8 +403,7 @@ const REFRESH_LONG_PRESS_MS = 500;
 /** How long after a long press's touch ends its context menu still belongs to it (Windows sends it on release). */
 const REFRESH_LONG_PRESS_MENU_GRACE_MS = 1_000;
 
-/** Places a chart tooltip above its anchor, centered on `centerX` when the anchor is wider than the spot pointed at. */
-function positionChartTooltip(anchor: HTMLElement, tooltip: HTMLElement, centerX?: number): void {
+function positionChartTooltip(anchor: HTMLElement, tooltip: HTMLElement): void {
   const margin = 8;
   const gap = 10;
   tooltip.style.position = "fixed";
@@ -413,7 +412,7 @@ function positionChartTooltip(anchor: HTMLElement, tooltip: HTMLElement, centerX
   const anchorRect = anchor.getBoundingClientRect();
   const tooltipRect = tooltip.getBoundingClientRect();
   const maxLeft = Math.max(margin, window.innerWidth - tooltipRect.width - margin);
-  const centeredLeft = (centerX ?? anchorRect.left + anchorRect.width / 2) - tooltipRect.width / 2;
+  const centeredLeft = anchorRect.left + (anchorRect.width - tooltipRect.width) / 2;
   const left = Math.min(Math.max(centeredLeft, margin), maxLeft);
   const aboveTop = anchorRect.top - tooltipRect.height - gap;
   const belowTop = anchorRect.bottom + gap;
@@ -429,15 +428,33 @@ function positionChartTooltip(anchor: HTMLElement, tooltip: HTMLElement, centerX
 
 /** How far above or below the average line, in pixels, the pointer still counts as being on it. */
 const AVERAGE_LINE_HOVER_PX = 6;
+/** The width the average line is drawn with in styles.css. */
+const AVERAGE_LINE_WIDTH_PX = 2;
 /** Where the mouse is while it is over the usage chart. */
 let chartPointer: { x: number; y: number } | null = null;
+
+/** The average line's height on the screen at `x`, and the point of the line nearest to it. The points are evenly
+ * spaced, one over each bar. Null beside the line's ends. */
+function averageLineAt(points: ArrayLike<HTMLElement>, x: number): { y: number; point: HTMLElement } | null {
+  if (points.length < 2) return null;
+  const center = (point: HTMLElement) => {
+    const rect = point.getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  };
+  const last = points.length - 1;
+  const [startX, endX] = [center(points[0]).x, center(points[last]).x];
+  if (!(endX > startX) || x < startX - AVERAGE_LINE_HOVER_PX || x > endX + AVERAGE_LINE_HOVER_PX) return null;
+  const position = Math.min(last, Math.max(0, (x - startX) / (endX - startX) * last));
+  const before = Math.floor(position);
+  const from = center(points[before]).y;
+  const to = center(points[Math.ceil(position)]).y;
+  return { y: from + (to - from) * (position - before), point: points[Math.round(position)] };
+}
 
 /** Whether the pointer, over `hit`, is on the average line. A bar that the line's hover area covers almost completely
  * comes first, or its own tooltip could never open. On a segment that reaches no more than a pixel out of the area,
  * where a mouse may never land, only the drawn line itself counts, so the rest of the segment can still name its source. */
-function pointsAtAverageLine(line: HTMLElement, hit: Element, pointerY: number): boolean {
-  const rect = line.getBoundingClientRect();
-  const lineY = rect.top + rect.height / 2;
+function pointsAtAverageLine(lineY: number, hit: Element, pointerY: number): boolean {
   const distance = Math.abs(pointerY - lineY);
   if (distance > AVERAGE_LINE_HOVER_PX) return false;
   // How far an element reaches outside the hover area, above or below it.
@@ -448,20 +465,24 @@ function pointsAtAverageLine(line: HTMLElement, hit: Element, pointerY: number):
   const bar = hit.closest(".chart-stack");
   if (bar && reach(bar) < AVERAGE_LINE_HOVER_PX) return false;
   const segment = hit.closest(".chart-segment");
-  return !segment || reach(segment) > 1 || distance <= rect.height / 2;
+  return !segment || reach(segment) > 1 || distance <= AVERAGE_LINE_WIDTH_PX / 2;
 }
 
-/** Shows the average line's tooltip while the mouse is on the line, and otherwise hides it. The line itself takes no
+/** Shows the tooltip of the average line's nearest point while the mouse is on the line, and otherwise hides it. The line itself takes no
  * pointer events, so the bars under it stay clickable; this compares the mouse's position with the line's instead. It
  * also runs when the chart moves or is redrawn under a mouse that stays still. */
 function updateAverageLineTooltip(chart: HTMLElement): void {
-  const line = chart.querySelector<HTMLElement>(".chart-average-line");
-  const tooltip = chart.querySelector<HTMLElement>(".chart-average-tooltip");
   const hit = chartPointer && document.elementFromPoint(chartPointer.x, chartPointer.y);
-  if (chartPointer && line && tooltip && hit && chart.contains(hit) && pointsAtAverageLine(line, hit, chartPointer.y)) {
+  const line = chartPointer && hit && chart.contains(hit) ? averageLineAt(chart.querySelectorAll<HTMLElement>(".chart-average-point"), chartPointer.x) : null;
+  const point = chartPointer && line && pointsAtAverageLine(line.y, hit!, chartPointer.y) ? line.point : null;
+  const activePoint = chart.querySelector<HTMLElement>(".chart-average-point.active");
+  if (activePoint !== point) activePoint?.classList.remove("active");
+  const tooltip = point?.querySelector<HTMLElement>(".chart-tooltip");
+  if (point && tooltip) {
     chart.classList.add("average-hover");
-    activeChartTooltip = { anchor: line, tooltip, centerX: chartPointer.x };
-    positionChartTooltip(line, tooltip, chartPointer.x);
+    point.classList.add("active");
+    activeChartTooltip = { anchor: point, tooltip };
+    positionChartTooltip(point, tooltip);
     return;
   }
   if (!chart.classList.contains("average-hover")) return;
@@ -806,12 +827,51 @@ function usageRangeDayCount(from: string | undefined, to: string | undefined): n
   return Math.round((end.getTime() - start.getTime()) / 86_400_000) + 1;
 }
 
+/** How many days, weeks or months a range spans. A partial week or month counts as the fraction of it in the range. */
+function usageRangePeriodCount(from: string | undefined, to: string | undefined, representation: ConcreteRepresentation): number {
+  const days = usageRangeDayCount(from, to);
+  if (representation === "day" || !days) return days;
+  if (representation === "week") return days / 7;
+  const monthsUntil = (date: Date): number => {
+    const [year, month] = [date.getUTCFullYear(), date.getUTCMonth()];
+    return year * 12 + month + (date.getUTCDate() - 1) / new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+  };
+  const start = calendarDate(from)!;
+  const end = new Date(start.getTime() + days * 86_400_000);
+  return monthsUntil(end) - monthsUntil(start);
+}
+
+/** The spend per day, week or month of the selected usage, or null when there is none to show: the range has to be
+ * longer than one such period, and its usage complete. */
+function usageAverage(usage: Usage, hosts: UsageHost[], selectedUsage: Usage, selectedHostIds: Set<string>, noHostsSelected: boolean, representation: ConcreteRepresentation): number | null {
+  const periods = usageRangePeriodCount(usage.from, usage.to, representation);
+  if (periods <= 1 || !Number.isFinite(selectedUsage.totalCostUsd)) return null;
+  if (!usageRangeCoverage(usage, hosts, selectedHostIds, noHostsSelected, "sinceStart").complete) return null;
+  return selectedUsage.totalCostUsd / periods;
+}
+
+/** The average from the start of the range up to the end of each bucket, so the last is the whole range's average.
+ * Until the range covers one whole week or month, this is the spend so far: a day's spend projected to a full month
+ * would tower over the chart. */
+function usageRunningAverages(from: string | undefined, buckets: UsageBucket[], representation: ConcreteRepresentation): number[] {
+  let spent = 0;
+  return buckets.map((bucket) => {
+    spent += bucket.costUsd;
+    return spent / Math.max(1, usageRangePeriodCount(from, bucket.to, representation));
+  });
+}
+
+function usageAverageLabel(representation: ConcreteRepresentation): string {
+  return { day: "Daily average", week: "Weekly average", month: "Monthly average" }[representation];
+}
+
 function isOpenRouterUsageSource(provider: string, usage: Usage): boolean {
   return /^openrouter-[a-f0-9]{24}$/.test(provider) || Boolean(usage.sourceLabels && Object.hasOwn(usage.sourceLabels, provider));
 }
 
-// With lastDateOnly, source completeness covers just usage.to rather than the whole range.
-function usageRangeCoverage(usage: Usage, hosts: UsageHost[], selectedHostIds: Set<string>, noHostsSelected: boolean, lastDateOnly = false): { complete: boolean; sourcesComplete: boolean; usesSnapshotCoverage: boolean } {
+// Source completeness covers the whole range, just usage.to ("lastDate"), or the range from where a source's stored
+// history starts ("sinceStart").
+function usageRangeCoverage(usage: Usage, hosts: UsageHost[], selectedHostIds: Set<string>, noHostsSelected: boolean, scope: "range" | "lastDate" | "sinceStart" = "range"): { complete: boolean; sourcesComplete: boolean; usesSnapshotCoverage: boolean } {
   if (usage.providers?.length === 0 || noHostsSelected) return { complete: true, sourcesComplete: true, usesSnapshotCoverage: false };
   const selectedProviders = usage.providers;
   if (!selectedProviders) return { complete: !hosts.some((host) => selectedHostIds.has(host.hostId) && host.complete === false), sourcesComplete: true, usesSnapshotCoverage: true };
@@ -825,7 +885,7 @@ function usageRangeCoverage(usage: Usage, hosts: UsageHost[], selectedHostIds: S
     const source = sourceById.get(provider);
     const openRouter = isOpenRouterUsageSource(provider, usage);
     if (openRouter && localHostDeselected) continue;
-    const sourceComplete = lastDateOnly ? source?.lastDateComplete ?? source?.complete : source?.complete;
+    const sourceComplete = (scope === "lastDate" ? source?.lastDateComplete : scope === "sinceStart" ? source?.completeSinceStart : undefined) ?? source?.complete;
     if (openRouter ? sourceComplete !== true : sourceComplete === false) return { complete: false, sourcesComplete: false, usesSnapshotCoverage };
     const needsSnapshots = source?.snapshotCoverage ?? (!openRouter && provider !== "cursor");
     if (needsSnapshots) usesSnapshotCoverage = true;
@@ -837,7 +897,7 @@ function usageRangeCoverage(usage: Usage, hosts: UsageHost[], selectedHostIds: S
 // Whether missing records establish zero usage. A healthy host vouches only for
 // the ccusage snapshots it publishes, not for an OpenRouter or Cursor source.
 function emptyUsageKnown(usage: Usage, hosts: UsageHost[], selectedHostIds: Set<string>, { lastDateOnly = false, everyHost = false } = {}): boolean {
-  const { sourcesComplete, usesSnapshotCoverage } = usageRangeCoverage(usage, hosts, selectedHostIds, false, lastDateOnly);
+  const { sourcesComplete, usesSnapshotCoverage } = usageRangeCoverage(usage, hosts, selectedHostIds, false, lastDateOnly ? "lastDate" : "range");
   if (!sourcesComplete) return false;
   if (!usesSnapshotCoverage) return true;
   const selectedHosts = hosts.filter((host) => selectedHostIds.has(host.hostId));
@@ -2536,7 +2596,7 @@ function todaySpend(
 ): PricingStatus & { amount: number; known: boolean; partial: boolean } {
   if (usage.providers?.length === 0) return { amount: 0, known: true, partial: false };
   const noHostsSelected = usableHosts.length > 0 && selectedHostIds.size === 0;
-  const coverage = usageRangeCoverage(usage, hosts, selectedHostIds, noHostsSelected, true);
+  const coverage = usageRangeCoverage(usage, hosts, selectedHostIds, noHostsSelected, "lastDate");
   const nonSnapshotComplete = !coverage.usesSnapshotCoverage && coverage.complete;
   // An explicit empty selection is a valid zero. No usable hosts means there
   // is no trustworthy source from which to infer a zero, unless the selected
@@ -2564,11 +2624,15 @@ function renderSpendMetrics(usage: Usage, hosts: UsageHost[], usableHosts: Usage
   const nonSnapshotZeroKnown = Boolean(usage.records) && !coverage.usesSnapshotCoverage && coverage.complete;
   const periodKnown = usage.providers?.length === 0 || noHostsSelected || nonSnapshotZeroKnown || Boolean(selectedUsage.records?.length) || (coverage.sourcesComplete && selectedHosts.some(hostHealthy));
   const periodAmount = selectedUsage.totalCostUsd;
-  const dayCount = usageRangeDayCount(usage.from, usage.to);
-  const showAverage = dayCount > 1 && periodKnown && coverage.complete && Number.isFinite(periodAmount);
+  const representation = activeRepresentation();
+  const average = periodKnown ? usageAverage(usage, hosts, selectedUsage, selectedHostIds, noHostsSelected, representation) : null;
   $("#usage-total").textContent = spend(periodKnown ? periodAmount : Number.NaN, selectedUsage.missingPricing);
-  ($("#usage-average") as HTMLElement).hidden = !showAverage;
-  if (showAverage) $("#usage-average-value").textContent = spend(periodAmount / dayCount, selectedUsage.missingPricing);
+  ($("#usage-average") as HTMLElement).hidden = average === null;
+  if (average !== null) {
+    $("#usage-average-label").textContent = `${usageAverageLabel(representation)} `;
+    $("#usage-average-value").textContent = spend(average, selectedUsage.missingPricing);
+    $("#usage-average-unit").textContent = `/${representation}`;
+  }
   $("#usage-total-caption").textContent = usagePresetLabel(state.range);
   $("#usage-total-date").textContent = dateRange;
 
@@ -2785,6 +2849,8 @@ function renderUsage(usage: Usage, scrollMode: "newest" | "preserve" = "preserve
   const hasUsage = Boolean(selectedUsage.records?.length || selectedUsage.daily?.length);
   const buckets = hasUsage ? usageBuckets(selectedUsage, representation) : [];
   const providers = chartByFamily() ? chartGroups : [...new Set([...enabledSources, ...(enabledSources.size > 0 ? ["shared"] : [])])];
+  const average = usageAverage(sourceUsage, hosts, selectedUsage, selectedHostIds, noHostsSelected, representation);
+  const runningAverages = average === null ? [] : usageRunningAverages(selectedUsage.from, buckets, representation);
   const todayOnly = selectedUsage.from === selectedUsage.to;
   // A single day draws one bar for each source; longer ranges stack the sources into one bar for each bucket.
   const barCosts = buckets.flatMap((bucket) => {
@@ -2792,7 +2858,8 @@ function renderUsage(usage: Usage, scrollMode: "newest" | "preserve" = "preserve
     const sourceCosts = todayOnly ? providers.map((provider) => totals[provider]?.costUsd || 0).filter((cost) => cost > 0) : [];
     return sourceCosts.length ? sourceCosts : [bucket.costUsd];
   });
-  const axis = usageAxis(Math.max(...barCosts, 0));
+  // The average can top every bar when most of the spend is in partial weeks or months.
+  const axis = usageAxis(Math.max(...barCosts, ...runningAverages, 0));
   const max = axis.max;
   $("#chart-scale").innerHTML = axis.labels.map((label) => `<span>${label}</span>`).join("");
   const dateTicks = [...new Set([0, Math.floor((buckets.length - 1) / 2), buckets.length - 1])].filter((index) => index >= 0 && index < buckets.length);
@@ -2806,11 +2873,10 @@ function renderUsage(usage: Usage, scrollMode: "newest" | "preserve" = "preserve
     return `<span class="chart-tooltip"><strong>${spend(bucket.costUsd, bucket.missingPricing)} total · ${formatTokens(bucket.totalTokens)} tokens</strong><span>${escapeHtml(usageBucketLabel(bucket, representation))}</span><div class="tooltip-separator"></div>${harnesses}${more}</span>`;
   };
   const renderSegment = (bucket: UsageBucket, segment: PricingStatus & { provider: string; costUsd: number; totalTokens: number }, segments: Array<PricingStatus & { provider: string; costUsd: number; totalTokens: number }>, height: number) => { const below = segments[segments.indexOf(segment) - 1]; return `<div class="chart-segment${below && toolColorValue(below.provider) === toolColorValue(segment.provider) ? " same-color" : ""}" data-tool="${escapeHtml(toolId(segment.provider))}" style="--tool-color:${toolColorValue(segment.provider)};flex:${height} 1 0%">${usageTooltip(bucket, segment.provider, segments)}</div>`; };
-  const dayCount = usageRangeDayCount(selectedUsage.from, selectedUsage.to);
-  const rangeComplete = usageRangeCoverage(sourceUsage, hosts, selectedHostIds, noHostsSelected).complete;
-  const showAverageLine = representation === "day" && dayCount > 1 && rangeComplete && max > 0 && Number.isFinite(selectedUsage.totalCostUsd);
-  const averageLine = showAverageLine
-    ? `<div class="chart-average-line" style="--average-y:${Math.min(100, Math.max(0, (selectedUsage.totalCostUsd / dayCount / max) * 100))}%" aria-hidden="true"></div><span class="chart-tooltip chart-average-tooltip" aria-hidden="true"><strong>${spend(selectedUsage.totalCostUsd / dayCount, selectedUsage.missingPricing)}/day</strong><span>Daily average</span></span>`
+  const averagePoints = max > 0 ? runningAverages.map((amount, index) => ({ amount, x: ((index + .5) / buckets.length) * 100, y: Math.min(100, Math.max(0, (amount / max) * 100)) })) : [];
+  const averagePath = averagePoints.map((point) => `${point.x},${100 - point.y}`).join(" ");
+  const averageLine = averagePoints.length > 1
+    ? `<div class="chart-average" aria-hidden="true"><svg class="chart-average-line" viewBox="0 0 100 100" preserveAspectRatio="none"><polyline class="chart-average-outline" points="${averagePath}"/><polyline points="${averagePath}"/></svg>${averagePoints.map((point, index) => `<span class="chart-average-point" style="left:${point.x}%;bottom:${point.y}%"><span class="chart-tooltip"><strong>${spend(point.amount, buckets.slice(0, index + 1).some((bucket) => bucket.missingPricing))}/${representation}</strong><span>${usageAverageLabel(representation)}</span><span>${escapeHtml(compactUsageDateRange(selectedUsage.from, buckets[index].to))}</span></span></span>`).join("")}</div>`
     : "";
   const chartScroll = document.querySelector<HTMLElement>(".chart-scroll");
   chart.innerHTML = buckets.length ? buckets.map((bucket, bucketIndex) => {
@@ -4251,7 +4317,7 @@ if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").cat
 
 function repositionActiveChartTooltip(): void {
   updateAverageLineTooltip($("#usage-chart"));
-  if (activeChartTooltip) positionChartTooltip(activeChartTooltip.anchor, activeChartTooltip.tooltip, activeChartTooltip.centerX);
+  if (activeChartTooltip) positionChartTooltip(activeChartTooltip.anchor, activeChartTooltip.tooltip);
   if (activeQuotaTooltip) positionQuotaTooltip(activeQuotaTooltip.anchor, activeQuotaTooltip.tooltip);
   if (activeHostStatusPopover) positionHostStatusPopover(activeHostStatusPopover.anchor, activeHostStatusPopover.popover);
 }

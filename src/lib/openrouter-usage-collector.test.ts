@@ -55,7 +55,7 @@ test("a failed or inconsistent refresh preserves the last successful snapshot, w
     f.behaviour.fail.clear();
     f.behaviour.rows.set("id-of-secret-one", []);
     assert.equal((await f.collector.refresh(DATE, "UTC")).error, null);
-    assert.deepEqual((await f.collector.read([DATE], "UTC")).entries, [{ label: "Home", records: [], complete: true, lastDateComplete: true }]);
+    assert.deepEqual((await f.collector.read([DATE], "UTC")).entries, [{ label: "Home", records: [], complete: true, completeSinceStart: true, lastDateComplete: true }]);
   } finally { await f.cleanup(); }
 });
 
@@ -224,6 +224,9 @@ test("OpenRouter entry completeness tracks fetched snapshots, empty zeros, corru
     assert.equal(partial.error, null);
     assert.equal(partial.entries[0].complete, false);
     assert.equal(partial.entries[0].lastDateComplete, true);
+    // The missing days all come before the first snapshot; a missing day after it is a gap.
+    assert.equal(partial.entries[0].completeSinceStart, true);
+    assert.equal((await f.collector.read([...dates, "2026-11-08"], "UTC")).entries[0].completeSinceStart, false);
 
     // Mark the second key inactive; remaining active key needs all seven days, including empty-record zeros.
     f.env.OPENROUTER_INACTIVE_KEYS = "2";
