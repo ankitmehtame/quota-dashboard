@@ -259,6 +259,20 @@ test("a snapshot that a backfill writes during a read moves the start of the his
   } finally { await f.cleanup(); }
 });
 
+test("a history that cannot be listed leaves its start unknown, so a missing day counts as a gap", async () => {
+  const f = await fixture({ OPENROUTER_KEY_1: "one", OPENROUTER_KEY_1_LABEL: "Home" });
+  try {
+    await f.collector.refresh("2026-11-01", "UTC");
+    await f.collector.refresh("2026-11-04", "UTC");
+    f.store.firstDate = async () => { throw new Error("EACCES"); };
+    const gap = await f.collector.read(["2026-11-02", "2026-11-03", "2026-11-04"], "UTC");
+    assert.equal(gap.entries[0].completeSinceStart, false);
+    assert.equal(gap.error, "OpenRouter usage data could not be fully read");
+    // With no day missing, the start does not matter.
+    assert.equal((await f.collector.read(["2026-11-04"], "UTC")).entries[0].completeSinceStart, true);
+  } finally { await f.cleanup(); }
+});
+
 test("OpenRouter refresh failure marks only the affected label incomplete", async () => {
   const f = await fixture({ OPENROUTER_KEY_1: "home-key", OPENROUTER_KEY_1_LABEL: "Home", OPENROUTER_KEY_2: "work-key", OPENROUTER_KEY_2_LABEL: "Work" });
   try {

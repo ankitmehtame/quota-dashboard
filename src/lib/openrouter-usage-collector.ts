@@ -135,7 +135,12 @@ export class OpenRouterUsageCollector {
       const hash = openRouterKeyHash(entry.key!);
       const active = selection.active.includes(entry);
       const records: UsageRecord[] = [];
-      let firstDate = await this.store.firstDate(hash, timezone).catch(() => null);
+      let startKnown = true;
+      let firstDate = await this.store.firstDate(hash, timezone).catch(() => {
+        startKnown = false;
+        error = "OpenRouter usage data could not be fully read";
+        return null;
+      });
       const missing: string[] = [];
       let complete = true;
       let failedAny = false;
@@ -164,7 +169,7 @@ export class OpenRouterUsageCollector {
         lastDateComplete = dateComplete;
       }
       const start = firstDate;
-      const completeSinceStart = !failedAny && missing.every((date) => start !== null && date < start);
+      const completeSinceStart = !failedAny && missing.every((date) => startKnown && start !== null && date < start);
       const retained = records.length > 0 || (selection.managed && active) || firstDate !== null;
       if (retained) {
         const current = groups.get(entry.label);
