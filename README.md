@@ -850,9 +850,11 @@ and default to `--offline`.
 When a host checks in for the first time, the dashboard queues one cold backfill of its
 last 370 days, so its older usage is loaded and dates without usage do not show as
 missing. This needs no change on the agent. It waits until the host's timezone matches
-the dashboard's. Hosts that checked in before this feature existed are not backfilled; use
-Settings → Usage → Load older usage for those, or if the first backfill is dropped
-after repeated failures (see [Commands](#commands)).
+the dashboard's. Hosts that checked in before this feature existed, or that already have
+stored usage, are not backfilled; use Settings → Usage → Load older usage for those, or if
+the first backfill is dropped after repeated failures (see [Commands](#commands)). A first
+backfill counts as a manual cold run: it can be reverted, is listed with the others in
+`GET /api/v1/usage/cold/snapshots`, and counts toward `SNAPSHOT_MAX_MANUAL_RUNS`.
 
 Hot jobs run online with a 2-minute timeout and no retries (`CCUSAGE_HOT_ONLINE_TIMEOUT_MS`).
 If the online run fails, the job reruns with `--offline` (cached pricing) using the
@@ -951,7 +953,8 @@ ingest responses and from `GET /api/v1/remote/commands`. Each command holds `req
 Delivery is at least once. A delivered command is held back for a lease, then offered
 again until the agent reports its `requestId` in `completed`. A command that keeps failing
 is dropped after five deliveries. A request for the same range as a command that has not
-gone out yet is treated as a duplicate. A refresh or backfill for all hosts skips hosts
+gone out yet is treated as a duplicate. Cold commands wait while the host's timezone does
+not match the dashboard's, because its usage would be refused. A refresh or backfill for all hosts skips hosts
 that have not checked in for 7 days.
 
 | Category | Waits for its host | Lease |

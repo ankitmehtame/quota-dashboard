@@ -890,3 +890,44 @@ test("a first backfill that could not be saved stays pending", async () => {
     assert.equal(await store.queueFirstBackfill("laptop", cold), true);
   });
 });
+
+test("a host that had usage stored before its first check-in is not new", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "quota-remote-hosts-"));
+  try {
+    const store = new RemoteHostStore({ directory, hasStoredUsage: async (hostId) => hostId === "from-mqtt" });
+    for (const hostId of ["from-mqtt", "laptop"]) await store.recordContact(checkIn({ hostId }), null);
+    assert.equal(await store.queueFirstBackfill("from-mqtt", cold), false);
+    assert.equal(await store.queueFirstBackfill("laptop", cold), true);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("the same work still waiting covers a first backfill, unless its run is being reverted", async () => {
+  const states: Record<string, "live" | "stopping"> = { manual: "live", reverting: "stopping" };
+  await withStore(async (store) => {
+    for (const requestId of ["manual", "reverting"]) {
+      await store.recordContact(checkIn({ hostId: requestId }), null);
+      states[requestId] = "live";
+      await store.enqueue(requestId, { ...cold, requestId });
+    }
+    states.reverting = "stopping";
+    assert.equal(await store.queueFirstBackfill("manual", { ...cold, requestId: "first" }), false);
+    assert.equal(store.get("manual")!.historyPending, false);
+    assert.deepEqual(store.get("manual")!.commands.map((command) => command.requestId), ["manual"]);
+    assert.equal(await store.queueFirstBackfill("reverting", { ...cold, requestId: "first" }), true);
+    assert.deepEqual(store.get("reverting")!.commands.map((command) => command.requestId), ["reverting", "first"]);
+  }, undefined, undefined, async (requestId) => states[requestId] ?? "live");
+});
+
+test("cold commands wait, without using a delivery, while the host's usage cannot be taken", async () => {
+  await withStore(async (store) => {
+    await store.recordContact(checkIn(), "Timezone Asia/Tokyo does not match UTC");
+    await store.enqueue("laptop", cold);
+    await store.enqueue("laptop", hot);
+    assert.deepEqual(await store.lease("laptop"), [hot]);
+    assert.equal(store.get("laptop")!.commands.find((command) => command.category === "cold")!.deliveries, 0);
+    await store.recordContact(checkIn({ sequence: 2 }), null);
+    assert.deepEqual(await store.lease("laptop"), [cold]);
+  });
+});

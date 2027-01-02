@@ -1386,3 +1386,15 @@ test("a new host's first backfill waits for a matching timezone, and then clears
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("a host that reported over MQTT before is not asked for its history again", { timeout: 60_000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), "quota-mqtt-upgrade-"));
+  await mkdir(join(root, "data", "usage", "laptop", "2026", "01", "02"), { recursive: true });
+  const { base, child } = await startServer(root, { REMOTE_API_TOKEN: TOKEN });
+  try {
+    assert.deepEqual(await (await post(base, ingestBody({ status: "online" }))).json(), { ok: true, commands: [] });
+  } finally {
+    await stopServer(child);
+    await rm(root, { recursive: true, force: true });
+  }
+});

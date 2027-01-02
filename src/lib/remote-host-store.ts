@@ -71,7 +71,10 @@ export type RemoteHostRecord = {
   hotGeneratedAt: string | null;
   /** Why the controller could not take this host's usage, such as a timezone mismatch. */
   ingestError: string | null;
-  /** The host is new and its full history has not been requested yet. A record saved before this field existed is not new. */
+  /**
+   * The host is new and its full history has not been requested yet. A host that had usage stored before its first
+   * check-in, or a record saved before this field existed, is not new.
+   */
   historyPending: boolean;
   commands: QueuedCommand[];
 };
@@ -108,6 +111,11 @@ export type RemoteHostStoreOptions = {
    * host is locked, so it must not call this store. Without it every run is "live".
    */
   runState?: (requestId: string, hostId: string) => Promise<RunState>;
+  /**
+   * Whether usage is stored for a host without a record, such as one that reported over MQTT before. Asked once, when
+   * the record is created and the host is locked, so it must not call this store. Without it no host has any.
+   */
+  hasStoredUsage?: (hostId: string) => Promise<boolean>;
 };
 
 function emptyRecord(hostId: string): RemoteHostRecord {
@@ -165,6 +173,10 @@ function parseHostRecord(value: unknown): RemoteHostRecord | null {
     historyPending: value.historyPending === true,
     commands: Array.isArray(value.commands) ? value.commands.map(parseQueuedCommand).filter((command): command is QueuedCommand => command !== null) : [],
   };
+}
+
+function sameWork(a: RemoteCommand, b: RemoteCommand): boolean {
+  return a.category === b.category && a.from === b.from && a.to === b.to && a.mode === b.mode;
 }
 
 function copyRecord(record: RemoteHostRecord): RemoteHostRecord {
@@ -276,6 +288,7 @@ export class RemoteHostStore {
       if (!existing) this.creating.add(hostId);
       const apply = async () => {
         const draft = existing ? copyRecord(existing) : emptyRecord(hostId);
+        if (!existing && await this.options.hasStoredUsage?.(hostId)) draft.historyPending = false;
         const messages: string[] = [];
         const { result, write } = await change(draft, (message) => messages.push(message));
         if (write) await this.write(draft);
@@ -452,8 +465,7 @@ export class RemoteHostStore {
     type Outcome = { enqueued: EnqueueResult; coveredBy?: RemoteCommand };
     const outcome = await this.transact(hostId, false, async (record, log): Promise<{ result: Outcome; write: boolean }> => {
       const hasId = (queued: QueuedCommand) => queued.requestId === command.requestId || queued.aliases?.includes(command.requestId) === true;
-      const isSameWork = (queued: QueuedCommand) => queued.deliveries === 0 && queued.category === command.category && queued.from === command.from
-        && queued.to === command.to && queued.mode === command.mode;
+      const isSameWork = (queued: QueuedCommand) => queued.deliveries === 0 && sameWork(queued, command);
       // Read once: a command taken for expired here must be pruned below, or it would stay without having been asked about.
       const now = this.now();
       const stopped: string[] = [];
@@ -505,15 +517,22 @@ export class RemoteHostStore {
 
   /**
    * Queue a new host's first backfill, once per host: the command and the cleared mark are saved in one write, so a
-   * restart or a concurrent request neither loses it nor asks twice. Resolves to whether it was queued. A full queue
-   * leaves the host pending, for its next check-in.
+   * restart or a concurrent request neither loses it nor asks twice. The same work still waiting for its first delivery,
+   * such as a manual backfill, covers it. Resolves to whether it was queued. A full queue leaves the host pending, for
+   * its next check-in.
    */
   async queueFirstBackfill(hostId: string, command: RemoteCommand): Promise<boolean> {
     if (!this.hosts.get(hostId)?.historyPending) return false;
-    const queued = await this.transact(hostId, false, (record, log) => {
+    const queued = await this.transact(hostId, false, async (record, log) => {
       if (!record.historyPending) return { result: false, write: false };
       const now = this.now();
       const pruned = this.prune(record, now, log);
+      for (const waiting of record.commands.filter((entry) => entry.deliveries === 0 && sameWork(entry, command))) {
+        // A run being reverted covers nothing. One whose state cannot be read might be, so it does not either.
+        if (await this.runState(waiting, hostId).catch(() => "stopped") !== "live") continue;
+        record.historyPending = false;
+        return { result: false, write: true };
+      }
       if (record.commands.length >= MAX_COMMANDS_PER_HOST) return { result: false, write: pruned };
       record.historyPending = false;
       record.commands.push({ ...command, queuedAt: new Date(now).toISOString(), expiresAt: new Date(now + COMMAND_TTL_MS[command.category]).toISOString(), leasedUntil: null, deliveries: 0 });
@@ -528,6 +547,9 @@ export class RemoteHostStore {
    *
    * A command whose run was stopped is dropped instead, in case the revert could not remove it: the host would do all
    * the work only to have it refused. If that cannot be asked the command goes out, so a live run is never held back.
+   *
+   * Cold commands stay queued while the controller cannot take the host's usage (`ingestError`): every upload would be
+   * refused, and each attempt would use up a delivery.
    */
   async lease(hostId: string, publisherId?: string): Promise<RemoteCommand[]> {
     const leased = await this.transact(hostId, false, async (record, log) => {
@@ -536,7 +558,8 @@ export class RemoteHostStore {
       if (publisherId !== undefined && record.publisherId !== publisherId) return { result: [] as RemoteCommand[], write: false };
       const now = this.now();
       let pruned = this.prune(record, now, log);
-      const isDue = (command: QueuedCommand) => !command.leasedUntil || Date.parse(command.leasedUntil) <= now;
+      const isDue = (command: QueuedCommand) => (!command.leasedUntil || Date.parse(command.leasedUntil) <= now)
+        && !(command.category === "cold" && record.ingestError);
       for (const command of record.commands.filter(isDue)) {
         const state = await this.runState(command, hostId).catch((error: unknown) => {
           log(`[cold] [remote] [${command.requestId}] run state not read target=${hostId} error=${error instanceof Error ? error.message : String(error)}`);
