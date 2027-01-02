@@ -4122,6 +4122,30 @@ export class FilesystemUsageStore {
     return null;
   }
 
+  /**
+   * Whether any date of the host holds a run, even one that cannot be read. Only file names are looked at, so a damaged
+   * or protected file still counts, unlike in readLatestSnapshot. A folder that cannot be listed throws.
+   */
+  async hasStoredRuns(hostId: string): Promise<boolean> {
+    const list = async (path: string) => {
+      try {
+        return await readdir(path, { withFileTypes: true });
+      } catch (error) {
+        if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return [];
+        throw error;
+      }
+    };
+    const folders = async (path: string, pattern: RegExp) => (await list(path)).filter((entry) => entry.isDirectory() && pattern.test(entry.name)).map((entry) => join(path, entry.name));
+    for (const year of await folders(join(this.dataRoot, sanitizeHostId(hostId)), /^\d{4}$/)) {
+      for (const month of await folders(year, /^\d{2}$/)) {
+        for (const day of await folders(month, /^\d{2}$/)) {
+          if ((await list(day)).some((entry) => entry.name === "raw.json" || entry.name === HOT_SNAPSHOT_FILE)) return true;
+        }
+      }
+    }
+    return false;
+  }
+
   async listHostIds(): Promise<string[]> {
     try {
       const entries = await readdir(this.dataRoot, { withFileTypes: true });

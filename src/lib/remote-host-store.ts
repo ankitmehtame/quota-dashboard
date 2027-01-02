@@ -41,6 +41,8 @@ const LAST_SEEN_PERSIST_MS = 60_000;
 export type QueuedCommand = RemoteCommand & {
   /** Request IDs of later requests for the same undelivered work, so a retry of one of them is still a duplicate. */
   aliases?: string[];
+  /** A host's first backfill. No other request is merged into it: reverting that request would drop it too. */
+  firstBackfill?: true;
   queuedAt: string;
   expiresAt: string;
   leasedUntil: string | null;
@@ -149,6 +151,7 @@ function parseQueuedCommand(value: unknown): QueuedCommand | null {
     leasedUntil: optionalString(value.leasedUntil),
     deliveries: Number.isSafeInteger(value.deliveries) ? value.deliveries as number : 0,
     ...(Array.isArray(value.aliases) ? { aliases: value.aliases.filter(isValidRequestId).slice(0, MAX_ALIASES) } : {}),
+    ...(value.firstBackfill === true ? { firstBackfill: true as const } : {}),
   };
 }
 
@@ -463,7 +466,7 @@ export class RemoteHostStore {
     type Outcome = { enqueued: EnqueueResult; coveredBy?: RemoteCommand };
     const outcome = await this.transact(hostId, false, async (record, log): Promise<{ result: Outcome; write: boolean }> => {
       const hasId = (queued: QueuedCommand) => queued.requestId === command.requestId || queued.aliases?.includes(command.requestId) === true;
-      const isSameWork = (queued: QueuedCommand) => queued.deliveries === 0 && queued.category === command.category && queued.from === command.from
+      const isSameWork = (queued: QueuedCommand) => queued.deliveries === 0 && !queued.firstBackfill && queued.category === command.category && queued.from === command.from
         && queued.to === command.to && queued.mode === command.mode;
       // Read once: a command taken for expired here must be pruned below, or it would stay without having been asked about.
       const now = this.now();
@@ -519,8 +522,8 @@ export class RemoteHostStore {
    * restart or a concurrent request neither loses it nor asks twice. Resolves to whether it was queued. A full queue
    * leaves the host pending, for its next check-in.
    *
-   * It is queued even beside an identical manual backfill. Merged into that one, it would be lost if the manual run was
-   * reverted. Running both is harmless: the second finds nothing to change, and so writes nothing.
+   * It is never merged with an identical manual backfill, whichever comes first: reverting the manual run would lose it.
+   * Running both is harmless: the second finds nothing to change, and so writes nothing.
    */
   async queueFirstBackfill(hostId: string, command: RemoteCommand): Promise<boolean> {
     if (!this.hosts.get(hostId)?.historyPending) return false;
@@ -530,7 +533,7 @@ export class RemoteHostStore {
       const pruned = this.prune(record, now, log);
       if (record.commands.length >= MAX_COMMANDS_PER_HOST) return { result: false, write: pruned };
       record.historyPending = false;
-      record.commands.push({ ...command, queuedAt: new Date(now).toISOString(), expiresAt: new Date(now + COMMAND_TTL_MS[command.category]).toISOString(), leasedUntil: null, deliveries: 0 });
+      record.commands.push({ ...command, queuedAt: new Date(now).toISOString(), expiresAt: new Date(now + COMMAND_TTL_MS[command.category]).toISOString(), leasedUntil: null, deliveries: 0, firstBackfill: true });
       return { result: true, write: true };
     }, true);
     return queued === true;
@@ -610,7 +613,8 @@ export class RemoteHostStore {
 
   /**
    * Whether the host had usage before its first check-in. If that cannot be read, something is stored there, so it is
-   * taken as yes: the host must still be able to check in and send its current usage.
+   * taken as yes: the host must still be able to check in and send its current usage. It is not asked again, so a
+   * passing error costs the host its first backfill too.
    */
   private async hasStoredUsage(hostId: string): Promise<boolean> {
     try {

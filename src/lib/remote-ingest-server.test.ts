@@ -121,7 +121,7 @@ test("remote agents push usage, receive queued commands and acknowledge them ove
     const triggerUrl = `http://127.0.0.1:${triggerAddress.port}/trigger`;
     const first = await post(base, ingestBody({ status: "ok", error: null, triggerUrl, run }));
     assert.equal(first.status, 200, output());
-    // A new host is asked for its older history at once, and only once.
+    // A new host is asked for its older history once its first hot run is stored, and only once.
     const welcome = await first.json() as { ok: boolean; commands: Array<{ requestId: string; category: string; from: string; to: string; mode: string }> };
     assert.equal(welcome.ok, true);
     const daysAgo = (days: number) => new Date(Date.parse(today) - days * 86_400_000).toISOString().slice(0, 10);
@@ -1139,11 +1139,7 @@ test("a run with an unfinished revert takes no new work on any host it names, no
   const server = await revertServer();
   const { data, dates, call, revert } = server;
   try {
-    const welcome = await post(server.base, ingestBody({ hostId: "office" }));
-    assert.equal(welcome.status, 200);
-    // Finish the new host's first backfill, so its queue holds only this test's commands.
-    const completed = ((await welcome.json()) as { commands: Array<{ requestId: string }> }).commands.map((command) => command.requestId);
-    assert.equal((await post(server.base, ingestBody({ hostId: "office", sequence: 2, completed }))).status, 200);
+    assert.equal((await post(server.base, ingestBody({ hostId: "office" }))).status, 200);
     const backfill = (requestId: string, hostId: string) => call("", { requestId, from: dates[0], to: dates[0], hostId });
     assert.equal((await backfill("waiting", "office")).status, 202);
     // The revert stops the hosts in order and fails at the first, so the others have no stop marker yet.
@@ -1188,14 +1184,11 @@ test("a revert covers a host that checks in for the first time while a backfill 
     const reverting = revert({ requestId: "new-host-run" });
     await logged(server.root, "[cold] [new-host-run] waits for an earlier request for this run");
     await reads.release();
-    const checkedIn = await checkIn;
-    assert.equal(checkedIn.status, 200);
-    const firstBackfill = ((await checkedIn.json()) as { commands: Array<{ requestId: string }> }).commands.map((command) => command.requestId).filter((id) => id !== "new-host-run");
-    assert.equal(firstBackfill.length, 1);
+    assert.equal((await checkIn).status, 200);
     assert.equal((await queueing).status, 202);
     const reverted = await reverting;
     assert.deepEqual([reverted.status, reverted.body.stoppedHosts], [200, ["desk", "fresh", "laptop", "local-box"]]);
-    assert.deepEqual(JSON.parse(await readFile(join(data, ".remote-hosts", "fresh.json"), "utf8")).commands.map((command: { requestId: string }) => command.requestId), firstBackfill, "only its first backfill is left");
+    assert.deepEqual(JSON.parse(await readFile(join(data, ".remote-hosts", "fresh.json"), "utf8")).commands, []);
   } finally {
     await server.stop();
   }
@@ -1350,34 +1343,33 @@ test("server snapshot pruning honors environment limits, protects queued remote 
   }
 });
 
-test("a new host's first backfill waits for a matching timezone, and then clears its missing dates", { timeout: 60_000 }, async () => {
+/** A hot run of today and yesterday without usage, as an agent sends first. */
+function emptyHotRun(runId: string) {
+  const now = new Date();
+  const [yesterday, today] = [1, 0].map((days) => new Date(now.getTime() - days * 86_400_000).toISOString().slice(0, 10));
+  return { category: "hot", runId, generatedAt: now.toISOString(), range: { from: yesterday, to: today }, days: [yesterday, today].map((date) => ({ date, data: { daily: [] } })) };
+}
+
+test("a new host's first backfill waits for a stored hot run, and then clears its missing dates", { timeout: 60_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), "quota-first-backfill-"));
   const { base, child } = await startServer(root, { REMOTE_API_TOKEN: TOKEN });
   type Reply = { commands: Array<{ requestId: string; from: string; to: string }> };
-  const dates = (from: string, to: string) => {
-    const result: string[] = [];
-    for (let time = Date.parse(from); time <= Date.parse(to); time += 86_400_000) result.push(new Date(time).toISOString().slice(0, 10));
-    return result;
-  };
-  const empty = (date: string) => ({ date, data: { daily: [] } });
   const laptop = async () => {
     const { usage } = (await (await fetch(`${base}/api/v1/usage?days=365`)).json()) as { usage: { hosts: Array<{ hostId: string; complete: boolean; missingDates: string[] }> } };
     return usage.hosts.find((host) => host.hostId === "laptop")!;
   };
   try {
-    const wrongZone = await post(base, ingestBody({ status: "online", timezone: "Asia/Tokyo" }));
-    assert.deepEqual(((await wrongZone.json()) as Reply).commands, []);
-    const { commands: [command] } = await (await post(base, ingestBody({ sequence: 2, status: "online" }))).json() as Reply;
-    assert.ok(command, "the corrected agent is asked for its history");
-
-    const generatedAt = new Date().toISOString();
-    const recent = dates(command.to, generatedAt.slice(0, 10)).slice(1);
-    const range = { from: recent[0], to: recent.at(-1)! };
-    assert.equal((await post(base, ingestBody({ sequence: 3, status: "ok", run: { category: "hot", runId: "hot-1", generatedAt, range, days: recent.map(empty) } }))).status, 200);
+    // An agent in another timezone, or one that stops before its first hot run, is asked for nothing yet.
+    assert.equal((await post(base, ingestBody({ timezone: "Asia/Tokyo", run: emptyHotRun("hot-0") }))).status, 422);
+    assert.deepEqual(((await (await post(base, ingestBody({ sequence: 2, status: "online" }))).json()) as Reply).commands, []);
+    const { commands: [command] } = await (await post(base, ingestBody({ sequence: 3, status: "ok", run: emptyHotRun("hot-1") }))).json() as Reply;
+    assert.ok(command);
     assert.equal((await laptop()).complete, false);
-    const older = dates(command.from, command.to);
+    const older: string[] = [];
+    for (let time = Date.parse(command.from); time <= Date.parse(command.to); time += 86_400_000) older.push(new Date(time).toISOString().slice(0, 10));
     for (let index = 0; index < older.length; index += 31) {
-      assert.equal((await post(base, ingestBody({ sequence: 4 + index, run: { category: "cold", runId: command.requestId, generatedAt, days: older.slice(index, index + 31).map(empty) } }))).status, 200);
+      const days = older.slice(index, index + 31).map((date) => ({ date, data: { daily: [] } }));
+      assert.equal((await post(base, ingestBody({ sequence: 4 + index, run: { category: "cold", runId: command.requestId, generatedAt: new Date().toISOString(), days } }))).status, 200);
     }
     assert.deepEqual((await laptop()).missingDates, []);
     assert.equal((await laptop()).complete, true);
@@ -1387,18 +1379,20 @@ test("a new host's first backfill waits for a matching timezone, and then clears
   }
 });
 
-test("a host that reported over MQTT before is not asked for its history again", { timeout: 60_000 }, async () => {
+test("a host that reported over MQTT before is not asked for its history again, even if that usage cannot be read", { timeout: 60_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), "quota-mqtt-upgrade-"));
-  const stored = join(root, "data", "usage", "laptop", "2026", "01", "02");
-  await mkdir(stored, { recursive: true });
-  await writeFile(join(stored, "raw.json"), JSON.stringify({ schemaVersion: 2, publisherId: "mqtt-agent", hostId: "laptop", generatedAt: "2026-01-03T00:00:00.000Z", timezone: "UTC", date: "2026-01-02", category: "cold", runId: "mqtt-run", data: { daily: [] } }));
+  const folder = async (hostId: string) => { const path = join(root, "data", "usage", hostId, "2026", "01", "02"); await mkdir(path, { recursive: true }); return path; };
+  await writeFile(join(await folder("laptop"), "raw.json"), JSON.stringify({ schemaVersion: 2, publisherId: "mqtt-agent", hostId: "laptop", generatedAt: "2026-01-03T00:00:00.000Z", timezone: "UTC", date: "2026-01-02", category: "cold", runId: "mqtt-run", data: { daily: [] } }));
+  await writeFile(join(await folder("damaged"), "raw.json"), "{");
   // A folder without usage, such as one left by a partial restore, does not count.
-  await mkdir(join(root, "data", "usage", "desk", "2026", "01", "02"), { recursive: true });
+  await folder("empty");
   const { base, child } = await startServer(root, { REMOTE_API_TOKEN: TOKEN });
   try {
-    assert.deepEqual(await (await post(base, ingestBody({ status: "online" }))).json(), { ok: true, commands: [] });
-    const desk = await (await post(base, ingestBody({ hostId: "desk", status: "online" }))).json() as { commands: unknown[] };
-    assert.equal(desk.commands.length, 1);
+    for (const [hostId, count] of [["laptop", 0], ["damaged", 0], ["empty", 1]] as const) {
+      const response = await post(base, ingestBody({ hostId, status: "ok", run: emptyHotRun(`hot-${hostId}`) }));
+      assert.equal(response.status, 200);
+      assert.equal(((await response.json()) as { commands: unknown[] }).commands.length, count, hostId);
+    }
   } finally {
     await stopServer(child);
     await rm(root, { recursive: true, force: true });

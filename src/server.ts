@@ -284,8 +284,7 @@ function clearRemoteWakeFailure(hostId: string): boolean {
 // so the usage store never takes this directory for a host.
 const remoteHosts = new RemoteHostStore({ directory: join(usageDataRoot, ".remote-hosts"), log: (message) => dailyLogger.log(message), runState: (requestId, hostId) => usageStore.runState(requestId, hostId),
   timezone: usageTimezone,
-  // Any stored date counts, whatever day it claims to be. A host folder without usage does not.
-  hasStoredUsage: async (hostId) => await usageStore.readLatestSnapshot(hostId, "9999-12-31") !== null });
+  hasStoredUsage: (hostId) => usageStore.hasStoredRuns(hostId) });
 await remoteHosts.load();
 /**
  * Orders each hot run's commit (storing its dates, then setting its warning) with the usage API's read of the hot run
@@ -1330,9 +1329,10 @@ function remoteTokenMatches(request: import("node:http").IncomingMessage): boole
 }
 
 /**
- * Ask a host that checked in for the first time for its full history. Agents only collect recent dates on their own, so
- * without this every older date of a new host would stay missing. The agent's hot runs cover today and yesterday.
- * Never throws: a request that could not be saved is made again at the host's next check-in.
+ * Ask a new host for its full history, once its first hot run is stored. Agents only collect recent dates on their own,
+ * so without this every older date would stay missing. The hot run holds today and yesterday, and the range ends just
+ * before them: asked for any earlier, an agent that stopped before its first hot run would leave a gap in between.
+ * Never throws: a request that could not be saved is made again after the host's next hot run.
  */
 async function requestFirstBackfill(hostId: string, httpId: string): Promise<void> {
   const requestId = randomUUID();
@@ -1403,8 +1403,6 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
     dailyLogger.log(`remote ingest rejected httpId=${httpId} host=${hostId} reason=timezone`);
     return json(response, 422, { error: timezoneError });
   }
-  // An agent that is shutting down or was replaced is handed no commands, and one in another timezone could store none.
-  if (contact === "recorded" && !timezoneError && ingest.status !== "offline") await requestFirstBackfill(hostId, httpId);
   if (ingest.run) {
     // One request holds a whole hot run, or one chunk of a cold run. Dates are stored in order, through the same
     // per-host queue as every other request from this host, and the agent hears about a failure. HTTP requests can
@@ -1470,6 +1468,7 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
         // A hot upload that timed out on the agent, or was sent just before it restarted, may land after a newer run.
         const outcome = await remoteHosts.storeHotRun(hostId, { publisherId: ingest.publisherId, sequence: ingest.sequence, generatedAt: ingest.run.generatedAt, warning: ingest.warning }, storeRun);
         if (outcome === "superseded") dailyLogger.log(`remote ingest skipped httpId=${httpId} host=${hostId} runId=${ingest.run.runId} reason=superseded sequence=${ingest.sequence}`);
+        else await requestFirstBackfill(hostId, httpId);
       } else {
         await remoteHosts.withHost(hostId, storeRun);
       }

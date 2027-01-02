@@ -847,12 +847,14 @@ Each remote agent runs a hot collection for today and yesterday at startup and e
 date, once per day or when requested by the dashboard. Cold jobs use a 30-minute timeout
 and default to `--offline`.
 
-When a host checks in for the first time, the dashboard queues one cold backfill of its
+Once a new host's first hot run is stored, the dashboard queues one cold backfill of its
 last 370 days, so its older usage is loaded and dates without usage do not show as
 missing. This needs no change on the agent. It waits until the host's timezone matches
 the dashboard's. Hosts that checked in before this feature existed, or that already have
 stored usage, are not backfilled; use Settings → Usage → Load older usage for those, or if
-the first backfill is dropped after repeated failures (see [Commands](#commands)). A first
+the first backfill is dropped after repeated failures (see [Commands](#commands)). Also use
+it if the dashboard's log says `first backfill skipped`: it could not check whether the
+host had stored usage, and does not check again. A first
 backfill counts as a manual cold run: it can be reverted, is listed with the others in
 `GET /api/v1/usage/cold/snapshots`, and counts toward `SNAPSHOT_MAX_MANUAL_RUNS`.
 

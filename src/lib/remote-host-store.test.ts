@@ -903,14 +903,18 @@ test("a host that had usage stored before its first check-in is not new", async 
   }
 });
 
-test("a first backfill is queued beside an identical manual one, so reverting that one does not lose it", async () => {
-  await withStore(async (store) => {
-    await store.recordContact(checkIn(), null);
-    await store.enqueue("laptop", cold);
-    assert.equal(await store.queueFirstBackfill("laptop", { ...cold, requestId: "first" }), true);
-    await store.removeRun("laptop", "cold-1");
-    assert.deepEqual((await store.lease("laptop")).map((command) => command.requestId), ["first"]);
-  });
+test("a first backfill is never merged with an identical manual one, so reverting that one does not lose it", async () => {
+  for (const manualFirst of [true, false]) {
+    await withStore(async (store, { reopen }) => {
+      await store.recordContact(checkIn(), null);
+      if (manualFirst) await store.enqueue("laptop", cold);
+      assert.equal(await store.queueFirstBackfill("laptop", { ...cold, requestId: "first" }), true);
+      const reopened = await reopen();
+      if (!manualFirst) assert.deepEqual(await reopened.enqueue("laptop", cold), { result: "queued", runId: "cold-1" });
+      await reopened.removeRun("laptop", "cold-1");
+      assert.deepEqual((await reopened.lease("laptop")).map((command) => command.requestId), ["first"]);
+    });
+  }
 });
 
 test("a host whose stored usage cannot be read still checks in, without a first backfill", async () => {
