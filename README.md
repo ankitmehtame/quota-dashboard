@@ -847,6 +847,13 @@ Each remote agent runs a hot collection for today and yesterday at startup and e
 date, once per day or when requested by the dashboard. Cold jobs use a 30-minute timeout
 and default to `--offline`.
 
+When a host checks in for the first time, the dashboard queues one cold backfill of its
+last 370 days, so its older usage is loaded and dates without usage do not show as
+missing. This needs no change on the agent. It waits until the host's timezone matches
+the dashboard's. Hosts that checked in before this feature existed are not backfilled; use
+Settings → Usage → Load older usage for those, or if the first backfill is dropped
+after repeated failures (see [Commands](#commands)).
+
 Hot jobs run online with a 2-minute timeout and no retries (`CCUSAGE_HOT_ONLINE_TIMEOUT_MS`).
 If the online run fails, the job reruns with `--offline` (cached pricing) using the
 10-minute hot timeout and normal retries. That covers a timeout, a non-zero exit, a kill

@@ -121,7 +121,13 @@ test("remote agents push usage, receive queued commands and acknowledge them ove
     const triggerUrl = `http://127.0.0.1:${triggerAddress.port}/trigger`;
     const first = await post(base, ingestBody({ status: "ok", error: null, triggerUrl, run }));
     assert.equal(first.status, 200, output());
-    assert.deepEqual(await first.json(), { ok: true, commands: [] });
+    // A new host is asked for its older history at once, and only once.
+    const welcome = await first.json() as { ok: boolean; commands: Array<{ requestId: string; category: string; from: string; to: string; mode: string }> };
+    assert.equal(welcome.ok, true);
+    const daysAgo = (days: number) => new Date(Date.parse(today) - days * 86_400_000).toISOString().slice(0, 10);
+    assert.deepEqual(welcome.commands.map(({ category, from, to, mode }) => ({ category, from, to, mode })), [{ category: "cold", from: daysAgo(369), to: daysAgo(2), mode: "offline" }]);
+    const welcomed = await post(base, ingestBody({ sequence: 1, completed: [welcome.commands[0].requestId] }));
+    assert.deepEqual(await welcomed.json(), { ok: true, commands: [] });
     let { hosts, usage } = await usageHosts(base);
     const laptop = hosts.find((host) => host.hostId === "laptop");
     assert.ok(laptop, JSON.stringify(hosts));
@@ -1133,7 +1139,11 @@ test("a run with an unfinished revert takes no new work on any host it names, no
   const server = await revertServer();
   const { data, dates, call, revert } = server;
   try {
-    assert.equal((await post(server.base, ingestBody({ hostId: "office" }))).status, 200);
+    const welcome = await post(server.base, ingestBody({ hostId: "office" }));
+    assert.equal(welcome.status, 200);
+    // Finish the new host's first backfill, so its queue holds only this test's commands.
+    const completed = ((await welcome.json()) as { commands: Array<{ requestId: string }> }).commands.map((command) => command.requestId);
+    assert.equal((await post(server.base, ingestBody({ hostId: "office", sequence: 2, completed }))).status, 200);
     const backfill = (requestId: string, hostId: string) => call("", { requestId, from: dates[0], to: dates[0], hostId });
     assert.equal((await backfill("waiting", "office")).status, 202);
     // The revert stops the hosts in order and fails at the first, so the others have no stop marker yet.
@@ -1178,11 +1188,14 @@ test("a revert covers a host that checks in for the first time while a backfill 
     const reverting = revert({ requestId: "new-host-run" });
     await logged(server.root, "[cold] [new-host-run] waits for an earlier request for this run");
     await reads.release();
-    assert.equal((await checkIn).status, 200);
+    const checkedIn = await checkIn;
+    assert.equal(checkedIn.status, 200);
+    const firstBackfill = ((await checkedIn.json()) as { commands: Array<{ requestId: string }> }).commands.map((command) => command.requestId).filter((id) => id !== "new-host-run");
+    assert.equal(firstBackfill.length, 1);
     assert.equal((await queueing).status, 202);
     const reverted = await reverting;
     assert.deepEqual([reverted.status, reverted.body.stoppedHosts], [200, ["desk", "fresh", "laptop", "local-box"]]);
-    assert.deepEqual(JSON.parse(await readFile(join(data, ".remote-hosts", "fresh.json"), "utf8")).commands, []);
+    assert.deepEqual(JSON.parse(await readFile(join(data, ".remote-hosts", "fresh.json"), "utf8")).commands.map((command: { requestId: string }) => command.requestId), firstBackfill, "only its first backfill is left");
   } finally {
     await server.stop();
   }
@@ -1334,5 +1347,42 @@ test("server snapshot pruning honors environment limits, protects queued remote 
     assert.deepEqual(localHolds.dates, [server.dates[1]], "local hold pruned past CCUSAGE_DAYS=10");
   } finally {
     await server.stop();
+  }
+});
+
+test("a new host's first backfill waits for a matching timezone, and then clears its missing dates", { timeout: 60_000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), "quota-first-backfill-"));
+  const { base, child } = await startServer(root, { REMOTE_API_TOKEN: TOKEN });
+  type Reply = { commands: Array<{ requestId: string; from: string; to: string }> };
+  const dates = (from: string, to: string) => {
+    const result: string[] = [];
+    for (let time = Date.parse(from); time <= Date.parse(to); time += 86_400_000) result.push(new Date(time).toISOString().slice(0, 10));
+    return result;
+  };
+  const empty = (date: string) => ({ date, data: { daily: [] } });
+  const laptop = async () => {
+    const { usage } = (await (await fetch(`${base}/api/v1/usage?days=365`)).json()) as { usage: { hosts: Array<{ hostId: string; complete: boolean; missingDates: string[] }> } };
+    return usage.hosts.find((host) => host.hostId === "laptop")!;
+  };
+  try {
+    const wrongZone = await post(base, ingestBody({ status: "online", timezone: "Asia/Tokyo" }));
+    assert.deepEqual(((await wrongZone.json()) as Reply).commands, []);
+    const { commands: [command] } = await (await post(base, ingestBody({ sequence: 2, status: "online" }))).json() as Reply;
+    assert.ok(command, "the corrected agent is asked for its history");
+
+    const generatedAt = new Date().toISOString();
+    const recent = dates(command.to, generatedAt.slice(0, 10)).slice(1);
+    const range = { from: recent[0], to: recent.at(-1)! };
+    assert.equal((await post(base, ingestBody({ sequence: 3, status: "ok", run: { category: "hot", runId: "hot-1", generatedAt, range, days: recent.map(empty) } }))).status, 200);
+    assert.equal((await laptop()).complete, false);
+    const older = dates(command.from, command.to);
+    for (let index = 0; index < older.length; index += 31) {
+      assert.equal((await post(base, ingestBody({ sequence: 4 + index, run: { category: "cold", runId: command.requestId, generatedAt, days: older.slice(index, index + 31).map(empty) } }))).status, 200);
+    }
+    assert.deepEqual((await laptop()).missingDates, []);
+    assert.equal((await laptop()).complete, true);
+  } finally {
+    await stopServer(child);
+    await rm(root, { recursive: true, force: true });
   }
 });

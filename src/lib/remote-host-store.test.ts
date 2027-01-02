@@ -854,3 +854,39 @@ test("hasActiveColdCommand reports only live cold commands, ignoring hot, expire
     assert.equal(store.hasActiveColdCommand("laptop", "cold-exp"), false, "inactive once expired");
   });
 });
+
+test("a new host's first backfill is queued once, also when asked for together and after a restart", async () => {
+  await withStore(async (store, { reopen }) => {
+    assert.equal(await store.queueFirstBackfill("laptop", cold), false, "a host that never checked in gets none");
+    await store.recordContact(checkIn(), null);
+    const pending = await reopen();
+    assert.equal(pending.get("laptop")!.historyPending, true, "a restart before it is queued does not lose it");
+    assert.deepEqual(await Promise.all([pending.queueFirstBackfill("laptop", cold), pending.queueFirstBackfill("laptop", { ...cold, requestId: "cold-2" })]), [true, false]);
+    assert.deepEqual(await pending.lease("laptop"), [cold]);
+    await pending.recordContact(checkIn({ sequence: 2, completed: ["cold-1"] }), null);
+    const done = await reopen();
+    assert.equal(await done.queueFirstBackfill("laptop", cold), false);
+    assert.deepEqual(done.get("laptop")!.commands, []);
+  });
+});
+
+test("a host first seen through a poll is new; one saved before first backfills existed is not", async () => {
+  await withStore(async (store, { directory, reopen }) => {
+    await store.touch("polled");
+    assert.equal(await store.queueFirstBackfill("polled", cold), true);
+    await writeFile(join(directory, "old.json"), JSON.stringify({ hostId: "old", lastSeen: "2026-09-01T00:00:00.000Z", commands: [] }));
+    assert.equal(await (await reopen()).queueFirstBackfill("old", cold), false);
+  });
+});
+
+test("a first backfill that could not be saved stays pending", async () => {
+  await withStore(async (store, { directory }) => {
+    await store.recordContact(checkIn(), null);
+    const file = join(directory, "laptop.json");
+    await rm(file);
+    await mkdir(file);
+    await assert.rejects(store.queueFirstBackfill("laptop", cold));
+    await rm(file, { recursive: true });
+    assert.equal(await store.queueFirstBackfill("laptop", cold), true);
+  });
+});

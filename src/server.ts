@@ -1326,6 +1326,24 @@ function remoteTokenMatches(request: import("node:http").IncomingMessage): boole
   return timingSafeEqual(createHash("sha256").update(match[1]).digest(), createHash("sha256").update(remoteApiToken).digest());
 }
 
+/**
+ * Ask a host that checked in for the first time for its full history. Agents only collect recent dates on their own, so
+ * without this every older date of a new host would stay missing. The agent's hot runs cover today and yesterday.
+ * Never throws: a request that could not be saved is made again at the host's next check-in.
+ */
+async function requestFirstBackfill(hostId: string, httpId: string): Promise<void> {
+  const requestId = randomUUID();
+  const now = new Date();
+  const from = rollingDateRange(usageTimezone, now, DEFAULT_ROLLING_DAYS).from;
+  const to = previousDate(rollingDateRange(usageTimezone, now, 2).from);
+  try {
+    if (!await remoteHosts.queueFirstBackfill(hostId, { requestId, category: "cold", from, to, mode: "offline" })) return;
+    logColdLocal(requestId, `first backfill queued httpId=${httpId} target=${hostId} range=${from}..${to} mode=offline`);
+  } catch {
+    logColdLocal(requestId, `first backfill not queued httpId=${httpId} target=${hostId} error=write-failure`, true);
+  }
+}
+
 /** The endpoints remote agents call. They exist only when REMOTE_API_TOKEN is set, and every call needs the token. */
 async function handleRemoteApi(request: import("node:http").IncomingMessage, response: import("node:http").ServerResponse, url: URL, httpId: string): Promise<void> {
   if (!remoteApiToken) return json(response, 404, { error: "Not found" });
@@ -1382,6 +1400,8 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
     dailyLogger.log(`remote ingest rejected httpId=${httpId} host=${hostId} reason=timezone`);
     return json(response, 422, { error: timezoneError });
   }
+  // An agent that is shutting down or was replaced is handed no commands, and one in another timezone could store none.
+  if (contact === "recorded" && !timezoneError && ingest.status !== "offline") await requestFirstBackfill(hostId, httpId);
   if (ingest.run) {
     // One request holds a whole hot run, or one chunk of a cold run. Dates are stored in order, through the same
     // per-host queue as every other request from this host, and the agent hears about a failure. HTTP requests can

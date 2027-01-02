@@ -71,6 +71,8 @@ export type RemoteHostRecord = {
   hotGeneratedAt: string | null;
   /** Why the controller could not take this host's usage, such as a timezone mismatch. */
   ingestError: string | null;
+  /** The host is new and its full history has not been requested yet. A record saved before this field existed is not new. */
+  historyPending: boolean;
   commands: QueuedCommand[];
 };
 
@@ -109,7 +111,7 @@ export type RemoteHostStoreOptions = {
 };
 
 function emptyRecord(hostId: string): RemoteHostRecord {
-  return { hostId, lastSeen: null, status: null, statusAt: null, error: null, warning: null, timezone: null, triggerUrl: null, publisherId: null, sequence: -1, sentAt: null, retiredPublishers: [], statusSequence: -1, hotPublisherId: null, hotSequence: -1, hotGeneratedAt: null, ingestError: null, commands: [] };
+  return { hostId, lastSeen: null, status: null, statusAt: null, error: null, warning: null, timezone: null, triggerUrl: null, publisherId: null, sequence: -1, sentAt: null, retiredPublishers: [], statusSequence: -1, hotPublisherId: null, hotSequence: -1, hotGeneratedAt: null, ingestError: null, historyPending: true, commands: [] };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -160,6 +162,7 @@ function parseHostRecord(value: unknown): RemoteHostRecord | null {
     hotSequence: Number.isSafeInteger(value.hotSequence) ? value.hotSequence as number : -1,
     hotGeneratedAt: optionalString(value.hotGeneratedAt),
     ingestError: optionalString(value.ingestError),
+    historyPending: value.historyPending === true,
     commands: Array.isArray(value.commands) ? value.commands.map(parseQueuedCommand).filter((command): command is QueuedCommand => command !== null) : [],
   };
 }
@@ -498,6 +501,25 @@ export class RemoteHostStore {
       return { result: { enqueued: { result: "queued", runId: command.requestId } }, write: true };
     }, command.category === "cold");
     return outcome ?? { enqueued: { result: "unknown" } };
+  }
+
+  /**
+   * Queue a new host's first backfill, once per host: the command and the cleared mark are saved in one write, so a
+   * restart or a concurrent request neither loses it nor asks twice. Resolves to whether it was queued. A full queue
+   * leaves the host pending, for its next check-in.
+   */
+  async queueFirstBackfill(hostId: string, command: RemoteCommand): Promise<boolean> {
+    if (!this.hosts.get(hostId)?.historyPending) return false;
+    const queued = await this.transact(hostId, false, (record, log) => {
+      if (!record.historyPending) return { result: false, write: false };
+      const now = this.now();
+      const pruned = this.prune(record, now, log);
+      if (record.commands.length >= MAX_COMMANDS_PER_HOST) return { result: false, write: pruned };
+      record.historyPending = false;
+      record.commands.push({ ...command, queuedAt: new Date(now).toISOString(), expiresAt: new Date(now + COMMAND_TTL_MS[command.category]).toISOString(), leasedUntil: null, deliveries: 0 });
+      return { result: true, write: true };
+    }, true);
+    return queued === true;
   }
 
   /**
