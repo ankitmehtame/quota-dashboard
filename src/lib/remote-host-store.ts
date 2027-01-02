@@ -520,8 +520,8 @@ export class RemoteHostStore {
   /**
    * Queue a new host's first backfill, once per host: the command and the cleared mark are saved in one write, so a
    * restart or a concurrent request neither loses it nor asks twice. Resolves to whether it was queued. The host stays
-   * pending while its queue is full, and while `publisherId` is not its current agent process or that one's timezone is
-   * not the controller's: the command could then expire before an agent can take it.
+   * pending while its queue is full, and while `publisherId` is not its current agent process, has checked out offline,
+   * or is in another timezone than the controller: the command could then expire before an agent can take it.
    *
    * It is never merged with an identical manual backfill, whichever comes first: reverting the manual run would lose it.
    * Running both is harmless: the second finds nothing to change, and so writes nothing.
@@ -529,7 +529,7 @@ export class RemoteHostStore {
   async queueFirstBackfill(hostId: string, command: RemoteCommand, publisherId: string): Promise<boolean> {
     if (!this.hosts.get(hostId)?.historyPending) return false;
     const queued = await this.transact(hostId, false, (record, log) => {
-      if (!record.historyPending || record.publisherId !== publisherId || this.refusesUsage(record)) return { result: false, write: false };
+      if (!record.historyPending || record.publisherId !== publisherId || record.retiredPublishers.includes(publisherId) || this.refusesUsage(record)) return { result: false, write: false };
       const now = this.now();
       const pruned = this.prune(record, now, log);
       if (record.commands.length >= MAX_COMMANDS_PER_HOST) return { result: false, write: pruned };

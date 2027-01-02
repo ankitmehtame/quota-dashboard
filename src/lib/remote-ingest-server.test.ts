@@ -89,6 +89,7 @@ async function usageHosts(base: string): Promise<{ hosts: UsageHost[]; usage: Re
 }
 
 test("remote agents push usage, receive queued commands and acknowledge them over HTTP", { timeout: 60_000 }, async () => {
+  await clearOfMidnight();
   const root = await mkdtemp(join(tmpdir(), "quota-remote-ingest-"));
   const triggers: Array<{ authorization: string | undefined; body: string }> = [];
   const triggerServer = createHttpServer((request: IncomingMessage, response) => {
@@ -1343,6 +1344,12 @@ test("server snapshot pruning honors environment limits, protects queued remote 
   }
 });
 
+/** Waits out a UTC midnight that is near, for a test that needs the server to have the same today as it does. */
+async function clearOfMidnight(): Promise<void> {
+  const left = 86_400_000 - Date.now() % 86_400_000;
+  if (left < 15_000) await new Promise((resolve) => setTimeout(resolve, left + 100));
+}
+
 /** A hot run of today and yesterday without usage, as an agent sends first. */
 function emptyHotRun(runId: string) {
   const now = new Date();
@@ -1351,6 +1358,7 @@ function emptyHotRun(runId: string) {
 }
 
 test("a new host's first backfill waits until today and yesterday are stored, and then clears its missing dates", { timeout: 60_000 }, async () => {
+  await clearOfMidnight();
   const root = await mkdtemp(join(tmpdir(), "quota-first-backfill-"));
   const { base, child } = await startServer(root, { REMOTE_API_TOKEN: TOKEN });
   type Reply = { commands: Array<{ requestId: string; from: string; to: string }> };
@@ -1382,6 +1390,7 @@ test("a new host's first backfill waits until today and yesterday are stored, an
 });
 
 test("a host that reported over MQTT before is not asked for its history again, even if that usage cannot be read", { timeout: 60_000 }, async () => {
+  await clearOfMidnight();
   const root = await mkdtemp(join(tmpdir(), "quota-mqtt-upgrade-"));
   const folder = async (hostId: string) => { const path = join(root, "data", "usage", hostId, "2026", "01", "02"); await mkdir(path, { recursive: true }); return path; };
   await writeFile(join(await folder("laptop"), "raw.json"), JSON.stringify({ schemaVersion: 2, publisherId: "mqtt-agent", hostId: "laptop", generatedAt: "2026-01-03T00:00:00.000Z", timezone: "UTC", date: "2026-01-02", category: "cold", runId: "mqtt-run", data: { daily: [] } }));

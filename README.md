@@ -852,7 +852,8 @@ last 370 days, so its older usage is loaded and dates without usage do not show 
 missing. This needs no change on the agent. It waits until the host's timezone matches
 the dashboard's. Hosts that checked in before this feature existed, or that already have
 stored usage, are not backfilled; use Settings → Usage → Load older usage for those, or if
-the first backfill is dropped after repeated failures (see [Commands](#commands)). Also use
+the first backfill is dropped after repeated failures, or because the host did not fetch
+it within 7 days (see [Commands](#commands)). Also use
 it if the dashboard's log says `first backfill skipped`: it could not check whether the
 host had stored usage, and does not check again. A first
 backfill counts as a manual cold run: it can be reverted, is listed with the others in

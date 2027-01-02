@@ -960,7 +960,12 @@ test("only the host's current agent process, in the controller's timezone, gets 
     assert.equal(await store.queueFirstBackfill("laptop", cold, "p2"), false, "other timezone");
     assert.equal(store.get("laptop")!.historyPending, true);
     await store.recordContact(checkIn({ publisherId: "p2", sequence: 2, sentAt: "2026-09-13T12:02:00.000Z" }), null);
-    assert.equal(await store.queueFirstBackfill("laptop", cold, "p2"), true);
+    await store.recordContact(checkIn({ publisherId: "p2", sequence: 4, sentAt: "2026-09-13T12:04:00.000Z", status: "offline" }), null);
+    // A hot upload sent before the check-out, and received after it.
+    await store.recordContact(checkIn({ publisherId: "p2", sequence: 3, sentAt: "2026-09-13T12:03:00.000Z", status: "ok" }), null);
+    assert.equal(await store.queueFirstBackfill("laptop", cold, "p2"), false, "checked out");
+    await store.recordContact(checkIn({ publisherId: "p3", sentAt: "2026-09-13T12:05:00.000Z" }), null);
+    assert.equal(await store.queueFirstBackfill("laptop", cold, "p3"), true);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
