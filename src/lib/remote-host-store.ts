@@ -41,8 +41,6 @@ const LAST_SEEN_PERSIST_MS = 60_000;
 export type QueuedCommand = RemoteCommand & {
   /** Request IDs of later requests for the same undelivered work, so a retry of one of them is still a duplicate. */
   aliases?: string[];
-  /** This manual backfill stands in for the host's first one, which is due again if a revert drops it undelivered. */
-  coversHistory?: true;
   queuedAt: string;
   expiresAt: string;
   leasedUntil: string | null;
@@ -151,7 +149,6 @@ function parseQueuedCommand(value: unknown): QueuedCommand | null {
     leasedUntil: optionalString(value.leasedUntil),
     deliveries: Number.isSafeInteger(value.deliveries) ? value.deliveries as number : 0,
     ...(Array.isArray(value.aliases) ? { aliases: value.aliases.filter(isValidRequestId).slice(0, MAX_ALIASES) } : {}),
-    ...(value.coversHistory === true ? { coversHistory: true as const } : {}),
   };
 }
 
@@ -178,10 +175,6 @@ function parseHostRecord(value: unknown): RemoteHostRecord | null {
     historyPending: value.historyPending === true,
     commands: Array.isArray(value.commands) ? value.commands.map(parseQueuedCommand).filter((command): command is QueuedCommand => command !== null) : [],
   };
-}
-
-function sameWork(a: RemoteCommand, b: RemoteCommand): boolean {
-  return a.category === b.category && a.from === b.from && a.to === b.to && a.mode === b.mode;
 }
 
 function copyRecord(record: RemoteHostRecord): RemoteHostRecord {
@@ -293,7 +286,7 @@ export class RemoteHostStore {
       if (!existing) this.creating.add(hostId);
       const apply = async () => {
         const draft = existing ? copyRecord(existing) : emptyRecord(hostId);
-        if (!existing && await this.options.hasStoredUsage?.(hostId)) draft.historyPending = false;
+        if (!existing && await this.hasStoredUsage(hostId)) draft.historyPending = false;
         const messages: string[] = [];
         const { result, write } = await change(draft, (message) => messages.push(message));
         if (write) await this.write(draft);
@@ -470,7 +463,8 @@ export class RemoteHostStore {
     type Outcome = { enqueued: EnqueueResult; coveredBy?: RemoteCommand };
     const outcome = await this.transact(hostId, false, async (record, log): Promise<{ result: Outcome; write: boolean }> => {
       const hasId = (queued: QueuedCommand) => queued.requestId === command.requestId || queued.aliases?.includes(command.requestId) === true;
-      const isSameWork = (queued: QueuedCommand) => queued.deliveries === 0 && sameWork(queued, command);
+      const isSameWork = (queued: QueuedCommand) => queued.deliveries === 0 && queued.category === command.category && queued.from === command.from
+        && queued.to === command.to && queued.mode === command.mode;
       // Read once: a command taken for expired here must be pruned below, or it would stay without having been asked about.
       const now = this.now();
       const stopped: string[] = [];
@@ -522,24 +516,18 @@ export class RemoteHostStore {
 
   /**
    * Queue a new host's first backfill, once per host: the command and the cleared mark are saved in one write, so a
-   * restart or a concurrent request neither loses it nor asks twice. The same work still waiting for its first delivery,
-   * such as a manual backfill, covers it. Resolves to whether it was queued. A full queue leaves the host pending, for
-   * its next check-in.
+   * restart or a concurrent request neither loses it nor asks twice. Resolves to whether it was queued. A full queue
+   * leaves the host pending, for its next check-in.
+   *
+   * It is queued even beside an identical manual backfill. Merged into that one, it would be lost if the manual run was
+   * reverted. Running both is harmless: the second finds nothing to change, and so writes nothing.
    */
   async queueFirstBackfill(hostId: string, command: RemoteCommand): Promise<boolean> {
     if (!this.hosts.get(hostId)?.historyPending) return false;
-    const queued = await this.transact(hostId, false, async (record, log) => {
+    const queued = await this.transact(hostId, false, (record, log) => {
       if (!record.historyPending) return { result: false, write: false };
       const now = this.now();
       const pruned = this.prune(record, now, log);
-      for (const waiting of record.commands.filter((entry) => entry.deliveries === 0 && sameWork(entry, command))) {
-        // A run being reverted covers nothing. One whose state cannot be read might be, so it does not either.
-        if (await this.runState(waiting, hostId).catch(() => "stopped") !== "live") continue;
-        // A revert may stop that run right after this check. It then drops the command, which makes the host pending again.
-        waiting.coversHistory = true;
-        record.historyPending = false;
-        return { result: false, write: true };
-      }
       if (record.commands.length >= MAX_COMMANDS_PER_HOST) return { result: false, write: pruned };
       record.historyPending = false;
       record.commands.push({ ...command, queuedAt: new Date(now).toISOString(), expiresAt: new Date(now + COMMAND_TTL_MS[command.category]).toISOString(), leasedUntil: null, deliveries: 0 });
@@ -620,6 +608,19 @@ export class RemoteHostStore {
     if (failed.length) throw new Error(failed.join(", "));
   }
 
+  /**
+   * Whether the host had usage before its first check-in. If that cannot be read, something is stored there, so it is
+   * taken as yes: the host must still be able to check in and send its current usage.
+   */
+  private async hasStoredUsage(hostId: string): Promise<boolean> {
+    try {
+      return await this.options.hasStoredUsage?.(hostId) ?? false;
+    } catch (error) {
+      this.log(`first backfill skipped target=${hostId} reason=stored-usage-unreadable error=${error instanceof Error ? error.message : String(error)}`);
+      return true;
+    }
+  }
+
   /** The state of the cold run the command is for. Hot commands are never stopped. */
   private async runState(command: RemoteCommand, hostId: string): Promise<RunState> {
     return command.category === "cold" ? await this.options.runState?.(command.requestId, hostId) ?? "live" : "live";
@@ -630,7 +631,6 @@ export class RemoteHostStore {
     const before = record.commands.length;
     record.commands = record.commands.filter((command) => {
       if (command.category !== "cold" || command.requestId !== runId) return true;
-      if (command.coversHistory && command.deliveries === 0) record.historyPending = true;
       log(`[cold] [remote] [${command.requestId}] command dropped target=${record.hostId} reason=run-stopped${command.aliases?.length ? ` merged=${command.aliases.join(",")}` : ""}`);
       return false;
     });

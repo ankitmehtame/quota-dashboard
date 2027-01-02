@@ -903,48 +903,28 @@ test("a host that had usage stored before its first check-in is not new", async 
   }
 });
 
-test("the same work still waiting covers a first backfill, unless its run is being reverted", async () => {
-  const states: Record<string, "live" | "stopping"> = { manual: "live", reverting: "stopping" };
-  await withStore(async (store) => {
-    for (const requestId of ["manual", "reverting"]) {
-      await store.recordContact(checkIn({ hostId: requestId }), null);
-      states[requestId] = "live";
-      await store.enqueue(requestId, { ...cold, requestId });
-    }
-    states.reverting = "stopping";
-    assert.equal(await store.queueFirstBackfill("manual", { ...cold, requestId: "first" }), false);
-    assert.equal(store.get("manual")!.historyPending, false);
-    assert.deepEqual(store.get("manual")!.commands.map((command) => command.requestId), ["manual"]);
-    assert.equal(await store.queueFirstBackfill("reverting", { ...cold, requestId: "first" }), true);
-    assert.deepEqual(store.get("reverting")!.commands.map((command) => command.requestId), ["reverting", "first"]);
-  }, undefined, undefined, async (requestId) => states[requestId] ?? "live");
-});
-
-test("a first backfill is due again when a revert drops the undelivered run that covers it, also after a restart", async () => {
-  await withStore(async (store, { reopen }) => {
-    await store.recordContact(checkIn(), null);
-    await store.enqueue("laptop", cold);
-    assert.equal(await store.queueFirstBackfill("laptop", { ...cold, requestId: "first" }), false);
-    const reopened = await reopen();
-    await reopened.removeRun("laptop", "cold-1");
-    const again = await reopen();
-    assert.equal(again.get("laptop")!.historyPending, true);
-    assert.equal(await again.queueFirstBackfill("laptop", { ...cold, requestId: "first" }), true);
-    // The user reverted this one itself, so it is not asked for again.
-    await again.removeRun("laptop", "first");
-    assert.equal(again.get("laptop")!.historyPending, false);
-  });
-});
-
-test("a covering run reverted after it went out does not bring the first backfill back", async () => {
+test("a first backfill is queued beside an identical manual one, so reverting that one does not lose it", async () => {
   await withStore(async (store) => {
     await store.recordContact(checkIn(), null);
     await store.enqueue("laptop", cold);
-    await store.queueFirstBackfill("laptop", { ...cold, requestId: "first" });
-    assert.deepEqual(await store.lease("laptop"), [cold]);
+    assert.equal(await store.queueFirstBackfill("laptop", { ...cold, requestId: "first" }), true);
     await store.removeRun("laptop", "cold-1");
-    assert.equal(store.get("laptop")!.historyPending, false);
+    assert.deepEqual((await store.lease("laptop")).map((command) => command.requestId), ["first"]);
   });
+});
+
+test("a host whose stored usage cannot be read still checks in, without a first backfill", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "quota-remote-hosts-"));
+  const logs: string[] = [];
+  try {
+    const store = new RemoteHostStore({ directory, hasStoredUsage: async () => { throw new Error("EACCES"); }, log: (message) => { logs.push(message); } });
+    assert.equal(await store.recordContact(checkIn(), null), "recorded");
+    assert.equal(await store.touch("polled"), true);
+    assert.equal(await store.queueFirstBackfill("laptop", cold), false);
+    assert.match(logs.join("\n"), /target=laptop reason=stored-usage-unreadable/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test("cold commands wait, without using a delivery, while the host's timezone is not the controller's", async () => {
