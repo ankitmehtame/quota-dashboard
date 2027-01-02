@@ -283,7 +283,9 @@ function clearRemoteWakeFailure(hostId: string): boolean {
 // Under USAGE_DATA_DIR, so instances with different usage roots never share it. A host ID cannot start with a dot,
 // so the usage store never takes this directory for a host.
 const remoteHosts = new RemoteHostStore({ directory: join(usageDataRoot, ".remote-hosts"), log: (message) => dailyLogger.log(message), runState: (requestId, hostId) => usageStore.runState(requestId, hostId),
-  hasStoredUsage: async (hostId) => (await usageStore.listHostIds()).includes(hostId) });
+  timezone: usageTimezone,
+  // Any stored date counts, whatever day it claims to be. A host folder without usage does not.
+  hasStoredUsage: async (hostId) => await usageStore.readLatestSnapshot(hostId, "9999-12-31") !== null });
 await remoteHosts.load();
 /**
  * Orders each hot run's commit (storing its dates, then setting its warning) with the usage API's read of the hot run

@@ -41,6 +41,8 @@ const LAST_SEEN_PERSIST_MS = 60_000;
 export type QueuedCommand = RemoteCommand & {
   /** Request IDs of later requests for the same undelivered work, so a retry of one of them is still a duplicate. */
   aliases?: string[];
+  /** This manual backfill stands in for the host's first one, which is due again if a revert drops it undelivered. */
+  coversHistory?: true;
   queuedAt: string;
   expiresAt: string;
   leasedUntil: string | null;
@@ -116,6 +118,8 @@ export type RemoteHostStoreOptions = {
    * the record is created and the host is locked, so it must not call this store. Without it no host has any.
    */
   hasStoredUsage?: (hostId: string) => Promise<boolean>;
+  /** The controller's timezone. It refuses usage from a host in another one. Without it every host's is taken. */
+  timezone?: string;
 };
 
 function emptyRecord(hostId: string): RemoteHostRecord {
@@ -147,6 +151,7 @@ function parseQueuedCommand(value: unknown): QueuedCommand | null {
     leasedUntil: optionalString(value.leasedUntil),
     deliveries: Number.isSafeInteger(value.deliveries) ? value.deliveries as number : 0,
     ...(Array.isArray(value.aliases) ? { aliases: value.aliases.filter(isValidRequestId).slice(0, MAX_ALIASES) } : {}),
+    ...(value.coversHistory === true ? { coversHistory: true as const } : {}),
   };
 }
 
@@ -530,6 +535,8 @@ export class RemoteHostStore {
       for (const waiting of record.commands.filter((entry) => entry.deliveries === 0 && sameWork(entry, command))) {
         // A run being reverted covers nothing. One whose state cannot be read might be, so it does not either.
         if (await this.runState(waiting, hostId).catch(() => "stopped") !== "live") continue;
+        // A revert may stop that run right after this check. It then drops the command, which makes the host pending again.
+        waiting.coversHistory = true;
         record.historyPending = false;
         return { result: false, write: true };
       }
@@ -548,8 +555,9 @@ export class RemoteHostStore {
    * A command whose run was stopped is dropped instead, in case the revert could not remove it: the host would do all
    * the work only to have it refused. If that cannot be asked the command goes out, so a live run is never held back.
    *
-   * Cold commands stay queued while the controller cannot take the host's usage (`ingestError`): every upload would be
-   * refused, and each attempt would use up a delivery.
+   * Cold commands stay queued while the host's timezone is not the controller's: every upload would be refused, and
+   * each attempt would use up a delivery. Compared here, not read from `ingestError`, which is from the last check-in
+   * and so may be about the timezone the controller had before a restart.
    */
   async lease(hostId: string, publisherId?: string): Promise<RemoteCommand[]> {
     const leased = await this.transact(hostId, false, async (record, log) => {
@@ -558,8 +566,9 @@ export class RemoteHostStore {
       if (publisherId !== undefined && record.publisherId !== publisherId) return { result: [] as RemoteCommand[], write: false };
       const now = this.now();
       let pruned = this.prune(record, now, log);
+      const refused = this.options.timezone !== undefined && record.timezone !== null && record.timezone !== this.options.timezone;
       const isDue = (command: QueuedCommand) => (!command.leasedUntil || Date.parse(command.leasedUntil) <= now)
-        && !(command.category === "cold" && record.ingestError);
+        && !(command.category === "cold" && refused);
       for (const command of record.commands.filter(isDue)) {
         const state = await this.runState(command, hostId).catch((error: unknown) => {
           log(`[cold] [remote] [${command.requestId}] run state not read target=${hostId} error=${error instanceof Error ? error.message : String(error)}`);
@@ -621,6 +630,7 @@ export class RemoteHostStore {
     const before = record.commands.length;
     record.commands = record.commands.filter((command) => {
       if (command.category !== "cold" || command.requestId !== runId) return true;
+      if (command.coversHistory && command.deliveries === 0) record.historyPending = true;
       log(`[cold] [remote] [${command.requestId}] command dropped target=${record.hostId} reason=run-stopped${command.aliases?.length ? ` merged=${command.aliases.join(",")}` : ""}`);
       return false;
     });

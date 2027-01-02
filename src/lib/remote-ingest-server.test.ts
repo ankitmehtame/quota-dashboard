@@ -1389,10 +1389,16 @@ test("a new host's first backfill waits for a matching timezone, and then clears
 
 test("a host that reported over MQTT before is not asked for its history again", { timeout: 60_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), "quota-mqtt-upgrade-"));
-  await mkdir(join(root, "data", "usage", "laptop", "2026", "01", "02"), { recursive: true });
+  const stored = join(root, "data", "usage", "laptop", "2026", "01", "02");
+  await mkdir(stored, { recursive: true });
+  await writeFile(join(stored, "raw.json"), JSON.stringify({ schemaVersion: 2, publisherId: "mqtt-agent", hostId: "laptop", generatedAt: "2026-01-03T00:00:00.000Z", timezone: "UTC", date: "2026-01-02", category: "cold", runId: "mqtt-run", data: { daily: [] } }));
+  // A folder without usage, such as one left by a partial restore, does not count.
+  await mkdir(join(root, "data", "usage", "desk", "2026", "01", "02"), { recursive: true });
   const { base, child } = await startServer(root, { REMOTE_API_TOKEN: TOKEN });
   try {
     assert.deepEqual(await (await post(base, ingestBody({ status: "online" }))).json(), { ok: true, commands: [] });
+    const desk = await (await post(base, ingestBody({ hostId: "desk", status: "online" }))).json() as { commands: unknown[] };
+    assert.equal(desk.commands.length, 1);
   } finally {
     await stopServer(child);
     await rm(root, { recursive: true, force: true });

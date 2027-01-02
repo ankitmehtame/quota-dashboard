@@ -920,14 +920,47 @@ test("the same work still waiting covers a first backfill, unless its run is bei
   }, undefined, undefined, async (requestId) => states[requestId] ?? "live");
 });
 
-test("cold commands wait, without using a delivery, while the host's usage cannot be taken", async () => {
-  await withStore(async (store) => {
-    await store.recordContact(checkIn(), "Timezone Asia/Tokyo does not match UTC");
+test("a first backfill is due again when a revert drops the undelivered run that covers it, also after a restart", async () => {
+  await withStore(async (store, { reopen }) => {
+    await store.recordContact(checkIn(), null);
     await store.enqueue("laptop", cold);
-    await store.enqueue("laptop", hot);
-    assert.deepEqual(await store.lease("laptop"), [hot]);
-    assert.equal(store.get("laptop")!.commands.find((command) => command.category === "cold")!.deliveries, 0);
-    await store.recordContact(checkIn({ sequence: 2 }), null);
-    assert.deepEqual(await store.lease("laptop"), [cold]);
+    assert.equal(await store.queueFirstBackfill("laptop", { ...cold, requestId: "first" }), false);
+    const reopened = await reopen();
+    await reopened.removeRun("laptop", "cold-1");
+    const again = await reopen();
+    assert.equal(again.get("laptop")!.historyPending, true);
+    assert.equal(await again.queueFirstBackfill("laptop", { ...cold, requestId: "first" }), true);
+    // The user reverted this one itself, so it is not asked for again.
+    await again.removeRun("laptop", "first");
+    assert.equal(again.get("laptop")!.historyPending, false);
   });
+});
+
+test("a covering run reverted after it went out does not bring the first backfill back", async () => {
+  await withStore(async (store) => {
+    await store.recordContact(checkIn(), null);
+    await store.enqueue("laptop", cold);
+    await store.queueFirstBackfill("laptop", { ...cold, requestId: "first" });
+    assert.deepEqual(await store.lease("laptop"), [cold]);
+    await store.removeRun("laptop", "cold-1");
+    assert.equal(store.get("laptop")!.historyPending, false);
+  });
+});
+
+test("cold commands wait, without using a delivery, while the host's timezone is not the controller's", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "quota-remote-hosts-"));
+  const open = async (timezone: string) => { const store = new RemoteHostStore({ directory, timezone }); await store.load(); return store; };
+  try {
+    const before = await open("UTC");
+    await before.recordContact(checkIn(), null);
+    await before.enqueue("laptop", cold);
+    await before.enqueue("laptop", hot);
+    // The controller restarts in another timezone, and the host polls before it checks in again.
+    const moved = await open("Asia/Tokyo");
+    assert.deepEqual(await moved.lease("laptop"), [hot]);
+    assert.equal(moved.get("laptop")!.commands.find((command) => command.category === "cold")!.deliveries, 0);
+    assert.deepEqual(await (await open("UTC")).lease("laptop"), [cold]);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });
