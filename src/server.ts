@@ -282,7 +282,9 @@ function clearRemoteWakeFailure(hostId: string): boolean {
 }
 // Under USAGE_DATA_DIR, so instances with different usage roots never share it. A host ID cannot start with a dot,
 // so the usage store never takes this directory for a host.
-const remoteHosts = new RemoteHostStore({ directory: join(usageDataRoot, ".remote-hosts"), log: (message) => dailyLogger.log(message), runState: (requestId, hostId) => usageStore.runState(requestId, hostId) });
+const remoteHosts = new RemoteHostStore({ directory: join(usageDataRoot, ".remote-hosts"), log: (message) => dailyLogger.log(message), runState: (requestId, hostId) => usageStore.runState(requestId, hostId),
+  timezone: usageTimezone,
+  hasStoredUsage: (hostId) => usageStore.hasStoredRuns(hostId) });
 await remoteHosts.load();
 /**
  * Orders each hot run's commit (storing its dates, then setting its warning) with the usage API's read of the hot run
@@ -1326,6 +1328,27 @@ function remoteTokenMatches(request: import("node:http").IncomingMessage): boole
   return timingSafeEqual(createHash("sha256").update(match[1]).digest(), createHash("sha256").update(remoteApiToken).digest());
 }
 
+/**
+ * Ask a new host for its full history, once its first hot run is stored. Agents only collect recent dates on their own,
+ * so without this every older date would stay missing. The range ends just before yesterday, so it is asked for only
+ * once yesterday and today are stored: an agent that stopped before then would leave a gap in between.
+ * Never throws: a request that could not be made is made again after the host's next hot run.
+ */
+async function requestFirstBackfill(hostId: string, publisherId: string, httpId: string): Promise<void> {
+  const requestId = randomUUID();
+  const now = new Date();
+  const from = rollingDateRange(usageTimezone, now, DEFAULT_ROLLING_DAYS).from;
+  const recent = rollingDateRange(usageTimezone, now, 2);
+  const to = previousDate(recent.from);
+  try {
+    if (!remoteHosts.get(hostId)?.historyPending || (await usageStore.readStoredDates(hostId, recent.from, recent.to)).size < 2) return;
+    if (!await remoteHosts.queueFirstBackfill(hostId, { requestId, category: "cold", from, to, mode: "offline" }, publisherId)) return;
+    logColdLocal(requestId, `first backfill queued httpId=${httpId} target=${hostId} range=${from}..${to} mode=offline`);
+  } catch {
+    logColdLocal(requestId, `first backfill not queued httpId=${httpId} target=${hostId} error=storage-failure`, true);
+  }
+}
+
 /** The endpoints remote agents call. They exist only when REMOTE_API_TOKEN is set, and every call needs the token. */
 async function handleRemoteApi(request: import("node:http").IncomingMessage, response: import("node:http").ServerResponse, url: URL, httpId: string): Promise<void> {
   if (!remoteApiToken) return json(response, 404, { error: "Not found" });
@@ -1447,6 +1470,7 @@ async function handleRemoteApi(request: import("node:http").IncomingMessage, res
         // A hot upload that timed out on the agent, or was sent just before it restarted, may land after a newer run.
         const outcome = await remoteHosts.storeHotRun(hostId, { publisherId: ingest.publisherId, sequence: ingest.sequence, generatedAt: ingest.run.generatedAt, warning: ingest.warning }, storeRun);
         if (outcome === "superseded") dailyLogger.log(`remote ingest skipped httpId=${httpId} host=${hostId} runId=${ingest.run.runId} reason=superseded sequence=${ingest.sequence}`);
+        else await requestFirstBackfill(hostId, ingest.publisherId, httpId);
       } else {
         await remoteHosts.withHost(hostId, storeRun);
       }

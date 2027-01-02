@@ -41,6 +41,8 @@ const LAST_SEEN_PERSIST_MS = 60_000;
 export type QueuedCommand = RemoteCommand & {
   /** Request IDs of later requests for the same undelivered work, so a retry of one of them is still a duplicate. */
   aliases?: string[];
+  /** A host's first backfill. No other request is merged into it: reverting that request would drop it too. */
+  firstBackfill?: true;
   queuedAt: string;
   expiresAt: string;
   leasedUntil: string | null;
@@ -71,6 +73,11 @@ export type RemoteHostRecord = {
   hotGeneratedAt: string | null;
   /** Why the controller could not take this host's usage, such as a timezone mismatch. */
   ingestError: string | null;
+  /**
+   * The host is new and its full history has not been requested yet. A host that had usage stored before its first
+   * check-in, or a record saved before this field existed, is not new.
+   */
+  historyPending: boolean;
   commands: QueuedCommand[];
 };
 
@@ -106,10 +113,17 @@ export type RemoteHostStoreOptions = {
    * host is locked, so it must not call this store. Without it every run is "live".
    */
   runState?: (requestId: string, hostId: string) => Promise<RunState>;
+  /**
+   * Whether usage is stored for a host without a record, such as one that reported over MQTT before. Asked once, when
+   * the record is created and the host is locked, so it must not call this store. Without it no host has any.
+   */
+  hasStoredUsage?: (hostId: string) => Promise<boolean>;
+  /** The controller's timezone. It refuses usage from a host in another one. Without it every host's is taken. */
+  timezone?: string;
 };
 
 function emptyRecord(hostId: string): RemoteHostRecord {
-  return { hostId, lastSeen: null, status: null, statusAt: null, error: null, warning: null, timezone: null, triggerUrl: null, publisherId: null, sequence: -1, sentAt: null, retiredPublishers: [], statusSequence: -1, hotPublisherId: null, hotSequence: -1, hotGeneratedAt: null, ingestError: null, commands: [] };
+  return { hostId, lastSeen: null, status: null, statusAt: null, error: null, warning: null, timezone: null, triggerUrl: null, publisherId: null, sequence: -1, sentAt: null, retiredPublishers: [], statusSequence: -1, hotPublisherId: null, hotSequence: -1, hotGeneratedAt: null, ingestError: null, historyPending: true, commands: [] };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -137,6 +151,7 @@ function parseQueuedCommand(value: unknown): QueuedCommand | null {
     leasedUntil: optionalString(value.leasedUntil),
     deliveries: Number.isSafeInteger(value.deliveries) ? value.deliveries as number : 0,
     ...(Array.isArray(value.aliases) ? { aliases: value.aliases.filter(isValidRequestId).slice(0, MAX_ALIASES) } : {}),
+    ...(value.firstBackfill === true ? { firstBackfill: true as const } : {}),
   };
 }
 
@@ -160,6 +175,7 @@ function parseHostRecord(value: unknown): RemoteHostRecord | null {
     hotSequence: Number.isSafeInteger(value.hotSequence) ? value.hotSequence as number : -1,
     hotGeneratedAt: optionalString(value.hotGeneratedAt),
     ingestError: optionalString(value.ingestError),
+    historyPending: value.historyPending === true,
     commands: Array.isArray(value.commands) ? value.commands.map(parseQueuedCommand).filter((command): command is QueuedCommand => command !== null) : [],
   };
 }
@@ -273,6 +289,7 @@ export class RemoteHostStore {
       if (!existing) this.creating.add(hostId);
       const apply = async () => {
         const draft = existing ? copyRecord(existing) : emptyRecord(hostId);
+        if (!existing && await this.hasStoredUsage(hostId)) draft.historyPending = false;
         const messages: string[] = [];
         const { result, write } = await change(draft, (message) => messages.push(message));
         if (write) await this.write(draft);
@@ -449,7 +466,7 @@ export class RemoteHostStore {
     type Outcome = { enqueued: EnqueueResult; coveredBy?: RemoteCommand };
     const outcome = await this.transact(hostId, false, async (record, log): Promise<{ result: Outcome; write: boolean }> => {
       const hasId = (queued: QueuedCommand) => queued.requestId === command.requestId || queued.aliases?.includes(command.requestId) === true;
-      const isSameWork = (queued: QueuedCommand) => queued.deliveries === 0 && queued.category === command.category && queued.from === command.from
+      const isSameWork = (queued: QueuedCommand) => queued.deliveries === 0 && !queued.firstBackfill && queued.category === command.category && queued.from === command.from
         && queued.to === command.to && queued.mode === command.mode;
       // Read once: a command taken for expired here must be pruned below, or it would stay without having been asked about.
       const now = this.now();
@@ -501,11 +518,38 @@ export class RemoteHostStore {
   }
 
   /**
+   * Queue a new host's first backfill, once per host: the command and the cleared mark are saved in one write, so a
+   * restart or a concurrent request neither loses it nor asks twice. Resolves to whether it was queued. The host stays
+   * pending while its queue is full, and while `publisherId` is not its current agent process, has checked out offline,
+   * or is in another timezone than the controller: the command could then expire before an agent can take it.
+   *
+   * It is never merged with an identical manual backfill, whichever comes first: reverting the manual run would lose it.
+   * Running both is harmless: the second finds nothing to change, and so writes nothing.
+   */
+  async queueFirstBackfill(hostId: string, command: RemoteCommand, publisherId: string): Promise<boolean> {
+    if (!this.hosts.get(hostId)?.historyPending) return false;
+    const queued = await this.transact(hostId, false, (record, log) => {
+      if (!record.historyPending || record.publisherId !== publisherId || record.retiredPublishers.includes(publisherId) || this.refusesUsage(record)) return { result: false, write: false };
+      const now = this.now();
+      const pruned = this.prune(record, now, log);
+      if (record.commands.length >= MAX_COMMANDS_PER_HOST) return { result: false, write: pruned };
+      record.historyPending = false;
+      record.commands.push({ ...command, queuedAt: new Date(now).toISOString(), expiresAt: new Date(now + COMMAND_TTL_MS[command.category]).toISOString(), leasedUntil: null, deliveries: 0, firstBackfill: true });
+      return { result: true, write: true };
+    }, true);
+    return queued === true;
+  }
+
+  /**
    * Hand out the commands not already out on a lease, and lease them. The lease is on disk before the commands are
    * returned; if it cannot be written the error is thrown and the commands stay due for the next poll.
    *
    * A command whose run was stopped is dropped instead, in case the revert could not remove it: the host would do all
    * the work only to have it refused. If that cannot be asked the command goes out, so a live run is never held back.
+   *
+   * Cold commands stay queued while the host's timezone is not the controller's: every upload would be refused, and
+   * each attempt would use up a delivery. Compared here, not read from `ingestError`, which is from the last check-in
+   * and so may be about the timezone the controller had before a restart.
    */
   async lease(hostId: string, publisherId?: string): Promise<RemoteCommand[]> {
     const leased = await this.transact(hostId, false, async (record, log) => {
@@ -514,7 +558,8 @@ export class RemoteHostStore {
       if (publisherId !== undefined && record.publisherId !== publisherId) return { result: [] as RemoteCommand[], write: false };
       const now = this.now();
       let pruned = this.prune(record, now, log);
-      const isDue = (command: QueuedCommand) => !command.leasedUntil || Date.parse(command.leasedUntil) <= now;
+      const isDue = (command: QueuedCommand) => (!command.leasedUntil || Date.parse(command.leasedUntil) <= now)
+        && !(command.category === "cold" && this.refusesUsage(record));
       for (const command of record.commands.filter(isDue)) {
         const state = await this.runState(command, hostId).catch((error: unknown) => {
           log(`[cold] [remote] [${command.requestId}] run state not read target=${hostId} error=${error instanceof Error ? error.message : String(error)}`);
@@ -564,6 +609,25 @@ export class RemoteHostStore {
     const failed = outcomes.flatMap((outcome, index) => outcome.status === "rejected"
       ? [`${hostIds[index]} (${outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason)})`] : []);
     if (failed.length) throw new Error(failed.join(", "));
+  }
+
+  /** Whether the controller would refuse the host's usage, because the host's timezone is not its own. */
+  private refusesUsage(record: RemoteHostRecord): boolean {
+    return this.options.timezone !== undefined && record.timezone !== null && record.timezone !== this.options.timezone;
+  }
+
+  /**
+   * Whether the host had usage before its first check-in. If that cannot be read, something is stored there, so it is
+   * taken as yes: the host must still be able to check in and send its current usage. It is not asked again, so a
+   * passing error costs the host its first backfill too.
+   */
+  private async hasStoredUsage(hostId: string): Promise<boolean> {
+    try {
+      return await this.options.hasStoredUsage?.(hostId) ?? false;
+    } catch (error) {
+      this.log(`first backfill skipped target=${hostId} reason=stored-usage-unreadable error=${error instanceof Error ? error.message : String(error)}`);
+      return true;
+    }
   }
 
   /** The state of the cold run the command is for. Hot commands are never stopped. */

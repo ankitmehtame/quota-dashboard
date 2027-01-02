@@ -854,3 +854,119 @@ test("hasActiveColdCommand reports only live cold commands, ignoring hot, expire
     assert.equal(store.hasActiveColdCommand("laptop", "cold-exp"), false, "inactive once expired");
   });
 });
+
+test("a new host's first backfill is queued once, also when asked for together and after a restart", async () => {
+  await withStore(async (store, { reopen }) => {
+    assert.equal(await store.queueFirstBackfill("laptop", cold, "p1"), false, "a host that never checked in gets none");
+    await store.recordContact(checkIn(), null);
+    const pending = await reopen();
+    assert.equal(pending.get("laptop")!.historyPending, true, "a restart before it is queued does not lose it");
+    assert.deepEqual(await Promise.all([pending.queueFirstBackfill("laptop", cold, "p1"), pending.queueFirstBackfill("laptop", { ...cold, requestId: "cold-2" }, "p1")]), [true, false]);
+    assert.deepEqual(await pending.lease("laptop"), [cold]);
+    await pending.recordContact(checkIn({ sequence: 2, completed: ["cold-1"] }), null);
+    const done = await reopen();
+    assert.equal(await done.queueFirstBackfill("laptop", cold, "p1"), false);
+    assert.deepEqual(done.get("laptop")!.commands, []);
+  });
+});
+
+test("a host first seen through a poll is new; one saved before first backfills existed is not", async () => {
+  await withStore(async (store, { directory, reopen }) => {
+    await store.touch("polled");
+    await store.recordContact(checkIn({ hostId: "polled" }), null);
+    assert.equal(await store.queueFirstBackfill("polled", cold, "p1"), true);
+    await writeFile(join(directory, "old.json"), JSON.stringify({ hostId: "old", lastSeen: "2026-09-01T00:00:00.000Z", commands: [] }));
+    assert.equal(await (await reopen()).queueFirstBackfill("old", cold, "p1"), false);
+  });
+});
+
+test("a first backfill that could not be saved stays pending", async () => {
+  await withStore(async (store, { directory }) => {
+    await store.recordContact(checkIn(), null);
+    const file = join(directory, "laptop.json");
+    await rm(file);
+    await mkdir(file);
+    await assert.rejects(store.queueFirstBackfill("laptop", cold, "p1"));
+    await rm(file, { recursive: true });
+    assert.equal(await store.queueFirstBackfill("laptop", cold, "p1"), true);
+  });
+});
+
+test("a host that had usage stored before its first check-in is not new", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "quota-remote-hosts-"));
+  try {
+    const store = new RemoteHostStore({ directory, hasStoredUsage: async (hostId) => hostId === "from-mqtt" });
+    for (const hostId of ["from-mqtt", "laptop"]) await store.recordContact(checkIn({ hostId }), null);
+    assert.equal(await store.queueFirstBackfill("from-mqtt", cold, "p1"), false);
+    assert.equal(await store.queueFirstBackfill("laptop", cold, "p1"), true);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a first backfill is never merged with an identical manual one, so reverting that one does not lose it", async () => {
+  for (const manualFirst of [true, false]) {
+    await withStore(async (store, { reopen }) => {
+      await store.recordContact(checkIn(), null);
+      if (manualFirst) await store.enqueue("laptop", cold);
+      assert.equal(await store.queueFirstBackfill("laptop", { ...cold, requestId: "first" }, "p1"), true);
+      const reopened = await reopen();
+      if (!manualFirst) assert.deepEqual(await reopened.enqueue("laptop", cold), { result: "queued", runId: "cold-1" });
+      await reopened.removeRun("laptop", "cold-1");
+      assert.deepEqual((await reopened.lease("laptop")).map((command) => command.requestId), ["first"]);
+    });
+  }
+});
+
+test("a host whose stored usage cannot be read still checks in, without a first backfill", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "quota-remote-hosts-"));
+  const logs: string[] = [];
+  try {
+    const store = new RemoteHostStore({ directory, hasStoredUsage: async () => { throw new Error("EACCES"); }, log: (message) => { logs.push(message); } });
+    assert.equal(await store.recordContact(checkIn(), null), "recorded");
+    assert.equal(await store.touch("polled"), true);
+    assert.equal(await store.queueFirstBackfill("laptop", cold, "p1"), false);
+    assert.match(logs.join("\n"), /target=laptop reason=stored-usage-unreadable/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("cold commands wait, without using a delivery, while the host's timezone is not the controller's", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "quota-remote-hosts-"));
+  const open = async (timezone: string) => { const store = new RemoteHostStore({ directory, timezone }); await store.load(); return store; };
+  try {
+    const before = await open("UTC");
+    await before.recordContact(checkIn(), null);
+    await before.enqueue("laptop", cold);
+    await before.enqueue("laptop", hot);
+    // The controller restarts in another timezone, and the host polls before it checks in again.
+    const moved = await open("Asia/Tokyo");
+    assert.deepEqual(await moved.lease("laptop"), [hot]);
+    assert.equal(moved.get("laptop")!.commands.find((command) => command.category === "cold")!.deliveries, 0);
+    assert.deepEqual(await (await open("UTC")).lease("laptop"), [cold]);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("only the host's current agent process, in the controller's timezone, gets the first backfill queued", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "quota-remote-hosts-"));
+  try {
+    const store = new RemoteHostStore({ directory, timezone: "UTC" });
+    await store.recordContact(checkIn(), null);
+    await store.recordContact(checkIn({ publisherId: "p2", sentAt: "2026-09-13T12:01:00.000Z", timezone: "Asia/Tokyo" }), "Timezone Asia/Tokyo does not match UTC");
+    assert.equal(await store.queueFirstBackfill("laptop", cold, "p1"), false, "replaced");
+    assert.equal(await store.queueFirstBackfill("laptop", cold, "p2"), false, "other timezone");
+    assert.equal(store.get("laptop")!.historyPending, true);
+    await store.recordContact(checkIn({ publisherId: "p2", sequence: 2, sentAt: "2026-09-13T12:02:00.000Z" }), null);
+    await store.recordContact(checkIn({ publisherId: "p2", sequence: 4, sentAt: "2026-09-13T12:04:00.000Z", status: "offline" }), null);
+    // A hot upload sent before the check-out, and received after it.
+    await store.recordContact(checkIn({ publisherId: "p2", sequence: 3, sentAt: "2026-09-13T12:03:00.000Z", status: "ok" }), null);
+    assert.equal(await store.queueFirstBackfill("laptop", cold, "p2"), false, "checked out");
+    await store.recordContact(checkIn({ publisherId: "p3", sentAt: "2026-09-13T12:05:00.000Z" }), null);
+    assert.equal(await store.queueFirstBackfill("laptop", cold, "p3"), true);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});

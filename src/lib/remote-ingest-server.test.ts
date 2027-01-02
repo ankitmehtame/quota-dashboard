@@ -89,6 +89,7 @@ async function usageHosts(base: string): Promise<{ hosts: UsageHost[]; usage: Re
 }
 
 test("remote agents push usage, receive queued commands and acknowledge them over HTTP", { timeout: 60_000 }, async () => {
+  await clearOfMidnight();
   const root = await mkdtemp(join(tmpdir(), "quota-remote-ingest-"));
   const triggers: Array<{ authorization: string | undefined; body: string }> = [];
   const triggerServer = createHttpServer((request: IncomingMessage, response) => {
@@ -121,7 +122,13 @@ test("remote agents push usage, receive queued commands and acknowledge them ove
     const triggerUrl = `http://127.0.0.1:${triggerAddress.port}/trigger`;
     const first = await post(base, ingestBody({ status: "ok", error: null, triggerUrl, run }));
     assert.equal(first.status, 200, output());
-    assert.deepEqual(await first.json(), { ok: true, commands: [] });
+    // A new host is asked for its older history once its first hot run is stored, and only once.
+    const welcome = await first.json() as { ok: boolean; commands: Array<{ requestId: string; category: string; from: string; to: string; mode: string }> };
+    assert.equal(welcome.ok, true);
+    const daysAgo = (days: number) => new Date(Date.parse(today) - days * 86_400_000).toISOString().slice(0, 10);
+    assert.deepEqual(welcome.commands.map(({ category, from, to, mode }) => ({ category, from, to, mode })), [{ category: "cold", from: daysAgo(369), to: daysAgo(2), mode: "offline" }]);
+    const welcomed = await post(base, ingestBody({ sequence: 1, completed: [welcome.commands[0].requestId] }));
+    assert.deepEqual(await welcomed.json(), { ok: true, commands: [] });
     let { hosts, usage } = await usageHosts(base);
     const laptop = hosts.find((host) => host.hostId === "laptop");
     assert.ok(laptop, JSON.stringify(hosts));
@@ -1334,5 +1341,71 @@ test("server snapshot pruning honors environment limits, protects queued remote 
     assert.deepEqual(localHolds.dates, [server.dates[1]], "local hold pruned past CCUSAGE_DAYS=10");
   } finally {
     await server.stop();
+  }
+});
+
+/** Waits out a UTC midnight that is near, for a test that needs the server to have the same today as it does. */
+async function clearOfMidnight(): Promise<void> {
+  const left = 86_400_000 - Date.now() % 86_400_000;
+  if (left < 15_000) await new Promise((resolve) => setTimeout(resolve, left + 100));
+}
+
+/** A hot run of today and yesterday without usage, as an agent sends first. */
+function emptyHotRun(runId: string) {
+  const now = new Date();
+  const [yesterday, today] = [1, 0].map((days) => new Date(now.getTime() - days * 86_400_000).toISOString().slice(0, 10));
+  return { category: "hot", runId, generatedAt: now.toISOString(), range: { from: yesterday, to: today }, days: [yesterday, today].map((date) => ({ date, data: { daily: [] } })) };
+}
+
+test("a new host's first backfill waits until today and yesterday are stored, and then clears its missing dates", { timeout: 60_000 }, async () => {
+  await clearOfMidnight();
+  const root = await mkdtemp(join(tmpdir(), "quota-first-backfill-"));
+  const { base, child } = await startServer(root, { REMOTE_API_TOKEN: TOKEN });
+  type Reply = { commands: Array<{ requestId: string; from: string; to: string }> };
+  const laptop = async () => {
+    const { usage } = (await (await fetch(`${base}/api/v1/usage?days=365`)).json()) as { usage: { hosts: Array<{ hostId: string; complete: boolean; missingDates: string[] }> } };
+    return usage.hosts.find((host) => host.hostId === "laptop")!;
+  };
+  try {
+    // An agent in another timezone, or one that stops before its first hot run, is asked for nothing yet.
+    assert.equal((await post(base, ingestBody({ timezone: "Asia/Tokyo", run: emptyHotRun("hot-0") }))).status, 422);
+    assert.deepEqual(((await (await post(base, ingestBody({ sequence: 2, status: "online" }))).json()) as Reply).commands, []);
+    const partial = emptyHotRun("hot-partial");
+    assert.deepEqual(((await (await post(base, ingestBody({ sequence: 3, status: "ok", run: { ...partial, days: partial.days.slice(1) } }))).json()) as Reply).commands, [], "yesterday is not stored yet");
+    const { commands: [command] } = await (await post(base, ingestBody({ sequence: 4, status: "ok", run: emptyHotRun("hot-1") }))).json() as Reply;
+    assert.ok(command);
+    assert.equal((await laptop()).complete, false);
+    const older: string[] = [];
+    for (let time = Date.parse(command.from); time <= Date.parse(command.to); time += 86_400_000) older.push(new Date(time).toISOString().slice(0, 10));
+    for (let index = 0; index < older.length; index += 31) {
+      const days = older.slice(index, index + 31).map((date) => ({ date, data: { daily: [] } }));
+      assert.equal((await post(base, ingestBody({ sequence: 5 + index, run: { category: "cold", runId: command.requestId, generatedAt: new Date().toISOString(), days } }))).status, 200);
+    }
+    assert.deepEqual((await laptop()).missingDates, []);
+    assert.equal((await laptop()).complete, true);
+  } finally {
+    await stopServer(child);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a host that reported over MQTT before is not asked for its history again, even if that usage cannot be read", { timeout: 60_000 }, async () => {
+  await clearOfMidnight();
+  const root = await mkdtemp(join(tmpdir(), "quota-mqtt-upgrade-"));
+  const folder = async (hostId: string) => { const path = join(root, "data", "usage", hostId, "2026", "01", "02"); await mkdir(path, { recursive: true }); return path; };
+  await writeFile(join(await folder("laptop"), "raw.json"), JSON.stringify({ schemaVersion: 2, publisherId: "mqtt-agent", hostId: "laptop", generatedAt: "2026-01-03T00:00:00.000Z", timezone: "UTC", date: "2026-01-02", category: "cold", runId: "mqtt-run", data: { daily: [] } }));
+  await writeFile(join(await folder("damaged"), "raw.json"), "{");
+  // A folder without usage, such as one left by a partial restore, does not count.
+  await folder("empty");
+  const { base, child } = await startServer(root, { REMOTE_API_TOKEN: TOKEN });
+  try {
+    for (const [hostId, count] of [["laptop", 0], ["damaged", 0], ["empty", 1]] as const) {
+      const response = await post(base, ingestBody({ hostId, status: "ok", run: emptyHotRun(`hot-${hostId}`) }));
+      assert.equal(response.status, 200);
+      assert.equal(((await response.json()) as { commands: unknown[] }).commands.length, count, hostId);
+    }
+  } finally {
+    await stopServer(child);
+    await rm(root, { recursive: true, force: true });
   }
 });
