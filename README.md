@@ -847,7 +847,7 @@ Each remote agent runs a hot collection for today and yesterday at startup and e
 date, once per day or when requested by the dashboard. Cold jobs use a 30-minute timeout
 and default to `--offline`.
 
-Once a new host's first hot run is stored, the dashboard queues one cold backfill of its
+Once a new host's usage for today and yesterday is stored, the dashboard queues one cold backfill of its
 last 370 days, so its older usage is loaded and dates without usage do not show as
 missing. This needs no change on the agent. It waits until the host's timezone matches
 the dashboard's. Hosts that checked in before this feature existed, or that already have
@@ -955,7 +955,8 @@ ingest responses and from `GET /api/v1/remote/commands`. Each command holds `req
 Delivery is at least once. A delivered command is held back for a lease, then offered
 again until the agent reports its `requestId` in `completed`. A command that keeps failing
 is dropped after five deliveries. A request for the same range as a command that has not
-gone out yet is treated as a duplicate. Cold commands wait while the host's timezone does
+gone out yet is treated as a duplicate, except that a new host's first backfill (see
+[Remote usage](#remote-usage)) and a manual one never cover each other. Cold commands wait while the host's timezone does
 not match the dashboard's, because its usage would be refused. A refresh or backfill for all hosts skips hosts
 that have not checked in for 7 days.
 

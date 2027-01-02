@@ -1350,7 +1350,7 @@ function emptyHotRun(runId: string) {
   return { category: "hot", runId, generatedAt: now.toISOString(), range: { from: yesterday, to: today }, days: [yesterday, today].map((date) => ({ date, data: { daily: [] } })) };
 }
 
-test("a new host's first backfill waits for a stored hot run, and then clears its missing dates", { timeout: 60_000 }, async () => {
+test("a new host's first backfill waits until today and yesterday are stored, and then clears its missing dates", { timeout: 60_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), "quota-first-backfill-"));
   const { base, child } = await startServer(root, { REMOTE_API_TOKEN: TOKEN });
   type Reply = { commands: Array<{ requestId: string; from: string; to: string }> };
@@ -1362,14 +1362,16 @@ test("a new host's first backfill waits for a stored hot run, and then clears it
     // An agent in another timezone, or one that stops before its first hot run, is asked for nothing yet.
     assert.equal((await post(base, ingestBody({ timezone: "Asia/Tokyo", run: emptyHotRun("hot-0") }))).status, 422);
     assert.deepEqual(((await (await post(base, ingestBody({ sequence: 2, status: "online" }))).json()) as Reply).commands, []);
-    const { commands: [command] } = await (await post(base, ingestBody({ sequence: 3, status: "ok", run: emptyHotRun("hot-1") }))).json() as Reply;
+    const partial = emptyHotRun("hot-partial");
+    assert.deepEqual(((await (await post(base, ingestBody({ sequence: 3, status: "ok", run: { ...partial, days: partial.days.slice(1) } }))).json()) as Reply).commands, [], "yesterday is not stored yet");
+    const { commands: [command] } = await (await post(base, ingestBody({ sequence: 4, status: "ok", run: emptyHotRun("hot-1") }))).json() as Reply;
     assert.ok(command);
     assert.equal((await laptop()).complete, false);
     const older: string[] = [];
     for (let time = Date.parse(command.from); time <= Date.parse(command.to); time += 86_400_000) older.push(new Date(time).toISOString().slice(0, 10));
     for (let index = 0; index < older.length; index += 31) {
       const days = older.slice(index, index + 31).map((date) => ({ date, data: { daily: [] } }));
-      assert.equal((await post(base, ingestBody({ sequence: 4 + index, run: { category: "cold", runId: command.requestId, generatedAt: new Date().toISOString(), days } }))).status, 200);
+      assert.equal((await post(base, ingestBody({ sequence: 5 + index, run: { category: "cold", runId: command.requestId, generatedAt: new Date().toISOString(), days } }))).status, 200);
     }
     assert.deepEqual((await laptop()).missingDates, []);
     assert.equal((await laptop()).complete, true);
